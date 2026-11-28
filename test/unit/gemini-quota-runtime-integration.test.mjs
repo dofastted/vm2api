@@ -36,7 +36,7 @@ function environment() {
   }
 }
 
-async function setup(t) {
+async function setup(t, onInfer = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-real-quota-'))
   const env = environment()
   const envs = [env]
@@ -47,8 +47,12 @@ async function setup(t) {
       if (op === 'get') return env
       throw new Error(`unexpected host operation: ${op}`)
     },
+    getRoutingConfig: onInfer ? () => ({ gemini: { failover: { max_account_switches: 1 } } }) : undefined,
+    sameAccountRetryDelayMs: 0,
     callHostStream: async () => {
       calls++
+      const response = await onInfer?.({ env, scheduler, refresh, calls })
+      if (response) return response
       return Object.assign(
         Readable.from([
           'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
@@ -91,7 +95,7 @@ async function setup(t) {
     originPoolId: '__virtual_gemini__',
     apiKeyKind: 'master',
     nodeTypes: ['gemini_env'],
-    model: 'gemini-4-hydrogen-medium',
+    model: 'gemini-4-hydrogen',
     sessionId: crypto.randomUUID(),
     ...extra,
   })
@@ -113,6 +117,17 @@ test('real scheduler projection supplies only quota/catalog metadata and M3 obse
   await refresh()
   const gemini = await runtime.acquireNode(params({ noQueue: true }))
   await runtime.releaseLease(gemini.lease_id, 'ok')
+})
+
+test('explicit effort reaches M3 compatibility admission on an account with only a nondefault tier', async (t) => {
+  const { env, runtime, params, refresh } = await setup(t)
+  env.models = ['gemini-4-hydrogen-high']
+  await refresh()
+  await runtime.syncConfigNow('test-model-change')
+  const lease = await runtime.acquireNode(params({ requestedEffort: 'high', noQueue: true }))
+  assert.equal(lease.selected_node.node_id, 'one')
+  await runtime.releaseLease(lease.lease_id, 'ok')
+  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
 })
 
 for (const operation of ['acquire', 'switch', 'stream']) {
@@ -137,7 +152,7 @@ for (const operation of ['acquire', 'switch', 'stream']) {
         ? runtime.acquireNode(queuedParams, { queueWaitMs: 4000 })
         : operation === 'stream'
           ? scheduler.stream({
-              model: 'gemini-4-hydrogen-medium',
+              model: 'gemini-4-hydrogen',
               apiKeyKind: 'master',
               geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
             })
@@ -171,6 +186,26 @@ for (const operation of ['acquire', 'switch', 'stream']) {
       params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
     )
     await runtime.releaseLease(available.lease_id, 'ok')
+    if (operation !== 'stream') {
+      env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
+      await refresh()
+      const replay =
+        operation === 'acquire'
+          ? runtime.acquireNode(queuedParams)
+          : runtime.switchNode({
+              releaseLeaseId: source.lease_id,
+              failure: { http_status: 400 },
+              nextAttempt: queuedParams,
+            })
+      await assert.rejects(
+        replay,
+        { code: 'lease_not_found' },
+        'a rejected attempt must never replay an already released lease',
+      )
+      const fresh = await runtime.acquireNode(targetParams())
+      assert.equal((await runtime.commitLease(fresh.lease_id)).lease_found, true)
+      await runtime.releaseLease(fresh.lease_id, 'ok')
+    }
   })
 }
 
@@ -212,3 +247,65 @@ test('catalogSnapshot bootstrap also retains quota and model mapping for M3', as
     { id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' },
   ])
 })
+
+for (const status of [502, 409]) {
+  test(`held-lease retry rechecks zero quota after ${status} and releases capacity without health penalty`, async (t) => {
+    const { env, scheduler, runtime, params, refresh, calls } = await setup(t, async ({ env, refresh, calls }) => {
+      if (calls !== 1) return null
+      env.account.quota_groups[0].windows[0].remaining_fraction = 0
+      await refresh()
+      return Object.assign(
+        Readable.from([
+          `event: error\ndata: ${JSON.stringify({ error: { code: status, status: status === 409 ? 'gemini_session_conflict' : 'BAD_GATEWAY', message: 'temporary failure' } })}\n\n`,
+        ]),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    await assert.rejects(
+      scheduler.stream({
+        model: 'gemini-4-hydrogen',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      }),
+      (error) => {
+        assert.equal(error.code, 'gemini_quota_exhausted')
+        assert.equal(error.attemptCount, 1)
+        assert.ok(error.retryAfter > 0)
+        return true
+      },
+    )
+    assert.equal(calls(), 1)
+    const other = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+    await runtime.releaseLease(other.lease_id, 'ok')
+    env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
+    await refresh()
+    await scheduler.stream({
+      model: 'gemini-4-hydrogen',
+      apiKeyKind: 'master',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'recovered' }] }] },
+    })
+    assert.equal(calls(), 2, 'quota recovery allows the next request immediately')
+  })
+}
+
+for (const state of ['positive', 'expired', 'unknown']) {
+  test(`held-lease retry remains available with ${state} quota`, async (t) => {
+    const { scheduler, calls } = await setup(t, async ({ env, refresh, calls }) => {
+      if (calls !== 1) return null
+      const window = env.account.quota_groups[0].windows[0]
+      window.remaining_fraction = state === 'positive' ? 0.25 : state === 'expired' ? 0 : null
+      if (state === 'expired') window.reset_at = new Date(Date.now() - 1000).toISOString()
+      await refresh()
+      return Object.assign(
+        Readable.from(['event: error\ndata: {"error":{"code":502,"message":"temporary failure"}}\n\n']),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    await scheduler.stream({
+      model: 'gemini-4-hydrogen',
+      apiKeyKind: 'master',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    })
+    assert.equal(calls(), 2)
+  })
+}

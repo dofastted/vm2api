@@ -15,3 +15,5 @@ The Node M3 bridge independently intersects every acquire/switch request's `allo
 After Rust grants an acquire or switch lease, the bridge checks the selected account against the latest snapshot again. If the quota became exhausted while the request waited, it releases the lease as aborted and returns `gemini_quota_exhausted` before exposing it to inference. This rejection does not create a node-wide cooldown.
 
 This relies on host snapshot freshness; it does not infer quota from response text or make additional upstream calls. New quota consumption cannot be detected until the host snapshot or a structured upstream quota error reports it.
+
+Same-account retries retain a lease, so every inference iteration also rechecks the latest host quota projection before incrementing the attempt count. A newly exhausted bucket releases that lease as aborted and returns a quota error; refreshed positive quota, unknown quota and expired reset times remain eligible. This adds no provider requests or node-wide cooldown.

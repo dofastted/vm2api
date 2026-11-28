@@ -999,7 +999,7 @@ function passesCragValidText(text) {
   return !text.split(/\p{White_Space}+/u).some((word) => word.startsWith('/'))
 }
 
-test('antigravity target sanitizes CLI slash tokens, control chars, billing headers, and empty turns', () => {
+test('antigravity target sanitizes CLI slash tokens by default for legacy kernels and preserves raw paths when escapeSlashes=false', () => {
   assert.equal(stripIllegalControlChars('\x1b[31mFAIL\x1b[0m\x00\x08\x7f\u0085\nok\t!'), 'FAIL\nok\t!')
   assert.equal(escapeNativeTuiSlashes('https://example.test/a foo/bar'), 'https://example.test/a foo/bar')
   assert.ok(
@@ -1088,7 +1088,17 @@ test('antigravity target sanitizes CLI slash tokens, control chars, billing head
     }
   }
   const frTurn = agReq.contents.find((c) => c.parts.some((p) => p.functionResponse))
-  assert.equal(frTurn.parts[1].functionResponse.response.result, 'Tool execution failed with no output.')
+  assert.deepEqual(frTurn.parts[1].functionResponse.response, {
+    error: 'Tool execution failed with no output.',
+    is_error: true,
+  })
+  assert.equal(frTurn.parts[0].functionResponse.response.result, 'OK at \u200B/mnt/x/vm2api/src/server.mjs')
+
+  // When target declares new ACP wire capability (escapeSlashes: false), literal paths stay ZWSP-free.
+  const cleanAgReq = buildGeminiRequest(anthIr, { target: 'antigravity', escapeSlashes: false })
+  const cleanFrTurn = cleanAgReq.contents.find((c) => c.parts.some((p) => p.functionResponse))
+  assert.equal(cleanFrTurn.parts[0].functionResponse.response.result, 'OK at /mnt/x/vm2api/src/server.mjs')
+  assert.equal(cleanFrTurn.parts[0].functionResponse.response.result.includes('\u200B'), false)
 
   // Billing-only or whitespace/placeholder-only user turn normalizes to fallback '.' instead of empty text.
   const emptyIr = parseInboundToGemini('anthropic', {
@@ -2294,4 +2304,39 @@ test('sanitizeGeminiSchema strips non-RE2 pattern lookarounds/backrefs while kee
   assert.equal(outParams.properties.collection.pattern, undefined)
   assert.equal(outParams.properties.safe.pattern, '^[a-z]+$')
   assert.equal(outParams.properties.writes.items.properties.doc_id.pattern, undefined)
+})
+
+test('parseInboundToGemini accepts Anthropic compaction blocks with string, array, text, or empty content', () => {
+  const ir = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon-high',
+    max_tokens: 1024,
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'compaction', content: 'Summary of earlier conversation turns.' },
+          {
+            type: 'compaction',
+            content: ['Line one.', { type: 'text', text: 'Line two.' }],
+          },
+          { type: 'compaction', text: 'Fallback text field summary.' },
+          { type: 'compaction', content: null, encrypted_content: 'opaque_ciphertext' },
+        ],
+      },
+      { role: 'user', content: 'Continue from the summary.' },
+    ],
+  })
+
+  const assistantMsg = ir.messages.find((m) => m.role === 'assistant')
+  assert.ok(assistantMsg, 'assistant compaction message should be preserved')
+  assert.deepEqual(
+    assistantMsg.parts.map((p) => p.text),
+    ['Summary of earlier conversation turns.', 'Line one.\nLine two.', 'Fallback text field summary.'],
+  )
+  assert.ok(assistantMsg.parts.every((p) => p.kind === 'text'))
+
+  const req = buildGeminiRequest(ir, { target: 'antigravity' })
+  assert.ok(Array.isArray(req.contents) && req.contents.length >= 2)
+  assert.match(JSON.stringify(req.contents), /Summary of earlier conversation turns\./)
+  assert.match(JSON.stringify(req.contents), /Line one\.\\nLine two\./)
 })
