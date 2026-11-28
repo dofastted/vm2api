@@ -851,3 +851,53 @@ test('upstream failures and other invalid output retain health attribution', asy
     assert.equal(failures[0].error_class, expectedClass)
   }
 })
+
+test('all SSE error envelopes retain ErrorInfo reason without copying arbitrary metadata', async () => {
+  const error = {
+    code: 504,
+    status: 'DEADLINE_EXCEEDED',
+    message: 'timeout',
+    details: [
+      {
+        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+        reason: 'gemini_inference_timeout',
+        metadata: { private: 'not-for-public-output' },
+      },
+    ],
+  }
+  for (const wire of [frame({ error }), `event: error\n${frame({ error })}`, frame({ response: { error } })]) {
+    const events = []
+    createGeminiEventDecoder().decodeSseFrame(wire, (e) => events.push(e))
+    assert.equal(events[0].reason, 'gemini_inference_timeout')
+    assert.equal(events[0].code, 'DEADLINE_EXCEEDED')
+    const f = requiredToolFixture({ frames: [wire] })
+    const res = await f.call(requestBody())
+    assert.equal(res.status, 504)
+    // Public envelopes use the mapped upstream_timeout; the internal log keeps the reason-derived code.
+    assert.equal(JSON.parse(res.text).error.code, 'upstream_timeout')
+    assert.equal(f.logs[0].error_code, 'gemini_inference_timeout')
+    assert.doesNotMatch(res.text, /not-for-public-output/)
+  }
+})
+
+test('unknown upstream reasons stay diagnostic; a committed error stays an SSE error', async () => {
+  const error = {
+    code: 504,
+    status: 'DEADLINE_EXCEEDED',
+    message: 'timeout',
+    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'UNRECOGNIZED_REASON' }],
+  }
+  const f = requiredToolFixture({
+    frames: [frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'visible' }] } }] }), frame({ error })],
+  })
+  const res = await f.call(requestBody({ stream: true }))
+  assert.equal(res.status, 200)
+  // The unrecognized reason must not leak into the public code; the status still decides it.
+  assert.match(res.text, /upstream_timeout/)
+  assert.doesNotMatch(res.text, /UNRECOGNIZED_REASON/)
+  assert.equal(f.logs[0].upstream_status, 504)
+  const events = []
+  createGeminiEventDecoder().decodeSseFrame(frame({ error }), (event) => events.push(event))
+  assert.equal(events[0].reason, 'UNRECOGNIZED_REASON')
+  assert.equal(f.calls, 1, 'no retry after protocol data is committed')
+})
