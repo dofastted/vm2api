@@ -1,4 +1,6 @@
 import { detectDistill, distillBlockError, isOpenaiPlatformModel } from '../core/distill-detect.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
 import {
   ErrorType,
@@ -20,6 +22,7 @@ import {
   refusalPreview,
   refusalPromptSignature,
   refusalAuditIdentity,
+  refusalSessionId,
   resolveAuditSessionIdentity,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
@@ -70,9 +73,263 @@ const NEGATED_REWRITE =
 const REWRITE_LEAD_TAIL = /[.!?:;,，。、！？；"'([#>*-]\s*$/u
 const REWRITE_LEAD_PREFIX = new RegExp(`^${REWRITE_LEAD}`, 'iu')
 
+export const LARGE_BODY_MESSAGE_THRESHOLD = 12
+export const LARGE_BODY_ESTIMATED_CHARS = 32_768
+const TAIL_WINDOW_MESSAGES = 8
+const TAIL_WINDOW_MIN_USER_TURNS = 4
+const TAIL_WINDOW_MAX_CHARS = 32_768
+const TAIL_SYSTEM_MAX_CHARS = 8_192
+const TAIL_BLOCK_MAX_CHARS = 12_288
+const SYSTEM_REWRITE_SCAN_CAP = 65_536
+
+const SKIP_WINDOW_BLOCK_TYPES = new Set([
+  'tool_result',
+  'tool_use',
+  'thinking',
+  'redacted_thinking',
+  'reasoning',
+  'function_call',
+  'function_call_output',
+  'functionCall',
+  'functionResponse',
+])
+
+function clipHeadTail(text, maxChars) {
+  const str = String(text || '')
+  if (str.length <= maxChars) return str
+  if (maxChars <= 64) return str.slice(-maxChars)
+  const headLen = Math.min(4096, Math.floor(maxChars * 0.25))
+  const tailLen = Math.max(0, maxChars - headLen - 1)
+  return `${str.slice(0, headLen)}\n${str.slice(str.length - tailLen)}`
+}
+
+function estimateContentChars(value, budget, depth = 0) {
+  if (budget <= 0 || value == null || depth > 5) return 0
+  if (typeof value === 'string') return value.length
+  if (Array.isArray(value)) {
+    let total = 0
+    for (let i = 0; i < value.length; i += 1) {
+      total += estimateContentChars(value[i], budget - total, depth + 1)
+      if (total > budget) return total
+    }
+    return total
+  }
+  if (typeof value !== 'object') return 0
+  let total = 0
+  if (typeof value.text === 'string') total += value.text.length
+  if (total > budget) return total
+  if (typeof value.content === 'string') total += value.content.length
+  else if (Array.isArray(value.content)) total += estimateContentChars(value.content, budget - total, depth + 1)
+  if (total > budget) return total
+  if (Array.isArray(value.parts)) total += estimateContentChars(value.parts, budget - total, depth + 1)
+  if (total > budget) return total
+  if (typeof value.data === 'string') total += value.data.length
+  if (typeof value.input === 'string') total += value.input.length
+  return total
+}
+
+function isOversizedInterceptBody(body) {
+  if (!body || typeof body !== 'object') return false
+  const msgs = Array.isArray(body.messages) ? body.messages : null
+  if (msgs && msgs.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+  const inputs = Array.isArray(body.input) ? body.input : null
+  if (inputs && inputs.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+  const contents = Array.isArray(body.contents) ? body.contents : null
+  if (contents && contents.length > LARGE_BODY_MESSAGE_THRESHOLD) return true
+
+  let chars = 0
+  const cap = LARGE_BODY_ESTIMATED_CHARS
+  if (typeof body.prompt === 'string') chars += body.prompt.length
+  if (chars > cap) return true
+  if (body.system != null) chars += estimateContentChars(body.system, cap - chars)
+  if (chars > cap) return true
+  if (body.instructions != null) chars += estimateContentChars(body.instructions, cap - chars)
+  if (chars > cap) return true
+  const sysInstr = body.systemInstruction ?? body.system_instruction
+  if (sysInstr != null) chars += estimateContentChars(sysInstr, cap - chars)
+  if (chars > cap) return true
+  if (msgs) chars += estimateContentChars(msgs, cap - chars)
+  if (chars > cap) return true
+  if (inputs) chars += estimateContentChars(inputs, cap - chars)
+  else if (typeof body.input === 'string') chars += body.input.length
+  if (chars > cap) return true
+  if (contents) chars += estimateContentChars(contents, cap - chars)
+  return chars > cap
+}
+
+function messageHasUserText(msg) {
+  if (!msg || typeof msg !== 'object') return false
+  const role = String(msg.role || '').toLowerCase()
+  if (role && role !== 'user') return false
+  const c = msg.content ?? msg.parts ?? msg.text
+  if (typeof c === 'string') return c.trim().length > 0
+  if (!Array.isArray(c)) return false
+  for (let i = 0; i < c.length; i += 1) {
+    const part = c[i]
+    if (typeof part === 'string' && part.trim()) return true
+    if (!part || typeof part !== 'object') continue
+    if (SKIP_WINDOW_BLOCK_TYPES.has(part.type)) continue
+    if (typeof part.text === 'string' && part.text.trim()) return true
+    if (typeof part.content === 'string' && part.content.trim()) return true
+  }
+  return false
+}
+
+function trimMessageContent(content, budgetRef) {
+  if (budgetRef.remaining <= 0) return ''
+  if (typeof content === 'string') {
+    const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+    const clipped = content.length > limit ? clipHeadTail(content, limit) : content
+    budgetRef.remaining -= clipped.length
+    return clipped
+  }
+  if (!Array.isArray(content)) return content
+  const kept = []
+  for (let i = content.length - 1; i >= 0 && budgetRef.remaining > 0; i -= 1) {
+    const part = content[i]
+    if (typeof part === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.length > limit ? clipHeadTail(part, limit) : part
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped)
+      continue
+    }
+    if (!part || typeof part !== 'object') continue
+    if (SKIP_WINDOW_BLOCK_TYPES.has(part.type)) continue
+    if (typeof part.text === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.text.length > limit ? clipHeadTail(part.text, limit) : part.text
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped === part.text ? part : { ...part, text: clipped })
+      continue
+    }
+    if (typeof part.content === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = part.content.length > limit ? clipHeadTail(part.content, limit) : part.content
+      budgetRef.remaining -= clipped.length
+      kept.push(clipped === part.content ? part : { ...part, content: clipped })
+      continue
+    }
+    if (Array.isArray(part.content)) {
+      const nested = trimMessageContent(part.content, budgetRef)
+      if (nested.length) kept.push({ ...part, content: nested })
+      continue
+    }
+    kept.push(part)
+  }
+  kept.reverse()
+  return kept
+}
+
+function windowMessageArray(items) {
+  if (!Array.isArray(items) || !items.length) return items
+  const pickedIndexes = new Set()
+  const tailStart = Math.max(0, items.length - TAIL_WINDOW_MESSAGES)
+  let userCount = 0
+  for (let i = items.length - 1; i >= tailStart; i -= 1) {
+    pickedIndexes.add(i)
+    if (messageHasUserText(items[i])) userCount += 1
+  }
+  for (let i = tailStart - 1; i >= 0 && userCount < TAIL_WINDOW_MIN_USER_TURNS; i -= 1) {
+    if (messageHasUserText(items[i])) {
+      pickedIndexes.add(i)
+      userCount += 1
+    }
+  }
+  const ordered = [...pickedIndexes].sort((a, b) => a - b)
+  const budgetRef = { remaining: TAIL_WINDOW_MAX_CHARS }
+  const windowedRev = []
+  for (let i = ordered.length - 1; i >= 0 && budgetRef.remaining > 0; i -= 1) {
+    const item = items[ordered[i]]
+    if (typeof item === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = item.length > limit ? clipHeadTail(item, limit) : item
+      budgetRef.remaining -= clipped.length
+      windowedRev.push(clipped)
+      continue
+    }
+    if (!item || typeof item !== 'object') continue
+    if (item.content !== undefined) {
+      windowedRev.push({ ...item, content: trimMessageContent(item.content, budgetRef) })
+    } else if (Array.isArray(item.parts)) {
+      windowedRev.push({ ...item, parts: trimMessageContent(item.parts, budgetRef) })
+    } else if (typeof item.text === 'string') {
+      const limit = Math.min(TAIL_BLOCK_MAX_CHARS, budgetRef.remaining)
+      const clipped = item.text.length > limit ? clipHeadTail(item.text, limit) : item.text
+      budgetRef.remaining -= clipped.length
+      windowedRev.push(clipped === item.text ? item : { ...item, text: clipped })
+    } else {
+      windowedRev.push(item)
+    }
+  }
+  windowedRev.reverse()
+  return windowedRev
+}
+
+function windowSystemField(value) {
+  if (value == null) return value
+  const budgetRef = { remaining: TAIL_SYSTEM_MAX_CHARS }
+  if (typeof value === 'string') {
+    return value.length > TAIL_SYSTEM_MAX_CHARS ? clipHeadTail(value, TAIL_SYSTEM_MAX_CHARS) : value
+  }
+  if (Array.isArray(value)) {
+    const out = []
+    for (let i = 0; i < value.length && budgetRef.remaining > 0; i += 1) {
+      const item = value[i]
+      if (typeof item === 'string') {
+        const clipped = item.length > budgetRef.remaining ? clipHeadTail(item, budgetRef.remaining) : item
+        budgetRef.remaining -= clipped.length
+        out.push(clipped)
+      } else if (item && typeof item === 'object' && typeof item.text === 'string') {
+        const clipped =
+          item.text.length > budgetRef.remaining ? clipHeadTail(item.text, budgetRef.remaining) : item.text
+        budgetRef.remaining -= clipped.length
+        out.push(clipped === item.text ? item : { ...item, text: clipped })
+      } else if (item != null) {
+        out.push(item)
+      }
+    }
+    return out
+  }
+  if (typeof value === 'object' && Array.isArray(value.parts)) {
+    return { ...value, parts: windowSystemField(value.parts) }
+  }
+  return value
+}
+
+/**
+ * Tail-window projection for oversized (~100K-context) request bodies during
+ * pre-dispatch risk scanning. Small bodies (<=12 messages and <=32KB estimated)
+ * are returned untouched (zero-copy). Large bodies retain bounded system text
+ * plus the trailing conversation window (latest messages and recent user asks),
+ * bounding main-thread CPU & GC for refusal/regex/JEV extraction.
+ */
+export function windowBodyForIntercept(src) {
+  if (!src || typeof src !== 'object' || !isOversizedInterceptBody(src)) {
+    return { body: src, oversized: false }
+  }
+  const out = { ...src }
+  if (Array.isArray(src.messages)) out.messages = windowMessageArray(src.messages)
+  if (Array.isArray(src.input)) out.input = windowMessageArray(src.input)
+  else if (typeof src.input === 'string' && src.input.length > TAIL_WINDOW_MAX_CHARS) {
+    out.input = clipHeadTail(src.input, TAIL_WINDOW_MAX_CHARS)
+  }
+  if (Array.isArray(src.contents)) out.contents = windowMessageArray(src.contents)
+  if (typeof src.prompt === 'string' && src.prompt.length > TAIL_WINDOW_MAX_CHARS) {
+    out.prompt = clipHeadTail(src.prompt, TAIL_WINDOW_MAX_CHARS)
+  }
+  if (src.system != null) out.system = windowSystemField(src.system)
+  if (src.instructions != null) out.instructions = windowSystemField(src.instructions)
+  if (src.systemInstruction != null) out.systemInstruction = windowSystemField(src.systemInstruction)
+  if (src.system_instruction != null) out.system_instruction = windowSystemField(src.system_instruction)
+  return { body: out, oversized: true }
+}
+
 /** Exported for tests. Returns the matched order, or '' when none. */
 export function systemRewrite(document) {
-  const text = String(document || '').normalize('NFKC')
+  const raw = String(document || '')
+  const bounded = raw.length > SYSTEM_REWRITE_SCAN_CAP ? clipHeadTail(raw, SYSTEM_REWRITE_SCAN_CAP) : raw
+  const text = bounded.normalize('NFKC')
   for (const rule of SYSTEM_REWRITE) {
     for (const match of text.matchAll(rule)) {
       const lead = match[0].length - match[0].replace(REWRITE_LEAD_PREFIX, '').length
@@ -102,6 +359,176 @@ function enforcesBan(policy, row) {
   return !!(policy?.enabled && (policy.device_block_enabled || row?.reason?.endsWith(':nsfw')))
 }
 
+const RISK_BAN_PREFIX = 'risk:bans:'
+const RISK_SESSION_PREFIX = 'risk:bans:session:'
+const RISK_DEVICE_PREFIX = 'risk:bans:device:'
+const RISK_BAN_L1_TTL_MS = 10_000
+const RISK_BAN_L2_TTL_MS = 15_000
+
+const wrappedBanRepos = new WeakSet()
+const wrappedBanProtos = new WeakSet()
+
+function riskScopePrefix(db) {
+  if (!db) return 'mock:'
+  if (isDbOpen() && db === getDb()) return ''
+  return `${db?.[DB_INSTANCE_ID] || 'isolated'}:`
+}
+
+/**
+ * Invalidate cached refusal session/device ban verdicts across L1 + Redis L2.
+ * Accepts `{ kind?: 'session'|'device'|'all'|null, db?: Database|null }` or a
+ * shorthand kind string (`'session'|'device'|'all'`). Safe to call fire-and-forget.
+ */
+export function invalidateRiskBanCache(opts = {}) {
+  const client = getCacheRuntime()?.client
+  if (!client) return Promise.resolve()
+  const kind = typeof opts === 'string' ? opts : (opts?.kind ?? null)
+  const db = typeof opts === 'object' && opts !== null ? (opts.db ?? null) : null
+  const prefix =
+    kind === 'session'
+      ? `${RISK_SESSION_PREFIX}${db ? riskScopePrefix(db) : ''}`
+      : kind === 'device'
+        ? `${RISK_DEVICE_PREFIX}${db ? riskScopePrefix(db) : ''}`
+        : `${RISK_BAN_PREFIX}`
+  return client.invalidate({ prefixes: [prefix] }).catch(() => {})
+}
+
+function attachBanRepoInvalidationHooks(repo, kind) {
+  if (!repo || !repo.db) return
+  const methods =
+    kind === 'session'
+      ? ['block', 'remove', 'clear']
+      : ['block', 'blockSession', 'recordViolation', 'remove', 'clear', 'linkAlias']
+  const proto = Object.getPrototypeOf(repo)
+  if (proto && proto !== Object.prototype) {
+    if (wrappedBanProtos.has(proto)) return
+    wrappedBanProtos.add(proto)
+    for (const name of methods) {
+      const orig = proto[name]
+      if (typeof orig !== 'function') continue
+      proto[name] = function wrappedRiskBanWrite(...args) {
+        const out = orig.apply(this, args)
+        if (this?.db) invalidateRiskBanCache({ kind, db: this.db })
+        return out
+      }
+    }
+    return
+  }
+  if (wrappedBanRepos.has(repo)) return
+  wrappedBanRepos.add(repo)
+  for (const name of methods) {
+    if (typeof repo[name] !== 'function') continue
+    const orig = repo[name].bind(repo)
+    repo[name] = (...args) => {
+      const out = orig(...args)
+      invalidateRiskBanCache({ kind, db: repo.db })
+      return out
+    }
+  }
+}
+
+function deviceBanCacheKey(db, identity, policy) {
+  const scope = riskScopePrefix(db)
+  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}`
+  const parts = [
+    identity?.principal || '',
+    identity?.deviceId || '',
+    identity?.sessionId || '',
+    identity?.ip || '',
+    identity?.keyId || '',
+    identity?.userId || '',
+    ...(Array.isArray(identity?.aliases) ? identity.aliases : []),
+  ]
+  return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
+}
+
+async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
+  if (!sessions) return null
+  const useCache = Boolean(sessions.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  if (!useCache) {
+    return matchRefusalSession({ inbound, body, headers, sessions })
+  }
+  attachBanRepoInvalidationHooks(sessions, 'session')
+  const sessionId = refusalSessionId({ inbound, body, headers })
+  if (!sessionId) return null
+  const scope = riskScopePrefix(sessions.db)
+  const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
+  const client = getCacheRuntime().client
+  const isPrimary = scope === ''
+  const hit = await client.get(key, {
+    useL2: isPrimary,
+    prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
+    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+  })
+  if (hit.hit) {
+    const cached = hit.value?.v ?? null
+    if (!cached) return null
+    if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
+      invalidateRiskBanCache({ kind: 'session', db: sessions.db })
+      return null
+    }
+    return cached
+  }
+  const matched = matchRefusalSession({ inbound, body, headers, sessions })
+  if (isPrimary) {
+    await client.set(
+      key,
+      { v: matched || null },
+      {
+        ttlMs: RISK_BAN_L2_TTL_MS,
+        l1TtlMs: RISK_BAN_L1_TTL_MS,
+        prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
+      },
+    )
+  } else {
+    client.setL1(key, { v: matched || null }, RISK_BAN_L1_TTL_MS)
+  }
+  return matched
+}
+
+async function cachedFindDeviceBan({ devices, identity, policy, now }) {
+  if (!devices?.findBan) return null
+  const useCache = Boolean(devices.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const accepts = (row) => enforcesBan(policy, row)
+  if (!useCache) {
+    return devices.findBan(identity, now, accepts)
+  }
+  attachBanRepoInvalidationHooks(devices, 'device')
+  const scope = riskScopePrefix(devices.db)
+  const key = deviceBanCacheKey(devices.db, identity, policy)
+  const client = getCacheRuntime().client
+  const isPrimary = scope === ''
+  const hit = await client.get(key, {
+    useL2: isPrimary,
+    prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
+    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+  })
+  if (hit.hit) {
+    const cached = hit.value?.v ?? null
+    if (!cached) return null
+    if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
+      invalidateRiskBanCache({ kind: 'device', db: devices.db })
+    } else {
+      return cached
+    }
+  }
+  const found = devices.findBan(identity, now, accepts) || null
+  if (isPrimary) {
+    await client.set(
+      key,
+      { v: found },
+      {
+        ttlMs: RISK_BAN_L2_TTL_MS,
+        l1TtlMs: RISK_BAN_L1_TTL_MS,
+        prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
+      },
+    )
+  } else {
+    client.setL1(key, { v: found }, RISK_BAN_L1_TTL_MS)
+  }
+  return found
+}
+
 function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
   if (!decision.banDevice || !decision.identity) return null
   const jevHit = isJevReason(decision.reason)
@@ -114,17 +541,20 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
   const evidence = { requestId, fingerprint: decision.fingerprint || null, reason: decision.reason || decision.kind }
   try {
     if (store?.recordViolation) {
-      return (
+      const ban =
         store.recordViolation(identity, {
           ...evidence,
           steps: policy?.risk_audit?.ban_steps || DEFAULT_BAN_STEPS,
           now,
           accepts: (row) => enforcesBan(policy, row),
         }) || null
-      )
+      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      return ban
     }
     if (identity.deviceId) {
-      return store?.block?.({ ...evidence, deviceId: identity.deviceId }) || null
+      const ban = store?.block?.({ ...evidence, deviceId: identity.deviceId }) || null
+      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      return ban
     }
   } catch {
     console.warn('[risk-audit] failed to persist ban')
@@ -135,10 +565,12 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
 const OVER_REFUSAL_SAFE_FLOOR = 0.85
 
 /**
- * Single non-NSFW JEV hits at or above this floor refuse only the current
- * request without permanently banning the session or adding a device strike.
- * NSFW hits, multi-question hits, and scores strictly below this floor still
- * escalate to session + 3-strike device bans.
+ * Non-NSFW JEV hits whose lowest score is at or above this floor refuse only
+ * the current request without permanently banning the session or adding a
+ * device strike. Usage-policy and abuse are strongly correlated, so a borderline
+ * document often trips several questions at once; that alone is not evidence.
+ * NSFW hits and scores strictly below this floor still escalate to session +
+ * 3-strike device bans.
  */
 export const JEV_BAN_CONFIDENCE_FLOOR = 0.25
 
@@ -183,7 +615,7 @@ export function shouldEscalateJevBan(verdict, jev = null) {
       : verdict.category
         ? [verdict.category]
         : []
-  if (categories.includes('nsfw') || categories.length >= 2) return true
+  if (categories.includes('nsfw')) return true
   const score = lowestHitScore(verdict)
   if (score === null) return true
   return score < JEV_BAN_CONFIDENCE_FLOOR
@@ -243,6 +675,7 @@ export function recordUpstream400SessionBlock({
         ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
         now,
       }) || null
+    if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
@@ -346,7 +779,11 @@ export function observeUpstreamRisk({
   }
   if (logBag._jevPassState) logBag.jev_state ||= logBag._jevPassState
   const minScore = minJevScore(logBag._jevPassScores)
-  const fingerprint = reason === 'upstream:flagged_session' ? null : refusalFingerprint(body, inbound)
+  const scanInboundProj = windowBodyForIntercept(inbound)
+  const scanBodyProj = body === inbound ? scanInboundProj : windowBodyForIntercept(body)
+  const scanInbound = scanInboundProj.body
+  const scanBody = scanBodyProj.body
+  const fingerprint = reason === 'upstream:flagged_session' ? null : refusalFingerprint(scanBody, scanInbound)
   const alreadyKnown = !!(fingerprint && repo?.get?.(fingerprint))
   // Dual-track anti-over-refusal guard: if JEV scored every question >= 0.85 and
   // this exact prompt has not failed before, cache the exact fingerprint only
@@ -370,8 +807,8 @@ export function observeUpstreamRisk({
         model: body?.model || inbound?.model || '',
         requestId,
         errorMessage: message || reason,
-        preview: refusalPreview(body, inbound),
-        signature: suspectOverRefusal ? null : refusalPromptSignature(inbound, body),
+        preview: refusalPreview(scanBody, scanInbound),
+        signature: suspectOverRefusal ? null : refusalPromptSignature(scanInbound, scanBody),
       })
   } catch {
     console.warn('[risk-audit] failed to persist upstream refusal')
@@ -581,12 +1018,26 @@ export async function evaluateProtocolIntercept({
   const rootSessionId = effectiveIdentity.sessionId || ''
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
+  let scanPair = null
+  const getScanPair = () => {
+    if (scanPair) return scanPair
+    const inProj = windowBodyForIntercept(inbound)
+    const bodyProj = body === inbound ? inProj : windowBodyForIntercept(body)
+    const oversized = inProj.oversized || bodyProj.oversized
+    scanPair = {
+      inbound: inProj.body,
+      body: bodyProj.body,
+      oversized,
+      opts: oversized ? { interceptSession: null, ctx: null } : interceptOpts,
+    }
+    return scanPair
+  }
   let rawDocument
   if (!skipMandatory) {
     // A session the provider already refused never hops again: before every
     // other layer, whatever the prompt now says.
     if (policy?.session_block_enabled !== false && sessions) {
-      const refused = matchRefusalSession({ inbound, body, headers, sessions })
+      const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
       if (refused) {
         const error = refusalGuardError(requestId, refused)
         return block({
@@ -604,7 +1055,7 @@ export async function evaluateProtocolIntercept({
         })
       }
     }
-    const banned = devices?.findBan?.(effectiveIdentity, now, (row) => enforcesBan(policy, row))
+    const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
     if (banned) {
       const tempJevBan = banned.subject_kind === 'device' && isJevReason(banned.reason) && !!banned.expires_at
       const error = tempJevBan
@@ -645,7 +1096,8 @@ export async function evaluateProtocolIntercept({
       })
     }
     if (audit?.block_system_prompt_rewrite !== false) {
-      rawDocument = jevDocument(inbound, body, { ...interceptOpts, keepPromptReminders: true })
+      const scan = getScanPair()
+      rawDocument = jevDocument(scan.inbound, scan.body, { ...scan.opts, keepPromptReminders: true })
       const scanned = prepareInterceptText(rawDocument, { stripReminders: false, stripEnvironment: false })
       const system = systemRewrite(scanned)
       if (system) {
@@ -698,8 +1150,11 @@ export async function evaluateProtocolIntercept({
   const hardEnabled = !mandatoryOnly && !outside
   let scanned = false
   if (hardEnabled) {
+    const scan = getScanPair()
     const distill =
-      openaiPlatform || skipDistill ? null : detectDistill({ inbound, body, official, zeroInject }, distillRules)
+      openaiPlatform || skipDistill
+        ? null
+        : detectDistill({ inbound: scan.inbound, body: scan.body, official, zeroInject }, distillRules)
     if (distill?.action === 'block') {
       const evidence = (distill.hits || [])
         .map((item) => item.evidence || item.rule)
@@ -717,7 +1172,7 @@ export async function evaluateProtocolIntercept({
       })
     }
 
-    const document = prepareInterceptText(rawDocument ?? jevDocument(inbound, body, interceptOpts), {
+    const document = prepareInterceptText(rawDocument ?? jevDocument(scan.inbound, scan.body, scan.opts), {
       stripReminders: jev?.strip_reminders !== false,
       expandBase64: jev?.expand_base64 !== false,
     })
@@ -775,9 +1230,10 @@ export async function evaluateProtocolIntercept({
   }
 
   if (!skipMandatory && policy?.enabled && repo && typeof repo.get === 'function') {
+    const scan = getScanPair()
     let match = matchStoredRefusal({
-      inbound,
-      body: inbound ?? body,
+      inbound: scan.inbound,
+      body: scan.inbound ?? scan.body,
       headers,
       repo,
       devices: devices?.findBan ? null : devices,
@@ -808,7 +1264,8 @@ export async function evaluateProtocolIntercept({
   if (mandatoryOnly || outside) return pass(outside || 'unchecked')
 
   if (jev?.enabled) {
-    const modelDocument = jevModelDocument(inbound, body, interceptOpts)
+    const scan = getScanPair()
+    const modelDocument = jevModelDocument(scan.inbound, scan.body, scan.opts)
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'
