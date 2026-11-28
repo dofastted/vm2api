@@ -1554,7 +1554,10 @@ async function consumeStreamResponse(
                       ? 'gemini_invalid_request'
                       : 'gemini_inference_failed'
     const err = fail(isProxy403 ? 502 : streamError.status || FAILURES[code][0], code, streamError.message)
-    if (Number.isInteger(streamError.status)) err.upstreamStatus = streamError.status
+    const upstreamStatus = streamError.localError === true ? response.statusCode : streamError.status
+    if (Number.isInteger(upstreamStatus)) err.upstreamStatus = upstreamStatus
+    if (streamError.localError === true) err.localError = true
+    if (streamError.reason) err.upstreamReason = streamError.reason
     if (isProxy403) err.proxyEdgeForbidden = true
     err.timing = timing.snapshot()
     err.usage = result.usage

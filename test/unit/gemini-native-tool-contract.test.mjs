@@ -605,3 +605,249 @@ for (const [label, toolChoice, response, expectedAttempts] of [
     })
   }
 }
+
+test('invalid tool constraints fail before dispatch, including an empty Responses allowlist', async () => {
+  for (const tool_choice of [
+    { type: 'allowed_tools', mode: 'auto', tools: [] },
+    { type: 'allowed_tools', mode: 'required', tools: [] },
+    { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'missing' }] },
+    { type: 'function', name: 'missing' },
+  ]) {
+    const f = requiredToolFixture()
+    const res = await f.call(requestBody({ tool_choice }))
+    assert.equal(res.status, 400)
+    assert.equal(JSON.parse(res.text).error.code, 'gemini_invalid_request')
+    assert.equal(f.calls, 0)
+    assert.equal(f.logs[0].attempt_count, 0)
+  }
+  assert.throws(
+    () =>
+      parseInboundToGemini('openai-chat', {
+        model,
+        messages: [{ role: 'user', content: 'check' }],
+        tools: [{ type: 'function', function: { name: 'known' } }],
+        tool_choice: { type: 'allowed_tools', allowed_tools: { mode: 'auto', tools: [] } },
+      }),
+    { status: 400, code: 'gemini_invalid_request' },
+  )
+})
+
+test('only current declarations authorize emitted calls; history names do not grant tool access', () => {
+  for (const tool_choice of ['auto', 'required']) {
+    const ir = parse({
+      tool_choice,
+      input: [
+        { type: 'function_call', call_id: 'old-call', name: 'old_tool', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'old-call', output: 'done' },
+        { role: 'user', content: 'continue' },
+      ],
+    })
+    buildGeminiRequest(ir, { target: 'antigravity' })
+    for (const name of ['unknown', 'old_tool']) {
+      const result = restore(
+        ir,
+        chunk([name, 'known'], {
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        }),
+      )
+      assert.equal(result.toolCalls.length, 0)
+      assert.equal(result.error?.code, 'gemini_inference_invalid_output')
+      assert.equal(result.usage.total_tokens, 15, 'usage survives output validation failure')
+    }
+  }
+  assert.equal(restore(parse({ tools: [] }), chunk(['unknown'])).error?.code, 'gemini_inference_invalid_output')
+})
+
+test('valid declared, namespaced and collision-disambiguated tools still round-trip', () => {
+  const ir = parse({
+    tools: [
+      ...tools,
+      { type: 'function', name: 'a.b' },
+      { type: 'function', name: 'a_b' },
+      { type: 'namespace', name: 'ns', tools: [{ type: 'function', name: 'run' }] },
+    ],
+  })
+  const result = restore(ir, chunk(ir.tools.map((t) => `mcp_crag_${t.wireName}`)))
+  assert.equal(result.error, null)
+  assert.deepEqual(
+    result.toolCalls.map((t) => t.name),
+    ['known', 'a.b', 'a_b', 'run'],
+  )
+  const forced = parse({ tool_choice: { type: 'function', name: 'known' } })
+  assert.equal(restore(forced, chunk(['known'])).toolCalls.length, 1)
+  assert.equal(restore(parse({ parallel_tool_calls: false }), chunk(['known', 'known'])).toolCalls.length, 1)
+})
+
+test('undeclared calls produce an error at the public route and retain reported usage', async () => {
+  for (const stream of [false, true]) {
+    const f = requiredToolFixture({
+      frames: [
+        frame(
+          chunk(['unknown'], { usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 } }),
+        ),
+      ],
+    })
+    const res = await f.call(requestBody({ stream }))
+    // No visible output was committed yet, so both modes are a plain HTTP 502.
+    assert.equal(res.status, 502)
+    // Public envelopes map invalid output to upstream_empty_stream; internal attribution keeps the original code.
+    assert.match(res.text, /upstream_empty_stream/)
+    assert.doesNotMatch(res.text, /"name":"unknown"/)
+    assert.equal(f.logs[0].final_state, 'failed')
+    assert.equal(f.logs[0].usage.output_tokens, 5)
+  }
+})
+
+test('forced missing names fail in Chat, Messages and Gemini native requests', () => {
+  for (const [protocol, body] of [
+    [
+      'openai-chat',
+      {
+        model,
+        messages: [{ role: 'user', content: 'check' }],
+        tools: [{ type: 'function', function: { name: 'known' } }],
+        tool_choice: { type: 'function', function: { name: 'missing' } },
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model,
+        max_tokens: 100,
+        messages: [{ role: 'user', content: 'check' }],
+        tools: [{ name: 'known', input_schema: { type: 'object' } }],
+        tool_choice: { type: 'tool', name: 'missing' },
+      },
+    ],
+    [
+      'gemini',
+      {
+        model,
+        contents: [{ role: 'user', parts: [{ text: 'check' }] }],
+        tools: [{ functionDeclarations: [{ name: 'known' }] }],
+        toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['missing'] } },
+      },
+    ],
+  ]) {
+    assert.throws(() => parseInboundToGemini(protocol, body), { status: 400, code: 'gemini_invalid_request' })
+  }
+})
+
+test('local undeclared-tool failures preserve HTTP 200 and do not persist an account suspension', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const f = requiredToolFixture({ slotPrefs, frames: [frame(chunk(['not_declared']))] })
+  const res = await f.call(requestBody())
+  assert.equal(res.status, 502)
+  assert.equal(JSON.parse(res.text).error.code, 'upstream_empty_stream')
+  assert.equal(f.logs[0].upstream_status, 200)
+  assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
+  await f.call(requestBody())
+  assert.equal(f.calls, 2, 'the account remains available for subsequent requests')
+})
+
+test('actual upstream SSE 502 still follows the configured account suspension policy', async () => {
+  const slotPrefs = createGeminiSlotPrefs()
+  const f = requiredToolFixture({
+    slotPrefs,
+    frames: [frame({ error: { code: 502, status: 'BAD_GATEWAY', message: 'upstream failure' } })],
+  })
+  await f.call(requestBody())
+  assert.equal(f.logs[0].upstream_status, 502)
+  // A single upstream 502 no longer parks the slot (it follows the circuit policy instead).
+  assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
+})
+
+test('local tool validation is request-scoped for release and failover without tripping Node circuit', async () => {
+  for (const switches of [0, 1, 3]) {
+    const failures = []
+    const completed = []
+    const circuitFailures = []
+    const runtime = createMockSchedulerRuntime({
+      onSwitch: ({ body }) => failures.push(body.failure),
+      onRelease: ({ payload }) => failures.push(payload),
+    })
+    const f = requiredToolFixture({
+      runtime,
+      envIds: ['a', 'b', 'c', 'd'],
+      frames: [frame(chunk(['not_declared']))],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: switches } } }),
+      poolScheduler: { unitCircuit: { recordFailure: (key) => circuitFailures.push(key) } },
+      attemptsRepo: { complete: (_id, _attempt, result) => completed.push(result) },
+    })
+    const res = await f.call(requestBody())
+    assert.equal(res.status, 502)
+    assert.equal(f.calls, switches + 1, 'the configured switch budget still bounds attempts')
+    assert.equal(failures.length, switches + 1)
+    for (const failure of failures) {
+      assert.equal(failure.http_status, 200)
+      assert.equal(failure.error_class, 'request_protocol')
+      assert.equal(failure.error_signature, 'gemini_inference_invalid_output')
+    }
+    assert.deepEqual(circuitFailures, [])
+    assert.equal(completed.length, switches + 1)
+    assert.ok(completed.every((result) => result.errorScope === 'request'))
+  }
+})
+
+test('local tool failure after streamed output releases the lease without retry or health penalty', async () => {
+  const failures = []
+  const circuitFailures = []
+  const runtime = createMockSchedulerRuntime({
+    onSwitch: () => assert.fail('must not switch after output'),
+    onRelease: ({ payload }) => failures.push(payload),
+  })
+  const f = requiredToolFixture({
+    runtime,
+    envIds: ['a', 'b'],
+    poolScheduler: { unitCircuit: { recordFailure: (key) => circuitFailures.push(key) } },
+    frames: [
+      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'synthetic' }] } }] }),
+      frame(chunk(['not_declared'])),
+    ],
+  })
+  const res = await f.call(requestBody({ stream: true }))
+  assert.equal(res.status, 200)
+  assert.match(res.text, /upstream_empty_stream/)
+  assert.equal(f.calls, 1)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].outcome, 'error')
+  assert.equal(failures[0].error_class, 'request_protocol')
+  assert.deepEqual(circuitFailures, [])
+})
+
+test('upstream failures and other invalid output retain health attribution', async () => {
+  for (const [frames, expectedClass, status] of [
+    [[frame({ error: { code: 504, status: 'DEADLINE_EXCEEDED', message: 'idle_timeout' } })], 'timeout', 504],
+    // Matching names (even a supplied marker) in upstream data must not grant a local validation exemption.
+    [
+      [
+        frame({
+          error: {
+            code: 502,
+            status: 'gemini_inference_invalid_output',
+            reason: 'undeclared_tool_call',
+            localError: true,
+          },
+        }),
+      ],
+      'server5xx',
+      502,
+    ],
+    [[], 'unknown', 200],
+  ]) {
+    const failures = []
+    const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => failures.push(payload) })
+    const f = requiredToolFixture({
+      runtime,
+      frames,
+      getRoutingConfig: () => ({ gemini: { failover: { unschedulable_on_502: false } } }),
+    })
+    const res = await f.call(requestBody())
+    assert.ok(res.status >= 500, res.text)
+    assert.equal(failures.length, 1)
+    assert.equal(failures[0].http_status, status)
+    // Attribution (not request_protocol) is what proves a forged localError marker earns no exemption;
+    // circuit recording is now decided by the failure policy, so it is no longer asserted here.
+    assert.equal(failures[0].error_class, expectedClass)
+  }
+})
