@@ -12,7 +12,7 @@
 - **本地工具校验失败标记为本地错误（#2107）**：`src/lib/gemini/scheduler.mjs`。必需工具未调用（`gemini_tool_call_required`）与上述未声明调用带 `localError`，并保留上游 HTTP 状态，与 1.4.275 的原生透传校验一致，不计入节点熔断惩罚、不触发同账号瞬时重试。
 - **流式错误保留 Google 结构化原因（#2111）**：解析 SSE 错误帧时读取 `google.rpc.ErrorInfo.reason` 与原始 `code`，用于错误分类与诊断（`upstreamReason` / `upstreamCode`），不再丢失；本地校验器与上游诊断并存。`gemini-convert.mjs`、`scheduler.mjs`。
 - 测试：`gemini-native-tool-contract.test.mjs`（大幅扩充）、`gemini-request-log.test.mjs`、`gemini-foundation.test.mjs`。
-- **已知边界**：本版本发布前在 `dev` 头上跑了 340 个 Gemini/JEV 相关测试，339 个通过；唯一失败是 `gemini-sandbox-apparmor` 的 Python 辅助脚本，在不含这些改动的 `dev` 上同样出现。未用线上真实流量验证；`ErrorInfo.reason` 来自上游，仅在其恰好等于内部失败码时才会影响分类，不会获得本地错误豁免。
+- **已知边界**：本版本发布前在 `dev` 头上跑了 340 个 Gemini/JEV 相关测试，338 个通过、1 个失败（另有 1 个未计入通过或失败）；唯一失败是 `gemini-sandbox-apparmor` 的 Python 辅助脚本，在不含这些改动的 `dev` 上同样出现。未用线上真实流量验证；`ErrorInfo.reason` 来自上游，仅在其恰好等于内部失败码时才会影响分类，不会获得本地错误豁免。
 - 部署说明：仅 `src/lib/gemini/`、`src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
 
 ## 1.4.275 — 2026-11-29 · Gemini 原生透传按当前请求校验工具契约（外部贡献）
