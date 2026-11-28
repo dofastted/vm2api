@@ -19,10 +19,21 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { redactSecrets } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
-import { resolveStoreDb, withSavepoint } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
+import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
+import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
-import { classifyRequestError, resolveMutedErrorClasses } from './error-class.mjs'
+import {
+  ERROR_PRED,
+  PROMPT_TOKENS_SQL,
+  SLA_ERROR_PRED,
+  SLA_SUCCESS_PRED,
+  TOTAL_TOKENS_SQL,
+} from '../db/repos/usage-log-preds.mjs'
+import { cacheHitStats } from './cache-metrics.mjs'
+import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
 import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
@@ -45,6 +56,30 @@ const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
 const DEFAULT_MAX_MB = 2048
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000
+const PG_TOTAL_ROWS_CACHE_TTL_MS = 30_000
+const SQLITE_TOTAL_ROWS_CACHE_TTL_MS = 5_000
+const INFLIGHT_COUNT_CACHE_TTL_MS = 2_000
+const TOTALS_SWR_FRESH_TTL_MS = 15_000
+const TOTALS_SWR_HARD_TTL_MS = 60_000
+const WINDOW_STATS_SWR_FRESH_TTL_MS = 5_000
+const WINDOW_STATS_SWR_HARD_TTL_MS = 15_000
+const WINDOW_STATS_BUCKET_MS = 10_000
+const SUMMARIZE_MAX_ROLES = 256
+const SUMMARIZE_TOOLS_MAX_NODES = 4096
+const SUMMARIZE_TOOLS_EXACT_BYTES_MAX_NODES = 256
+const SUMMARIZE_TOOLS_EXACT_BYTES_MAX_TOP = 128
+const PG_PROMPT_TOKENS_SQL = PROMPT_TOKENS_SQL.replaceAll('IFNULL(', 'COALESCE(')
+const PG_TOTAL_TOKENS_SQL = TOTAL_TOKENS_SQL.replaceAll('IFNULL(', 'COALESCE(')
+const PG_INGRESS_AUTH_SQL = ingressAuthSql().replaceAll('IFNULL(', 'COALESCE(')
+const CLEANUP_INVALIDATE_NAMESPACES = [
+  'stats',
+  'overview',
+  'panel',
+  'panel-totals',
+  'ops-window',
+  'filter-options',
+  'active-sessions',
+]
 
 function loggingValidationError(message) {
   const error = new TypeError(message)
@@ -141,6 +176,31 @@ function safeIp(req) {
   return String(raw).slice(0, 45)
 }
 
+function estimateToolJsonBytes(value, depth = 0) {
+  if (value == null || depth > 5) return 4
+  if (typeof value === 'string') return value.length + 2
+  if (typeof value === 'number' || typeof value === 'boolean') return 6
+  if (Array.isArray(value)) {
+    let n = 2
+    const limit = Math.min(value.length, 64)
+    for (let i = 0; i < limit; i += 1) n += estimateToolJsonBytes(value[i], depth + 1) + 1
+    if (value.length > limit) n = Math.round((n / limit) * value.length)
+    return n
+  }
+  if (typeof value === 'object') {
+    let n = 2
+    let keys = 0
+    for (const k in value) {
+      if (!Object.hasOwn(value, k)) continue
+      keys += 1
+      if (keys > 32) break
+      n += k.length + 4 + estimateToolJsonBytes(value[k], depth + 1)
+    }
+    return n
+  }
+  return 0
+}
+
 /**
  * Catalog size as the model sees it. `tools.length` alone cannot tell four
  * top-level entries from the ~1400 callable functions a namespaced plugin
@@ -155,15 +215,19 @@ function summarizeTools(tools) {
   let functions = 0
   let deferred = 0
   let search = false
+  let visited = 0
   const visit = (tool) => {
-    if (!tool || typeof tool !== 'object') return
+    if (!tool || typeof tool !== 'object' || visited >= SUMMARIZE_TOOLS_MAX_NODES) return
+    visited += 1
     const type = typeof tool.type === 'string' ? tool.type.trim() : ''
     if (type.startsWith('tool_search')) search = true
     if (tool.defer_loading === true || tool.custom?.defer_loading === true) deferred += 1
     const members = Array.isArray(tool.tools) ? tool.tools : null
     if (members) {
       // A namespace is a container; only its members are callable.
-      for (const member of members) visit(member)
+      for (let i = 0; i < members.length && visited < SUMMARIZE_TOOLS_MAX_NODES; i += 1) {
+        visit(members[i])
+      }
       return
     }
     const geminiDecls = Array.isArray(tool.functionDeclarations)
@@ -177,12 +241,19 @@ function summarizeTools(tools) {
     }
     if (type === 'function' || type === 'custom' || (!type && typeof tool.name === 'string')) functions += 1
   }
-  for (const tool of tools) visit(tool)
+  for (let i = 0; i < tools.length && visited < SUMMARIZE_TOOLS_MAX_NODES; i += 1) {
+    visit(tools[i])
+  }
   let bytes = 0
-  try {
-    bytes = Buffer.byteLength(JSON.stringify(tools))
-  } catch {
-    // An unserializable catalog still reports its counts.
+  if (tools.length <= SUMMARIZE_TOOLS_EXACT_BYTES_MAX_TOP && visited <= SUMMARIZE_TOOLS_EXACT_BYTES_MAX_NODES) {
+    try {
+      bytes = Buffer.byteLength(JSON.stringify(tools))
+    } catch {
+      // An unserializable catalog still reports its counts.
+    }
+  } else {
+    // Bounded byte estimate for massive tool catalogs so main-thread JSON.stringify never stalls.
+    bytes = estimateToolJsonBytes(tools)
   }
   return { count: tools.length, functions, bytes, deferred, search }
 }
@@ -190,18 +261,50 @@ function summarizeTools(tools) {
 function systemInstructionLen(value) {
   if (typeof value === 'string') return value.length
   if (Array.isArray(value)) {
-    return value.reduce((n, b) => n + (typeof b === 'string' ? b.length : (b?.text || '').length), 0)
+    let n = 0
+    for (let i = 0; i < value.length; i += 1) {
+      const b = value[i]
+      n += typeof b === 'string' ? b.length : (b?.text || '').length
+    }
+    return n
   }
   if (value && typeof value === 'object' && Array.isArray(value.parts)) {
-    return value.parts.reduce((n, p) => n + (typeof p?.text === 'string' ? p.text.length : 0), 0)
+    let n = 0
+    for (let i = 0; i < value.parts.length; i += 1) {
+      const p = value.parts[i]
+      if (typeof p?.text === 'string') n += p.text.length
+    }
+    return n
   }
   return 0
+}
+
+function summarizeRolesBounded(messages) {
+  if (!Array.isArray(messages) || !messages.length) return []
+  const roles = []
+  if (messages.length <= SUMMARIZE_MAX_ROLES) {
+    for (let i = 0; i < messages.length; i += 1) {
+      const r = messages[i]?.role
+      if (r) roles.push(r)
+    }
+    return roles
+  }
+  const half = SUMMARIZE_MAX_ROLES >> 1
+  for (let i = 0; i < half; i += 1) {
+    const r = messages[i]?.role
+    if (r) roles.push(r)
+  }
+  for (let i = messages.length - half; i < messages.length; i += 1) {
+    const r = messages[i]?.role
+    if (r) roles.push(r)
+  }
+  return roles
 }
 
 function summarizeBody(body) {
   if (!body || typeof body !== 'object') return { empty: true }
   const messages = Array.isArray(body.messages) ? body.messages : Array.isArray(body.contents) ? body.contents : null
-  const roles = messages ? messages.map((m) => m?.role).filter(Boolean) : []
+  const roles = summarizeRolesBounded(messages)
   const toolStats = summarizeTools(body.tools)
   const gc = body.generationConfig ?? body.generation_config
   const systemLen =
@@ -555,6 +658,10 @@ export class RequestLogStore {
     debugRetainDays = Number(process.env.KIN_REQUEST_LOG_DEBUG_RETAIN_DAYS || DEFAULT_DEBUG_RETAIN_DAYS),
     maxMb = Number(process.env.KIN_REQUEST_LOG_MAX_MB || DEFAULT_MAX_MB),
     jsonlMirror = process.env.KIN_REQUEST_LOG_JSONL === '1',
+    cache = null,
+    pgLogWriter = null,
+    pgPool = null,
+    forceSyncWrite = false,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -569,9 +676,232 @@ export class RequestLogStore {
     this.maxMb = Number.isFinite(maxMb) && maxMb >= 0 ? maxMb : DEFAULT_MAX_MB
     this.jsonlMirror = !!jsonlMirror
     this.mutedErrorClasses = resolveMutedErrorClasses(null)
-    this._mem = [] // recent normal summaries for panel hot path
+    this._cache = cache
+    this._hasExplicitCache = cache != null
+    this._pgLogWriter = pgLogWriter
+    this._pgPool = pgPool
+    this._forceSyncWrite = !!forceSyncWrite
+    this._recentNormalCount = 0
     this._memMax = 200
+    this._totalRowsCache = { value: null, at: 0 }
+    this._totalRowsRefreshPromise = null
+    this._inflightCache = { value: null, at: 0 }
+    this._inflightRefreshPromise = null
     this._cleanupTimer = null
+    this._cleanupInFlight = null
+  }
+
+  _getCache() {
+    if (this._cache) return this._cache
+    try {
+      return getCacheRuntime()
+    } catch {
+      return null
+    }
+  }
+
+  _activePgLogWriter() {
+    if (this._forceSyncWrite) return null
+    if (this._pgLogWriter) {
+      return this._pgLogWriter.stats?.().closed ? null : this._pgLogWriter
+    }
+    if (this.db?.engine !== 'postgres') return null
+    const writer = getPgLogWriter()
+    return writer && !writer.stats?.().closed ? writer : null
+  }
+
+  _resolvePgPool() {
+    if (this._pgPool) return this._pgPool
+    if (this.db?.engine !== 'postgres') return null
+    return getPgPool()
+  }
+
+  _resolveVmOwner(vmId) {
+    if (!vmId) return null
+    const id = String(vmId)
+    const cache = this._getCache()
+    const entity = cache?.entity
+    const useCache =
+      entity &&
+      typeof entity.getVmOwnerSync === 'function' &&
+      (this.db?.engine === 'postgres' || this._hasExplicitCache || Boolean(cache?.client?.hasRedis))
+    if (useCache) {
+      return entity.getVmOwnerSync(id, () => this.repo.vmOwnerOf(id)) ?? null
+    }
+    return this.repo.vmOwnerOf(id) ?? null
+  }
+
+  _finishLive(requestId, completedSummary = null) {
+    if (!requestId) return
+    try {
+      const liveLogs = this._getCache()?.liveLogs
+      if (liveLogs && typeof liveLogs.finishRequest === 'function') {
+        Promise.resolve(liveLogs.finishRequest(requestId, completedSummary)).catch(() => {})
+      }
+    } catch {}
+  }
+
+  _isHighConcurrency() {
+    const liveLogs = this._getCache()?.liveLogs
+    if (!liveLogs) return false
+    if (typeof liveLogs.isHighConcurrency === 'function') return Boolean(liveLogs.isHighConcurrency())
+    if (typeof liveLogs.isHighConcurrencyMode === 'function') return Boolean(liveLogs.isHighConcurrencyMode())
+    return liveLogs.highConcurrencyMode === true
+  }
+
+  _buildDebugRecord(ctx, summary, extra) {
+    const highConc = this._isHighConcurrency()
+    const inboundSummary =
+      extra.inbound_summary || (extra.inbound_body != null ? summarizeBody(extra.inbound_body) : null)
+    if (highConc) {
+      return {
+        ...summary,
+        headers: ctx.headers,
+        inbound_summary: inboundSummary,
+        request_body_snapshot:
+          !extra.classifier && extra.inbound_body != null
+            ? sanitizeRequestBodySnapshot(extra.inbound_body, {
+                maxStringChars: 48,
+                maxArrayItems: 6,
+                maxDepth: 3,
+                maxTotalChars: 2048,
+              })
+            : null,
+        inbound_body: !extra.classifier && extra.inbound_body != null ? { _omitted: 'high_concurrency' } : null,
+        hop_meta: extra.hop_meta || null,
+        batch_member: extra.batch_member || null,
+        via: extra.via || extra.hop_meta?.via || null,
+        outbound_summary: extra.outbound_summary || null,
+        cache_prefix: extra.cache_prefix || null,
+        cache_continuity: extra.cache_continuity || null,
+        classifier: extra.classifier || null,
+        outbound_headers:
+          ctx.capture_outbound && extra.outbound_headers != null ? redactHeaders(extra.outbound_headers) : null,
+        outbound_headers_source: ctx.capture_outbound ? extra.outbound_headers_source || null : null,
+        worker_envelope_headers:
+          ctx.capture_outbound && extra.worker_envelope_headers != null
+            ? redactHeaders(extra.worker_envelope_headers)
+            : null,
+        outbound_body:
+          ctx.capture_outbound && !extra.classifier && extra.outbound_body != null
+            ? { _omitted: 'high_concurrency' }
+            : null,
+        outbound_body_source: ctx.capture_outbound ? extra.outbound_body_source || null : null,
+        outbound_body_truncated: ctx.capture_outbound ? true : false,
+        response: ctx.response
+          ? {
+              status: ctx.response.status ?? null,
+              headers: ctx.response.headers || null,
+              body: null,
+              bytes: ctx.response.bytes || 0,
+              truncated: true,
+              _omitted: 'high_concurrency',
+            }
+          : null,
+      }
+    }
+    return {
+      ...summary,
+      headers: ctx.headers,
+      inbound_summary: inboundSummary,
+      request_body_snapshot:
+        !extra.classifier && extra.inbound_body != null ? sanitizeRequestBodySnapshot(extra.inbound_body) : null,
+      inbound_body:
+        !extra.classifier && extra.inbound_body != null ? clampBody(extra.inbound_body, this.maxDebugBodyChars) : null,
+      hop_meta: extra.hop_meta || null,
+      batch_member: extra.batch_member || null,
+      via: extra.via || extra.hop_meta?.via || null,
+      outbound_summary: extra.outbound_summary || null,
+      cache_prefix: extra.cache_prefix || null,
+      cache_continuity: extra.cache_continuity || null,
+      classifier: extra.classifier || null,
+      outbound_headers:
+        ctx.capture_outbound && extra.outbound_headers != null ? redactHeaders(extra.outbound_headers) : null,
+      outbound_headers_source: ctx.capture_outbound ? extra.outbound_headers_source || null : null,
+      worker_envelope_headers:
+        ctx.capture_outbound && extra.worker_envelope_headers != null
+          ? redactHeaders(extra.worker_envelope_headers)
+          : null,
+      outbound_body:
+        ctx.capture_outbound && !extra.classifier && extra.outbound_body != null
+          ? clampBody(extra.outbound_body, this.maxDebugBodyChars)
+          : null,
+      outbound_body_source: ctx.capture_outbound ? extra.outbound_body_source || null : null,
+      outbound_body_truncated: ctx.capture_outbound ? extra.outbound_body_truncated === true : false,
+      response: ctx.response ? debugResponse(ctx.response) : null,
+    }
+  }
+
+  _invalidateTotalRowsCache() {
+    this._totalRowsCache = { value: null, at: 0 }
+  }
+
+  _snapshotTotalRows() {
+    const now = Date.now()
+    if (this.db?.engine === 'postgres') {
+      if (this._totalRowsCache.value != null && now - this._totalRowsCache.at < PG_TOTAL_ROWS_CACHE_TTL_MS) {
+        return this._totalRowsCache.value
+      }
+      const pool = this._resolvePgPool()
+      if (pool && typeof pool.query === 'function' && !this._totalRowsRefreshPromise) {
+        this._totalRowsRefreshPromise = (async () => {
+          try {
+            const est = await pool.query(
+              "SELECT COALESCE(reltuples, -1)::bigint AS est FROM pg_class WHERE relname = 'usage_logs' LIMIT 1",
+            )
+            let count = Number(est?.rows?.[0]?.est ?? -1)
+            if (!Number.isFinite(count) || count < 0) {
+              const exact = await pool.query('SELECT COUNT(*)::bigint AS c FROM usage_logs')
+              count = Number(exact?.rows?.[0]?.c ?? 0)
+            }
+            this._totalRowsCache = { value: Math.max(0, Math.trunc(count)), at: Date.now() }
+          } catch {
+            // Preserve last known value on failure
+          } finally {
+            this._totalRowsRefreshPromise = null
+          }
+        })()
+      }
+      return this._totalRowsCache.value
+    }
+
+    const useSqliteCache = isDbOpen() && this.db === getDb()
+    if (
+      useSqliteCache &&
+      this._totalRowsCache.value != null &&
+      now - this._totalRowsCache.at < SQLITE_TOTAL_ROWS_CACHE_TTL_MS
+    ) {
+      return this._totalRowsCache.value
+    }
+    try {
+      const count = this.repo.count()
+      if (useSqliteCache) {
+        this._totalRowsCache = { value: count, at: now }
+      }
+      return count
+    } catch {
+      return null
+    }
+  }
+
+  _snapshotInflightCount() {
+    const liveLogs = this._getCache()?.liveLogs
+    if (!liveLogs) return 0
+    if (liveLogs.cache?.hasRedis && typeof liveLogs.getInflightCount === 'function') {
+      const now = Date.now()
+      if (!this._inflightRefreshPromise && now - this._inflightCache.at >= INFLIGHT_COUNT_CACHE_TTL_MS) {
+        this._inflightRefreshPromise = Promise.resolve(liveLogs.getInflightCount())
+          .then((n) => {
+            this._inflightCache = { value: Math.max(0, Number(n) || 0), at: Date.now() }
+          })
+          .catch(() => {})
+          .finally(() => {
+            this._inflightRefreshPromise = null
+          })
+      }
+      return this._inflightCache.value ?? liveLogs._localInflight?.size ?? 0
+    }
+    return liveLogs._localInflight?.size ?? 0
   }
 
   setConfig({ mode, retainDays, debugRetainDays, maxMb, mutedErrorClasses } = {}) {
@@ -600,40 +930,213 @@ export class RequestLogStore {
 
   /** Kept for API compat + post-restore hook (state lives in DB). */
   reload() {
-    this._mem = []
+    this._recentNormalCount = 0
+    this._invalidateTotalRowsCache()
   }
 
   /** Re-bind to a fresh DB connection (after backup restore). */
   rebind(db) {
     this.db = db
     this.repo = new UsageLogsRepo(db)
-    this._mem = []
+    this._recentNormalCount = 0
+    this._invalidateTotalRowsCache()
   }
 
-  start(req, { protocol = null, pathName = null } = {}) {
+  start(
+    req,
+    {
+      protocol = null,
+      pathName = null,
+      model = null,
+      user_id = null,
+      owner_user_id = null,
+      api_key_id = null,
+      session_key = null,
+      session_id = null,
+      outbound_session_id = null,
+      vm_id = null,
+      account_id = null,
+      stream = null,
+      has_tools = null,
+      phase = 'routing',
+      res = null,
+    } = {},
+  ) {
     const requestId = newRequestId(req)
     try {
       req.headers = req.headers || {}
     } catch {}
     const mode = resolveLogMode(this.mode, req)
-    return {
+    const t0 = Date.now()
+    const cleanPath = pathName || String(req?.url || '').split('?', 1)[0]
+    const method = req?.method || 'POST'
+    const ip = safeIp(req)
+    const userAgent = String(req?.headers?.['user-agent'] || '').slice(0, 512)
+    const ctx = {
       request_id: requestId,
       mode,
-      t0: Date.now(),
+      t0,
       protocol,
       // 兜底剥掉查询串：调用方都传 url.pathname，但 #1637 起 /v1beta/models 允许
       // 用 ?key= 携带凭据，一旦有新调用点漏传 pathName，原始 req.url 会带着真 key
       // 被 _appendJsonl 原样写进 request-logs（redactSecrets 只作用于 body）。
-      path: pathName || String(req.url || '').split('?', 1)[0],
-      method: req.method || 'POST',
-      ip: safeIp(req),
-      user_agent: String(req.headers?.['user-agent'] || '').slice(0, 512),
-      headers: mode === 'debug' ? redactHeaders(req.headers) : null,
+      path: cleanPath,
+      method,
+      ip,
+      user_agent: userAgent,
+      headers: mode === 'debug' ? redactHeaders(req?.headers) : null,
       // Outbound bodies carry the gateway's rewrite (persona / overlay) and are
       // readable by the owning tenant; only the operator's configured mode may
       // enable them, never the caller's x-kin-debug / x-kin-log header.
       capture_outbound: this.mode === 'debug',
+      _liveSettled: false,
+      _detachLifecycle: null,
     }
+
+    if (mode !== 'off') {
+      const alreadyClosed =
+        Boolean(req?.aborted) ||
+        (req?.destroyed === true && req?.complete === false) ||
+        Boolean(res && (res.destroyed || res.closed) && !res.writableFinished)
+      if (alreadyClosed) {
+        ctx._liveSettled = true
+      } else {
+        try {
+          const liveLogs = this._getCache()?.liveLogs
+          if (liveLogs && typeof liveLogs.startRequest === 'function') {
+            const resolvedUserId = user_id ?? req?.apiKeyRecord?.user_id ?? null
+            const resolvedVmOwnerId = vm_id ? this._resolveVmOwner(vm_id) : null
+            const resolvedOwnerId = owner_user_id ?? resolvedUserId ?? resolvedVmOwnerId ?? null
+            const resolvedKeyId = api_key_id ?? req?.apiKeyRecord?.id ?? null
+            const resolvedSessionKey = session_key || session_id || outbound_session_id || null
+            Promise.resolve(
+              liveLogs.startRequest(requestId, {
+                request_id: requestId,
+                started_at: t0,
+                created_at: new Date(t0).toISOString(),
+                log_mode: mode,
+                method,
+                path: cleanPath,
+                endpoint: cleanPath,
+                protocol,
+                model: model || null,
+                requested_model: model || null,
+                stream: stream == null ? null : !!stream,
+                has_tools: has_tools == null ? null : !!has_tools,
+                user_id: resolvedUserId ?? null,
+                owner_user_id: resolvedOwnerId ?? null,
+                vm_owner_user_id: resolvedVmOwnerId ?? null,
+                api_key_id: resolvedKeyId ?? null,
+                session_key: resolvedSessionKey,
+                session_id: session_id ?? resolvedSessionKey ?? null,
+                outbound_session_id: outbound_session_id ?? null,
+                client_ip: ip || null,
+                ip_address: ip || null,
+                user_agent: userAgent || null,
+                vm_id: vm_id || null,
+                account_id: account_id || null,
+                phase,
+                attempt_count: 0,
+              }),
+            ).catch(() => {})
+          }
+        } catch {}
+        this.bindLifecycle(ctx, req, res)
+      }
+    }
+
+    return ctx
+  }
+
+  _detachLifecycle(ctx) {
+    if (!ctx || typeof ctx._detachLifecycle !== 'function') return
+    const detach = ctx._detachLifecycle
+    ctx._detachLifecycle = null
+    try {
+      detach()
+    } catch {}
+  }
+
+  /**
+   * Bind idempotent abort/close listeners on `req` and `res` so client disconnects,
+   * timeouts, or premature socket closes that never emit `res` `finish` still
+   * clean up `live:inflight` and `live:sess:conc:*` via `liveLogs.finishRequest(id, null)`.
+   */
+  bindLifecycle(ctx, req = null, res = null) {
+    if (!ctx || ctx.mode === 'off' || ctx._liveSettled) return () => {}
+    this._detachLifecycle(ctx)
+    if (
+      req?.aborted ||
+      (req?.destroyed === true && req?.complete === false) ||
+      (res && (res.destroyed || res.closed) && !res.writableFinished)
+    ) {
+      this.abort(ctx)
+      return () => {}
+    }
+    const cleanups = []
+    const onAbort = () => {
+      this.abort(ctx)
+    }
+    const onReqClose = () => {
+      if (req?.aborted || req?.complete === false) {
+        this.abort(ctx)
+      }
+    }
+    const onResClose = () => {
+      if (!res?.writableFinished) {
+        this.abort(ctx)
+      }
+    }
+    const bind = (emitter, event, fn) => {
+      if (!emitter || typeof emitter.once !== 'function') return
+      emitter.once(event, fn)
+      cleanups.push(() => {
+        try {
+          if (typeof emitter.off === 'function') emitter.off(event, fn)
+          else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn)
+        } catch {}
+      })
+    }
+    bind(req, 'aborted', onAbort)
+    bind(req, 'close', onReqClose)
+    bind(res, 'close', onResClose)
+    const detach = () => {
+      if (ctx._detachLifecycle === detach) ctx._detachLifecycle = null
+      for (const fn of cleanups.splice(0)) fn()
+    }
+    ctx._detachLifecycle = detach
+    return detach
+  }
+
+  /**
+   * Idempotently settle an in-flight request that aborted, disconnected, or exited
+   * early without reaching `finish()`, cleaning up `live:inflight` and `live:sess:conc:*`.
+   */
+  abort(ctx) {
+    if (!ctx || ctx.mode === 'off' || ctx._liveSettled) return false
+    ctx._liveSettled = true
+    this._detachLifecycle(ctx)
+    this._finishLive(ctx.request_id, null)
+    return true
+  }
+
+  /**
+   * Non-blocking phase/attempt/TTFT update for an in-flight request.
+   * Forwards to `LiveLogCache.updatePhase()` (microtask coalesced, zero PG write).
+   */
+  updatePhase(requestId, patch = {}) {
+    const id = typeof requestId === 'object' ? requestId?.request_id : requestId
+    if (!id || !patch || typeof patch !== 'object') return
+    try {
+      const liveLogs = this._getCache()?.liveLogs
+      if (liveLogs && typeof liveLogs.updatePhase === 'function') {
+        const enrichedPatch =
+          patch.vm_id && patch.vm_owner_user_id === undefined
+            ? { ...patch, vm_owner_user_id: this._resolveVmOwner(patch.vm_id) }
+            : patch
+        liveLogs.updatePhase(id, enrichedPatch)
+      }
+    } catch {}
   }
 
   /**
@@ -713,8 +1216,11 @@ export class RequestLogStore {
    */
   finish(ctx, extra = {}) {
     if (!ctx || ctx.mode === 'off') return null
+    ctx._liveSettled = true
+    this._detachLifecycle(ctx)
     const duration_ms = Math.max(0, Date.now() - (ctx.t0 || Date.now()))
     if (extra.merge_into_request_id) {
+      this._finishLive(ctx.request_id, null)
       const parentId = String(extra.merge_into_request_id).trim()
       if (parentId) {
         const continuation =
@@ -735,16 +1241,27 @@ export class RequestLogStore {
             })
           } catch {}
         }
-        const memParent = this._mem.find((item) => item?.request_id === parentId)
-        if (memParent) {
-          memParent.duration_ms = (Number(memParent.duration_ms) || 0) + duration_ms
+        const pgWriter = this._activePgLogWriter()
+        if (pgWriter && pgWriter.pending() > 0) {
+          // Ensure parent row queued in PgLogWriter is flushed before merging continuation duration/debug.
+          Promise.resolve(pgWriter.flush())
+            .catch(() => {})
+            .finally(() => {
+              if (writeBehindArmed()) enqueueWrite(persistMerge)
+              else persistMerge()
+            })
+        } else if (writeBehindArmed()) {
+          enqueueWrite(persistMerge)
+        } else {
+          persistMerge()
         }
-        if (writeBehindArmed()) enqueueWrite(persistMerge)
-        else persistMerge()
       }
       return null
     }
-    if (extra.skip_log) return null
+    if (extra.skip_log) {
+      this._finishLive(ctx.request_id, null)
+      return null
+    }
     const usage = normalizeUsage(disjointOpenaiUsage(extra.usage || {}) || {})
     const breakdown = cacheCreationBreakdown(usage)
     const webSearch = extra.web_search_requests ?? webSearchRequestsOf(usage)
@@ -858,55 +1375,50 @@ export class RequestLogStore {
     const classified = classifyRequestError(summary)
     if (classified?.error_class) summary.error_class = classified.error_class
 
+    summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
+
+    this._finishLive(ctx.request_id, {
+      ...summary,
+      created_at: summary.ts,
+      ip_address: summary.ip,
+      completed_at: Date.now(),
+      owner_user_id: summary.user_id ?? summary.vm_owner_user_id ?? null,
+      session_key: summary.session_id || summary.outbound_session_id || null,
+    })
+
+    this._recentNormalCount = Math.min(this._memMax, this._recentNormalCount + 1)
+    if (this.db?.engine === 'postgres') {
+      if (this._totalRowsCache.value != null) {
+        this._totalRowsCache.value += 1
+      }
+    } else {
+      this._invalidateTotalRowsCache()
+    }
+
+    const pgWriter = this._activePgLogWriter()
+    const debugRec = ctx.mode === 'debug' ? this._buildDebugRecord(ctx, summary, extra) : null
+    if (pgWriter) {
+      pgWriter.enqueueUsageLog(summary, debugRec)
+      if (this.jsonlMirror) this._appendJsonl(summary)
+      return summary
+    }
+
+    // Do not close over `extra` or `ctx` inside write-behind callbacks so large
+    // request/response payloads are released immediately once normal finish runs.
     const persist = () => {
-      summary.vm_owner_user_id = this.repo.vmOwnerOf(extra.vm_id)
       try {
         withSavepoint(this.repo.db, 'reqlog_sum', () => {
           this.repo.insertSummaryIfAbsent(summary)
         })
       } catch {}
       if (this.jsonlMirror) this._appendJsonl(summary)
-      if (ctx.mode !== 'debug') return
-      const debugRec = {
-        ...summary,
-        headers: ctx.headers,
-        inbound_summary: extra.inbound_summary || summarizeBody(extra.inbound_body),
-        request_body_snapshot:
-          !extra.classifier && extra.inbound_body != null ? sanitizeRequestBodySnapshot(extra.inbound_body) : null,
-        inbound_body:
-          !extra.classifier && extra.inbound_body != null
-            ? clampBody(extra.inbound_body, this.maxDebugBodyChars)
-            : null,
-        hop_meta: extra.hop_meta || null,
-        batch_member: extra.batch_member || null,
-        via: extra.via || extra.hop_meta?.via || null,
-        outbound_summary: extra.outbound_summary || null,
-        cache_prefix: extra.cache_prefix || null,
-        cache_continuity: extra.cache_continuity || null,
-        classifier: extra.classifier || null,
-        outbound_headers:
-          ctx.capture_outbound && extra.outbound_headers != null ? redactHeaders(extra.outbound_headers) : null,
-        outbound_headers_source: ctx.capture_outbound ? extra.outbound_headers_source || null : null,
-        worker_envelope_headers:
-          ctx.capture_outbound && extra.worker_envelope_headers != null
-            ? redactHeaders(extra.worker_envelope_headers)
-            : null,
-        outbound_body:
-          ctx.capture_outbound && !extra.classifier && extra.outbound_body != null
-            ? clampBody(extra.outbound_body, this.maxDebugBodyChars)
-            : null,
-        outbound_body_source: ctx.capture_outbound ? extra.outbound_body_source || null : null,
-        outbound_body_truncated: ctx.capture_outbound ? extra.outbound_body_truncated === true : false,
-        response: ctx.response ? debugResponse(ctx.response) : null,
-      }
+      if (!debugRec) return
       try {
         withSavepoint(this.repo.db, 'reqlog_dbg', () => {
           this.repo.insertDebug(summary.request_id || summary.id, summary.ts, debugRec)
         })
       } catch {}
     }
-    this._mem.push(summary)
-    if (this._mem.length > this._memMax) this._mem = this._mem.slice(-this._memMax)
     if (writeBehindArmed()) enqueueWrite(persist)
     else persist()
     return summary
@@ -963,8 +1475,84 @@ export class RequestLogStore {
     return this.repo.aggregate(opts)
   }
 
+  _canUseSharedDashboardCache() {
+    if (this._hasExplicitCache) return true
+    if (this.db?.engine === 'postgres') return true
+    return isDbOpen() && this.db === getDb()
+  }
+
+  _dashboardCacheScope() {
+    if (this.db?.engine === 'postgres') return 'pg'
+    if (isDbOpen() && this.db === getDb()) return 'sqlite'
+    return String(this.db?.[DB_INSTANCE_ID] || 'isolated')
+  }
+
+  _canUseReadPool() {
+    return usagePoolEnabled() && isDbOpen() && this.db === getDb()
+  }
+
   totals() {
     return this.repo.totals()
+  }
+
+  /**
+   * Async grand totals with short SWR cache (15s fresh / 60s hard TTL).
+   * Runs directly on native async `pgPool` in PostgreSQL mode (0 `Atomics.wait`),
+   * or off-main-thread `usageRead` when read pool is active.
+   */
+  async totalsAsync({ bypass = false } = {}) {
+    const load = async () => {
+      const pool = this._resolvePgPool()
+      if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+        const res = await pool.query(`
+          SELECT COUNT(*)::bigint AS requests,
+                 COALESCE(SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
+                 COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                 COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                 COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                 COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                 COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
+                 COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
+                 COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
+                 COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
+                 COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
+                 COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+          FROM usage_logs
+        `)
+        const r = res?.rows?.[0] || {}
+        const row = {
+          requests: Number(r.requests || 0),
+          errors: Number(r.errors || 0),
+          input_tokens: Number(r.input_tokens || 0),
+          output_tokens: Number(r.output_tokens || 0),
+          cache_read_tokens: Number(r.cache_read_tokens || 0),
+          cache_creation_tokens: Number(r.cache_creation_tokens || 0),
+          prompt_tokens: Number(r.prompt_tokens || 0),
+          input_cost: Number(r.input_cost || 0),
+          output_cost: Number(r.output_cost || 0),
+          cache_read_cost: Number(r.cache_read_cost || 0),
+          cache_creation_cost: Number(r.cache_creation_cost || 0),
+          total_cost: Number(r.total_cost || 0),
+        }
+        return { ...row, ...cacheHitStats(row) }
+      }
+      if (this._canUseReadPool()) {
+        try {
+          return await usageRead({ kind: 'repo', method: 'totals' })
+        } catch {}
+      }
+      return this.repo.totals()
+    }
+
+    const dashboard = this._canUseSharedDashboardCache() ? this._getCache()?.dashboard : null
+    if (dashboard && typeof dashboard.getOrSetSWR === 'function') {
+      return dashboard.getOrSetSWR('panel-totals', { scope: this._dashboardCacheScope() }, load, {
+        freshTtlMs: TOTALS_SWR_FRESH_TTL_MS,
+        ttlMs: TOTALS_SWR_HARD_TTL_MS,
+        bypass,
+      })
+    }
+    return load()
   }
 
   hasSuccessfulRequest(opts = {}) {
@@ -1008,6 +1596,294 @@ export class RequestLogStore {
     return this.repo.windowStats(opts)
   }
 
+  async _windowStatsPgAsync(pool, { since = null, until = null } = {}) {
+    const condParts = []
+    const params = []
+    const sinceIso = since ? new Date(since).toISOString() : null
+    const untilIso = until ? new Date(until).toISOString() : null
+    if (sinceIso) {
+      params.push(sinceIso)
+      condParts.push(`created_at >= $${params.length}`)
+    }
+    if (untilIso) {
+      params.push(untilIso)
+      condParts.push(`created_at <= $${params.length}`)
+    }
+    const where = condParts.length ? `WHERE ${condParts.join(' AND ')}` : ''
+    const errWhere = condParts.length ? `WHERE ${condParts.join(' AND ')} AND ${ERROR_PRED}` : `WHERE ${ERROR_PRED}`
+    const authWhere = condParts.length
+      ? `WHERE ${condParts.join(' AND ')} AND ${PG_INGRESS_AUTH_SQL}`
+      : `WHERE ${PG_INGRESS_AUTH_SQL}`
+
+    const attConds = []
+    const attParams = []
+    if (sinceIso) {
+      attParams.push(sinceIso)
+      attConds.push(`started_at >= $${attParams.length}`)
+    }
+    if (untilIso) {
+      attParams.push(untilIso)
+      attConds.push(`started_at <= $${attParams.length}`)
+    }
+    const attWhere = attConds.length ? `WHERE ${attConds.join(' AND ')}` : ''
+
+    const [countsRes, minuteRes, byModelRes, stickyRes, errorRowsRes, ingressRes] = await Promise.all([
+      pool.query(
+        `SELECT
+          COUNT(*)::bigint AS requests,
+          COALESCE(SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END), 0)::bigint AS success,
+          COALESCE(SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
+          COALESCE(SUM(CASE WHEN status = 429 THEN 1 ELSE 0 END), 0)::bigint AS status_429,
+          COALESCE(SUM(CASE WHEN status = 529 THEN 1 ELSE 0 END), 0)::bigint AS status_529,
+          COALESCE(SUM(CASE WHEN status = 503 THEN 1 ELSE 0 END), 0)::bigint AS status_503,
+          COALESCE(SUM(CASE WHEN stream = 1 THEN 1 ELSE 0 END), 0)::bigint AS stream_requests,
+          COALESCE(SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS ttft_samples,
+          COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+          COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+          COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+          COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+          COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
+          COALESCE(SUM(total_cost), 0)::double precision AS total_cost,
+          COUNT(duration_ms)::bigint AS dur_samples,
+          AVG(duration_ms) AS dur_avg,
+          MAX(duration_ms) AS dur_max,
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p50,
+          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p90,
+          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p95,
+          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p99,
+          COUNT(first_token_ms)::bigint AS ttft_count,
+          AVG(first_token_ms) AS ttft_avg,
+          MAX(first_token_ms) AS ttft_max,
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p50,
+          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p90,
+          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p95,
+          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p99
+        FROM usage_logs ${where}`,
+        params,
+      ),
+      pool.query(
+        `SELECT SUBSTR(created_at, 1, 16) AS minute,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(${PG_TOTAL_TOKENS_SQL}), 0)::bigint AS tokens
+         FROM usage_logs ${where}
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        params,
+      ),
+      pool.query(
+        `SELECT COALESCE(NULLIF(upstream_model, ''), NULLIF(model, ''), '—') AS model,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
+                COALESCE(SUM(CASE WHEN first_token_ms IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint AS ttft_samples,
+                CAST(AVG(first_token_ms) AS INTEGER) AS avg_first_token_ms,
+                CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms
+         FROM usage_logs ${where}
+         GROUP BY 1
+         ORDER BY requests DESC
+         LIMIT 12`,
+        params,
+      ),
+      pool
+        .query(`SELECT selection_reason, COUNT(*)::bigint AS n FROM request_attempts ${attWhere} GROUP BY 1`, attParams)
+        .catch(() => ({ rows: [] })),
+      pool
+        .query(
+          `SELECT created_at AS ts, request_id, status, error_code, error_message, model, upstream_model, vm_id, ip_address AS ip, api_key_presented
+           FROM usage_logs ${errWhere}
+           ORDER BY created_at DESC, id DESC
+           LIMIT 2000`,
+          params,
+        )
+        .catch(() => ({ rows: [] })),
+      pool
+        .query(
+          `SELECT COALESCE(api_key_presented, '') AS api_key_presented,
+                  COALESCE(ip_address, '') AS ip,
+                  COUNT(*)::bigint AS count,
+                  MAX(created_at) AS last_ts,
+                  MAX(error_code) AS error_code
+           FROM usage_logs ${authWhere}
+           GROUP BY 1, 2
+           ORDER BY count DESC
+           LIMIT 40`,
+          params,
+        )
+        .catch(() => ({ rows: [] })),
+    ])
+
+    const counts = countsRes?.rows?.[0] || {}
+    const requests = Number(counts.requests || 0)
+    const success = Number(counts.success || 0)
+    const errors = Number(counts.errors || 0)
+    const inputTokens = Number(counts.input_tokens || 0)
+    const outputTokens = Number(counts.output_tokens || 0)
+    const cacheRead = Number(counts.cache_read_tokens || 0)
+    const cacheWrite = Number(counts.cache_creation_tokens || 0)
+    const cache = cacheHitStats({
+      input_tokens: inputTokens,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: cacheWrite,
+      prompt_tokens: Number(counts.prompt_tokens || 0),
+    })
+    const tokens = inputTokens + outputTokens + cacheRead + cacheWrite
+
+    const startMs = sinceIso ? Date.parse(sinceIso) : null
+    const endMs = untilIso ? Date.parse(untilIso) : Date.now()
+    const windowSeconds =
+      Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(1, (endMs - startMs) / 1000) : Math.max(1, requests)
+
+    const minuteRows = minuteRes?.rows || []
+    let peakReq = 0
+    let peakTok = 0
+    for (const r of minuteRows) {
+      const rq = Number(r.requests || 0)
+      const tk = Number(r.tokens || 0)
+      if (rq > peakReq) peakReq = rq
+      if (tk > peakTok) peakTok = tk
+    }
+    const lastMinute = minuteRows.length ? minuteRows[minuteRows.length - 1] : null
+
+    const roundOrNull = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)))
+    const buildLatency = (samples, avg, max, p50, p90, p95, p99) => {
+      const n = Number(samples || 0)
+      if (!n) return { samples: 0, p50_ms: null, p90_ms: null, p95_ms: null, p99_ms: null, avg_ms: null, max_ms: null }
+      return {
+        samples: n,
+        p50_ms: roundOrNull(p50),
+        p90_ms: roundOrNull(p90),
+        p95_ms: roundOrNull(p95),
+        p99_ms: roundOrNull(p99),
+        avg_ms: roundOrNull(avg),
+        max_ms: roundOrNull(max),
+      }
+    }
+
+    let selections = 0
+    let hits = 0
+    for (const row of stickyRes?.rows || []) {
+      const n = Number(row.n || 0)
+      selections += n
+      if (String(row.selection_reason || '') === 'sticky') hits += n
+    }
+
+    const ingressHits = (ingressRes?.rows || []).map((row) => ({
+      api_key_presented: row.api_key_presented || '',
+      ip: row.ip || '',
+      count: Number(row.count || 0),
+      last_ts: row.last_ts || null,
+      error_code: row.error_code || null,
+    }))
+
+    return {
+      since: sinceIso,
+      until: untilIso || new Date().toISOString(),
+      window_seconds: Math.round(windowSeconds),
+      requests,
+      success,
+      errors,
+      sla: requests ? success / requests : 1,
+      error_rate: requests ? errors / requests : 0,
+      status_429: Number(counts.status_429 || 0),
+      status_529: Number(counts.status_529 || 0),
+      status_503: Number(counts.status_503 || 0),
+      stream_requests: Number(counts.stream_requests || 0),
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: cacheWrite,
+      prompt_tokens: cache.prompt_tokens,
+      cache_hit_rate: cache.cache_hit_rate,
+      sticky: { selections, hits, rate: selections > 0 ? hits / selections : null },
+      total_cost: Number(counts.total_cost || 0),
+      qps: {
+        current: lastMinute ? Number(lastMinute.requests || 0) / 60 : 0,
+        peak: peakReq / 60,
+        avg: requests / windowSeconds,
+      },
+      tps: {
+        current: lastMinute ? Number(lastMinute.tokens || 0) / 60 : 0,
+        peak: peakTok / 60,
+        avg: tokens / windowSeconds,
+      },
+      duration: buildLatency(
+        counts.dur_samples,
+        counts.dur_avg,
+        counts.dur_max,
+        counts.dur_p50,
+        counts.dur_p90,
+        counts.dur_p95,
+        counts.dur_p99,
+      ),
+      ttft: buildLatency(
+        counts.ttft_count,
+        counts.ttft_avg,
+        counts.ttft_max,
+        counts.ttft_p50,
+        counts.ttft_p90,
+        counts.ttft_p95,
+        counts.ttft_p99,
+      ),
+      by_model: (byModelRes?.rows || []).map((r) => ({
+        model: r.model,
+        requests: Number(r.requests || 0),
+        errors: Number(r.errors || 0),
+        ttft_samples: Number(r.ttft_samples || 0),
+        avg_first_token_ms: r.avg_first_token_ms == null ? null : Number(r.avg_first_token_ms),
+        avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
+      })),
+      error_collection: {
+        ...collectErrors(errorRowsRes?.rows || []),
+        ingress_hits: ingressHits,
+      },
+    }
+  }
+
+  /**
+   * Async windowed operational stats backed by short SWR (5s fresh / 15s hard TTL,
+   * 10s aligned time buckets). Runs natively async via `pgPool` (in-DB percentiles)
+   * on PostgreSQL or via off-main-thread `usageRead` on SQLite.
+   */
+  async windowStatsAsync({ since = null, until = null, owner_user_id = null, bypass = false } = {}) {
+    const queryOpts = { since, until, owner_user_id }
+    const load = async () => {
+      const pool = this._resolvePgPool()
+      if (!owner_user_id && this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+        return this._windowStatsPgAsync(pool, { since, until })
+      }
+      if (this._canUseReadPool()) {
+        try {
+          return await usageRead({ kind: 'repo', method: 'windowStats', args: [queryOpts] })
+        } catch {}
+      }
+      return this.repo.windowStats(queryOpts)
+    }
+
+    const dashboard = this._canUseSharedDashboardCache() ? this._getCache()?.dashboard : null
+    if (dashboard && typeof dashboard.getOrSetSWR === 'function') {
+      const bucketOf = (iso) => {
+        if (!iso) return 'none'
+        const ms = Date.parse(iso)
+        return Number.isFinite(ms) ? String(Math.floor(ms / WINDOW_STATS_BUCKET_MS)) : String(iso)
+      }
+      return dashboard.getOrSetSWR(
+        'ops-window',
+        {
+          scope: this._dashboardCacheScope(),
+          owner: owner_user_id ? String(owner_user_id).trim() : '__all__',
+          since: bucketOf(since),
+          until: bucketOf(until),
+        },
+        load,
+        {
+          freshTtlMs: WINDOW_STATS_SWR_FRESH_TTL_MS,
+          ttlMs: WINDOW_STATS_SWR_HARD_TTL_MS,
+          bypass,
+        },
+      )
+    }
+    return load()
+  }
+
   protocolEntryStats(opts = {}) {
     return this.repo.protocolEntryStats(opts)
   }
@@ -1035,36 +1911,74 @@ export class RequestLogStore {
   }
 
   snapshot() {
+    const pgWriter = this._activePgLogWriter()
     return {
       mode: this.mode,
       retain_days: this.retainDays,
       debug_retain_days: this.debugRetainDays,
       max_mb: this.maxMb,
       muted_error_classes: this.mutedErrorClasses.slice(),
-      recent_normal: this._mem.length,
+      recent_normal: this._recentNormalCount,
       backend: this.db?.engine === 'postgres' ? 'postgres' : 'sqlite',
       jsonl_mirror: this.jsonlMirror,
-      total_rows: (() => {
-        try {
-          return this.repo.count()
-        } catch {
-          return null
-        }
-      })(),
+      total_rows: this._snapshotTotalRows(),
+      inflight_count: this._snapshotInflightCount(),
+      pg_log_writer: pgWriter ? pgWriter.stats() : null,
     }
   }
 
-  /** Retention: delete rows older than retain windows, then enforce max_mb. */
+  /**
+   * Retention: delete rows older than retain windows, then enforce max_mb.
+   * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
+   * the main thread and invalidates dashboard caches afterward; on SQLite runs
+   * the synchronous repository cleanup.
+   */
   cleanup() {
+    const opts = {
+      retainDays: this.retainDays,
+      debugRetainDays: this.debugRetainDays,
+      maxBytes: this.maxMb > 0 ? this.maxMb * 1024 * 1024 : 0,
+    }
+    this._invalidateTotalRowsCache()
+
+    const pool = this._resolvePgPool()
+    if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+      if (this._cleanupInFlight) return this._cleanupInFlight
+      const task = (async () => {
+        try {
+          const result = await runRetentionCleanupAsync(pool, opts)
+          this._invalidateTotalRowsCache()
+          if (result && !result.skipped && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+            await this._getCache()
+              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
+              .catch(() => {})
+          }
+          this._cleanupLegacyFiles(this.retainDays, this.root)
+          this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+          return result
+        } catch (err) {
+          console.warn('[request-log] async retention cleanup failed:', err?.message || err)
+          return null
+        } finally {
+          this._cleanupInFlight = null
+        }
+      })()
+      this._cleanupInFlight = task
+      return task
+    }
+
+    let result = null
     try {
-      this.repo.cleanup({
-        retainDays: this.retainDays,
-        debugRetainDays: this.debugRetainDays,
-        maxBytes: this.maxMb > 0 ? this.maxMb * 1024 * 1024 : 0,
-      })
+      result = this.repo.cleanup(opts)
     } catch {}
+    if (result && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+      this._getCache()
+        ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
+        .catch(() => {})
+    }
     this._cleanupLegacyFiles(this.retainDays, this.root)
     this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+    return result
   }
 
   startCleanupScheduler({ intervalMs = CLEANUP_INTERVAL_MS } = {}) {
@@ -1072,7 +1986,7 @@ export class RequestLogStore {
     const ms = Math.max(60_000, Number(intervalMs) || CLEANUP_INTERVAL_MS)
     const run = () => {
       try {
-        this.cleanup()
+        Promise.resolve(this.cleanup()).catch(() => {})
       } catch {}
     }
     this._cleanupTimer = setInterval(run, ms)
