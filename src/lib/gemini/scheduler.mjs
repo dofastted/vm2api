@@ -444,8 +444,10 @@ function known(error) {
     if (error.retryAfter != null) out.retryAfter = error.retryAfter
     if (typeof error.upstreamReason === 'string' && error.upstreamReason) out.upstreamReason = error.upstreamReason
     if (error.explain) out.explain = error.explain
+    if (error.localError === true) out.localError = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
+    if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
     if (error.bridgeDisconnected === true) out.bridgeDisconnected = true
     if (error.proxyEdgeForbidden === true) out.proxyEdgeForbidden = true
     if (error.timing) out.timing = error.timing
@@ -461,6 +463,17 @@ function accountCapabilities(environment) {
     return new Set(environment.capabilities.filter((cap) => typeof cap === 'string' && cap))
   }
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
+}
+
+// Only local tool validators can exempt a failure from node health penalties.
+// An upstream error with the same code/reason must retain normal attribution.
+function isLocalToolContractFailure(failure) {
+  return (
+    failure?.localError === true &&
+    (failure.code === 'gemini_tool_call_required' ||
+      (failure.code === 'gemini_inference_invalid_output' &&
+        ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
+  )
 }
 
 function isAccountWideGeminiQuota(failure) {
@@ -670,7 +683,9 @@ function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null)
   const code = String(failure?.code || 'gemini_inference_failed')
   const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
   let errorClass
-  if (
+  if (isLocalToolContractFailure(failure)) {
+    errorClass = 'request_protocol'
+  } else if (
     code === 'gemini_content_rejected' ||
     failure?.contentRejected === true ||
     policy?.reason === 'content_policy_refusal'
@@ -786,10 +801,43 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// Native wire names are already final. Validate only this turn's declarations;
+// history and normalized IR aliases must not authorize additional native calls.
+function nativeToolContract(body, protocol) {
+  const tools = Array.isArray(body?.tools) ? body.tools : []
+  const declarations =
+    protocol === 'anthropic'
+      ? tools
+      : tools.flatMap((tool) => {
+          const functions = tool?.functionDeclarations || tool?.function_declarations
+          return Array.isArray(functions) ? functions : []
+        })
+  const declared = new Set(declarations.map((tool) => tool?.name).filter((name) => typeof name === 'string' && name))
+  if (protocol === 'anthropic') {
+    const choice = body.tool_choice || {}
+    return {
+      declared,
+      allowed: choice.type === 'tool' ? new Set([choice.name]) : null,
+      disabled: choice.type === 'none',
+      required: declared.size > 0 && (choice.type === 'any' || choice.type === 'tool'),
+    }
+  }
+  const config = body.toolConfig || body.tool_config || {}
+  const choice = config.functionCallingConfig || config.function_calling_config || {}
+  const names = choice.allowedFunctionNames || choice.allowed_function_names
+  return {
+    declared,
+    allowed: Array.isArray(names) ? new Set(names) : null,
+    disabled: String(choice.mode).toUpperCase() === 'NONE',
+    required: declared.size > 0 && String(choice.mode).toUpperCase() === 'ANY',
+  }
+}
+
 async function consumePassthroughStreamResponse(
   response,
   {
     wireProtocol,
+    toolContract,
     model,
     wantStream = true,
     onRawSseFrame = null,
@@ -825,6 +873,26 @@ async function consumePassthroughStreamResponse(
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
+
+  const toolFailure = (code, message, reason = null) => {
+    const err = fail(502, code, message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
+    if (reason) err.upstreamReason = reason
+    err.timing = timing.snapshot()
+    err.usage = usage
+    return err
+  }
+  const validateToolCall = (name) => {
+    const undeclared = !toolContract.declared.has(name)
+    if (undeclared || toolContract.disabled || (toolContract.allowed && !toolContract.allowed.has(name))) {
+      throw toolFailure(
+        'gemini_inference_invalid_output',
+        'Upstream returned a function call outside the current tool contract.',
+        undeclared ? 'undeclared_tool_call' : 'disallowed_tool_call',
+      )
+    }
+  }
 
   const flushCommit = () => {
     if (!wantStream) return
@@ -931,6 +999,7 @@ async function consumePassthroughStreamResponse(
         const idx = Number(payload?.index ?? 0)
         const block = payload?.content_block || {}
         if (block.type === 'tool_use') {
+          validateToolCall(block.name)
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           const tc = {
             kind: 'tool_call',
@@ -1110,6 +1179,7 @@ async function consumePassthroughStreamResponse(
         if (!part || typeof part !== 'object') continue
         geminiParts.push(part)
         if (part.functionCall && typeof part.functionCall === 'object') {
+          validateToolCall(part.functionCall.name)
           chunkSubstantive = true
           toolCalls.push({
             kind: 'tool_call',
@@ -1166,7 +1236,9 @@ async function consumePassthroughStreamResponse(
     delete cleanChunk.craggeminiMeta
     const wireFrame = `data: ${JSON.stringify(cleanChunk)}\n\n`
     pushDownstreamFrame(wireFrame, {
-      isTerminal: chunkHasFinish && !chunkSubstantive && !chunkThinking,
+      // A final chunk can contain text and STOP together. Hold it until the
+      // required-tool check succeeds so clients cannot observe a false success.
+      isTerminal: chunkHasFinish,
       substantive: chunkSubstantive,
       isThinking: chunkThinking,
     })
@@ -1227,6 +1299,15 @@ async function consumePassthroughStreamResponse(
   const hasVisibleOutput = sawVisibleText || toolCalls.length > 0 || sawImage || providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
   const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
+  if (
+    !abnormalFinish &&
+    !providerIncomplete &&
+    toolContract.required &&
+    toolCalls.length === 0 &&
+    (stopReason === 'stop' || (!sawFinish && collectedText))
+  ) {
+    throw toolFailure('gemini_tool_call_required', FAILURES.gemini_tool_call_required[1])
+  }
   if (!hasVisibleOutput || providerIncomplete || abnormalFinish) {
     const err = fail(
       502,
@@ -1456,28 +1537,34 @@ async function consumeStreamResponse(
   }
   if (streamError) {
     const isProxy403 = streamError.status === 403 && PROXY_EDGE_403_RE.test(String(streamError.message || ''))
-    const code = Object.hasOwn(FAILURES, streamError.code)
-      ? streamError.code
-      : streamError.status === 429
-        ? 'gemini_quota_exhausted'
-        : streamError.status === 503 || streamError.status === 529
-          ? 'gemini_upstream_unavailable'
-          : streamError.status === 504 || streamError.status === 408
-            ? 'gemini_inference_timeout'
-            : streamError.status === 401
-              ? 'gemini_oauth_required'
-              : isProxy403
-                ? 'gemini_proxy_error'
-                : streamError.status === 403
-                  ? 'gemini_location_unsupported'
-                  : streamError.status === 404
-                    ? 'gemini_model_unavailable'
-                    : streamError.status === 400
-                      ? 'gemini_invalid_request'
-                      : 'gemini_inference_failed'
+    const code = Object.hasOwn(FAILURES, streamError.reason)
+      ? streamError.reason
+      : Object.hasOwn(FAILURES, streamError.code)
+        ? streamError.code
+        : streamError.status === 429
+          ? 'gemini_quota_exhausted'
+          : streamError.status === 503 || streamError.status === 529
+            ? 'gemini_upstream_unavailable'
+            : streamError.status === 504 || streamError.status === 408
+              ? 'gemini_inference_timeout'
+              : streamError.status === 401
+                ? 'gemini_oauth_required'
+                : isProxy403
+                  ? 'gemini_proxy_error'
+                  : streamError.status === 403
+                    ? 'gemini_location_unsupported'
+                    : streamError.status === 404
+                      ? 'gemini_model_unavailable'
+                      : streamError.status === 400
+                        ? 'gemini_invalid_request'
+                        : 'gemini_inference_failed'
     const err = fail(isProxy403 ? 502 : streamError.status || FAILURES[code][0], code, streamError.message)
-    if (Number.isInteger(streamError.status)) err.upstreamStatus = streamError.status
+    const upstreamStatus = streamError.localError === true ? response.statusCode : streamError.status
+    if (Number.isInteger(upstreamStatus)) err.upstreamStatus = upstreamStatus
+    if (streamError.localError === true) err.localError = true
+    if (streamError.reason) err.upstreamReason = streamError.reason
     if (isProxy403) err.proxyEdgeForbidden = true
+    if (streamError.code) err.upstreamCode = streamError.code
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
@@ -1507,6 +1594,8 @@ async function consumeStreamResponse(
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
@@ -2862,6 +2951,7 @@ export function createGeminiScheduler({
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
                 wireProtocol: passthroughProtocol,
+                toolContract: nativeToolContract(rawInboundBody, passthroughProtocol),
                 model: resolved.publicId,
                 wantStream,
                 onRawSseFrame,
@@ -3141,6 +3231,7 @@ export function createGeminiScheduler({
               throw attachAttemptMeta(failure)
             }
 
+            const isLocalToolFailure = isLocalToolContractFailure(failure)
             const isUpstream503 =
               failureCode === 'gemini_upstream_unavailable' ||
               ((attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) &&
@@ -3160,6 +3251,7 @@ export function createGeminiScheduler({
             // Inherit Anthropic circuit policy: never park an account into persistent
             // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
             if (
+              isLocalToolFailure ||
               NON_CIRCUIT_FAILURES.has(failureCode) ||
               (typeof failureCode === 'string' && failureCode.startsWith('license_')) ||
               isUpstream503 ||
@@ -3309,6 +3401,7 @@ export function createGeminiScheduler({
 
             const canSameAccountTransient =
               continueAllowed &&
+              !isLocalToolFailure &&
               !isLocalBridgeDisconnect &&
               maxAccountSwitches > 0 &&
               isTransientSameAccountRetryable(classifiedPolicy, failureCode, attemptUpstreamStatus) &&
@@ -3322,7 +3415,7 @@ export function createGeminiScheduler({
             const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
             const errorScope = ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)
               ? 'account'
-              : failureCode === 'gemini_content_rejected'
+              : isLocalToolFailure || failureCode === 'gemini_content_rejected'
                 ? 'request'
                 : failureCode === 'gemini_quota_exhausted'
                   ? 'quota'
