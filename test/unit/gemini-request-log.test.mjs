@@ -10,6 +10,7 @@ import { isErrorRow, isIgnoredClientCancel } from '../../src/lib/admin/error-cla
 import { RequestLogStore, summarizeBody } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { readBody } from '../../src/lib/http/respond.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
@@ -1404,4 +1405,39 @@ test('Gemini zero-token local MCP tool-drain continuations aggregate into parent
   const attemptRows = store.db.prepare('SELECT request_id FROM request_attempts').all()
   assert.equal(attemptRows.length, 2)
   assert.deepEqual(attemptRows.map((a) => a.request_id).sort(), rows.map((r) => r.request_id).sort())
+})
+
+test('body reader errors are classified as body_too_large (413) or invalid_json (400) before any dispatch', async () => {
+  const logs = []
+  const handler = createGeminiPublicHandler({
+    // Inject a tiny cap so the case does not depend on the route's own body limit.
+    readBody: (req) => readBody(req, 8),
+    scheduler: {
+      catalog: () => assert.fail('must not discover accounts'),
+      stream: () => assert.fail('must not dispatch'),
+    },
+    json: (res, status, body) => Object.assign(res, { statusCode: status, body }),
+    requestLog: {
+      start: () => ({ request_id: 'body-error-test' }),
+      finish: (_context, row) => logs.push(row),
+    },
+  })
+  for (const [raw, status, code] of [
+    [Buffer.from('{"too":"big"}'), 413, 'body_too_large'],
+    [Buffer.from('{'), 400, 'invalid_json'],
+  ]) {
+    const req = Object.assign(Readable.from([raw]), {
+      method: 'POST',
+      url: '/v1/responses',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'test', group_type: 'gemini' },
+    })
+    const res = { setHeader() {} }
+    await handler(req, res)
+    assert.equal(res.statusCode, status)
+    assert.equal(res.body.error.code, code)
+    assert.equal(logs.at(-1).error_code, code)
+    assert.equal(logs.at(-1).attempt_count, 0)
+  }
 })

@@ -445,6 +445,7 @@ function known(error) {
     if (error.localError === true) out.localError = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
+    if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
     if (error.bridgeDisconnected === true) out.bridgeDisconnected = true
     if (error.proxyEdgeForbidden === true) out.proxyEdgeForbidden = true
     if (error.timing) out.timing = error.timing
@@ -1534,28 +1535,34 @@ async function consumeStreamResponse(
   }
   if (streamError) {
     const isProxy403 = streamError.status === 403 && PROXY_EDGE_403_RE.test(String(streamError.message || ''))
-    const code = Object.hasOwn(FAILURES, streamError.code)
-      ? streamError.code
-      : streamError.status === 429
-        ? 'gemini_quota_exhausted'
-        : streamError.status === 503 || streamError.status === 529
-          ? 'gemini_upstream_unavailable'
-          : streamError.status === 504 || streamError.status === 408
-            ? 'gemini_inference_timeout'
-            : streamError.status === 401
-              ? 'gemini_oauth_required'
-              : isProxy403
-                ? 'gemini_proxy_error'
-                : streamError.status === 403
-                  ? 'gemini_location_unsupported'
-                  : streamError.status === 404
-                    ? 'gemini_model_unavailable'
-                    : streamError.status === 400
-                      ? 'gemini_invalid_request'
-                      : 'gemini_inference_failed'
+    const code = Object.hasOwn(FAILURES, streamError.reason)
+      ? streamError.reason
+      : Object.hasOwn(FAILURES, streamError.code)
+        ? streamError.code
+        : streamError.status === 429
+          ? 'gemini_quota_exhausted'
+          : streamError.status === 503 || streamError.status === 529
+            ? 'gemini_upstream_unavailable'
+            : streamError.status === 504 || streamError.status === 408
+              ? 'gemini_inference_timeout'
+              : streamError.status === 401
+                ? 'gemini_oauth_required'
+                : isProxy403
+                  ? 'gemini_proxy_error'
+                  : streamError.status === 403
+                    ? 'gemini_location_unsupported'
+                    : streamError.status === 404
+                      ? 'gemini_model_unavailable'
+                      : streamError.status === 400
+                        ? 'gemini_invalid_request'
+                        : 'gemini_inference_failed'
     const err = fail(isProxy403 ? 502 : streamError.status || FAILURES[code][0], code, streamError.message)
-    if (Number.isInteger(streamError.status)) err.upstreamStatus = streamError.status
+    const upstreamStatus = streamError.localError === true ? response.statusCode : streamError.status
+    if (Number.isInteger(upstreamStatus)) err.upstreamStatus = upstreamStatus
+    if (streamError.localError === true) err.localError = true
+    if (streamError.reason) err.upstreamReason = streamError.reason
     if (isProxy403) err.proxyEdgeForbidden = true
+    if (streamError.code) err.upstreamCode = streamError.code
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
@@ -1585,6 +1592,8 @@ async function consumeStreamResponse(
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
