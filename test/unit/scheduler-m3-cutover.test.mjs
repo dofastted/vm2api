@@ -369,7 +369,7 @@ test('M3 Acceptance #1: All 4 execution planes (Claude, Codex, Gemini, API Direc
   geminiSchedulerRef = createGeminiScheduler({
     callHost: gemHost.callHost,
     callHostStream: null,
-    resolveProxy: () => ({ id: 'proxy-g1', url: 'socks5://127.0.0.1:1080' }),
+    resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
     listCacheTtlMs: 0,
@@ -944,7 +944,7 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
   const gemSched = createGeminiScheduler({
     callHost: gemHost.callHost,
     callHostStream: null,
-    resolveProxy: () => ({ id: 'proxy-g1', url: 'socks5://127.0.0.1:1080' }),
+    resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
   })
@@ -1124,7 +1124,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   geminiSchedRef = createGeminiScheduler({
     callHost: gemHost.callHost,
     callHostStream: null,
-    resolveProxy: () => ({ id: 'proxy-g1', url: 'socks5://127.0.0.1:1080' }),
+    resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
     listCacheTtlMs: 0,
