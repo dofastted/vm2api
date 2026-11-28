@@ -1585,6 +1585,8 @@ async function consumeStreamResponse(
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
