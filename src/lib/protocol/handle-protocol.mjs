@@ -22,14 +22,20 @@ import {
   refusalSessionId,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
-import { isDbOpen } from '../db/database.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import { readJevConfig } from './jev-intercept.mjs'
-import { observeUpstreamRisk, recordUpstream400SessionBlock, upstreamRiskClientError } from './intercept-gate.mjs'
+import {
+  invalidateRiskBanCache,
+  observeUpstreamRisk,
+  recordUpstream400SessionBlock,
+  upstreamRiskClientError,
+} from './intercept-gate.mjs'
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
@@ -261,6 +267,7 @@ import {
   filterThinkingForAccount,
   inspectForeignThinking,
   recordThinkingOwners,
+  thinkingSignatureKey,
   thinkingOwners as defaultThinkingOwners,
 } from '../pool/thinking-owner.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
@@ -389,6 +396,59 @@ export function createHandleProtocol(deps) {
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
   const readBody = (...args) => deps.readBody(...args)
   const requireAuth = (...args) => deps.requireAuth(...args)
+  const authenticateRequest = async (req, res) =>
+    typeof deps.requireAuthAsync === 'function' ? await deps.requireAuthAsync(req, res) : requireAuth(req, res)
+  const acquireManagedKey = async (managedKey) =>
+    typeof apiKeyStore?.acquireAsync === 'function'
+      ? await apiKeyStore.acquireAsync(managedKey)
+      : apiKeyStore.acquire(managedKey)
+  const resolveGroupRate = (req) => {
+    const groupId = req?.apiKeyRecord?.group_id ?? 1
+    if (req && req._resolvedGroupRateGroupId === groupId && Number.isFinite(req._resolvedGroupRate)) {
+      return req._resolvedGroupRate
+    }
+    const proj = req?.apiKeyRecord?._authProjection
+    let rate
+    if (proj && proj.groupId === groupId && Number.isFinite(proj.groupRateMultiplier)) {
+      rate = proj.groupRateMultiplier
+    } else {
+      rate = deps.groupsRepo.rateMultiplier(groupId)
+    }
+    if (req && typeof req === 'object') {
+      req._resolvedGroupRateGroupId = groupId
+      req._resolvedGroupRate = rate
+    }
+    return rate
+  }
+  const emitRequestPhase = (requestId, patch) => {
+    try {
+      requestLog?.updatePhase?.(requestId, patch)
+    } catch {}
+  }
+  const cachedSettingsRepos = new WeakMap()
+  const cachedRefusalGuardsRepos = new WeakMap()
+  const cachedRefusalDeviceRepos = new WeakMap()
+  const cachedRefusalSessionRepos = new WeakMap()
+  const SETTING_MISSING = Symbol('setting_missing')
+  const readCachedSetting = (key, fallback = null) => {
+    if (deps.settings) return deps.settings.get(key, fallback)
+    if (!isDbOpen()) return fallback
+    const db = getDb()
+    let repo = cachedSettingsRepos.get(db)
+    if (!repo) {
+      repo = new SettingsRepo(db)
+      cachedSettingsRepos.set(db, repo)
+    }
+    const cache = getCacheRuntime()
+    if (!cache?.client?.enabled) return repo.get(key, fallback)
+    const cacheKey = db.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
+    const wrapped = cache.entity.getSettingSync(cacheKey, () => {
+      const val = repo.get(key, SETTING_MISSING)
+      return val === SETTING_MISSING ? { __missing: true } : { value: val }
+    })
+    if (!wrapped || wrapped.__missing) return fallback
+    return wrapped.value
+  }
   const cfg = deps.cfg
   const requestLog = deps.requestLog
   const stickyRouter = deps.stickyRouter
@@ -516,7 +576,7 @@ export function createHandleProtocol(deps) {
   // Codex handlers write usage onto logBag themselves. The key is charged the
   // official cost usage_logs prices for the same row (image generation
   // included) times the group rate; logBag is left as is so the row is too.
-  function billCodexKey(managedKey, logBag) {
+  function billCodexKey(managedKey, logBag, req = null) {
     if (
       logBag.final_state !== 'verified' &&
       !(logBag.final_state === 'incomplete' && logBag.usage && !logBag.error_code)
@@ -530,7 +590,7 @@ export function createHandleProtocol(deps) {
       const priced = costColumnsFromUsage(logBag.usage || {}, model, image)
       apiKeyStore.recordUsage(managedKey, logBag.usage || {}, {
         model,
-        rateMultiplier: deps.groupsRepo.rateMultiplier(managedKey.group_id ?? 1),
+        rateMultiplier: req ? resolveGroupRate(req) : deps.groupsRepo.rateMultiplier(managedKey.group_id ?? 1),
         officialCost: priced.total_cost,
       })
     } catch {}
@@ -540,7 +600,7 @@ export function createHandleProtocol(deps) {
   async function runWithCodexKey(req, res, logBag, run) {
     const managedKey = req.apiKeyRecord || null
     if (!managedKey) return run()
-    const gate = apiKeyStore.acquire(managedKey)
+    const gate = await acquireManagedKey(managedKey)
     if (!gate.ok) {
       stats.errors++
       logBag.error_code = gate.code
@@ -553,7 +613,7 @@ export function createHandleProtocol(deps) {
       try {
         apiKeyStore.release(managedKey)
       } catch {}
-      billCodexKey(managedKey, logBag)
+      billCodexKey(managedKey, logBag, req)
     }
   }
 
@@ -720,8 +780,7 @@ export function createHandleProtocol(deps) {
 
   function readRuntimeJev() {
     try {
-      const settings = deps.settings || new SettingsRepo()
-      return readJevConfig((key, fallback) => settings.get(key, fallback))
+      return readJevConfig((key, fallback) => readCachedSetting(key, fallback))
     } catch {
       return readJevConfig()
     }
@@ -1017,7 +1076,14 @@ export function createHandleProtocol(deps) {
   function refusalRepo() {
     if (deps.refusalGuards) return deps.refusalGuards
     try {
-      return new RefusalGuardsRepo()
+      if (!isDbOpen()) return null
+      const db = getDb()
+      let repo = cachedRefusalGuardsRepos.get(db)
+      if (!repo) {
+        repo = new RefusalGuardsRepo(db)
+        cachedRefusalGuardsRepos.set(db, repo)
+      }
+      return repo
     } catch {
       return null
     }
@@ -1026,7 +1092,14 @@ export function createHandleProtocol(deps) {
   function deviceRepo() {
     if (deps.refusalDevices) return deps.refusalDevices
     try {
-      return new RefusalDeviceBlocksRepo()
+      if (!isDbOpen()) return null
+      const db = getDb()
+      let repo = cachedRefusalDeviceRepos.get(db)
+      if (!repo) {
+        repo = new RefusalDeviceBlocksRepo(db)
+        cachedRefusalDeviceRepos.set(db, repo)
+      }
+      return repo
     } catch {
       return null
     }
@@ -1035,7 +1108,14 @@ export function createHandleProtocol(deps) {
   function sessionRepo() {
     if (deps.refusalSessions) return deps.refusalSessions
     try {
-      return new RefusalSessionBlocksRepo()
+      if (!isDbOpen()) return null
+      const db = getDb()
+      let repo = cachedRefusalSessionRepos.get(db)
+      if (!repo) {
+        repo = new RefusalSessionBlocksRepo(db)
+        cachedRefusalSessionRepos.set(db, repo)
+      }
+      return repo
     } catch {
       return null
     }
@@ -1055,6 +1135,7 @@ export function createHandleProtocol(deps) {
         preview: refusalPreview(body, inbound),
         reason: 'upstream_refusal',
       })
+      invalidateRiskBanCache({ kind: 'session', db: sessions?.db || null })
     } catch {
       /* the refusal itself still goes back to the caller */
     }
@@ -1062,8 +1143,7 @@ export function createHandleProtocol(deps) {
 
   function refusalPolicy() {
     try {
-      const settings = deps.settings || new SettingsRepo()
-      return refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+      return refusalGuardPolicy((key, fallback) => readCachedSetting(key, fallback))
     } catch {
       return refusalGuardPolicy()
     }
@@ -1152,8 +1232,43 @@ export function createHandleProtocol(deps) {
     return acceptAssistantHop(workerResult)
   }
 
+  function settleProtocolLogOnExit(res, logCtx, threw = false) {
+    if (!logCtx || logCtx._liveSettled) return
+    if (threw || !res?.writableEnded || res?.destroyed || res?.closed) {
+      requestLog.abort?.(logCtx)
+    }
+  }
+
+  function onResponseFinishOnce(res, fn) {
+    let fired = false
+    const wrapped = () => {
+      if (fired) return
+      fired = true
+      fn()
+    }
+    if (typeof res?.on === 'function') res.on('finish', wrapped)
+    else if (typeof res?.once === 'function') res.once('finish', wrapped)
+  }
+
   async function handleProtocol(req, res, protocol, pathName, routeMeta = null) {
     const logCtx = requestLog.start(req, { protocol, pathName })
+    requestLog.bindLifecycle?.(logCtx, req, res)
+    let threw = false
+    try {
+      return await runHandleProtocol(req, res, protocol, pathName, routeMeta, logCtx)
+    } catch (err) {
+      threw = true
+      throw err
+    } finally {
+      if (req && typeof req === 'object') {
+        if ('rawBodyBytes' in req) req.rawBodyBytes = null
+        if ('rawBody' in req) req.rawBody = null
+      }
+      settleProtocolLogOnExit(res, logCtx, threw)
+    }
+  }
+
+  async function runHandleProtocol(req, res, protocol, pathName, routeMeta, logCtx) {
     res._kinRequestId = logCtx.request_id
     // Registers its own 'finish' listener first so status/headers are final when finish() runs.
     requestLog.tapResponse?.(logCtx, res)
@@ -1200,17 +1315,19 @@ export function createHandleProtocol(deps) {
     }
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
-    res.on('finish', () => {
-      const usage = logBag.usage || {}
-      toolPruneAttempt?.commit({
-        verified: res.statusCode === 200 && logBag.final_state === 'verified',
-        attemptCount: logBag.attempt_count,
-        inputTokens:
-          Number(usage.input_tokens || 0) +
-          Number(usage.cache_read_tokens ?? usage.cache_read_input_tokens ?? 0) +
-          Number(usage.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0),
-        outputTokens: Number(usage.output_tokens || 0),
-      })
+    onResponseFinishOnce(res, () => {
+      try {
+        const usage = logBag.usage || {}
+        toolPruneAttempt?.commit({
+          verified: res.statusCode === 200 && logBag.final_state === 'verified',
+          attemptCount: logBag.attempt_count,
+          inputTokens:
+            Number(usage.input_tokens || 0) +
+            Number(usage.cache_read_tokens ?? usage.cache_read_input_tokens ?? 0) +
+            Number(usage.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0),
+          outputTokens: Number(usage.output_tokens || 0),
+        })
+      } catch {}
       try {
         const groupId = req.apiKeyRecord?.group_id ?? 1
         requestLog.finish(logCtx, {
@@ -1219,12 +1336,27 @@ export function createHandleProtocol(deps) {
           api_key_id: req.apiKeyRecord?.id || null,
           user_id: req.apiKeyRecord?.user_id ?? null,
           group_id: groupId,
-          rate_multiplier: deps.groupsRepo.rateMultiplier(groupId),
+          rate_multiplier: resolveGroupRate(req),
           ...logBag,
         })
-      } catch {}
+      } catch {
+        requestLog.abort?.(logCtx)
+      } finally {
+        // Release large payload references immediately once log entry is enqueued
+        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+        logBag.inbound_body = null
+        logBag.outbound_body = null
+        logBag.inbound_summary = null
+        logBag.outbound_summary = null
+        logBag.cache_prefix = null
+        logBag.cache_continuity = null
+        if (req && typeof req === 'object') {
+          if ('rawBodyBytes' in req) req.rawBodyBytes = null
+          if ('rawBody' in req) req.rawBody = null
+        }
+      }
     })
-    if (!requireAuth(req, res)) {
+    if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
       logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
@@ -1264,8 +1396,9 @@ export function createHandleProtocol(deps) {
     ) {
       if (!inbound.model) inbound = { ...inbound, model: effectiveRouteModel }
     }
-    logBag.inbound_body = logCtx.mode === 'debug' ? inbound : null
-    logBag.inbound_summary = summarizeBody(inbound)
+    const isDebugLog = logCtx.mode === 'debug'
+    logBag.inbound_body = isDebugLog ? inbound : null
+    logBag.inbound_summary = isDebugLog ? summarizeBody(inbound) : null
     logBag.model = inbound?.model || effectiveRouteModel || null
     logBag.requested_model = inbound?.model || effectiveRouteModel || null
     logBag.stream = protocol === 'google.gemini' ? effectiveRouteStream : isClientStream(inbound, req.headers)
@@ -1276,8 +1409,17 @@ export function createHandleProtocol(deps) {
     )
     logBag.inbound_device_id = sessionIdForLog(auditIdentity.deviceId)
     logBag.reasoning_effort = reasoningEffortOf(inbound)
+    emitRequestPhase(logCtx.request_id, {
+      phase: 'routing',
+      model: logBag.model,
+      stream: logBag.stream,
+      session_id: logBag.session_id,
+      api_key_kind: req.apiKeyKind || null,
+      api_key_id: req.apiKeyRecord?.id || null,
+      user_id: req.apiKeyRecord?.user_id ?? null,
+    })
     const fp = fingerprintRequest(req, inbound)
-    const rawBodyBytes = Buffer.isBuffer(req?.rawBodyBytes)
+    let rawBodyBytes = Buffer.isBuffer(req?.rawBodyBytes)
       ? req.rawBodyBytes
       : Buffer.isBuffer(req?.rawBody)
         ? req.rawBody
@@ -1389,9 +1531,15 @@ export function createHandleProtocol(deps) {
 
     const rawInboundBackend = resolveInferenceBackend(req)
     const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
-    if (
+    const inboundGroupType = keyScopeFromRequest(req).group_type
+    const hasExplicitGeminiPoolIntent =
       req.apiKeyKind === 'managed' &&
-      keyScopeFromRequest(req).group_type === 'all' &&
+      hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+    const canRouteAntigravityKey =
+      req.apiKeyKind === 'master' ||
+      (req.apiKeyKind === 'managed' && (inboundGroupType === 'all' || hasExplicitGeminiPoolIntent))
+    if (
+      canRouteAntigravityKey &&
       rawInboundBackend !== 'api' &&
       isAntigravityRoutedModel(inbound?.model) &&
       (protocol === 'openai.chat' || protocol === 'openai.responses' || protocol === 'anthropic.messages') &&
@@ -1440,7 +1588,7 @@ export function createHandleProtocol(deps) {
         }
       }
       if (!preferGeminiApiChannel) {
-        // Bypass #4 closed: `all` key + Antigravity model must pass pool
+        // Bypass #4 closed: `all` / `master` / pool-bound key + Antigravity model must pass pool
         // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
         const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
         if (
@@ -1458,39 +1606,45 @@ export function createHandleProtocol(deps) {
           ownerScope: bypassOwnerScope,
           geminiEnvs: Array.isArray(preloadedGeminiCatalog?.accounts) ? preloadedGeminiCatalog.accounts : null,
         })
-        if (!bypassPoolAccess.ok) {
-          return rejectPoolAccess(res, bypassPoolAccess, logBag, protocol)
-        }
-        req._poolAccess = bypassPoolAccess
-        if (bypassPoolAccess.effectivePool?.id) {
-          logBag.resolved_pool_id = bypassPoolAccess.effectivePool.id
-        }
-        if (bypassPoolAccess.effectivePool?.jev_profile) {
-          req.poolJevProfile = bypassPoolAccess.effectivePool.jev_profile
-        }
-        if (
-          await applyProtocolIntercept({
-            ...gateArgs,
-            body: inbound,
-            poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-            zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-              nodeProvider: 'google',
-            }),
-            channel: 'gemini',
-            enforceHardAndJev: true,
-            backend: 'oauth',
-            apiPlatform: false,
+        const poolGrantsGemini =
+          req.apiKeyKind === 'master' ||
+          inboundGroupType === 'all' ||
+          (bypassPoolAccess.ok && !bypassPoolAccess.legacy && (bypassPoolAccess.allowedGeminiEnvIds?.length || 0) > 0)
+        if (poolGrantsGemini) {
+          if (!bypassPoolAccess.ok) {
+            return rejectPoolAccess(res, bypassPoolAccess, logBag, protocol)
+          }
+          req._poolAccess = bypassPoolAccess
+          if (bypassPoolAccess.effectivePool?.id) {
+            logBag.resolved_pool_id = bypassPoolAccess.effectivePool.id
+          }
+          if (bypassPoolAccess.effectivePool?.jev_profile) {
+            req.poolJevProfile = bypassPoolAccess.effectivePool.jev_profile
+          }
+          if (
+            await applyProtocolIntercept({
+              ...gateArgs,
+              body: inbound,
+              poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
+              zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
+                nodeProvider: 'google',
+              }),
+              channel: 'gemini',
+              enforceHardAndJev: true,
+              backend: 'oauth',
+              apiPlatform: false,
+            })
+          ) {
+            return
+          }
+          req.body = inbound
+          return (deps.handleGeminiPublic || deps.handleGeminiMessages)(req, res, {
+            logBag,
+            logCtx,
+            preDispatchDecision: req._preDispatchDecision || null,
+            ...(preloadedGeminiCatalog ? { catalogSnapshot: preloadedGeminiCatalog } : {}),
           })
-        ) {
-          return
         }
-        req.body = inbound
-        return (deps.handleGeminiPublic || deps.handleGeminiMessages)(req, res, {
-          logBag,
-          logCtx,
-          preDispatchDecision: req._preDispatchDecision || null,
-          ...(preloadedGeminiCatalog ? { catalogSnapshot: preloadedGeminiCatalog } : {}),
-        })
       }
     }
 
@@ -1549,6 +1703,13 @@ export function createHandleProtocol(deps) {
       logBag.error_message = errorResult.body?.error?.message || null
       res.statusCode = errorResult.status
       return json(res, errorResult.status, errorResult.body)
+    }
+    // `rawBodyBytes` is only needed by ingress official-client verification; drop it
+    // before upstream streaming so 400KB+ buffers are reclaimed promptly under load.
+    rawBodyBytes = undefined
+    if (req && typeof req === 'object') {
+      if ('rawBodyBytes' in req) req.rawBodyBytes = null
+      if ('rawBody' in req) req.rawBody = null
     }
     // Per-client switches, independent of claude_code_only: some clients run the official
     // CLI and append their own agent prompt, which Anthropic bills as a third-party app.
@@ -1747,7 +1908,13 @@ export function createHandleProtocol(deps) {
         let hasOwnedVm = false
         const vmDeniedByResourcePin =
           keyScope.permission_tier === 'resource' && !keyScope.vm_pool_id && (keyScope.allowed_vms?.length || 0) === 0
-        if (!vmDeniedByResourcePin && keyScope.group_type !== 'gemini' && cfg.paths?.project) {
+        if (
+          !vmDeniedByResourcePin &&
+          keyScope.group_type !== 'gemini' &&
+          targetPlatform &&
+          !isAntigravityRoutedModel(ctx.body?.model) &&
+          cfg.paths?.project
+        ) {
           try {
             hasOwnedVm = listVms(cfg.paths.project).some(
               (vm) =>
@@ -1755,7 +1922,7 @@ export function createHandleProtocol(deps) {
                 vm.schedulable !== false &&
                 vmMatchesOwnerScope(vm, reqOwnerScope) &&
                 keyAllowsVm(keyScope, vm) &&
-                (!targetPlatform || vmGroupType(vm) === targetPlatform),
+                vmGroupType(vm) === targetPlatform,
             )
           } catch {
             hasOwnedVm = false
@@ -2561,6 +2728,32 @@ export function createHandleProtocol(deps) {
       : summarySession
         ? `seat:sess:${summarySession}`
         : resolveSeatIdentity({ inbound, body: ctx.body, headers: req.headers, clientIp: clientIp(req) }).key
+    // Prewarm Redis sticky keys in parallel before sync resolution when Redis is connected.
+    if (stickyRouter?.prewarmKeys && getCacheRuntime()?.client?.hasRedis) {
+      const prewarmList = []
+      if (!summarySession) {
+        const canonicalSess = stickyRouter.canonicalSessionKey?.(inboundIdentity.sessionId)
+        if (canonicalSess) prewarmList.push(canonicalSess)
+        for (const k of stickyRouter.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || []) {
+          prewarmList.push(k)
+        }
+        for (const k of stickyRouter.collectPoolKeys?.(req, inbound) || []) {
+          prewarmList.push(k)
+        }
+      }
+      if (stickyDeviceId) {
+        const dk = stickyRouter.canonicalDeviceKey?.(stickyDeviceId)
+        if (dk) prewarmList.push(dk)
+      }
+      const pSess = explicitParentSessionId(inbound, req.headers) || callerSession
+      if (pSess) {
+        const fk = stickyRouter.canonicalFamilyKey?.(pSess)
+        if (fk) prewarmList.push(fk)
+        const lfk = stickyRouter.familyKey?.(req, pSess, 'anthropic')
+        if (lfk) prewarmList.push(lfk)
+      }
+      if (prewarmList.length) await stickyRouter.prewarmKeys(prewarmList)
+    }
     // Summary forks retain parent affinity, but must not migrate/bind its
     // aliases or join its serialization queue while the parent is streaming.
     const sessionKeys = summarySession
@@ -2813,7 +3006,7 @@ export function createHandleProtocol(deps) {
     if (inferenceBackend === 'api') {
       const managedKey = req.apiKeyRecord || null
       if (managedKey) {
-        const gate = apiKeyStore.acquire(managedKey)
+        const gate = await acquireManagedKey(managedKey)
         if (!gate.ok) {
           stats.errors++
           return respondKeyGateError(res, gate)
@@ -2930,6 +3123,12 @@ export function createHandleProtocol(deps) {
 
         for (;;) {
           apiAttempts += 1
+          emitRequestPhase(logCtx.request_id, {
+            phase: apiAttempts > 1 ? 'retrying' : 'routing',
+            attempt_count: apiAttempts,
+            account_id: activeApiSelection.accountId || activeApiSelection.endpoint?.id || null,
+            active_provider: platform.platform || 'api',
+          })
           const attemptPrompt = resolveAttemptPoolPromptPolicy(
             activeApiSelection.promptPolicy,
             effectivePool,
@@ -2950,6 +3149,7 @@ export function createHandleProtocol(deps) {
           apiFinalConvertedBody = rendered.attemptBody
           personaHideTokens = rendered.hideTokens
 
+          let apiStreamingNoted = false
           result = await runApiInference({
             req,
             res,
@@ -2966,7 +3166,19 @@ export function createHandleProtocol(deps) {
             timeoutMs: cfg.limits.upstream_timeout_ms,
             personaHideTokens,
             cacheTtl,
-            onPublicLine: publicStream ? (line) => publicStream.observe(line) : null,
+            onPublicLine: (line) => {
+              if (!apiStreamingNoted) {
+                apiStreamingNoted = true
+                emitRequestPhase(logCtx.request_id, {
+                  phase: 'streaming',
+                  attempt_count: apiAttempts,
+                  account_id: activeApiSelection.accountId || activeApiSelection.endpoint?.id || null,
+                  ttft_ms: Math.max(0, Date.now() - logCtx.t0),
+                  active_provider: platform.platform || 'api',
+                })
+              }
+              publicStream?.observe(line)
+            },
             requestContext,
             passthrough: officialPassthrough,
             officialTraffic,
@@ -3107,7 +3319,7 @@ export function createHandleProtocol(deps) {
       // The api backend forwards the converted body untouched: its session is the outbound one.
       logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(ctx.body) || logBag.session_id)
       if (result?.outboundBody != null) {
-        logBag.outbound_summary = summarizeBody(result.outboundBody)
+        if (isDebugLog) logBag.outbound_summary = summarizeBody(result.outboundBody)
         if (logCtx.capture_outbound) {
           logBag.outbound_body = result.outboundBody
           if (result.outboundBodySource) logBag.outbound_body_source = result.outboundBodySource
@@ -3136,7 +3348,7 @@ export function createHandleProtocol(deps) {
       if (result?.upstreamStatus != null || (result && !result.ok && result.upstreamError)) afterHop(result)
       attachPricing(logBag, {
         managedKey,
-        rateMultiplier: deps.groupsRepo.rateMultiplier(managedKey?.group_id ?? 1),
+        rateMultiplier: resolveGroupRate(req),
         bill: !!(result?.ok && managedKey),
       })
       if (clientStream) {
@@ -3196,7 +3408,7 @@ export function createHandleProtocol(deps) {
     const managedKey = req.apiKeyRecord || null
     const tenantId = tenantPrincipal ? hashKey(`crag-tenant:${tenantPrincipal}`) : ''
     if (managedKey) {
-      const gate = apiKeyStore.acquire(managedKey)
+      const gate = await acquireManagedKey(managedKey)
       if (!gate.ok) {
         stats.errors++
         return respondKeyGateError(res, gate)
@@ -3300,10 +3512,39 @@ export function createHandleProtocol(deps) {
         logBag.outbound_body_truncated = extra.body_truncated === true
       }
     }
+    // Prewarm thinking signature owners asynchronously (Redis L2 + PG pgPool + L1 negative cache)
+    // so downstream sync thinking filters never trigger main-thread Atomics.wait.
+    const prewarmThinkingOwners =
+      typeof thinkingOwnerStore?.prewarmOwnersAsync === 'function'
+        ? (keys) => thinkingOwnerStore.prewarmOwnersAsync(keys)
+        : typeof thinkingOwnerStore?.ownersOfAsync === 'function'
+          ? (keys) => thinkingOwnerStore.ownersOfAsync(keys)
+          : null
+    if (prewarmThinkingOwners) {
+      const thinkingMessages = Array.isArray(canonicalBody?.messages)
+        ? canonicalBody.messages
+        : Array.isArray(ctx?.body?.messages)
+          ? ctx.body.messages
+          : null
+      if (thinkingMessages) {
+        const sigKeySet = new Set()
+        for (const message of thinkingMessages) {
+          if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue
+          for (const block of message.content) {
+            const k = thinkingSignatureKey(block)
+            if (k) sigKeySet.add(k)
+          }
+        }
+        if (sigKeySet.size > 0) {
+          await prewarmThinkingOwners([...sigKeySet]).catch(() => {})
+        }
+      }
+    }
     let result
     try {
       result = await getFailoverRunner().run({
         requestId: logCtx.request_id,
+        requestLog,
         canonicalBody,
         model: canonicalBody.model,
         stickyKey: isProbe ? null : stickyKey,
@@ -3689,7 +3930,7 @@ export function createHandleProtocol(deps) {
               logBag.official_cc_inference = 'crag-print'
               logBag.provider = 'local_cli'
               if (!strictPassthrough) hopBody = noteCachePrefix(selected, attemptSessionId, hopBody)
-              logBag.outbound_summary = summarizeBody(hopBody)
+              if (isDebugLog) logBag.outbound_summary = summarizeBody(hopBody)
               logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(hopBody) || attemptSessionId)
               return {
                 body: hopBody,
@@ -3833,18 +4074,20 @@ export function createHandleProtocol(deps) {
             logBag.official_cc_inference = 'cli-hop'
             logBag.provider = 'local_cli'
             hopBody = noteCachePrefix(selected, attemptSessionId, hopBody)
-            logBag.outbound_summary = summarizeBody(hopBody)
-            logBag.cache_continuity = describeCacheContinuity({
-              inbound,
-              outbound: hopBody,
-              layer: 'node_object',
-              ttl: requestedCacheTtl,
-              sessionId: attemptSessionId,
-              vmId: selected.vmId,
-              accountId: selected.accountId,
-              requestId: logCtx.request_id,
-              ctx: bodyCtx,
-            })
+            if (isDebugLog) {
+              logBag.outbound_summary = summarizeBody(hopBody)
+              logBag.cache_continuity = describeCacheContinuity({
+                inbound,
+                outbound: hopBody,
+                layer: 'node_object',
+                ttl: requestedCacheTtl,
+                sessionId: attemptSessionId,
+                vmId: selected.vmId,
+                accountId: selected.accountId,
+                requestId: logCtx.request_id,
+                ctx: bodyCtx,
+              })
+            }
             const cliPoolSystemApplied =
               attemptPoolPrompt.applies &&
               (attemptPoolPrompt.mode === 'append' || attemptPoolPrompt.mode === 'override')
@@ -3996,18 +4239,20 @@ export function createHandleProtocol(deps) {
             dropSampling,
           })
           const outbound = noteCachePrefix(selected, attemptSessionId, prepared.body)
-          logBag.outbound_summary = summarizeBody(outbound)
-          logBag.cache_continuity = describeCacheContinuity({
-            inbound,
-            outbound,
-            layer: 'node_object',
-            ttl: cacheTtl,
-            sessionId: attemptSessionId,
-            vmId: selected.vmId,
-            accountId: selected.accountId,
-            requestId: logCtx.request_id,
-            ctx: bodyCtx,
-          })
+          if (isDebugLog) {
+            logBag.outbound_summary = summarizeBody(outbound)
+            logBag.cache_continuity = describeCacheContinuity({
+              inbound,
+              outbound,
+              layer: 'node_object',
+              ttl: cacheTtl,
+              sessionId: attemptSessionId,
+              vmId: selected.vmId,
+              accountId: selected.accountId,
+              requestId: logCtx.request_id,
+              ctx: bodyCtx,
+            })
+          }
           logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(outbound) || attemptSessionId)
           return {
             body: outbound,
@@ -4331,7 +4576,7 @@ export function createHandleProtocol(deps) {
       } catch {}
       attachPricing(logBag, {
         managedKey,
-        rateMultiplier: deps.groupsRepo.rateMultiplier(managedKey?.group_id ?? 1),
+        rateMultiplier: resolveGroupRate(req),
         bill: !!managedKey,
       })
     }
@@ -4473,6 +4718,19 @@ export function createHandleProtocol(deps) {
   async function handleSearch(req, res, pathName) {
     const protocol = 'openai.search'
     const logCtx = requestLog.start(req, { protocol, pathName })
+    requestLog.bindLifecycle?.(logCtx, req, res)
+    let threw = false
+    try {
+      return await runHandleSearch(req, res, pathName, protocol, logCtx)
+    } catch (err) {
+      threw = true
+      throw err
+    } finally {
+      settleProtocolLogOnExit(res, logCtx, threw)
+    }
+  }
+
+  async function runHandleSearch(req, res, pathName, protocol, logCtx) {
     res._kinRequestId = logCtx.request_id
     requestLog.tapResponse?.(logCtx, res)
     const logBag = {
@@ -4492,7 +4750,7 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    res.on('finish', () => {
+    onResponseFinishOnce(res, () => {
       try {
         const groupId = req.apiKeyRecord?.group_id ?? 1
         requestLog.finish(logCtx, {
@@ -4501,12 +4759,27 @@ export function createHandleProtocol(deps) {
           api_key_id: req.apiKeyRecord?.id || null,
           user_id: req.apiKeyRecord?.user_id ?? null,
           group_id: groupId,
-          rate_multiplier: deps.groupsRepo.rateMultiplier(groupId),
+          rate_multiplier: resolveGroupRate(req),
           ...logBag,
         })
-      } catch {}
+      } catch {
+        requestLog.abort?.(logCtx)
+      } finally {
+        // Release large payload references immediately once log entry is enqueued
+        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+        logBag.inbound_body = null
+        logBag.outbound_body = null
+        logBag.inbound_summary = null
+        logBag.outbound_summary = null
+        logBag.cache_prefix = null
+        logBag.cache_continuity = null
+        if (req && typeof req === 'object') {
+          if ('rawBodyBytes' in req) req.rawBodyBytes = null
+          if ('rawBody' in req) req.rawBody = null
+        }
+      }
     })
-    if (!requireAuth(req, res)) {
+    if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
       logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
@@ -4532,7 +4805,7 @@ export function createHandleProtocol(deps) {
       )
     }
     logBag.model = typeof body?.model === 'string' ? body.model : null
-    logBag.inbound_summary = summarizeBody(body)
+    logBag.inbound_summary = logCtx.mode === 'debug' ? summarizeBody(body) : null
     if (rejectKeyModel(req, res, protocol, body?.model, logBag)) return
     const searchOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
     const searchPoolAccess = resolveRequestPoolAccess(req, {
@@ -4739,6 +5012,19 @@ export function createHandleProtocol(deps) {
   async function handleImages(req, res, pathName, kind) {
     const protocol = 'openai.images'
     const logCtx = requestLog.start(req, { protocol, pathName })
+    requestLog.bindLifecycle?.(logCtx, req, res)
+    let threw = false
+    try {
+      return await runHandleImages(req, res, pathName, kind, protocol, logCtx)
+    } catch (err) {
+      threw = true
+      throw err
+    } finally {
+      settleProtocolLogOnExit(res, logCtx, threw)
+    }
+  }
+
+  async function runHandleImages(req, res, pathName, kind, protocol, logCtx) {
     res._kinRequestId = logCtx.request_id
     requestLog.tapResponse?.(logCtx, res)
     const logBag = {
@@ -4758,7 +5044,7 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    res.on('finish', () => {
+    onResponseFinishOnce(res, () => {
       try {
         const groupId = req.apiKeyRecord?.group_id ?? 1
         requestLog.finish(logCtx, {
@@ -4767,12 +5053,27 @@ export function createHandleProtocol(deps) {
           api_key_id: req.apiKeyRecord?.id || null,
           user_id: req.apiKeyRecord?.user_id ?? null,
           group_id: groupId,
-          rate_multiplier: deps.groupsRepo.rateMultiplier(groupId),
+          rate_multiplier: resolveGroupRate(req),
           ...logBag,
         })
-      } catch {}
+      } catch {
+        requestLog.abort?.(logCtx)
+      } finally {
+        // Release large payload references immediately once log entry is enqueued
+        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+        logBag.inbound_body = null
+        logBag.outbound_body = null
+        logBag.inbound_summary = null
+        logBag.outbound_summary = null
+        logBag.cache_prefix = null
+        logBag.cache_continuity = null
+        if (req && typeof req === 'object') {
+          if ('rawBodyBytes' in req) req.rawBodyBytes = null
+          if ('rawBody' in req) req.rawBody = null
+        }
+      }
     })
-    if (!requireAuth(req, res)) {
+    if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
       logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
@@ -4780,10 +5081,11 @@ export function createHandleProtocol(deps) {
     }
     let body
     try {
-      const raw = await readRawBody(req, inboundBodyLimit(getRouting(), cfg.limits.max_body_bytes))
+      let raw = await readRawBody(req, inboundBodyLimit(getRouting(), cfg.limits.max_body_bytes))
       const contentType = req.headers?.['content-type']
       if (kind === 'edits' && isMultipartFormData(contentType)) {
         const converted = await normalizeImageEditBody(raw, contentType)
+        raw = null
         if (!converted.ok) {
           stats.errors++
           logBag.error_code = 'invalid_image_edit'
@@ -4802,6 +5104,7 @@ export function createHandleProtocol(deps) {
         body = converted.body
       } else {
         const text = raw.toString('utf8')
+        raw = null
         body = text ? JSON.parse(text) : {}
       }
     } catch (error) {
