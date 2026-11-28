@@ -576,9 +576,9 @@ function reflectOrder(db, owner, order) {
                 status = 'reserved' OR (
                   created_at = ? AND term = ? AND amount_minor = ? AND slot_limit = ?
                 )
-              ) AND (months IS NULL OR ? IS NULL OR months = ?)
-                AND (subtotal_minor IS NULL OR ? IS NULL OR subtotal_minor = ?)
-                AND (discount_minor IS NULL OR ? IS NULL OR discount_minor = ?)`).run(
+              ) AND (months IS NULL OR months = COALESCE(?, months))
+                AND (subtotal_minor IS NULL OR subtotal_minor = COALESCE(?, subtotal_minor))
+                AND (discount_minor IS NULL OR discount_minor = COALESCE(?, discount_minor))`).run(
     ORDER_STATES.indexOf(status),
     status,
     created_at,
@@ -596,7 +596,7 @@ function reflectOrder(db, owner, order) {
     term,
     amount_minor,
     dbLimit,
-    ...optional.flatMap((key) => [order[key] ?? null, order[key] ?? null]),
+    ...optional.map((key) => order[key] ?? null),
   )
   const row = findOrder(db, owner, order_id)
   if (
