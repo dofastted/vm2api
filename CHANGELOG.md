@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.276 — 2026-11-29 · Gemini 工具声明/选择校验、请求体错误码与流式错误原因（外部贡献，4 个 PR 合并发布）
+
+本版本包含 4 个已先后合入 `dev` 的 Gemini 修复（#2107、#2110、#2111、#2112，外部贡献 `DNAlec`）。它们合入时已经叠在同一条 `dev` 上，无法再拆成「一功能一版本」，因此合并为一个版本发布。
+
+- **Gemini 请求体超限返回正确的错误码（#2112）**：此前请求体超过上限时返回 413，但响应与请求日志里的错误码被误标为 `invalid_json`。现在 413 标为 `body_too_large`，真正的非法 JSON 仍为 `invalid_json`，其他读体失败为 `request_body_error`。`src/lib/gemini/routes.mjs`；测试并入 `gemini-request-log.test.mjs`，用注入的小上限避免构造 64MB 以上的请求体。
+- **转换路径按当前请求的工具声明校验工具选择（#2110）**：`src/lib/protocol/gemini-convert.mjs`。
+  - 指定工具（`name:<tool>`）必须是本次声明且在允许集合内的工具，否则返回 `400 gemini_invalid_request`，不再宽松映射到一个未声明的名字。
+  - 模型响应里的函数调用必须出现在**本次请求声明**的工具里；仅出现在历史里的名字不能授权新调用，违规时在流中发出 `gemini_inference_invalid_output`（`reason: undeclared_tool_call`）。
+  - **行为变化，升级前请知悉**：`allowedFunctionNames` / 允许工具列表为**空数组**，或**包含本次未声明的工具名**时，现在返回 `400`（`Allowed tools must be a non-empty subset of declared tools.`），此前会被忽略或宽松映射。如果有客户端习惯性发送空的 `allowedFunctionNames`，升级后会收到 400，请留意。
+- **本地工具校验失败标记为本地错误（#2107）**：`src/lib/gemini/scheduler.mjs`。必需工具未调用（`gemini_tool_call_required`）与上述未声明调用带 `localError`，并保留上游 HTTP 状态，与 1.4.275 的原生透传校验一致，不计入节点熔断惩罚、不触发同账号瞬时重试。
+- **流式错误保留 Google 结构化原因（#2111）**：解析 SSE 错误帧时读取 `google.rpc.ErrorInfo.reason` 与原始 `code`，用于错误分类与诊断（`upstreamReason` / `upstreamCode`），不再丢失；本地校验器与上游诊断并存。`gemini-convert.mjs`、`scheduler.mjs`。
+- 测试：`gemini-native-tool-contract.test.mjs`（大幅扩充）、`gemini-request-log.test.mjs`、`gemini-foundation.test.mjs`。
+- **已知边界**：本版本发布前在 `dev` 头上跑了 340 个 Gemini/JEV 相关测试，338 个通过、1 个失败（另有 1 个未计入通过或失败）；唯一失败是 `gemini-sandbox-apparmor` 的 Python 辅助脚本，在不含这些改动的 `dev` 上同样出现。未用线上真实流量验证；`ErrorInfo.reason` 来自上游，仅在其恰好等于内部失败码时才会影响分类，不会获得本地错误豁免。
+- 部署说明：仅 `src/lib/gemini/`、`src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.275 — 2026-11-29 · Gemini 原生透传按当前请求校验工具契约（外部贡献）
 
 - **原生 Anthropic / Gemini 透传在转发工具帧前校验当前请求的工具声明与选择约束（#2148，外部贡献 `DNAlec`）**：此前原生透传绕过了响应侧的工具校验。例如请求只声明了 `Read` 且 `tool_choice: {type: "any"}`，上游返回纯文本或一个未声明的工具时，仍会被当作成功透传给客户端。
