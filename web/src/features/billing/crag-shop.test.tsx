@@ -39,6 +39,7 @@ const state = vi.hoisted(() => ({
   hostInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
   confirmCancel: undefined as (() => void) | undefined,
   recoverConfirm: undefined as ConfirmProps | undefined,
+  purchaseConfirm: undefined as ConfirmProps | undefined,
   queries: [] as Array<{
     queryKey: readonly unknown[]
     enabled?: boolean
@@ -170,6 +171,7 @@ vi.mock('@/components/confirm-dialog', () => ({
     if (props.open && props.confirmText === '取消订单')
       state.confirmCancel = props.handleConfirm
     if (props.title === '用订单号找回订单') state.recoverConfirm = props
+    if (props.title === '确认购买订阅') state.purchaseConfirm = props
     return null
   },
 }))
@@ -228,6 +230,7 @@ function render(device = false) {
   state.recoveryConfirm = undefined
   state.confirmCancel = undefined
   state.recoverConfirm = undefined
+  state.purchaseConfirm = undefined
   return renderToStaticMarkup(
     device ? <CragDevicePurchasePage /> : <CragSubscriptionPage />
   )
@@ -237,6 +240,12 @@ function click(label: string) {
   const button = state.buttons.find((button) => button.children === label)
   expect(button).toBeDefined()
   button?.onClick?.({} as never)
+}
+
+function confirmPurchase() {
+  render()
+  expect(state.purchaseConfirm?.open).toBe(true)
+  state.purchaseConfirm?.handleConfirm?.()
 }
 
 function fillHostCode(value: string) {
@@ -1183,16 +1192,40 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(state.commerce?.customTitle).toBe('自选套餐')
     expect(state.commerce?.catalogKey).toContain('"revision":4')
     state.commerce?.onOrder({ sku: 'quarter' }, 555, 'alipay')
+    expect(api).not.toHaveBeenCalled()
+    confirmPurchase()
     const body = JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))
     expect(body.expected_amount_minor).toBe(555)
     expect(body.activation_target).toBeUndefined()
+  })
+
+  it('opens a purchase confirmation modal on payment click and creates no order if cancelled', () => {
+    state.values[1] = {
+      status: 'ready',
+      data: { ...catalog, payment_methods: ['alipay', 'wxpay'] },
+    }
+    render()
+    click('微信支付')
+    expect(api).not.toHaveBeenCalled()
+    render()
+    expect(state.purchaseConfirm?.open).toBe(true)
+    expect(state.purchaseConfirm?.confirmText).toBe('确认并前往付款')
+    const modalHtml = renderToStaticMarkup(state.purchaseConfirm?.desc)
+    expect(modalHtml).toContain('Claude CRAG')
+    expect(modalHtml).toContain('发布套餐')
+    expect(modalHtml).toContain('微信支付')
+    expect(modalHtml).toContain('¥6')
+    state.purchaseConfirm?.onOpenChange(false)
+    render()
+    expect(state.purchaseConfirm?.open).toBe(false)
+    expect(api).not.toHaveBeenCalled()
   })
 
   it.each([
     ['支付宝', 'alipay'],
     ['微信支付', 'wxpay'],
   ])(
-    'posts the form to %s directly from the payment button',
+    'opens confirmation dialog first and posts the form to %s only after confirming',
     async (label, channel) => {
       state.values[1] = {
         status: 'ready',
@@ -1221,6 +1254,8 @@ describe('CRAG buyer presentation and activation wire', () => {
       })
       render()
       click(label)
+      expect(api).not.toHaveBeenCalled()
+      confirmPurchase()
       await settle()
       expect(
         JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body)).payment_method
@@ -1236,7 +1271,9 @@ describe('CRAG buyer presentation and activation wire', () => {
       expect(append).toHaveBeenCalledWith(form)
       expect(submit).toHaveBeenCalledTimes(1)
       expect(form.remove).toHaveBeenCalledTimes(1)
-      expect(render()).not.toContain('订单收银台')
+      const afterHtml = render()
+      expect(state.purchaseConfirm?.open).toBe(false)
+      expect(afterHtml).not.toContain('订单收银台')
     }
   )
 
@@ -1322,6 +1359,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     })
     render()
     click('支付宝')
+    expect(api).not.toHaveBeenCalled()
+    confirmPurchase()
     await settle()
     expect(api).toHaveBeenCalledWith(
       '/api/panel/crag-shop/orders',
@@ -1346,8 +1385,10 @@ describe('CRAG buyer presentation and activation wire', () => {
       )
       render()
       click('支付宝')
+      confirmPurchase()
       await settle()
       const html = render()
+      expect(state.purchaseConfirm?.open).toBe(false)
       expect(html).toContain(message)
       expect(html).not.toContain('opaque failure')
     }
@@ -1358,6 +1399,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     vi.mocked(api).mockRejectedValue(new Error('unconfirmed'))
     render()
     click('支付宝')
+    confirmPurchase()
     await settle()
     const first = JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))
     expect(first.activation_target).toEqual({ vm_id: 'vm-a' })
@@ -1368,6 +1410,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     }
     render()
     click('支付宝')
+    confirmPurchase()
     await settle()
     expect(JSON.parse(String(vi.mocked(api).mock.calls[1][1]?.body))).toEqual(
       first
@@ -1375,6 +1418,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     state.values[16] = ''
     render()
     click('支付宝')
+    confirmPurchase()
     await settle()
     const manual = JSON.parse(String(vi.mocked(api).mock.calls[2][1]?.body))
     expect(manual.activation_target).toBeUndefined()
@@ -1386,6 +1430,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     state.values[1] = { status: 'ready', data: { ...catalog, commerce: rules } }
     render()
     state.commerce?.onOrder({ sku: 'renewal' }, 600, 'alipay')
+    confirmPurchase()
     expect(
       JSON.parse(String(vi.mocked(api).mock.calls[0][1]?.body))
         .activation_target
