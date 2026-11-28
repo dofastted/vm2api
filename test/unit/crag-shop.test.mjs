@@ -2255,3 +2255,90 @@ test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct
     db.prepare('SELECT closed_at FROM crag_shop_orders WHERE order_id = ?').get(expireOrder.data.order_id).closed_at,
   )
 })
+
+test('reflectOrder tolerates omitted optional fields on resume and rejects conflicting values', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-reflect-'))
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  let resumeOrder = null
+  const handle = createCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    supplier: {
+      async create(row) {
+        return {
+          order: {
+            ...PLAN,
+            months: 3,
+            subtotal_minor: 59900,
+            discount_minor: 0,
+            order_id: row.order_id,
+            status: 'pending',
+            payment_method: row.payment_method,
+            created_at: 1_800_000_000,
+          },
+          form: { url: ACTION, data: fields(row.order_id) },
+        }
+      },
+      async resume(row) {
+        return {
+          order: resumeOrder(row),
+          form: { url: ACTION, data: fields(row.order_id) },
+        }
+      },
+    },
+  })
+  const call = (method, endpoint, body) => {
+    const url = new URL(`${PANEL}${BASE}${endpoint}`)
+    return handle(
+      {
+        ...PERSON,
+        method,
+        raw: Buffer.from(JSON.stringify(body)),
+        headers: {
+          host: 'panel.example.test',
+          origin: PANEL,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      {},
+      url,
+      cragShopRoute(method, url.pathname),
+    )
+  }
+  const created = await call('POST', '/orders', INPUT)
+  assert.equal(created.http, 200)
+  assert.equal(created.data.months, 3)
+
+  // Omitted optional fields on subsequent resume still match existing stored snapshot.
+  resumeOrder = (row) => ({
+    ...PLAN,
+    order_id: row.order_id,
+    status: 'pending',
+    payment_method: row.payment_method,
+    created_at: 1_800_000_000,
+  })
+  const resumedOmitted = await call('POST', `/orders/${created.data.order_id}/resume`, {})
+  assert.equal(resumedOmitted.http, 200)
+  assert.equal(resumedOmitted.data.months, 3)
+
+  // Conflicting optional field must be rejected as shop_invalid_reply.
+  resumeOrder = (row) => ({
+    ...PLAN,
+    months: 1,
+    order_id: row.order_id,
+    status: 'pending',
+    payment_method: row.payment_method,
+    created_at: 1_800_000_000,
+  })
+  const resumedConflict = await call('POST', `/orders/${created.data.order_id}/resume`, {})
+  assert.equal(resumedConflict.http, 502)
+  assert.equal(resumedConflict.error.code, 'shop_invalid_reply')
+})

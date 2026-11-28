@@ -48,6 +48,7 @@ import {
   monthlyPrice,
   planMonths,
   termLabel,
+  yuan,
   type CommerceRules,
   type CragPlan,
   type Presentation,
@@ -197,6 +198,14 @@ type Intent = CommerceSelection & {
   request_id: string
   expected_amount_minor?: number
   activation_target?: { vm_id: string }
+}
+type PendingPurchase = {
+  selection: CommerceSelection
+  paymentMethod: Method
+  price?: number
+  planLabel: string
+  amountLabel: string
+  deliveryLabel: string
 }
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'medium',
@@ -1659,6 +1668,7 @@ function ShopOrders({
   // hook above shifts every index after it and silently rewires unrelated assertions.
   const [recoverOpen, setRecoverOpen] = useState(false)
   const [recoverId, setRecoverId] = useState('')
+  const [pendingPurchase, setPendingPurchase] = useState<PendingPurchase>()
   // A cancelled or expired checkout is history, not work. It stays reachable, but the
   // order the buyer came for should not have to be found among closed ones.
   const activeOrders = orders?.filter((order) => order.status !== 'cancelled')
@@ -2015,7 +2025,7 @@ function ShopOrders({
   }
 
   function start(input: Intent, resumeId?: string) {
-    void run(
+    return run(
       async () => {
         if (!resumeId) intent.current = input
         const order = await request<Checkout>(
@@ -2137,11 +2147,11 @@ function ShopOrders({
             : !commerce && !selectedPlan
               ? '套餐已更新，请重新选择。'
               : ''
-  function createOrder(
+  function resolveOrderIntent(
     selection: CommerceSelection,
     paymentMethod: Method,
     price?: number
-  ) {
+  ): Intent | null {
     const lockedOrderRenewal =
       selection.sku === 'renewal' && !!selection.renew_order_id
     if (
@@ -2149,7 +2159,7 @@ function ShopOrders({
       !channels.includes(paymentMethod) ||
       busy
     )
-      return
+      return null
     const activation_target =
       isAdmin && !isGemini && selection.sku !== 'renewal' && targetVmId
         ? { vm_id: targetVmId }
@@ -2170,19 +2180,66 @@ function ShopOrders({
       setProblem(
         '所选自动激活目标暂不可用。请先核对历史订单，再刷新激活目标或选择仅领取兑换码。'
       )
-      return
+      return null
     }
-    start(
-      same
-        ? last
-        : {
-            ...selection,
-            payment_method: paymentMethod,
-            request_id: randomUUID(),
-            ...(price !== undefined ? { expected_amount_minor: price } : {}),
-            ...(activation_target ? { activation_target } : {}),
-          }
-    )
+    return same
+      ? last
+      : {
+          ...selection,
+          payment_method: paymentMethod,
+          request_id: randomUUID(),
+          ...(price !== undefined ? { expected_amount_minor: price } : {}),
+          ...(activation_target ? { activation_target } : {}),
+        }
+  }
+
+  function createOrder(
+    selection: CommerceSelection,
+    paymentMethod: Method,
+    price?: number
+  ) {
+    const next = resolveOrderIntent(selection, paymentMethod, price)
+    if (!next) return Promise.resolve()
+    return start(next)
+  }
+
+  function requestPurchaseConfirm(
+    selection: CommerceSelection,
+    paymentMethod: Method,
+    price?: number
+  ) {
+    const next = resolveOrderIntent(selection, paymentMethod, price)
+    if (!next) return
+    const unitLabel = isGemini ? '席位' : '槽位'
+    const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
+    const planLabel =
+      selection.sku === 'custom'
+        ? `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
+        : selection.sku === 'renewal'
+          ? '续费当前套餐'
+          : matchedPlan
+            ? `${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
+            : selection.sku
+    const resolvedAmount = price ?? matchedPlan?.amount_minor
+    const amountLabel =
+      resolvedAmount != null ? yuan(resolvedAmount) : '以收银台账单为准'
+    const deliveryLabel = isGemini
+      ? '充入当前 CRAGGemini 宿主机'
+      : device
+        ? '直接充入本机宿主机'
+        : selection.sku === 'renewal'
+          ? '延长当前宿主机订阅'
+          : targetVmId
+            ? `自动激活到 ${targetVmId}`
+            : '下单宿主机直充 / 领取兑换码'
+    setPendingPurchase({
+      selection,
+      paymentMethod,
+      price,
+      planLabel,
+      amountLabel,
+      deliveryLabel,
+    })
   }
 
   function continueOrder(order: Order) {
@@ -2422,6 +2479,62 @@ function ShopOrders({
             aria-label='订单号'
           />
         </ConfirmDialog>
+        <ConfirmDialog
+          open={!!pendingPurchase}
+          onOpenChange={(open) => {
+            if (!open && !busy) setPendingPurchase(undefined)
+          }}
+          title='确认购买订阅'
+          confirmText='确认并前往付款'
+          cancelBtnText='取消'
+          isLoading={busy}
+          handleConfirm={() => {
+            if (!pendingPurchase || busy) return
+            const target = pendingPurchase
+            void createOrder(
+              target.selection,
+              target.paymentMethod,
+              target.price
+            ).finally(() => {
+              setPendingPurchase(undefined)
+            })
+          }}
+          desc={
+            pendingPurchase ? (
+              <div className='space-y-3 text-sm'>
+                <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 rounded-md border bg-muted/30 p-3 text-xs tabular-nums'>
+                  <dt className='text-muted-foreground'>订阅产品</dt>
+                  <dd className='font-medium'>
+                    {isGemini ? 'CRAGGemini' : 'Claude CRAG'}
+                  </dd>
+                  <dt className='text-muted-foreground'>购买方案</dt>
+                  <dd>{pendingPurchase.planLabel}</dd>
+                  {pendingPurchase.selection.coupon ? (
+                    <>
+                      <dt className='text-muted-foreground'>优惠码</dt>
+                      <dd className='font-mono'>
+                        {pendingPurchase.selection.coupon}
+                      </dd>
+                    </>
+                  ) : null}
+                  <dt className='text-muted-foreground'>交付方式</dt>
+                  <dd>{pendingPurchase.deliveryLabel}</dd>
+                  <dt className='text-muted-foreground'>支付方式</dt>
+                  <dd>{methods[pendingPurchase.paymentMethod]}</dd>
+                  <dt className='text-muted-foreground'>应付金额</dt>
+                  <dd className='font-semibold'>
+                    {pendingPurchase.amountLabel}
+                  </dd>
+                </dl>
+                <p className='text-xs text-muted-foreground'>
+                  点击确认后将生成支付账单并跳转至收银台。若未跳转或未能确认下单结果，请先查看历史订单或重试原订单，不要重复付款。
+                </p>
+              </div>
+            ) : (
+              ''
+            )
+          }
+        />
         <div className='grid min-w-0 gap-6'>
           <section
             aria-label={presentation?.plans_title ?? '订阅套餐'}
@@ -2433,7 +2546,7 @@ function ShopOrders({
                   {presentation?.plans_title ?? '购买订阅'}
                 </h2>
                 <p className='text-sm text-muted-foreground'>
-                  选择套餐后，点击付款方式直接进入对应收银台。
+                  选择套餐后，点击付款方式并在确认弹窗中核对信息后进入收银台。
                 </p>
               </div>
               <Button
@@ -2484,7 +2597,7 @@ function ShopOrders({
                 disabled={busy || !selectedPlan || selectedPlan.remaining === 0}
                 onPay={(channel) => {
                   if (!selectedPlan || selectedPlan.remaining === 0) return
-                  createOrder({ sku: selectedPlan.sku }, channel)
+                  requestPurchaseConfirm({ sku: selectedPlan.sku }, channel)
                 }}
               />
             ) : null}
@@ -2510,7 +2623,7 @@ function ShopOrders({
                 deliveryOptions={deliveryOptions}
                 layout={layout}
                 onOrder={(selection, price, channel) =>
-                  createOrder(selection, channel, price)
+                  requestPurchaseConfirm(selection, channel, price)
                 }
               />
             ) : null}
