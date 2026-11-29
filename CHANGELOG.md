@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.299 — 2026-11-30 · 控制面重启或蓝绿切换后，遗留的 Codex 内核可以被安全回收（外部贡献）
+
+- **新控制面发现并安全回收遗留的旧版 Codex 内核（#2234，外部贡献 `DNAlec`，合入时由维护者补了一个冲突修复）**：控制面重启或蓝绿切换后，上一个控制面留下的 Codex 内核不在新进程的 `starts` 里，二进制升级后仍会继续复用旧版本。另一处问题是，后台预热或管理入口并没有占用请求席位，却可能把别的请求的唯一占用误认成自己的，从而终止一条正在输出的流。
+  - **回收条件**：只在本控制面是 leader、不处于蓝绿重叠的排空期、且没有其他请求在用这个内核时才回收；重叠期和存在其他请求时一律保留旧内核。也支持迁移没有 PID 文件、没有旧二进制摘要的老内核。
+  - **怎么确认要杀的是对的进程**（新增 `scripts/codex-kernel-owner.py`，由 `codex-kernel-supervisor.mjs` 以 `execFile` 调用，不经 shell，参数只是项目内的 socket 与配置路径）：必须同时满足 UDS 监听的 inode 与目标 socket 一致、进程属于同一 UID、命令行里有完整的配置路径参数、并且恰好只有一个候选；通过后用 `pidfd` 发信号（先 `SIGTERM` 等 2 秒，再 `SIGKILL` 等 1 秒），拿到 `pidfd` 后还会再核对一次进程启动时间与归属，避免 PID 重用。**无法核实进程、或缺少 `pidfd` 时返回失败并保留原 socket**；健康检查超时或返回错误时也不会直接删除仍在监听的 socket。
+  - **席位判断**：复用 #2223 的真实在途计数与现有 release 句柄，只给有效句柄增加私有身份校验（`ownsCodexKernelInFlight`）；协议入口传入自己的句柄，后台 `ensure` 不能扣除别人的占用。每个 VM 的 `ensure` 串行执行，并分别重新检查各调用者的占用资格，保留上游 config / health 缓存。独占控制面阶段会枚举本地 `vms/*/run/codex-kernel.json` 来发现遗留内核。
+  - **合入时发现并修复的冲突**：该 PR 基于较旧的 `dev`，单独测试是绿的。#2228 之后 `handle-codex.mjs` 里的在途句柄变成了 `beginCodexHopObservability()` 返回的包装闭包，而 `ownsCodexKernelInFlight` 只认 `acquireCodexKernelInFlight()` 登记过的那个 `release`，文本合并没有冲突，但 `handle-codex-reliability` 27 例里 26 例失败；生产里表现为请求把自己也算成“其他请求”，遗留内核永远被判为忙而保留旧内核，新功能失效（偏安全的方向，不会误杀）。修法：包装闭包上挂 `kernelLease`（即登记过的 `release`），`ensure` 传 `releaseLocalInFlight.kernelLease`。
+  - 测试：并入既有的 `test/unit/codex-kernel-client.test.mjs` 与 `handle-codex-reliability.test.mjs`，不新增测试文件；新增了对真实 UDS 进程的回归，覆盖旧控制器遗留内核、无摘要迁移、蓝绿重叠、持续输出期间单请求占用、并发 `ensure`、无效或已释放的句柄、空闲后升级、错误进程和不健康的监听 socket。
+- **验证与已知边界**：
+  - 作者与维护者在合并前跑过：`npm run test:ci` 13/13；Codex 相关 41 个测试文件 603 例通过、0 失败；对假 UDS 进程运行辅助脚本，配置路径或 socket 路径不匹配时都返回 `unverified_kernel_owner` 且进程保持存活；手破（去掉 `kernelLease` 传递）使 `handle-codex-reliability` 26 例失败。
+  - 发布前我在合入后的 `dev` 上独立重跑：11 个 Codex 相关测试文件 172 例，171 通过、0 失败、1 跳过（需要真实 `kin-codex-kernel` 二进制的 loopback 用例）；手破（改回传包装闭包）复现 `pass 1 / fail 26`，还原后 27/27。
+  - **没有验证的**：用真实 `kin-codex-kernel` 二进制做蓝绿切换、`SIGKILL` 升级路径的真机表现、`ph24` 灰度。该回收逻辑**只在 Linux 上生效**（依赖 `/proc` 与 `pidfd`，Python 3.9+）；不满足时返回失败并保留原 socket。
+- 部署说明：含控制面（Node）改动与新增脚本 `scripts/codex-kernel-owner.py`（部署镜像本来就带 `python3`），零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；更新镜像并重启 `vm2api` 生效。**升级后的行为变化**：没有二进制摘要的老内核会被视为过期，在“本控制面是 leader、无其他在途请求”的空闲时刻被重启一次。
+
 ## 1.4.298 — 2026-11-30 · Gemini 账号配置更新：校验失败或 host 失败不再改变归属，同账号配置请求串行（外部贡献）
 
 - **Gemini 账号配置更新先校验、host 成功后才提交元数据，并按账号串行（#2233，外部贡献 `DNAlec`）**：此前两处问题——（1）账号 `PATCH` 在代理、供应商字段校验或 host 操作失败**之前**就写入 owner，请求返回 400 / 503 后账号归属仍被改变，`/supplier` 同样在拒绝供应商输入前更新 owner；（2）同一账号的并发配置请求会互相覆盖，异步回滚可能盖掉后续的人工暂停或偏好编辑。
