@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_CODEX_USER_AGENT,
   computedUpstreamTransport,
   inferenceWebsocketEnabled,
   isCodexProtocolAllowed,
@@ -122,4 +123,31 @@ test('PUT websocket patch rejects non-booleans and illegal transport', () => {
       analytics: { enabled: false },
     },
   })
+  validateInferenceWebsocketPatch({ codex: { user_agent: 'auto' } })
+  assert.throws(
+    () => validateInferenceWebsocketPatch({ codex: { user_agent: 'bad\nua' } }),
+    (err) => {
+      assert.equal(err.code, 'invalid_user_agent')
+      return true
+    },
+  )
+  assert.throws(
+    () => validateInferenceWebsocketPatch({ codex: { user_agent: 'a'.repeat(513) } }),
+    (err) => {
+      assert.equal(err.code, 'invalid_user_agent')
+      return true
+    },
+  )
+})
+
+test('codex.user_agent prefers manual override and falls back to built-in auto', () => {
+  assert.equal(DEFAULT_CODEX_USER_AGENT, 'auto')
+  assert.equal(normalizeCodexRouting().user_agent, 'auto')
+  assert.equal(normalizeCodexRouting({ user_agent: '   ' }).user_agent, 'auto')
+  assert.equal(normalizeCodexRouting({ user_agent: 'AUTO' }).user_agent, 'auto')
+  assert.equal(
+    normalizeCodexRouting({ user_agent: 'codex_cli_rs/0.170.0 (linux x86_64)' }).user_agent,
+    'codex_cli_rs/0.170.0 (linux x86_64)',
+  )
+  assert.equal(normalizeCodexRouting({ user_agent: '  custom-cli/0.1.0  ' }).user_agent, 'custom-cli/0.1.0')
 })

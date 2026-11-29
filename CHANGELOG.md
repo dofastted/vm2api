@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.288 — 2026-11-29 · 升级 `kin-codex-kernel` 至 v0.4.10、出站 UA 默认跟随内核内置版本，并支持内核二进制升级空闲回收
+
+- **载荷钉选升级至 `kin-codex-kernel v0.4.10`（prerelease `payload-2026.11.29-codex-kernel-0.4.10`）**：此前 `deploy/payload.json` 仍钉选 2026-11-17 的旧版 `0.1.2` 二进制（SHA-256 `95727081…`），不声明 `uds_packed_v1` 与 `responses_ws_replay`，导致网关端自 v1.4.251 起合入的网关到内核 UDS gzip 滚动增量压缩与内核侧 `ws_replay` / `/interrupt` 未生效。
+  - `deploy/payload.json`：切换至公开 prerelease `payload-2026.11.29-codex-kernel-0.4.10`，将 `bin/kin-codex-kernel` 升级为 `v0.4.10`（linux/amd64，`15782032` B，SHA-256 `443067cf96e92ca4be501e3f652f31e4517653da39fed3971a3629e8baaec80f`；仅 `libm` / `libc` / `ld-linux` 动态依赖，最高 `GLIBC_2.34`，与 `Dockerfile.arm64-control` `x86-libs` 闭包 0 缺失），其余 11 个载荷资产与前版字节一致。
+- **出站 User-Agent 优先级收口（手填 > 内核内置，绝不高于系统内置版本）**：
+  - `src/config/routing.json`、`src/lib/protocol/codex-route.mjs`、`web/src/features/settings/routing-draft.ts`、`web/src/features/settings/openai-pane.tsx`：默认 `codex.user_agent` 改为 `'auto'`；留空或填写 `'auto'`（不区分大小写）均归一化为 `'auto'`，由 `kin-codex-kernel` 使用内置身份版本（v0.4.10 为 `codex-tui/0.171.0`），不拉取高于内核内置的版本号；手动填写非空值时优先覆盖，并补充与内核 `valid_user_agent` 对齐的 512B 长度与控制字符校验。
+  - 既有 `routing.json` 中已写入的非空 `codex.user_agent` 保持原样，不做强制迁移；同步更新 `docs/PANEL_API.md` 与 `docs/PROTOCOL.md`。
+- **内核二进制升级空闲回收**：
+  - `src/lib/transport/codex-kernel-client.mjs`、`src/lib/transport/codex-kernel-supervisor.mjs`、`src/server.mjs`：新增 `clearCodexKernelSocketCache`、`codexKernelBinDigest`（`stat` 缓存 SHA-256）与 `codex-kernel.bin` 印记，扩展 `shouldRecycleCodexKernel` 识别磁盘二进制变更，并在蓝绿切换 `runExclusivePass()` 执行 `vm2api-entrypoint sync` 后调用 `recycleStaleCodexKernels()` 回收空闲（`inFlight === 0`）旧版进程；繁忙槽位不断流，待下次空闲在 `ensureCodexKernel` 懒回收。
+- **验证与已知边界**：
+  - 真实 `kin-codex-kernel 0.4.10` loopback 实测（`test/unit/codex-kernel-loopback.test.mjs`）：`/internal/health` 返回 `worker_version: "0.4.10"` 与 `uds_packed_v1: true`，`/internal/v1/describe` 声明 `uds_packed_v1`、`responses_ws_replay`、`responses_interrupt`、`responses_turn_timing`；默认 `auto` 上游实测收到 `codex-tui/0.171.0`，手填覆盖精确生效；UDS 增量压缩 + 重启 409 恢复、WS `ws_replay` + `/interrupt` 均通过。
+  - 门禁：`npm run test:ci`（13/13）、Codex / 蓝绿核心 12 套件（276/276）、`pnpm -C web test:ci`（9/9 文件 100 用例）、`settings-routing-audit.test.tsx`（16/16）、`tsc -b`、`vite build` 与两项手破退化验证（UA 回退旧默认值、禁用二进制变更回收）均通过。
+  - **已知边界**：未在生产主机做实机部署与蓝绿实测；ARM64 控制面镜像仍通过 QEMU 运行 amd64 `kin-codex-kernel`（`deploy/check-x86-deps.py` 已核验依赖闭包 0 缺失，完整镜像构建由本次 `release` 流水线执行）。
+- 部署说明：含 `deploy/payload.json` 载荷变更与前后端控制面改动，零数据库迁移、零 Rust 变更；更新镜像 / 执行 `fetch-payload` 并重启（或蓝绿切换）`vm2api` 生效；如已手动设置旧版 `codex.user_agent` 且希望跟随内核内置版本，请在面板 OpenAI 设置中清空该项或改为 `auto` 后保存。
+
 ## 1.4.287 — 2026-11-29 · 概览页 HealthDonut 的分数与状态文字不再上下重叠（外部贡献）
 
 - **修复概览页（`size=92`）与 VM 详情「代理」页（`size=80`）里 `HealthDonut` 仪表的分数与下方状态标签重叠（#2190，外部贡献 `Niutopia`）**：分数文字居中于 `y=36`、字号 19px，向下延伸到约 `y=45.5`；标签文字在 `y=49`，没有设置 `dominantBaseline`，默认按字母基线对齐，CJK 字形会向上延伸到约 `y=41.5`，与分数底部重叠约 3–4 个 SVG 单位（例如 `99` 与 `健康`）。
