@@ -1946,25 +1946,53 @@ export function createGeminiPanelHandler({
             },
           }),
         })
-        if (prevOwner && geminiOwnersRepo?.setOwner) geminiOwnersRepo.setOwner(created.id, prevOwner)
-        if (prevPref) {
-          const carry = {}
-          if (prevPref.schedulable === false) carry.schedulable = false
-          if (prevPref.schedule_level != null) carry.schedule_level = prevPref.schedule_level
-          if (prevPref.display_name) carry.display_name = prevPref.display_name
-          if (Object.keys(carry).length) slotPrefs.patch(created.id, carry)
+        const carry = {
+          schedulable: prevPref?.schedulable !== false,
+          schedule_level: prevPref?.schedule_level ?? null,
+          display_name: prevPref?.display_name ?? null,
         }
-        if (prevTag && supplierTagStore?.set) supplierTagStore.set('gemini', created.id, prevTag)
         if (created.id !== id) {
-          if (cragSubscription) {
-            await cragSubscription.releaseEnvironment(id, { ignoreMissing: true }).catch(() => null)
+          let releaseAttempted = false
+          try {
+            // The replacement must not be admitted until the old host resource
+            // is gone. Keep its owner and off switch if compensation also fails.
+            slotPrefs.patch(created.id, { ...carry, schedulable: false })
+            if (prevOwner) geminiOwnersRepo?.setOwner?.(created.id, prevOwner)
+            if (prevTag) supplierTagStore?.set?.('gemini', created.id, prevTag)
+            if (existingEnv.auth_method !== 'api_key' && cragSubscription?.releaseEnvironment) {
+              releaseAttempted = true
+              await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+            }
+            await callHost('delete', { id })
+          } catch (err) {
+            let replacementDeleted = false
+            try {
+              // A lost delete response is ambiguous. Do not discard the only
+              // remaining copy unless the old environment is confirmed present.
+              const remaining = await callHost('get', { id })
+              if (remaining?.id === id) {
+                await callHost('delete', { id: created.id })
+                replacementDeleted = true
+              }
+            } catch {}
+            if (replacementDeleted) {
+              geminiOwnersRepo?.remove?.(created.id)
+              slotPrefs.remove(created.id)
+              supplierTagStore?.remove?.('gemini', created.id)
+              geminiScheduler?.clearRestriction?.(created.id)
+            }
+            if (releaseAttempted && cragSubscription?.ensureEnvironmentSeat) {
+              await cragSubscription.ensureEnvironmentSeat(id, { env: existingEnv }).catch(() => null)
+            }
+            geminiScheduler?.invalidateCatalogCache?.()
+            throw err
           }
-          await callHost('delete', { id }).catch(() => null)
           geminiOwnersRepo?.remove?.(id)
           slotPrefs.remove(id)
           supplierTagStore?.remove?.('gemini', id)
           geminiScheduler?.clearRestriction?.(id)
         }
+        slotPrefs.patch(created.id, carry)
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(created.id, { env: created })
