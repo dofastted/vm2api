@@ -847,3 +847,196 @@ test('local bridge_disconnected 502 does not mark accounts unschedulable or casc
     assert.equal(pool.unitCircuit.inspect(`gemini:${env.id}`).ok, true, `${env.id} circuit must stay closed`)
   }
 })
+
+test('account-level 403s (ToS disabled / suspended / location / auth_failed / proxy 403 / nested 5-mode JSON) auto-failover across 3-account pool until healthy account succeeds', async () => {
+  // 1. Nested 5-mode Gemini / Anthropic / OpenAI 403 & 409 error payload parsing in mapCragWorkerError
+  const nestedGeminiTos = mapCragWorkerError(403, {
+    error: {
+      code: 403,
+      message:
+        'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.',
+      status: 'PERMISSION_DENIED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'TOS_VIOLATION' }],
+    },
+  })
+  assert.equal(nestedGeminiTos.code, 'gemini_account_ineligible')
+  assert.equal(nestedGeminiTos.status, 403)
+  assert.equal(nestedGeminiTos.upstreamReason, 'TOS_VIOLATION')
+  assert.match(nestedGeminiTos.message, /Terms of Service/i)
+
+  const nestedAnthropicSuspended = mapCragWorkerError(403, {
+    type: 'error',
+    error: {
+      type: 'permission_error',
+      code: 'ACCOUNT_SUSPENDED',
+      message: 'Account has been suspended',
+    },
+  })
+  assert.equal(nestedAnthropicSuspended.code, 'gemini_account_suspended')
+  assert.equal(nestedAnthropicSuspended.status, 403)
+
+  const nestedGeminiCancelled409 = mapCragWorkerError(409, {
+    error: {
+      code: 409,
+      message: 'native turn cancelled',
+      status: 'ABORTED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'cancelled' }],
+    },
+  })
+  assert.equal(nestedGeminiCancelled409.code, 'gemini_inference_cancelled')
+  assert.equal(nestedGeminiCancelled409.status, 499)
+  assert.equal(nestedGeminiCancelled409.message, 'native turn cancelled')
+
+  const nestedGeminiNonSession409 = mapCragWorkerError(409, {
+    error: {
+      code: 409,
+      message: 'specified env_id does not match account_id strict binding',
+      status: 'ABORTED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'account_env_mismatch' }],
+    },
+  })
+  assert.equal(nestedGeminiNonSession409.code, 'gemini_inference_failed')
+  assert.equal(nestedGeminiNonSession409.status, 409)
+  assert.match(nestedGeminiNonSession409.message, /env_id/)
+
+  // 2. 3-account pool failover (s1 fails -> switches to s0 -> switches to s2)
+  const envs = [makeEnv('env-s1'), makeEnv('env-s0'), makeEnv('env-s2')]
+  const reportedSwitches = []
+  const switchExcludes = []
+  const baseRt = makeMockGeminiRuntime()
+  const recordingRt = {
+    ...baseRt,
+    async switchNode(body) {
+      reportedSwitches.push(body.failure)
+      switchExcludes.push([...(body.next_attempt?.excludeNodes || [])])
+      return baseRt.switchNode(body)
+    },
+  }
+
+  let scenario = 'tos_on_s1'
+  const attemptsSeen = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: recordingRt,
+    stickyRouter: makeMemoryStickyRouter(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      attemptsSeen.push(payload.id)
+      if (scenario === 'tos_on_s1' && payload.id === 'env-s1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              error: {
+                code: 403,
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+                status: 'PERMISSION_DENIED',
+                details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'TOS_VIOLATION' }],
+              },
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'suspended_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_account_suspended', message: 'Account suspended (403)' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'location_on_s1_and_s0' && (payload.id === 'env-s1' || payload.id === 'env-s0')) {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_location_unsupported',
+              upstream_reason: 'UNSUPPORTED_REGION',
+              message: 'Location not supported',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'auth_failed_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_auth_failed', message: 'Auth rejected (403)' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'proxy_403_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ message: '<html>Cloudflare proxy 403</html>' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'all_403') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              error: {
+                code: 403,
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+                status: 'PERMISSION_DENIED',
+                details: [{ reason: 'TOS_VIOLATION' }],
+              },
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      return okSse(`healthy-${payload.id}`)
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // Case A: s1 returns nested Google 403 PERMISSION_DENIED / TOS_VIOLATION -> switches to s0 (200)
+  const resTos = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:tos' })
+  assert.equal(resTos.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.ok(switchExcludes.at(-1)?.includes('gemini_env:env-s1'))
+
+  // Case B: s1 returns gemini_account_suspended -> switches to s0 (200)
+  scenario = 'suspended_on_s1'
+  attemptsSeen.length = 0
+  const resSusp = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:susp' })
+  assert.equal(resSusp.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+
+  // Case C: s1 and s0 both return 403 gemini_location_unsupported -> switches across both to s2 (200)
+  scenario = 'location_on_s1_and_s0'
+  attemptsSeen.length = 0
+  const resLoc = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:loc' })
+  assert.equal(resLoc.account_id, 'env-s2')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.deepEqual(switchExcludes.at(-1)?.sort(), ['gemini_env:env-s0', 'gemini_env:env-s1'])
+
+  // Case D: s1 returns gemini_auth_failed -> reports auth_error, switches to s0 (200)
+  scenario = 'auth_failed_on_s1'
+  attemptsSeen.length = 0
+  const resAuth = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:auth' })
+  assert.equal(resAuth.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
+
+  // Case E: s1 returns proxy/Cloudflare 403 -> reports transport, switches to s0 (200)
+  scenario = 'proxy_403_on_s1'
+  attemptsSeen.length = 0
+  const resProxy = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:proxy' })
+  assert.equal(resProxy.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'transport')
+
+  // Case F: all 3 accounts fail with 403 -> tries all 3 accounts, only throws 403 when pool exhausted
+  scenario = 'all_403'
+  attemptsSeen.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:all403' }),
+    (err) => err?.status === 403 && err?.code === 'gemini_account_ineligible' && err?.attemptCount === 3,
+  )
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
+})

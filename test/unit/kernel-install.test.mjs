@@ -9,6 +9,7 @@ import {
   releaseKernelInstallSafetyHold,
   resumePendingKernelInstalls,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
 } from '../../src/lib/vm/kernel-install.mjs'
 import { kvmKernelSelector, selectChangedPayloadFiles } from '../../src/lib/cluster/remote-slot-files.mjs'
@@ -1757,4 +1758,45 @@ test('reinstalling CRAG preserves native telemetry settings when telemetry_disab
   assert.equal(offSettings.env.DISABLE_TELEMETRY, '1')
   assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, '1')
   assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+})
+
+test('batch cancel aborts remaining queued targets without touching subsequent VMs', async (t) => {
+  const { root, vm: vm1 } = fixture(t, { id: 'vm-batch-1' })
+  const vm2 = { ...vm1, id: 'vm-batch-2', name: 'batch-2' }
+  fs.writeFileSync(path.join(root, 'vms', `${vm2.id}.json`), JSON.stringify(vm2))
+  let releaseStop
+  const stopping = new Promise((resolve) => (releaseStop = resolve))
+  let stopEntered
+  const entered = new Promise((resolve) => (stopEntered = resolve))
+  const touched = []
+  const life = lifecycle(root, {
+    async stopSlot(current) {
+      touched.push(current.id)
+      if (current.id === vm1.id) {
+        stopEntered()
+        await stopping
+      }
+      return { ok: true, runtime: { ...current.runtime, stopped: true } }
+    },
+  })
+  const running = installKernelTargets({
+    projectRoot: root,
+    targets: [
+      { id: vm1.id, kernel: 'cli-node' },
+      { id: vm2.id, kernel: 'cli-node' },
+    ],
+    ops: life.ops,
+  })
+  await entered
+  const cancelled = cancelKernelInstall(vm1.id, { batch: true })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.batch, true)
+  releaseStop()
+  const result = await running
+  assert.equal(result.ok, false)
+  assert.equal(result.items.length, 2)
+  assert.equal(result.items[0].code, 'kernel_install_cancelled')
+  assert.equal(result.items[1].code, 'kernel_install_cancelled')
+  assert.deepEqual(touched, [vm1.id])
+  assert.deepEqual(cancelAllKernelInstalls(), [])
 })

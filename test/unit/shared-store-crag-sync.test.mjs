@@ -469,3 +469,137 @@ unixTest(
     assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'previous')), 'versions/3.1.26')
   },
 )
+
+unixTest(
+  'crag-update hot-reloads custom-erofs KVM slot via restartRustKernel without stopping QEMU, rolls back in-place on failure, and recreates if container image mismatches',
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-crag-hotreload-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const storeDir = path.join(root, 'store')
+    fs.mkdirSync(storeDir, { recursive: true })
+    const runDir = path.join(root, 'linux-private-run', 'vm-40')
+    fs.mkdirSync(runDir, { recursive: true })
+
+    const vm = {
+      id: 'vm-40',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      timezone: 'UTC',
+      runtime: { type: 'kvm', arch: 'amd64', worker_run_dir: runDir },
+      fingerprint: { hostname: 'ws-40', guest_machine_id: '0123456789abcdef0123456789abcdef' },
+      seed_policy: { telemetry: false },
+      claude: { account_uuid: 'acct-40', has_access: true },
+    }
+    fs.mkdirSync(path.join(root, 'vms', vm.id, 'cli-home', '.claude'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+    fs.writeFileSync(path.join(root, 'vms', vm.id, 'cli-home', '.claude', 'credentials.json'), 'cred-40')
+
+    const seedCragWithPointer = (version) => {
+      const pkgRel = `packages/amd64-${crypto.randomUUID()}`
+      const pkgDir = path.join(root, 'share', 'crag', 'kernels', 'v2', pkgRel)
+      seedVersionedCragPackage(root, { softwareVersion: version, arch: 'amd64', destDir: pkgDir })
+      const payloadTag = `payload-2026.11.28-crag-${version}`
+      fs.writeFileSync(
+        path.join(root, 'share', 'crag', 'kernels', 'v2', 'current-amd64.json'),
+        JSON.stringify({
+          package: pkgRel,
+          updated_at: new Date().toISOString(),
+          release: { version, payload_tag: payloadTag },
+        }),
+      )
+      return payloadTag
+    }
+
+    // Keep factory key in share/crag/kernels/v2/amd64 so matchesCragIssuer verifies it alongside cached versions.
+    seedVersionedCragPackage(root, { softwareVersion: '3.1.26', arch: 'amd64' })
+    seedCragWithPointer('3.1.26')
+    assert.equal(activateCragLicense(root, vm, issueUniversalCode(root).code).license.valid, true)
+    assert.equal(materializeCragV2(root, vm, { select: true }).ok, true)
+
+    // 1. Hot-reload fails on 3.1.27 and rolls back in-place without stopSlot / startSlotReady.
+    const tag3127 = seedCragWithPointer('3.1.27')
+    const observedRestarts = []
+    const healthyIdle = (cliPid) => async () => ({
+      ok: true,
+      healthy: true,
+      license_valid: true,
+      internalTokenAuthenticated: true,
+      runtime_variant: 'crag-v2',
+      execution_mode: 'v2_process_pool',
+      active_requests: 0,
+      continuations: 0,
+      queued: 0,
+      cli_pid: cliPid,
+    })
+    const hotRollback = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ id: vm.id, kernel: 'crag', update_existing: true, payload_tag: tag3127 }],
+      ops: {
+        inspectContainer: () => ({ running: true, imageId: 'sha256:current' }),
+        slotContainerImageMismatch: () => false,
+        stopSlot: () => assert.fail('hot reload must not stop custom-erofs KVM slot'),
+        startSlotReady: () => assert.fail('hot reload must not cold start custom-erofs KVM slot'),
+        initializeSlotSeedFiles: async () => ({ ok: true }),
+        writeKernelConfig: () => ({ configPath: path.join(runDir, 'kernel.json'), runDir }),
+        restartRustKernel: async () => {
+          observedRestarts.push(fs.readlinkSync(path.join(storeDir, 'crag', 'current')))
+          if (observedRestarts.length === 1) {
+            return { ok: false, reason: 'crag_restart_failed', error: 'simulated hot restart failure' }
+          }
+          return { ok: true, engine: 'rust', version: '3.1.26' }
+        },
+        rustKernelHealth: healthyIdle(5151),
+      },
+    })
+    assert.equal(hotRollback.ok, false)
+    assert.equal(hotRollback.items[0].rolled_back, true, JSON.stringify(hotRollback.items[0]))
+    assert.equal(hotRollback.items[0].stopped, false)
+    assert.deepEqual(observedRestarts, ['versions/3.1.27', 'versions/3.1.26'])
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/3.1.26')
+
+    // 2. Hot-reload succeeds on 3.1.27 when container image matches.
+    const hotSuccess = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ id: vm.id, kernel: 'crag', update_existing: true, payload_tag: tag3127 }],
+      ops: {
+        inspectContainer: () => ({ running: true, imageId: 'sha256:current' }),
+        slotContainerImageMismatch: () => false,
+        stopSlot: () => assert.fail('hot reload must not stop matching KVM container'),
+        startSlotReady: () => assert.fail('hot reload must not cold start matching KVM container'),
+        initializeSlotSeedFiles: async () => ({ ok: true }),
+        writeKernelConfig: () => ({ configPath: path.join(runDir, 'kernel.json'), runDir }),
+        restartRustKernel: async () => ({ ok: true, engine: 'rust', version: '3.1.27' }),
+        rustKernelHealth: healthyIdle(5252),
+      },
+    })
+    assert.equal(hotSuccess.ok, true, JSON.stringify(hotSuccess))
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/3.1.27')
+
+    // 3. Outdated KVM container image falls back cleanly to stopSlot + startSlotReady({ recreate: true }).
+    const tag3128 = seedCragWithPointer('3.1.28')
+    let coldRecreateOpts = null
+    const coldFallback = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ id: vm.id, kernel: 'crag', update_existing: true, payload_tag: tag3128 }],
+      ops: {
+        inspectContainer: () => ({ running: true, imageId: 'sha256:stale' }),
+        slotContainerImageMismatch: () => true,
+        stopSlot: async () => ({ ok: true, runtime: { stopped: true } }),
+        suspendVmRuntimeRestart: async () => ({ ok: true }),
+        initializeSlotSeedFiles: async () => ({ ok: true }),
+        writeKernelConfig: () => ({ configPath: path.join(runDir, 'kernel.json'), runDir }),
+        restartRustKernel: () => assert.fail('outdated container image should recreate container via startSlotReady'),
+        startSlotReady: async (_vm, _root, opts) => {
+          coldRecreateOpts = opts
+          return { ok: true, rust_ok: true, rust: { ok: true }, runtime: { stopped: false } }
+        },
+        rustKernelHealth: healthyIdle(5353),
+      },
+    })
+    assert.equal(coldFallback.ok, true, JSON.stringify(coldFallback))
+    assert.equal(coldRecreateOpts?.recreate, true)
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/3.1.28')
+  },
+)

@@ -164,7 +164,12 @@ try {
       console.warn(`[fleet-services] skipped ${item.id}: container unavailable (${container})`)
     }
   }
-  if (!kernels.ok || report.failed_count) process.exit(1)
+  const unsupported = (report.items || []).filter((item) => !item.ok && item.code === 'telemetry_unsupported')
+  if (unsupported.length) {
+    console.warn(`[fleet-services] telemetry unsupported skipped: ${unsupported.map((item) => item.id).join(', ')}`)
+  }
+  const realFailures = (report.items || []).filter((item) => !item.ok && item.code !== 'telemetry_unsupported')
+  if (!kernels.ok || realFailures.length > 0) process.exit(1)
 } catch (error) {
   console.error(`[fleet-services] ${error?.message || error}`)
   process.exit(1)

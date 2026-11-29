@@ -181,6 +181,45 @@ curl() {
                 if not fail:
                     self.assertIn("wrap-cli/sync: 2/2, failed=0", result.stdout)
 
+    def test_fetch_release_files_preserves_existing_local_compose_and_refreshes_kvm_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_compose = root / "docker-compose.local.yml"
+            local_compose.write_text("# custom ph24 overrides\nservices: {}\n")
+            mock = r'''
+fetch_file() {
+  local tag="$1" rel="$2" dest="$3"
+  printf 'upstream %s %s\n' "$tag" "$rel" > "$dest"
+}
+'''
+            res = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v1.4.277',
+                mock=mock,
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(local_compose.read_text(), "# custom ph24 overrides\nservices: {}\n")
+            self.assertTrue((root / "docker-compose.local.yml.upstream").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "docker-trace"
+            mock = r'''
+docker() {
+  case "$1" in
+    ps) printf 'kin-31\nkin-32\n' ;;
+    inspect) printf 'ghcr.io/dofastted/kin-kvm-debian:13\n' ;;
+    pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
+  esac
+}
+'''
+            res = run_installer(
+                "HOST_ARCH=amd64; refresh_kvm_runner_images",
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(trace.read_text().splitlines(), ["pull ghcr.io/dofastted/kin-kvm-debian:13"])
+
 
 if __name__ == "__main__":
     unittest.main()
