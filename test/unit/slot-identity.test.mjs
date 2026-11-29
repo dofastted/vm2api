@@ -96,6 +96,9 @@ test('normal KVM keeps /home/kincli even with a recorded random username; custom
   const customKvm = { ...normalKvm, kernel: 'crag-debian13' }
   assert.equal(slotHome(customKvm), '/home/mchen84')
   assert.equal(isCustomSlotUser(customKvm), true)
+  assert.equal(slotHome(normalKvm, { kvmMode: 'custom-erofs' }), '/home/mchen84')
+  assert.deepEqual(slotGuestUidGid(normalKvm, { runtimeMode: 'custom-os' }), { uid: 1000, gid: 1000 })
+  assert.equal(slotHome(customKvm, { kvmMode: 'legacy' }), '/home/kincli')
 
   process.env.KIN_KVM_MODE = 'custom-erofs'
   assert.equal(slotHome(normalKvm), '/home/mchen84')

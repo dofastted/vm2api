@@ -1586,8 +1586,8 @@ export function buildKvmRunArgs({
   if (customKvm) {
     const resolvedStoreMode = String(storeMode || process.env.KIN_KVM_STORE_MODE || DEFAULT_KVM_STORE_MODE).trim()
     const resolvedStoreBlk = String(storeBlkImage || process.env.KIN_KVM_STORE_BLK_IMAGE || '').trim()
-    const guestUser = slotUser(vm)
-    const guestIds = slotGuestUidGid(vm)
+    const guestUser = slotUser(vm, { kvmMode, runtimeMode })
+    const guestIds = slotGuestUidGid(vm, { kvmMode, runtimeMode })
     const kernelAssets = resolveKvmKernelAssets(CUSTOM_OS_ASSETS_GUEST_DIR, {
       vm,
       ...(kernelTrack ? { kernelTrack } : {}),

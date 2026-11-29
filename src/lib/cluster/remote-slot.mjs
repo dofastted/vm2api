@@ -1258,8 +1258,8 @@ function kvmSlotContainerBody(
   if (customKvm) {
     const resolvedStoreMode = String(storeMode || process.env.KIN_KVM_STORE_MODE || DEFAULT_KVM_STORE_MODE).trim()
     const resolvedStoreBlk = String(storeBlkImage || process.env.KIN_KVM_STORE_BLK_IMAGE || '').trim()
-    const guestUser = resolveSlotUser(vm)
-    const guestIds = slotGuestUidGid(vm)
+    const guestUser = resolveSlotUser(vm, { kvmMode, runtimeMode })
+    const guestIds = slotGuestUidGid(vm, { kvmMode, runtimeMode })
     extraEnv.push(
       `KIN_KVM_MODE=${KVM_MODE_CUSTOM_EROFS}`,
       `KIN_SLOT_USER=${guestUser}`,
