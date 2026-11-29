@@ -1628,7 +1628,15 @@ function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl,
         expires_at: tok.expires_at || latest.expires_at || now.first.expires_at,
       })
       return tok.access_token
-    }).finally(() => searchRefreshes.delete(vm.id))
+    })
+      .catch((err) => {
+        if (err?.code === 'oauth_refresh_lock_busy') {
+          const again = searchCredentials(projectRoot, vm)
+          return again.access && again.access !== usedAccess ? again.access : ''
+        }
+        throw err
+      })
+      .finally(() => searchRefreshes.delete(vm.id))
     searchRefreshes.set(vm.id, pending)
   }
   return pending

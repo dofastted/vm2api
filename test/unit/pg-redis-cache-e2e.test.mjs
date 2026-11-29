@@ -331,6 +331,25 @@ test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-
     assert.equal(lockBAfter.acquired, true)
     assert.equal(await clientB.releaseDistributedLock('oauth_refresh:codex:vm-owner-test', lockBAfter), true)
 
+    // 2b. Fail-closed on Redis-confirmed active lock contention (never double-spend single-use RT)
+    const heldLock = await clientA.acquireDistributedLock('oauth_refresh:codex:vm-contended', { ttlMs: 5_000 })
+    assert.equal(heldLock.acquired, true)
+    let contendedFnRan = 0
+    await assert.rejects(
+      () =>
+        withCredentialRefreshLock(
+          'codex:vm-contended',
+          async () => {
+            contendedFnRan += 1
+            return 'must-not-run'
+          },
+          { cacheClient: clientB, ttlMs: 5_000, waitMs: 120, retryDelayMs: 25 },
+        ),
+      (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+    )
+    assert.equal(contendedFnRan, 0, 'contended waiter must NOT execute refresh fn while peer holds Redis lock')
+    assert.equal(await clientA.releaseDistributedLock('oauth_refresh:codex:vm-contended', heldLock), true)
+
     // 3. DashboardCache leader lock delegation shares the same SSOT primitive
     const dashA = new DashboardCache(clientA)
     const dashB = new DashboardCache(clientB)

@@ -26,15 +26,26 @@ import { getCacheRuntime } from '../cache/index.mjs'
 
 const credentialRefreshTail = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
-const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 15_000
+const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
 const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
+
+export const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
+
+function makeRefreshLockBusyError(key) {
+  const err = new Error(`OAuth refresh lock busy for ${key}`)
+  err.code = OAUTH_REFRESH_LOCK_BUSY_CODE
+  err.retryable = true
+  return err
+}
 
 /**
  * Per-key refresh serialization (SSOT shared across Claude & Codex).
  * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
  * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
  * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
- * Strictly fail-open when Redis is unavailable or lock wait expires.
+ * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
+ * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
+ *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
  */
 export function withCredentialRefreshLock(key, fn, opts = {}) {
   const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
@@ -60,21 +71,28 @@ export function withCredentialRefreshLock(key, fn, opts = {}) {
       const lockName = `oauth_refresh:${key}`
       try {
         if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+          let res = null
           try {
-            const res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
-            if (res?.acquired && res.token && res.backend === 'redis') {
-              distributedLock = res
-              if (ttlMs >= 2_000 && typeof cacheClient.renewDistributedLock === 'function') {
-                renewTimer = setInterval(
-                  () => {
-                    cacheClient.renewDistributedLock(lockName, distributedLock, ttlMs).catch(() => {})
-                  },
-                  Math.floor(ttlMs / 2),
-                )
-                renewTimer.unref?.()
-              }
+            res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
+          } catch {
+            res = null // Redis transport error -> fail-open to local execution
+          }
+          if (res?.acquired && res.token && res.backend === 'redis') {
+            distributedLock = res
+            if (ttlMs >= 2_000 && typeof cacheClient.renewDistributedLock === 'function') {
+              renewTimer = setInterval(
+                () => {
+                  cacheClient.renewDistributedLock(lockName, distributedLock, ttlMs).catch(() => {})
+                },
+                Math.floor(ttlMs / 2),
+              )
+              renewTimer.unref?.()
             }
-          } catch {}
+          } else if (res && res.acquired === false && res.backend === 'redis') {
+            // Redis is healthy and confirmed a peer instance still holds the lock:
+            // never execute fn() concurrently or we risk revoking single-use refresh tokens.
+            throw makeRefreshLockBusyError(key)
+          }
         }
         return await fn()
       } finally {
