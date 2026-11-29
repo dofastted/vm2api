@@ -1046,6 +1046,7 @@ export class MultiTierCacheClient {
 
     if (this.hasRedis) {
       const deadline = Date.now() + maxWait
+      let sawContention = false
       for (;;) {
         const token = `${this.instanceId}:${crypto.randomBytes(8).toString('hex')}`
         try {
@@ -1055,6 +1056,7 @@ export class MultiTierCacheClient {
             this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
             return { acquired: true, token, key: fullKey, backend: 'redis' }
           }
+          sawContention = true
           if (maxWait <= 0 || Date.now() >= deadline) {
             return { acquired: false, token: null, key: fullKey, backend: 'redis' }
           }
@@ -1063,6 +1065,11 @@ export class MultiTierCacheClient {
           await new Promise((resolve) => setTimeout(resolve, sleepMs))
         } catch {
           this.l2Errors += 1
+          if (sawContention) {
+            // A peer was already observed holding this Redis lock; stay fail-closed instead
+            // of falling back to a local lock mid-wait (prevents single-use token replay).
+            return { acquired: false, token: null, key: fullKey, backend: 'redis' }
+          }
           return { ...this._acquireLocalDistributedLock(fullKey, ttl), backend: 'failopen' }
         }
       }

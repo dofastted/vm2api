@@ -348,6 +348,32 @@ test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-
       (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
     )
     assert.equal(contendedFnRan, 0, 'contended waiter must NOT execute refresh fn while peer holds Redis lock')
+
+    // 2c. Transient Redis error AFTER observing contention must remain fail-closed (never fail-open mid-wait)
+    const origSet = clientB.redis.set.bind(clientB.redis)
+    let setCalls = 0
+    clientB.redis.set = async (...args) => {
+      setCalls += 1
+      if (setCalls === 1) return origSet(...args) // returns null (contended)
+      throw new Error('Command timed out')
+    }
+    try {
+      await assert.rejects(
+        () =>
+          withCredentialRefreshLock(
+            'codex:vm-contended',
+            async () => {
+              contendedFnRan += 1
+              return 'must-not-run'
+            },
+            { cacheClient: clientB, ttlMs: 5_000, waitMs: 500, retryDelayMs: 15 },
+          ),
+        (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+      )
+      assert.equal(contendedFnRan, 0, 'mid-wait Redis error after contention must NOT fail-open')
+    } finally {
+      clientB.redis.set = origSet
+    }
     assert.equal(await clientA.releaseDistributedLock('oauth_refresh:codex:vm-contended', heldLock), true)
 
     // 3. DashboardCache leader lock delegation shares the same SSOT primitive
