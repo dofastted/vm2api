@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.286 — 2026-11-29 · 普通 KVM 槽的用户与 HOME 固定回 `kincli`，不再被记录的随机用户名带偏
+
+- **普通 KVM 槽不再解析到来宾里不存在的 `/home/<随机名>`（#2181）**：此前 #2015 为所有新建槽位（含普通 / legacy KVM）写入随机 `fingerprint.username`，而 `slotUser` / `slotHome` / `slotClaudeDir` 只看这个字段，所以普通 KVM 槽被解析为 `/home/<随机名>`。但普通 KVM 来宾由 `kin-guest-setup` 固定创建 `kincli`、9p 挂载 `/home/kincli`，于是官方登录 / 运维终端的 `HOME`、`CLAUDE_CONFIG_DIR`、`~/.kin/cli-node`、CRAG 原生 claude、`kernel.json` 的 `credential_path` 都指向来宾中不存在的目录；宿主侧的 UID/GID 也会落到 `1000:1000` 而不是来宾的 `999:987`。
+  - `src/lib/vm/slot-identity.mjs`：`slotUser()` 对 KVM 运行时且**非** custom-erofs 模式一律返回 `kincli`，`slotHome` / `slotClaudeDir` / `isCustomSlotUser` / `slotGuestUidGid` 随之回到 `kincli` 与 `999:987`。**Docker 与 custom-erofs KVM 继续使用随机用户名**；已经写入随机名的存量普通 KVM 槽自动恢复，不需要改 `vm.json`。
+  - 这些函数新增可选参数 `{ kvmMode, runtimeMode }`，与 `isCustomKvmMode` 同口径；`vm-runtime.mjs` 的 `buildKvmRunArgs`、`remote-slot.mjs` 的 `kvmSlotContainerBody`、`rust-kernel-supervisor.mjs` 的 `writeKernelConfig` 三个已拿到逐次覆盖值的调用点会透传，使被逐次强制为 custom-erofs 启动的槽仍按记录的随机用户引导。**未传 mode 的其余调用点按 `vm` 记录里的模式判断**。
+  - 随机用户名的生成与记录逻辑不变（普通 KVM 的记录值被忽略，之后切到 custom-erofs 时才生效）；来宾镜像与 `deploy/payload.json` 不变。
+  - **行为变化，升级前请知悉**：普通 KVM 槽的 HOME、`.claude` 目录与宿主侧 chown 对象会从 `/home/<随机名>`（`1000:1000`）变回 `/home/kincli`（`999:987`）。如果此前这类槽位已经在随机目录里写入过东西，那些文件不会被搬移；PR 说明的判断是来宾里本来就没有该目录，所以不应有有效数据，但我**没有在真实宿主上核对**。
+  - 测试 `slot-identity.test.mjs`、`wu3b-slot-user-runtime.test.mjs`：普通 KVM 带随机名仍得 `kincli`、custom-erofs 用随机名；还原 `slot-identity.mjs` 时该用例失败。
+  - 发布前在最新 `dev` 上验证：180 个引用这些函数或相关运行时的测试文件共 3291 个用例，3244 通过、29 skipped、18 失败；**这 18 个失败在不含本改动的 `dev` 上完全相同**（均为 `egress.test.mjs` 等本机 UDP loopback / 进程环境相关），合入后没有新增失败；`test:ci` 通过。
+  - **已知边界**：未在 ph24 创建真实的普通 KVM 槽验证，需发版后观察；被逐次强制 custom-erofs 启动但仅靠默认判断的其余调用点（如终端、令牌引导）仍按记录模式解析，可能与来宾实际用户不一致，这属于后续跟进。
+- 部署说明：仅 `src/lib/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.285 — 2026-11-29 · 本机 KVM Codex 槽不再在每次启动或重载时被判成旧版 GPT 容器而重建
 
 - **本机 KVM Codex 槽不再因缺少 `kin.vm.role` 标签而被反复重建（#2184）**：此前 `codexContainerStale()` 只看容器的 `kin.vm.role=codex` 标签，而 KVM runner 的 `docker run` 从不打这个标签（它的 PID 1 是启动来宾），所以本机 KVM Codex 槽在每次 start / reload（`startVmRuntimeAdmitted` 的 replace、`slotWorkerNeedsRecreate`）都被判为旧版 GPT 容器，`docker rm -f` 重建整台 VM；重建失败就走 `runtime_start_failed`，导入 Codex 凭证后的槽位被打成「不可调度」。
