@@ -9,11 +9,12 @@
 | `dev` | 日常集成，仓库默认分支 | — | 任务分支 PR |
 | `main` | 只用于发布 | — | `dev` 的发版 PR，或 hotfix PR |
 | `feat/<slug>` `fix/<slug>` `chore/<slug>` | 单个任务 | `origin/dev` | PR → `dev` |
+| `feat-afo-runway` | AFO 协同后端长期联调分支（**严禁清理/删除**） | `origin/dev` | 普通 merge PR → `dev`（不删分支）；持续 `pull`/`merge origin/dev` 保持同步 |
 | `hotfix/<slug>` | 线上紧急修复 | `origin/main` | PR → `main`，发版后把 `main` 合回 `dev` |
 
 - 一个任务 = 一个分支 = 一个 PR。子任务也从 `origin/dev` 切，PR 目标是 `dev`，不要以其他任务分支为基线。
 - 不直接 push `dev` / `main`，不强推共享分支，不改写已推送历史。
-- PR 合并后删除远端任务分支。
+- 常规任务 PR 合并后删除远端任务分支；**`feat-afo-runway`（及 `feat/afo*`）为长期保留分支，严禁删除本地或远端分支，合入 `dev` 必须使用普通 merge 且不带 `--delete-branch`**。
 
 ## 工作树
 
@@ -29,7 +30,7 @@ git worktree add ../vm2api-wt-<slug> -b feat/<slug> origin/dev
 - 只从 `origin/dev`（hotfix 从 `origin/main`）新建，不从本地旧分支或别的工作树复制。
 - 工作树之间不复制未提交的改动、配置或二进制；需要的依赖在新工作树里重新安装。
 
-**移除时机**：PR 合并（或关闭不做）后当天清理，不留“以后可能用”的工作树。
+**移除时机**：常规任务 PR 合并（或关闭不做）后当天清理，不留“以后可能用”的工作树；**例外：`feat-afo-runway` 及其工作树（`vm2api-wt-feat-afo-runway`）属长期保留的 AFO 联调分支，严禁在 PR 合并后或日常清理中移除工作树、删除本地或远端分支**。
 
 ```sh
 git -C ../vm2api-wt-<slug> status --porcelain    # 必须为空，有改动先确认去留
@@ -47,8 +48,8 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 
 | 时机 | 清理什么 | 保留什么 |
 |---|---|---|
-| PR 合并后 | 该任务的工作树、本地与远端任务分支 | 主工作区 |
-| 每周或磁盘紧张时 | `git fetch --prune`，删除已合并的本地分支（不要 `git worktree prune`，见上） | `dev`、`main`、有未合并改动的分支 |
+| PR 合并后 | 该常规任务的工作树、本地与远端任务分支 | 主工作区、**`feat-afo-runway` 分支及其工作树** |
+| 每周或磁盘紧张时 | `git fetch --prune`，删除已合并的常规本地分支（不要 `git worktree prune`，见上） | `dev`、`main`、**`feat-afo-runway`（及 `feat/afo*`）**、有未合并改动的分支 |
 | 构建验证完成后 | 临时产物（`/tmp` 下的打包、校验目录，`dist/` 暂存） | 已钉进 `deploy/payload.json` 的发布资产、部署备份 |
 
 清理前先看目标内容；不删 `vms/`、`data/`、设备授权和部署备份。
