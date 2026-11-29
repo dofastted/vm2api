@@ -220,6 +220,53 @@ docker() {
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(trace.read_text().splitlines(), ["pull ghcr.io/dofastted/kin-kvm-debian:13"])
 
+    def test_fleet_reconcile_subcommand_forwards_flags_and_guards_dry_run_pull(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "exec-trace"
+            mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+docker() {
+  case "$1" in
+    ps) printf 'kin-31\n' ;;
+    inspect)
+      if [ "$2" = "--format" ] && [ "$3" = "{{.State.Running}}" ]; then
+        printf 'true\n'
+      else
+        printf 'ghcr.io/dofastted/kin-kvm-debian:13\n'
+      fi
+      ;;
+    pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
+    exec) shift; printf 'exec %s\n' "$*" >> "$TRACE" ;;
+  esac
+}
+'''
+            res_dry = run_installer(
+                "RECONCILE_DRY_RUN=1; cmd_fleet_reconcile",
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertEqual(
+                trace.read_text().splitlines(),
+                ["exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
+            )
+
+            trace.unlink()
+            res_apply = run_installer(
+                'RECONCILE_DRY_RUN=0; RECONCILE_PULL_CRAG=1; RECONCILE_RECREATE_OUTDATED=1; CRAG_TARGET_VERSION=payload-2026.11.28-crag-3.1.31; RECONCILE_COMPONENTS=crag; cmd_fleet_reconcile',
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
+            self.assertEqual(
+                trace.read_text().splitlines(),
+                [
+                    "pull ghcr.io/dofastted/kin-kvm-debian:13",
+                    "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

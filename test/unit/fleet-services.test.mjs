@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { reconcileFleet } from '../../src/lib/vm/fleet-reconcile.mjs'
 
-function runFleet(env) {
+function runFleet(env, extraArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['scripts/fleet-services.mjs'], {
+    const child = spawn(process.execPath, ['scripts/fleet-services.mjs', ...extraArgs], {
       cwd: process.cwd(),
       env: { ...process.env, KIN_FLEET_POLL_MS: '10', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -210,4 +215,171 @@ test('fleet refresh treats telemetry_unsupported on non-CRAG slots as skipped ra
       assert.match(result.stderr, /telemetry unsupported skipped: vm-codex-01/)
     },
   )
+})
+
+test('fleet-services --reconcile forwards declarative flags and handles deferred recreates cleanly', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({ ok: true, data: [{ id: 'vm-31', node_id: 'node-1' }] }),
+      '/api/panel/cluster/nodes': () => ({ ok: true, data: { items: [{ id: 'node-1', link: { state: 'ready' } }] } }),
+      '/api/panel/fleet/reconcile': (raw) => {
+        const body = JSON.parse(raw)
+        assert.deepEqual(body, {
+          dry_run: true,
+          pull_crag: true,
+          recreate_outdated_images: false,
+          concurrency: 2,
+          crag_tag: 'payload-2026.11.28-crag-3.1.31',
+          components: ['crag', 'telemetry'],
+        })
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            dry_run: true,
+            summary: { total: 1, needs_recreate: 1, deferred: 1, failed: 0 },
+            items: [{ id: 'vm-31', action: 'needs_recreate', deferred: true, ok: true }],
+          },
+        }
+      },
+    },
+    async (base, requests) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' }, [
+        '--reconcile',
+        '--dry-run',
+        '--pull-crag',
+        '--crag-tag=payload-2026.11.28-crag-3.1.31',
+        '--components=crag,telemetry',
+        '--concurrency=2',
+      ])
+      assert.equal(result.code, 0, result.stderr)
+      assert.ok(!requests.some((request) => request.url === '/api/panel/cluster/nodes'))
+      assert.match(result.stderr, /deferred recreate.*vm-31/)
+    },
+  )
+})
+
+test('reconcileFleet plans skip/hot_reload/needs_recreate conservatively and executes explicit recreates via panel route', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-reconcile-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const tagOld = 'payload-2026.11.28-crag-3.1.30'
+  const tagNew = 'payload-2026.11.28-crag-3.1.31'
+  const slots = [
+    {
+      id: 'vm-01',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      kernel_installation: { kernel: 'crag', payload_tag: tagNew, version: '3.1.31' },
+    },
+    {
+      id: 'vm-02',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      kernel_installation: { kernel: 'crag', payload_tag: tagOld, version: '3.1.30' },
+    },
+    {
+      id: 'vm-03',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      kernel_installation: { kernel: 'crag', payload_tag: tagOld, version: '3.1.30' },
+    },
+    {
+      id: 'vm-04',
+      status: 'running',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+    },
+  ]
+  for (const vm of slots) fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+
+  const installedCalls = []
+  const telemetryCalls = []
+  const sharedOps = {
+    describeKernelCatalog: () => [{ id: 'crag', ready: true, version: '3.1.31', payload_tag: tagNew }],
+    inspectContainer: (name) => ({ running: true, imageId: name === 'kin-03' ? 'sha256:stale' : 'sha256:current' }),
+    slotContainerImageMismatch: (_c, vm) => vm.id === 'vm-03',
+    installKernelTargets: async ({ targets }) => {
+      installedCalls.push(targets)
+      return { ok: true, items: targets.map((target) => ({ id: target.id, ok: true, version: '3.1.31' })) }
+    },
+    runFleetUpdate: async (_root, opts) => {
+      telemetryCalls.push(opts)
+      return {
+        action: 'telemetry',
+        ok_count: 3,
+        skipped_count: 0,
+        failed_count: 1,
+        items: [
+          { id: 'vm-01', ok: true },
+          { id: 'vm-02', ok: true },
+          { id: 'vm-03', ok: true },
+          { id: 'vm-04', ok: false, code: 'telemetry_unsupported' },
+        ],
+      }
+    },
+  }
+
+  // 1. Dry-run executes nothing and flags vm-03 as deferred needs_recreate.
+  const dry = await reconcileFleet(root, { dryRun: true, ops: sharedOps })
+  assert.equal(dry.ok, true)
+  assert.equal(dry.summary.skip, 2) // vm-01 (up to date) + vm-04 (codex)
+  assert.equal(dry.summary.hot_reload, 1)
+  assert.equal(dry.summary.needs_recreate, 1)
+  assert.equal(dry.summary.deferred, 1)
+  assert.equal(installedCalls.length, 0)
+  assert.equal(telemetryCalls.length, 0)
+
+  // 2. Conservative apply hot-reloads vm-02, defers vm-03, and skips telemetry_unsupported on vm-04.
+  const conservative = await reconcileFleet(root, { dryRun: false, ops: sharedOps })
+  assert.equal(conservative.ok, true)
+  assert.equal(installedCalls.length, 1)
+  assert.deepEqual(
+    installedCalls[0].map((target) => target.id),
+    ['vm-02'],
+  )
+  assert.equal(conservative.items.find((row) => row.id === 'vm-03').deferred, true)
+  assert.equal(conservative.telemetry.failed_count, 0)
+  assert.equal(conservative.telemetry.skipped_count, 1)
+
+  // 3. Panel HTTP POST /api/panel/fleet/reconcile with recreate_outdated_images: true includes vm-03.
+  const response = {}
+  const handle = createPanelHandler({
+    cfg: { paths: { project: root }, base_url: 'http://127.0.0.1:8787' },
+    routingConfig: {},
+    kernelInstallOps: sharedOps,
+    requireAuth(req) {
+      req.panelUser = 'admin'
+      req.panelRole = 'admin'
+      req.apiKeyKind = 'master'
+      return true
+    },
+    readBody: async () => ({ recreate_outdated_images: true }),
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+  })
+  const handled = await handle(
+    { method: 'POST', headers: {} },
+    {},
+    new URL('http://127.0.0.1:8787/api/panel/fleet/reconcile'),
+  )
+  assert.equal(handled, true)
+  assert.equal(response.status, 200)
+  assert.deepEqual(
+    installedCalls[1].map((target) => target.id),
+    ['vm-02', 'vm-03'],
+  )
+  assert.equal(response.body.data.summary.updated, 2)
 })
