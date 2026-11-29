@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   shouldReplaceSlotContainer,
+  slotContainerImageMismatch,
   ensureSlotImage,
   proxyEndpointFromUrl,
   proxyEndpointFromVm,
@@ -473,4 +474,77 @@ setTimeout(() => process.exit(operation === 'build' ? 0 : 1), 150)
   assert.equal(result.ok, true)
   assert.equal(result.action, 'built')
   assert.ok(ticks >= 5, `event loop stalled: only ${ticks} timer ticks`)
+})
+
+test('stopped slot is replaced when imageId mismatches even if tag matches, and slotContainerImageMismatch skips pinned qcow', () => {
+  const sameTagOldId = {
+    ...stopped,
+    imageId: 'sha256:old111',
+    runtime: 'kvm',
+    image: 'ghcr.io/dofastted/kin-kvm-debian:13',
+  }
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: { ...sameTagOldId, running: true },
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:old111',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+
+  const inspectRun = () => ({ ok: true, stdout: 'sha256:new222\n' })
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    true,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      { ...sameTagOldId, imageId: 'sha256:new222' },
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    false,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      {
+        id: 'vm-99',
+        kernel: 'debian-12',
+        runtime: { type: 'kvm' },
+        machine: { kvm_image_id: `sha256:${'a'.repeat(64)}` },
+      },
+      { run: inspectRun },
+    ),
+    false,
+  )
 })

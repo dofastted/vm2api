@@ -185,3 +185,29 @@ test('fleet refresh with only local slots skips the node link wait', async () =>
     },
   )
 })
+
+test('fleet refresh treats telemetry_unsupported on non-CRAG slots as skipped rather than failure', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({
+        ok: true,
+        data: [
+          { id: 'vm-31', node_id: null },
+          { id: 'vm-codex-01', node_id: null },
+        ],
+      }),
+      '/api/panel/wrap-cli/sync': () => kernelSync([{ id: 'vm-31', ok: true }]),
+      '/api/panel/vms/fleet-update': () =>
+        telemetry([
+          { id: 'vm-31', ok: true },
+          { id: 'vm-codex-01', ok: false, code: 'telemetry_unsupported', error: '此槽不支持 VM 原生遥测' },
+        ]),
+    },
+    async (base) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stderr, /telemetry unsupported skipped: vm-codex-01/)
+    },
+  )
+})
