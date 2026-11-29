@@ -4420,6 +4420,7 @@ export function createGeminiScheduler({
             const canSessionConflictRetry =
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
+              failure?.retryable !== false &&
               failure?.workerCode !== 'partial_output_nonretryable' &&
               !sessionConflictRetried &&
               maxAccountSwitches > 0 &&
