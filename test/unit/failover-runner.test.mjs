@@ -395,6 +395,36 @@ test('a CRAG quota change after selection skips that VM without a cooldown or up
   assert.deepEqual(scheduler.cooldowns, [])
 })
 
+test('a transient CRAG usage check after selection moves to another VM without a cooldown', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const runner = new FailoverRunner({ scheduler })
+  const visited = []
+  const result = await runner.run({
+    requestId: 'crag-usage-unverified',
+    model: 'claude-sonnet-test',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    callAttempt: ({ candidate: selected }) => {
+      visited.push(selected.vmId)
+      return selected.vmId === 'vm-01'
+        ? {
+            ok: false,
+            status: 403,
+            terminalState: 'rejected',
+            upstreamExecutions: 0,
+            committed: false,
+            body: {
+              type: 'error',
+              error: { type: 'permission_error', code: 'license_crag_host_usage_unverified' },
+            },
+          }
+        : success()
+    },
+  })
+  assert.deepEqual(visited, ['vm-01', 'vm-02'])
+  assert.equal(result.ok, true)
+  assert.deepEqual(scheduler.cooldowns, [])
+})
+
 test('failed attempt logging returns the permit without dispatch or failover', async () => {
   let releases = 0
   const scheduler = new Scheduler([])
