@@ -3926,6 +3926,12 @@ export function normalizeGeminiUsage(metadata) {
   const int = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0)
   const rawPrompt = int(metadata.promptTokenCount ?? metadata.prompt_token_count)
   const rawCached = int(metadata.cachedContentTokenCount ?? metadata.cached_content_token_count)
+  const cacheWrite = int(
+    metadata.cachedWriteTokens ??
+      metadata.cached_write_tokens ??
+      metadata.cacheCreationInputTokenCount ??
+      metadata.cache_creation_input_tokens,
+  )
   const candidates = int(metadata.candidatesTokenCount ?? metadata.candidates_token_count)
   const thoughts = int(metadata.thoughtsTokenCount ?? metadata.thoughts_token_count)
   const total = int(metadata.totalTokenCount ?? metadata.total_token_count)
@@ -3942,8 +3948,9 @@ export function normalizeGeminiUsage(metadata) {
     input_tokens: Math.max(prompt - cached, 0),
     output_tokens: output,
     cache_read_tokens: cached,
+    cache_creation_input_tokens: cacheWrite,
     reasoning_tokens: thoughts,
-    total_tokens: total || prompt + output,
+    total_tokens: total || prompt + cacheWrite + output,
   }
 }
 
@@ -4018,8 +4025,14 @@ export function toAnthropicUsage(usage = {}) {
     : Number.isSafeInteger(usage.cache_read_input_tokens)
       ? usage.cache_read_input_tokens
       : 0
+  const cacheWrite = Number.isSafeInteger(usage.cache_creation_input_tokens)
+    ? usage.cache_creation_input_tokens
+    : Number.isSafeInteger(usage.cache_creation_tokens)
+      ? usage.cache_creation_tokens
+      : 0
   const out = { input_tokens: input, output_tokens: output }
   if (cached > 0) out.cache_read_input_tokens = cached
+  if (cacheWrite > 0) out.cache_creation_input_tokens = cacheWrite
   return out
 }
 
@@ -4068,6 +4081,40 @@ function geminiErrorInfoReason(error) {
   return info ? { reason: info.reason } : {}
 }
 
+function geminiErrorControlFields(outer, inner = null) {
+  const out = {}
+  const retryable =
+    typeof outer?.retryable === 'boolean'
+      ? outer.retryable
+      : typeof inner?.retryable === 'boolean'
+        ? inner.retryable
+        : undefined
+  if (typeof retryable === 'boolean') out.retryable = retryable
+  const failoverable =
+    typeof outer?.failoverable === 'boolean'
+      ? outer.failoverable
+      : typeof inner?.failoverable === 'boolean'
+        ? inner.failoverable
+        : undefined
+  if (typeof failoverable === 'boolean') out.failoverable = failoverable
+  const upstreamStatus = Number.isInteger(outer?.upstream_status)
+    ? outer.upstream_status
+    : Number.isInteger(inner?.upstream_status)
+      ? inner.upstream_status
+      : undefined
+  if (upstreamStatus !== undefined) out.upstream_status = upstreamStatus
+  if (outer?.content_rejected === true || inner?.content_rejected === true) {
+    out.content_rejected = true
+  }
+  const retryAfterMs = Number.isInteger(outer?.retry_after_ms)
+    ? outer.retry_after_ms
+    : Number.isInteger(inner?.retry_after_ms)
+      ? inner.retry_after_ms
+      : undefined
+  if (retryAfterMs !== undefined) out.retry_after_ms = retryAfterMs
+  return out
+}
+
 /** Parse one raw SSE frame (`data: ...\n\n`) from Gemini API or Code Assist. */
 export function parseGeminiSseFrame(frame) {
   const normalized = String(frame || '').replace(/\r\n/g, '\n')
@@ -4112,6 +4159,7 @@ export function parseGeminiSseFrame(frame) {
           'gemini_inference_failed',
         message: parsed?.error?.message || parsed?.message || 'Gemini stream error',
         ...geminiErrorInfoReason(parsed?.error || parsed),
+        ...geminiErrorControlFields(parsed, parsed?.error),
       }
     } catch {
       return { kind: 'error', status: 502, code: 'gemini_inference_failed', message: raw || 'Gemini stream error' }
@@ -4131,9 +4179,14 @@ export function parseGeminiSseFrame(frame) {
     return {
       kind: 'error',
       status: Number.isInteger(payload.error.code) ? payload.error.code : 502,
-      code: payload.error.status || 'gemini_inference_failed',
+      code:
+        (typeof payload.error.code === 'string' && payload.error.code) ||
+        payload.error.status ||
+        (typeof payload.code === 'string' && payload.code) ||
+        'gemini_inference_failed',
       message: payload.error.message || 'Gemini returned an error frame',
       ...geminiErrorInfoReason(payload.error),
+      ...geminiErrorControlFields(payload, payload.error),
     }
   }
   const response = payload.response !== undefined ? payload.response : payload
@@ -4142,9 +4195,13 @@ export function parseGeminiSseFrame(frame) {
     return {
       kind: 'error',
       status: Number.isInteger(response.error.code) ? response.error.code : 502,
-      code: response.error.status || 'gemini_inference_failed',
+      code:
+        (typeof response.error.code === 'string' && response.error.code) ||
+        response.error.status ||
+        'gemini_inference_failed',
       message: response.error.message || 'Gemini returned an error frame',
       ...geminiErrorInfoReason(response.error),
+      ...geminiErrorControlFields(response, response.error),
     }
   }
   const meta = isPlainObject(payload.craggeminiMeta)
@@ -4319,14 +4376,17 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
           const cacheRead = Number.isFinite(Number(u.cache_read_input_tokens))
             ? Math.max(0, Number(u.cache_read_input_tokens))
             : 0
+          const rawCacheWrite = u.cache_creation_input_tokens ?? u.cached_write_tokens ?? u.cachedWriteTokens
+          const cacheWrite = Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : 0
           const thinkingTokens = Number.isFinite(Number(u.thinking_tokens)) ? Math.max(0, Number(u.thinking_tokens)) : 0
-          if (inputTokens > 0 || outputTokens > 0 || cacheRead > 0 || thinkingTokens > 0) {
+          if (inputTokens > 0 || outputTokens > 0 || cacheRead > 0 || cacheWrite > 0 || thinkingTokens > 0) {
             latestUsage = {
               input_tokens: inputTokens,
               output_tokens: outputTokens,
-              total_tokens: inputTokens + cacheRead + outputTokens,
+              total_tokens: inputTokens + cacheRead + cacheWrite + outputTokens,
               cache_read_tokens: cacheRead,
               cache_read_input_tokens: cacheRead,
+              cache_creation_input_tokens: cacheWrite,
               reasoning_tokens: thinkingTokens,
             }
             emittedUsage = latestUsage
@@ -4795,6 +4855,7 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
           input_tokens: 0,
           output_tokens: 0,
           cache_read_tokens: 0,
+          cache_creation_input_tokens: 0,
           reasoning_tokens: 0,
           total_tokens: 0,
         },

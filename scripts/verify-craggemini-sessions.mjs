@@ -1707,7 +1707,7 @@ async function runSampleThroughHandler(sample) {
 //     + Resume & Account-Switch Continuity Suite
 // ---------------------------------------------------------------------------
 
-const ACCOUNT_SCOPED_CONV_RE = /^gc_[a-f0-9]{24}$/
+const ACCOUNT_SCOPED_CONV_RE = /^cs_[a-f0-9]{24}(?:_r\d+)?$/
 
 function sha256Hex(input) {
   return crypto.createHash('sha256').update(input).digest('hex')
@@ -2057,7 +2057,7 @@ function createMultiAccountResumeHarness({ accountIds = ['env-a', 'env-b'], host
     callHostStream: async (_op, payload) => {
       const accountId = payload.id
       const body = payload.body
-      const convId = body?.conversation_id || null
+      const convId = payload.conversation_id || body?.conversation_id || null
       const contract = validateCragGeminiContract(body, { expectedModel: DEFAULT_MODEL, strictMinimal: true })
       const rec = {
         seq: records.length + 1,
@@ -2855,7 +2855,7 @@ async function main() {
       }
     }
     // Compare all 4 cleaned CRAGGemini bodies for strict structural identity
-    // (normalizing the per-session account-scoped `gc_<hex>` conversation_id after validating its format).
+    // (normalizing the per-session account-scoped `cs_<24hex>` conversation_id after validating its format).
     const normalizeForParity = (body) => {
       if (!isPlainObject(body)) return body
       const copy = { ...body }

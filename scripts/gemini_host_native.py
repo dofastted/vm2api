@@ -195,6 +195,11 @@ class NativeFailure(Exception):
         retry_after_ms=None,
         upstream_reason=None,
         content_rejected=False,
+        *,
+        worker_code=None,
+        retryable=None,
+        failoverable=None,
+        upstream_status=None,
     ):
         super().__init__(message or code)
         self.code = code
@@ -203,6 +208,10 @@ class NativeFailure(Exception):
         self.retry_after_ms = retry_after_ms
         self.upstream_reason = upstream_reason
         self.content_rejected = bool(content_rejected)
+        self.worker_code = worker_code
+        self.retryable = retryable if isinstance(retryable, bool) else None
+        self.failoverable = failoverable if isinstance(failoverable, bool) else None
+        self.upstream_status = upstream_status
 
 
 def _object(pairs):
@@ -579,14 +588,106 @@ _ERROR_TYPE_TO_HTTP = {
 _SESSION_CONFLICT_WORKER_CODES = frozenset(
     {
         "tool_continuation_aborted",
+        "tool_continuation_expired",
         "gemini_session_conflict",
         "session_conflict",
         "tool_continuation_already_settled",
         "tool_continuation_in_flight",
-        "partial_output_nonretryable",
         "no_suspended_turn",
         "duplicate_request",
         "session_busy",
+    }
+)
+
+_WORKER_INVALID_REQUEST_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_json",
+        "invalid_envelope",
+        "invalid_wire_protocol",
+        "body_read",
+        "invalid_request_id",
+        "invalid_model",
+        "model_not_compatible",
+        "invalid_stream",
+        "unsupported_field",
+        "unsupported_parameter",
+        "invalid_system_prompt",
+        "invalid_system_prompt_mode",
+        "invalid_crag_prompt",
+        "invalid_rules_config",
+        "invalid_image_request",
+        "invalid_web_request",
+        "invalid_tools",
+        "unsupported_tool",
+        "invalid_messages",
+        "empty_prompt",
+        "unmatched_tool_result",
+        "invalid_conversation",
+        "invalid_conversation_id",
+        "prompt_part_too_long",
+        "invalid_media",
+        "unsupported_media_type",
+        "gemini_invalid_request",
+    }
+)
+
+_WORKER_INVALID_OUTPUT_502_CODES = frozenset(
+    {
+        "empty_upstream_stream",
+        "acp_executor_error",
+        "acp_model_unspecified",
+        "acp_turn_failed",
+        "acp_process_failed",
+        "acp_missing_session_id",
+        "upstream_size",
+        "malformed_function_call",
+        "unexpected_tool_call",
+        "too_many_tool_calls",
+        "abnormal_finish_other",
+    }
+)
+
+_WORKER_BUSY_503_CODES = frozenset(
+    {
+        "queue_full",
+        "input_busy",
+        "ring_full",
+    }
+)
+
+_WORKER_UNAVAILABLE_503_CODES = frozenset(
+    {
+        "acp_worker_draining",
+        "native_unavailable",
+        "kernel_stopping",
+        "worker_channel_closed",
+        "account_circuit_open",
+        "account_pool_unavailable",
+        "no_calibrated_accounts",
+        "acp_spawn_failed",
+        "acp_stdio_error",
+        "acp_binary_unavailable",
+        "acp_binary_digest_mismatch",
+        "agy_binary_missing",
+        "agy_binary_unconfigured",
+        "slot_guard_error",
+        "slot_handshake_failed",
+        "slot_spawn_failed",
+        "slot_shm_required",
+        "slot_exe_digest_mismatch",
+    }
+)
+
+_WORKER_TIMEOUT_CODES = frozenset(
+    {
+        "first_byte_timeout",
+        "turn_timeout",
+        "idle_timeout",
+        "queue_timeout",
+        "body_timeout",
+        "control_timeout",
+        "upstream_timeout",
     }
 )
 
@@ -606,6 +707,12 @@ def _extract_crag_error_fields(payload):
         for item in raw_details:
             if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"].strip():
                 detail_reasons.append(item["reason"].strip())
+
+    nested_details_obj = (
+        nested.get("details")
+        if isinstance(nested, dict) and isinstance(nested.get("details"), dict)
+        else (obj.get("details") if isinstance(obj.get("details"), dict) else None)
+    )
 
     code = None
     if isinstance(obj.get("code"), str) and obj["code"].strip():
@@ -669,6 +776,20 @@ def _extract_crag_error_fields(payload):
         or "gemini_content_rejected" in detail_reasons
     )
 
+    raw_retryable = obj.get("retryable")
+    if not isinstance(raw_retryable, bool) and isinstance(nested, dict):
+        raw_retryable = nested.get("retryable")
+    if not isinstance(raw_retryable, bool) and isinstance(nested_details_obj, dict):
+        raw_retryable = nested_details_obj.get("retryable")
+    retryable = raw_retryable if isinstance(raw_retryable, bool) else None
+
+    raw_failoverable = obj.get("failoverable")
+    if not isinstance(raw_failoverable, bool) and isinstance(nested, dict):
+        raw_failoverable = nested.get("failoverable")
+    if not isinstance(raw_failoverable, bool) and isinstance(nested_details_obj, dict):
+        raw_failoverable = nested_details_obj.get("failoverable")
+    failoverable = raw_failoverable if isinstance(raw_failoverable, bool) else None
+
     return {
         "code": code,
         "message": message,
@@ -676,8 +797,11 @@ def _extract_crag_error_fields(payload):
         "upstream_reason": upstream_reason,
         "detail_reasons": detail_reasons,
         "grpc_status": grpc_status,
+        "error_type": error_type,
         "retry_after_ms": retry_after_ms,
         "content_rejected": content_rejected,
+        "retryable": retryable,
+        "failoverable": failoverable,
     }
 
 
@@ -711,7 +835,7 @@ _TOS_DISABLED_TEXT_RE = re.compile(r"terms of service|service has been disabled 
 _ACCOUNT_SUSPENDED_TEXT_RE = re.compile(r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE)
 
 
-def _map_effective_403(payload, message, extracted=None):
+def _map_effective_403(payload, message, extracted=None, *, make_err=None):
     info = extracted or _extract_crag_error_fields(payload)
     code = info["code"]
     reason = _payload_upstream_reason(payload, info)
@@ -722,32 +846,65 @@ def _map_effective_403(payload, message, extracted=None):
             if isinstance(val, str):
                 parts.append(val)
     hay = " ".join(parts)
+
+    def _build(err_code, status, err_msg, *, upstream_reason=None, proxy_edge=False):
+        if make_err is not None:
+            return make_err(
+                err_code,
+                status,
+                err_msg,
+                upstream_reason=upstream_reason,
+                default_retryable=True if proxy_edge else False,
+                default_failoverable=True,
+                override_upstream_status=403 if proxy_edge else None,
+            )
+        return NativeFailure(
+            err_code,
+            status,
+            err_msg,
+            upstream_reason=upstream_reason,
+            worker_code=code,
+            retryable=info.get("retryable")
+            if isinstance(info.get("retryable"), bool)
+            else (True if proxy_edge else False),
+            failoverable=info.get("failoverable")
+            if isinstance(info.get("failoverable"), bool)
+            else True,
+            upstream_status=403,
+        )
+
     if code == "gemini_auth_failed" or reason in ("AUTH_FAILED", "GEMINI_AUTH_FAILED"):
-        return NativeFailure("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
+        return _build("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
     if code == "gemini_account_suspended" or reason in ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED"):
-        return NativeFailure("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+        return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
     if (
         code == "gemini_account_ineligible"
         or reason in ("TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
         or _TOS_DISABLED_TEXT_RE.search(hay)
     ):
-        return NativeFailure(
+        return _build(
             "gemini_account_ineligible",
             403,
             message,
             upstream_reason=reason or ("TOS_VIOLATION" if _TOS_DISABLED_TEXT_RE.search(hay) else "ACCOUNT_INELIGIBLE"),
         )
     if code == "gemini_account_verification_required" or reason == "VALIDATION_REQUIRED":
-        return NativeFailure("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
+        return _build("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
     if code == "gemini_client_unsupported" or reason in ("UNSUPPORTED_CLIENT", "CLIENT_NOT_ALLOWED", "APP_VERSION_OUTDATED"):
-        return NativeFailure("gemini_client_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_CLIENT")
+        return _build("gemini_client_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_CLIENT")
     if code == "gemini_location_unsupported" or reason in ("UNSUPPORTED_REGION", "LOCATION_NOT_SUPPORTED", "USER_LOCATION_UNSUPPORTED"):
-        return NativeFailure("gemini_location_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_REGION")
+        return _build("gemini_location_unsupported", 403, message, upstream_reason=reason or "UNSUPPORTED_REGION")
     if _ACCOUNT_SUSPENDED_TEXT_RE.search(hay):
-        return NativeFailure("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+        return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
     if _PROXY_EDGE_403_RE.search(hay):
-        return NativeFailure("gemini_proxy_error", 502, message or "Upstream proxy or edge rejected request (HTTP 403)")
-    return NativeFailure("gemini_location_unsupported", 403, message, upstream_reason=reason or info["grpc_status"])
+        return _build(
+            "gemini_proxy_error",
+            502,
+            message or "Upstream proxy or edge rejected request (HTTP 403)",
+            upstream_reason=reason or "PROXY_FORBIDDEN",
+            proxy_edge=True,
+        )
+    return _build("gemini_location_unsupported", 403, message, upstream_reason=reason or info["grpc_status"] or "PERMISSION_DENIED")
 
 
 def _map_worker_error(http_status, payload):
@@ -755,69 +912,281 @@ def _map_worker_error(http_status, payload):
     code = extracted["code"]
     upstream = extracted["upstream_status"]
     message = extracted["message"]
-    if isinstance(code, str) and code in LICENSE_ERROR_CODES:
-        return NativeFailure(code, 503 if code == "gemini_subscription_sync_pending" else 403, message)
-    if not (isinstance(upstream, int) and 400 <= upstream <= 599) and http_status == 502 and message:
+    if not (isinstance(upstream, int) and 400 <= upstream <= 599) and http_status in (502, None) and message:
         embedded = _EMBEDDED_UPSTREAM_5XX_RE.search(message)
         if embedded:
             upstream = int(embedded.group(1))
-    effective_status = upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
-    if code == "unsupported_turn":
-        return NativeFailure("gemini_unsupported_turn", 400, message)
-    if code in ("invalid_envelope", "invalid_json", "invalid_wire_protocol", "invalid_conversation"):
-        return NativeFailure("gemini_invalid_request", 400, message)
-    if code in ("empty_upstream_stream", "acp_executor_error", "acp_model_unspecified"):
-        return NativeFailure("gemini_inference_invalid_output", 502, message)
-    if code in ("queue_full", "native_unavailable", "kernel_stopping", "slot_shm_required", "account_circuit_open"):
+
+    def _make_err(
+        err_code,
+        status,
+        err_msg=message,
+        *,
+        retry_after_ms=None,
+        upstream_reason=None,
+        content_rejected=False,
+        default_retryable=None,
+        default_failoverable=None,
+        force_retryable=None,
+        force_failoverable=None,
+        override_upstream_status=None,
+    ):
+        eff_upstream = (
+            override_upstream_status
+            if override_upstream_status is not None
+            else (
+                upstream
+                if isinstance(upstream, int) and 400 <= upstream <= 599
+                else (http_status if isinstance(http_status, int) else status)
+            )
+        )
+        eff_retryable = (
+            force_retryable
+            if isinstance(force_retryable, bool)
+            else (
+                extracted["retryable"]
+                if isinstance(extracted["retryable"], bool)
+                else default_retryable
+            )
+        )
+        eff_failoverable = (
+            force_failoverable
+            if isinstance(force_failoverable, bool)
+            else (
+                extracted["failoverable"]
+                if isinstance(extracted["failoverable"], bool)
+                else default_failoverable
+            )
+        )
         return NativeFailure(
-            "gemini_operation_busy"
-            if code == "queue_full"
-            else "gemini_native_worker_unavailable",
+            err_code,
+            status,
+            err_msg,
+            retry_after_ms=retry_after_ms,
+            upstream_reason=upstream_reason,
+            content_rejected=content_rejected,
+            worker_code=code,
+            retryable=eff_retryable,
+            failoverable=eff_failoverable,
+            upstream_status=eff_upstream,
+        )
+
+    if isinstance(code, str) and code in LICENSE_ERROR_CODES:
+        is_sync_pending = code == "gemini_subscription_sync_pending"
+        return _make_err(
+            code,
+            503 if is_sync_pending else 403,
+            message,
+            default_retryable=False,
+            default_failoverable=not is_sync_pending,
+        )
+
+    effective_status = (
+        upstream if isinstance(upstream, int) and 400 <= upstream <= 599 else http_status
+    )
+
+    if code == "unsupported_turn":
+        return _make_err(
+            "gemini_unsupported_turn",
+            400,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
+    if code == "request_size":
+        return _make_err(
+            "gemini_invalid_request",
+            413,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
+    if code in _WORKER_INVALID_REQUEST_CODES:
+        return _make_err(
+            "gemini_invalid_request",
+            400,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
+    if code == "partial_output_nonretryable":
+        return _make_err(
+            "gemini_inference_invalid_output",
+            502,
+            message,
+            force_retryable=False,
+            force_failoverable=False,
+        )
+    if code == "acp_builtin_tool_denied":
+        return _make_err(
+            "gemini_inference_invalid_output",
+            502,
+            message,
+            default_retryable=True,
+            default_failoverable=False,
+        )
+    if code == "acp_models_uninitialized":
+        return _make_err(
+            "gemini_inference_invalid_output",
+            502,
+            message,
+            default_retryable=True,
+            default_failoverable=True,
+        )
+    if code in _WORKER_INVALID_OUTPUT_502_CODES:
+        return _make_err(
+            "gemini_inference_invalid_output",
+            502,
+            message,
+            default_retryable=True,
+            default_failoverable=True,
+        )
+    if code in _WORKER_BUSY_503_CODES or code in _WORKER_UNAVAILABLE_503_CODES:
+        return _make_err(
+            "gemini_operation_busy" if code in _WORKER_BUSY_503_CODES else "gemini_native_worker_unavailable",
             503,
             message,
+            default_retryable=False,
+            default_failoverable=True,
         )
-    if code in ("first_byte_timeout", "turn_timeout", "idle_timeout", "queue_timeout") or effective_status in (504, 408):
-        return NativeFailure("gemini_inference_timeout", 504, message)
-    if code == "cancelled" or "cancelled" in extracted["detail_reasons"]:
-        return NativeFailure("gemini_inference_cancelled", 499, message)
-    if effective_status == 429:
-        return NativeFailure(
-            "gemini_content_rejected" if extracted["content_rejected"] else "gemini_quota_exhausted",
+    if code in _WORKER_TIMEOUT_CODES or effective_status in (504, 408):
+        return _make_err(
+            "gemini_inference_timeout",
+            504,
+            message,
+            default_retryable=False,
+            default_failoverable=True,
+        )
+    if (
+        code in ("cancelled", "caller_disconnected")
+        or effective_status == 499
+        or "cancelled" in extracted["detail_reasons"]
+    ):
+        return _make_err(
+            "gemini_inference_cancelled",
+            499,
+            message,
+            force_retryable=False,
+            force_failoverable=False,
+        )
+    if effective_status == 429 or code in ("gemini_content_rejected", "gemini_quota_exhausted"):
+        content_rejected = extracted["content_rejected"]
+        is_hard_quota = (extracted["upstream_reason"] or "").upper() in (
+            "QUOTA_EXHAUSTED",
+            "INSUFFICIENT_G1_CREDITS_BALANCE",
+        )
+        return _make_err(
+            "gemini_content_rejected" if content_rejected else "gemini_quota_exhausted",
             429,
             message,
             retry_after_ms=extracted["retry_after_ms"],
             upstream_reason=extracted["upstream_reason"],
-            content_rejected=extracted["content_rejected"],
+            content_rejected=content_rejected,
+            default_retryable=False if (content_rejected or is_hard_quota) else True,
+            default_failoverable=False if content_rejected else True,
+            force_retryable=False if content_rejected else None,
+            force_failoverable=False if content_rejected else None,
         )
     if (
         (isinstance(code, str) and code in _SESSION_CONFLICT_WORKER_CODES)
         or (effective_status == 409 and (not code or code in ("ABORTED", "ALREADY_EXISTS", "conflict_error")))
     ):
-        return NativeFailure("gemini_session_conflict", 409, message)
+        return _make_err(
+            "gemini_session_conflict",
+            409,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
     if effective_status == 409:
-        return NativeFailure("gemini_inference_failed", 409, message or f"Upstream HTTP 409 ({code})")
-    if effective_status == 401 or code == "gemini_oauth_required":
-        return NativeFailure("gemini_oauth_required", 401, message)
-    if effective_status == 403 or code in ("gemini_auth_failed", "gemini_account_suspended"):
-        return _map_effective_403(payload, message, extracted)
+        return _make_err(
+            "gemini_inference_failed",
+            409,
+            message or f"Upstream HTTP 409 ({code})",
+            default_retryable=False,
+            default_failoverable=False,
+        )
+    if effective_status == 401 or code in (
+        "gemini_oauth_required",
+        "oauth_refresh_failed",
+        "unauthorized",
+    ):
+        return _make_err(
+            "gemini_oauth_required",
+            401,
+            message,
+            default_retryable=False,
+            default_failoverable=True,
+        )
+    if effective_status == 403 or code in (
+        "gemini_auth_failed",
+        "gemini_account_suspended",
+        "gemini_account_ineligible",
+        "gemini_account_verification_required",
+        "gemini_client_unsupported",
+        "gemini_location_unsupported",
+        "permission_denied",
+        "forbidden",
+    ):
+        return _map_effective_403(payload, message, extracted, make_err=_make_err)
+    if code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_found"):
+        return _make_err(
+            "gemini_invalid_request",
+            404,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
     if effective_status == 404 or code in ("model_not_found", "gemini_model_unavailable"):
-        return NativeFailure("gemini_model_unavailable", 404, message)
+        return _make_err(
+            "gemini_model_unavailable",
+            404,
+            message,
+            default_retryable=False,
+            default_failoverable=True,
+        )
+    if effective_status in (400, 413, 422):
+        return _make_err(
+            "gemini_invalid_request",
+            413 if effective_status == 413 else 400,
+            message,
+            default_retryable=False,
+            default_failoverable=False,
+        )
     if code in ("upstream_overloaded", "overloaded") or effective_status == 529:
-        return NativeFailure(
+        return _make_err(
             "gemini_upstream_unavailable",
             529,
             message or "Upstream overloaded. Please retry shortly.",
             retry_after_ms=extracted["retry_after_ms"],
+            default_retryable=True,
+            default_failoverable=True,
         )
     if code == "upstream_unavailable" or effective_status == 503:
-        return NativeFailure(
+        return _make_err(
             "gemini_upstream_unavailable",
             503,
             message or "Gemini upstream service temporarily unavailable",
             retry_after_ms=extracted["retry_after_ms"],
+            default_retryable=True,
+            default_failoverable=True,
         )
-    final_status = effective_status if 400 <= effective_status <= 599 else 502
-    return NativeFailure("gemini_inference_failed", final_status, message or f"Upstream HTTP {final_status}")
+    final_status = (
+        effective_status
+        if isinstance(effective_status, int) and 400 <= effective_status <= 599
+        else 502
+    )
+    return _make_err(
+        "gemini_inference_failed",
+        final_status,
+        message or f"Upstream HTTP {final_status}",
+        default_retryable=final_status >= 500,
+        default_failoverable=final_status >= 500,
+    )
+
+
+extractCragErrorFields = _extract_crag_error_fields
+mapCragWorkerError = _map_worker_error
 
 
 def _worker_ready(status):

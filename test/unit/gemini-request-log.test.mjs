@@ -321,6 +321,7 @@ test('normalizeGeminiUsage and decoder.flush preserve split usageMetadata and mi
       input_tokens: 60,
       output_tokens: 50,
       cache_read_tokens: 40,
+      cache_creation_input_tokens: 0,
       reasoning_tokens: 20,
       total_tokens: 150,
     },
@@ -352,6 +353,7 @@ test('normalizeGeminiUsage and decoder.flush preserve split usageMetadata and mi
     input_tokens: 60,
     output_tokens: 40,
     cache_read_tokens: 40,
+    cache_creation_input_tokens: 0,
     reasoning_tokens: 15,
     total_tokens: 140,
   })
