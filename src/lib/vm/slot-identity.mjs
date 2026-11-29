@@ -4,9 +4,12 @@
  *
  * Legacy slots without a valid `vm.fingerprint.username` always fall back to
  * `kincli` / `/home/kincli` (and `999:987` for KVM custom-erofs) for zero-break
- * backward compatibility.
+ * backward compatibility. Normal (non custom-erofs) KVM slots always resolve to
+ * `kincli` even when a random username was recorded.
  */
 import fs from 'node:fs'
+import { isCustomKvmMode } from './custom-os-runtime.mjs'
+import { isKvmRuntime } from './runtime-kind.mjs'
 
 export const DEFAULT_SLOT_USER = 'kincli'
 export const DEFAULT_SLOT_HOME = '/home/kincli'
@@ -112,6 +115,10 @@ export function isValidSlotUsername(name) {
 }
 
 export function slotUser(vm) {
+  // Normal KVM guests are built by kin-guest-setup with a fixed `kincli` user whose home is
+  // the 9p share at /home/kincli; a random name would point HOME/.claude/.kin at a directory
+  // the guest never creates. Only custom-erofs KVM guests provision KIN_SLOT_USER.
+  if (isKvmRuntime(vm) && !isCustomKvmMode({ vm })) return DEFAULT_SLOT_USER
   const raw = vm?.fingerprint?.username
   return isValidSlotUsername(raw) ? raw : DEFAULT_SLOT_USER
 }

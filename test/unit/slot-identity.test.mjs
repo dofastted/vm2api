@@ -75,6 +75,32 @@ test('slotUser, slotHome, slotClaudeDir, isCustomSlotUser preserve legacy kincli
   assert.equal(isCustomSlotUser(customVm), true)
 })
 
+test('normal KVM keeps /home/kincli even with a recorded random username; custom-erofs KVM uses it', (t) => {
+  const saved = { KIN_KVM_MODE: process.env.KIN_KVM_MODE, KIN_OS_RUNTIME_MODE: process.env.KIN_OS_RUNTIME_MODE }
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  delete process.env.KIN_KVM_MODE
+  delete process.env.KIN_OS_RUNTIME_MODE
+
+  const normalKvm = { runtime: { type: 'kvm' }, kernel: 'debian-12', fingerprint: { username: 'mchen84' } }
+  assert.equal(slotUser(normalKvm), 'kincli')
+  assert.equal(slotHome(normalKvm), '/home/kincli')
+  assert.equal(slotClaudeDir(normalKvm), '/home/kincli/.claude')
+  assert.equal(isCustomSlotUser(normalKvm), false)
+  assert.deepEqual(slotGuestUidGid(normalKvm), { uid: 999, gid: 987 })
+
+  const customKvm = { ...normalKvm, kernel: 'crag-debian13' }
+  assert.equal(slotHome(customKvm), '/home/mchen84')
+  assert.equal(isCustomSlotUser(customKvm), true)
+
+  process.env.KIN_KVM_MODE = 'custom-erofs'
+  assert.equal(slotHome(normalKvm), '/home/mchen84')
+})
+
 test('slotGuestUidGid resolves explicit ids, legacy 999:987, and custom 1000:1000', () => {
   assert.deepEqual(slotGuestUidGid({}), { uid: 999, gid: 987 })
   assert.deepEqual(slotGuestUidGid({ fingerprint: {} }), { uid: 999, gid: 987 })
