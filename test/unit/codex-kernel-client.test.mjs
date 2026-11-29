@@ -10,6 +10,7 @@ import {
   withCodexKernelExec,
 } from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
+  codexKernelBinDigest,
   codexKernelRequestOptions,
   codexKernelSupervisorStats,
   ensureCodexKernel,
@@ -21,6 +22,7 @@ import {
   shouldRecycleCodexKernel,
 } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 
 const PROXY_ENV_KEYS = [
@@ -305,6 +307,7 @@ const http = require('node:http')
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
 try { fs.unlinkSync(cfg.socket_path) } catch {}
 const server = http.createServer((req, res) => {
+  if (req.url === '/hold') { res.writeHead(200); res.write('active'); return }
   if (req.url === '/internal/health') {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(${JSON.stringify(payload)})
@@ -447,4 +450,164 @@ test('steady-state writeCodexKernelConfig & ensureCodexKernel skip redundant dis
   const rAfter = await ensureCodexKernel(exec, { timeoutMs: 3000 })
   assert.equal(rAfter.ok, true)
   assert.equal(rAfter.health?.worker_version, '0.4.11')
+})
+
+test('successor recycles a legacy detached kernel only after overlap and busy seats drain', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Linux pidfd migration')
+  const { setOverlap, markExclusive, resetHandoverForTests } = await import('../../src/lib/core/handover.mjs')
+  const successor = await import(`../../src/lib/transport/codex-kernel-supervisor.mjs?successor=${Date.now()}`)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-orphan-'))
+  const vmId = 'vm-codex-orphan'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, '0.1.2', false)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  const paths = writeCodexKernelConfig(root, { id: vmId }, { token: 'tok', proxyRequired: false })
+  const exec = { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home'), vm: { id: vmId, runtime: {} } }
+  t.after(async () => {
+    resetHandoverForTests()
+    await successor.stopCodexKernelAndWait(exec)
+    stopCodexKernel(vmId)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  assert.equal((await ensureCodexKernel(exec)).health.worker_version, '0.1.2')
+  // Pre-digest-stamp kernels have neither a PID record nor a binary stamp.
+  fs.unlinkSync(path.join(paths.runDir, 'codex-kernel.bin'))
+  writeFakeUdsKernel(bin, '0.4.10', true)
+  setOverlap(true)
+  assert.equal((await successor.ensureCodexKernel(exec)).health.worker_version, '0.1.2')
+  const overlap = await successor.recycleStaleCodexKernels({ projectRoot: root, getInFlight: () => 1 })
+  assert.deepEqual(overlap.recycled, [])
+  await markExclusive()
+  assert.equal(
+    (await successor.recycleStaleCodexKernels({ projectRoot: root, getInFlight: () => 1 })).deferred.includes(vmId),
+    true,
+  )
+  assert.equal(
+    (await successor.recycleStaleCodexKernels({ projectRoot: root, getInFlight: () => 0 })).recycled.includes(vmId),
+    true,
+  )
+  assert.equal((await successor.ensureCodexKernel(exec)).health.worker_version, '0.4.10')
+})
+
+test('a successor refuses an unverified socket owner and preserves its live socket', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Linux pidfd migration')
+  const successor = await import(`../../src/lib/transport/codex-kernel-supervisor.mjs?unknown=${Date.now()}`)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-unknown-'))
+  const vmId = 'vm-codex-unknown'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, 'unknown', false)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  const paths = writeCodexKernelConfig(root, { id: vmId }, { token: 'tok', proxyRequired: false })
+  const otherConfig = path.join(root, 'unrelated.json')
+  fs.copyFileSync(paths.configPath, otherConfig)
+  const child = spawn(bin, [otherConfig], { stdio: 'ignore' })
+  t.after(async () => {
+    await finishCodexRecycle(child, paths.socketPath)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  for (let i = 0; i < 100 && !fs.existsSync(paths.socketPath); i++) await new Promise((r) => setTimeout(r, 10))
+  const inode = fs.statSync(paths.socketPath).ino
+  const exec = { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home'), vm: { id: vmId, runtime: {} } }
+  const result = await successor.ensureCodexKernel(exec)
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'untracked_kernel')
+  assert.equal(child.exitCode, null)
+  assert.equal(fs.statSync(paths.socketPath).ino, inode)
+})
+
+test('admin ensure and proactive recycle preserve a detached kernel stream until its request lease ends', async (t) => {
+  if (process.platform !== 'linux') return t.skip('Linux pidfd migration')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-active-'))
+  const vmId = 'vm-active-stream'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, 'legacy', false)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  const paths = writeCodexKernelConfig(root, { id: vmId }, { token: 'tok', proxyRequired: false })
+  const exec = { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home'), vm: { id: vmId } }
+  const child = spawn(bin, [paths.configPath], { stdio: 'ignore' })
+  const lease = acquireCodexKernelInFlight(vmId)
+  let req
+  let aborted = false
+  t.after(async () => {
+    req?.destroy()
+    lease()
+    stopCodexKernel(vmId)
+    await finishCodexRecycle(child, paths.socketPath)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  for (let i = 0; i < 100 && !fs.existsSync(paths.socketPath); i++) await new Promise((r) => setTimeout(r, 10))
+  await new Promise((resolve, reject) => {
+    req = http.get({ socketPath: paths.socketPath, path: '/hold' }, (res) => {
+      res.once('data', resolve)
+      res.on('aborted', () => {
+        aborted = true
+      })
+      res.on('error', () => {})
+    })
+    req.on('error', reject)
+  })
+  writeFakeUdsKernel(bin, 'updated', true)
+  assert.equal((await ensureCodexKernel(exec)).health.worker_version, 'legacy')
+  const releasedLease = acquireCodexKernelInFlight(vmId)
+  releasedLease()
+  assert.equal((await ensureCodexKernel(exec, { requestLease: releasedLease })).health.worker_version, 'legacy')
+  const foreignLease = acquireCodexKernelInFlight('another-vm')
+  try {
+    assert.equal((await ensureCodexKernel(exec, { requestLease: foreignLease })).health.worker_version, 'legacy')
+  } finally {
+    foreignLease()
+  }
+  assert.equal(aborted, false)
+  const queuedLease = acquireCodexKernelInFlight(vmId)
+  try {
+    const [admin, queued] = await Promise.all([
+      ensureCodexKernel(exec),
+      ensureCodexKernel(exec, { requestLease: queuedLease }),
+    ])
+    assert.equal(admin.health.worker_version, 'legacy')
+    assert.equal(queued.health.worker_version, 'legacy')
+    assert.deepEqual((await recycleStaleCodexKernels({ projectRoot: root })).deferred, [vmId])
+    assert.equal(aborted, false)
+    assert.equal(child.exitCode, null)
+    assert.equal(child.signalCode, null)
+  } finally {
+    queuedLease()
+  }
+  req.destroy()
+  lease()
+  const nextLease = acquireCodexKernelInFlight(vmId)
+  try {
+    const upgraded = await ensureCodexKernel(exec, { requestLease: nextLease })
+    assert.equal(upgraded.health.worker_version, 'updated')
+  } finally {
+    nextLease()
+  }
+})
+
+test('an unhealthy untracked listener keeps its socket rather than being replaced', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix sockets')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-unhealthy-'))
+  const vmId = 'vm-unhealthy'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, 'replacement', true)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  const paths = writeCodexKernelConfig(root, { id: vmId }, { token: 'tok', proxyRequired: false })
+  fs.writeFileSync(path.join(paths.runDir, 'codex-kernel.bin'), codexKernelBinDigest(bin))
+  const server = http.createServer((_req, res) => {
+    res.writeHead(503, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, error: 'temporarily unhealthy' }))
+  })
+  await new Promise((resolve) => server.listen(paths.socketPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const inode = fs.statSync(paths.socketPath).ino
+  const result = await ensureCodexKernel(
+    { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home') },
+    { timeoutMs: 200 },
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'health_timeout')
+  assert.equal(fs.statSync(paths.socketPath).ino, inode)
 })

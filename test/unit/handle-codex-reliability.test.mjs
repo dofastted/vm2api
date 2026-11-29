@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -245,7 +246,10 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     schedulerRuntime: mockSchedulerRuntime,
     ops: {
       writeCodexKernelConfig() {},
-      ensureCodexKernel: async () => ({ ok: true }),
+      ensureCodexKernel: async (exec, opts) => {
+        assert.equal(ownsCodexKernelInFlight(exec.vmId, opts?.requestLease), true)
+        return { ok: true }
+      },
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {

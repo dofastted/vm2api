@@ -27,6 +27,7 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const socketCapabilities = new Map()
 const slotBasePools = new Map()
 const localInFlightByVm = new Map()
+let inFlightOwners = new WeakMap()
 const kernelHealthCache = new Map()
 
 export function acquireCodexKernelInFlight(vmId) {
@@ -34,13 +35,21 @@ export function acquireCodexKernelInFlight(vmId) {
   if (!key) return () => {}
   localInFlightByVm.set(key, (localInFlightByVm.get(key) || 0) + 1)
   let released = false
-  return () => {
-    if (released) return
+  const release = () => {
+    if (released || !inFlightOwners.has(release)) return
     released = true
+    inFlightOwners.delete(release)
     const next = (localInFlightByVm.get(key) || 0) - 1
     if (next > 0) localInFlightByVm.set(key, next)
     else localInFlightByVm.delete(key)
   }
+  inFlightOwners.set(release, key)
+  return release
+}
+
+/** A live admission handle may exclude its own not-yet-dispatched request during ensure. */
+export function ownsCodexKernelInFlight(vmId, release) {
+  return release != null && inFlightOwners.get(release) === String(vmId || '').trim()
 }
 
 export function getCodexKernelInFlight(vmId) {
@@ -89,6 +98,7 @@ export function resetCodexKernelClientCachesForTests() {
   socketCapabilities.clear()
   slotBasePools.clear()
   localInFlightByVm.clear()
+  inFlightOwners = new WeakMap()
   kernelHealthCache.clear()
 }
 
