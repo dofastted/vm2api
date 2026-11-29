@@ -1638,7 +1638,9 @@ export function writeKernelConfig(
       : kind === 'kvm'
         ? '/run/kin-guest/kernel.sock'
         : '/run/kin/kernel.sock',
-    credential_path: nodePaths ? `${nodePaths.claude}/credentials.json` : `${slotClaudeDir(target)}/credentials.json`,
+    credential_path: nodePaths
+      ? `${nodePaths.claude}/credentials.json`
+      : `${slotClaudeDir(target, { kvmMode, runtimeMode })}/credentials.json`,
     proxy_url: '',
     proxy_required: false,
     internal_token: secret,
