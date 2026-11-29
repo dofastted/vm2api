@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.297 — 2026-11-30 · Gemini SSE 错误帧里，放在 `details` 下的 `retryable` / `failoverable` 也能被识别（外部贡献）
+
+- **SSE 错误帧的重试控制字段支持从嵌套的 `details` 对象读取（#2231，外部贡献 `DNAlec`）**：v1.4.291（#2208）建立了内核错误里 `retryable` / `failoverable` 的契约，`geminiErrorControlFields` 此前只读顶层与 `inner`（嵌套的 `error`）这两处；内核把这两个字段放在 `details` 对象下输出时，会被当作没有给出而丢失，调度器随后回到缺省的“可重试、可换号”行为。
+  - `src/lib/protocol/gemini-convert.mjs`：`geminiErrorControlFields` 新增回退——顶层与 `inner` 都取不到布尔值时，再取 `details`（`inner.details` 优先，其次 `outer.details`）里的 `retryable` / `failoverable`，只接受布尔值。**只在原先得到 `undefined` 的位置增加回退，已有取值路径与优先级不变**，所以内核不带 `details` 时行为与 v1.4.296 相同。
+  - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：断言转换后的 SSE 保留嵌套的重试控制字段及其优先级。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.296）后重跑：Gemini 关联 19 个测试文件 305 例、`npm run test:ci` 13 个文件 224 例通过；手破（去掉新增的 `details` 回退）使新用例转红（11 过 1 败），还原后 12/12。
+  - 用例用的是构造的 SSE 错误帧，**不是真实内核输出**；现役 0.5.7 内核是否会在 `details` 里带这些字段没有验证，未接真实 Gemini 账号，未在 `ph24` 灰度。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
 ## 1.4.296 — 2026-11-30 · CRAG 宿主额度“暂时核对不了”（`usage_unverified`）时换一个槽继续，不再直接返回 403（外部贡献）
 
 - **`license_crag_host_usage_unverified` 在请求尚未打到上游时改为换槽重试，不再直接 403（#2239，外部贡献 `panjinhe`）**：这个错误是瞬态的——宿主授权（entitlement）刚被重写，或槽位授权同步与本次准入撞在一起时，`admitOnce` 在 `publishClusterBinding` / `publishKvmBinding` 之后重读授权，前后对不上就会报，订阅层本身已把它标成可重试。但 `classifyUpstreamResult` 把它和 `license_expired`、`license_invalid` 一起归为 `scope: request, action: stop`，于是一个不到一秒的竞态窗口直接变成回给客户端的 403，而且不换槽。作者给出的生产现象：一个健康的 docker CRAG 槽上出现单次 403，`attempt_count=1`、该次尝试 1.26 秒、同一个槽前后的请求都是 200，最近一周出现 3 次。
