@@ -1,14 +1,20 @@
 # Changelog
 
-## 1.4.297 — 2026-11-30 · Gemini SSE 错误帧里，放在 `details` 下的 `retryable` / `failoverable` 也能被识别（外部贡献）
+## 1.4.297 — 2026-11-30 · Gemini 错误的重试控制字段与 worker 身份不再在 host 与 SSE 路径上丢失（外部贡献）
 
+> 本版合并发布 2 个改动（#2229、#2231）。#2229 在本版发版 PR 等 CI 期间合入 `dev`，已无法拆开；`main` 只接受 `dev -> main` 的普通合并，所以合成一版。
+
+- **Gemini host 的错误信封保留 `worker_code` / `retryable` / `failoverable` / `upstream_status`（#2229，外部贡献 `DNAlec`）**：此前 Python host 的 resident 与 shard `/infer` 错误路径只返回归一化后的错误码，丢掉了 NativeFailure 携带的重试限制与原始 worker 错误码，直连客户端映射时 worker 身份也随之丢失。`partial_output_nonretryable` 因此可能被重新调度到其他账号，后续请求还会复用已损坏的会话。公开错误码不变。
+  - `scripts/gemini-host.py`：两条 host 路径以及实际的 HTTP 序列化器把这四个字段透传出去，**只输出合法的可选值**（`worker_code` 为非空字符串、`retryable` / `failoverable` 为布尔、`upstream_status` 为 400–599 的整数），其余一律不输出。
+  - `src/lib/gemini/direct-client.mjs`、`src/lib/gemini/scheduler.mjs`、`src/lib/protocol/gemini-convert.mjs`：Node 侧的 JSON 与 SSE 错误映射保留原始 `worker_code`，使现有的“损坏会话失效”逻辑继续生效；同一失败不再重放，下一次调用会建立新的会话。
+  - 测试：既有的 `test/unit/gemini-session-conflict.test.mjs` 新增用例，并新增夹具脚本 `test/fixtures/gemini-host-error-envelope.py`（用真实 host 的序列化器生成 resident 与 shard 两类错误信封，再交给调度器的 JSON / SSE 接收路径验证；测试里以固定参数 `python3 -B` 运行它，不新增测试文件）。作者先在未修复的 `dev` 上复现了失败。
 - **SSE 错误帧的重试控制字段支持从嵌套的 `details` 对象读取（#2231，外部贡献 `DNAlec`）**：v1.4.291（#2208）建立了内核错误里 `retryable` / `failoverable` 的契约，`geminiErrorControlFields` 此前只读顶层与 `inner`（嵌套的 `error`）这两处；内核把这两个字段放在 `details` 对象下输出时，会被当作没有给出而丢失，调度器随后回到缺省的“可重试、可换号”行为。
   - `src/lib/protocol/gemini-convert.mjs`：`geminiErrorControlFields` 新增回退——顶层与 `inner` 都取不到布尔值时，再取 `details`（`inner.details` 优先，其次 `outer.details`）里的 `retryable` / `failoverable`，只接受布尔值。**只在原先得到 `undefined` 的位置增加回退，已有取值路径与优先级不变**，所以内核不带 `details` 时行为与 v1.4.296 相同。
   - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：断言转换后的 SSE 保留嵌套的重试控制字段及其优先级。
 - **验证与已知边界**：
-  - 发布前把 PR 合进最新 `dev`（含 v1.4.296）后重跑：Gemini 关联 19 个测试文件 305 例、`npm run test:ci` 13 个文件 224 例通过；手破（去掉新增的 `details` 回退）使新用例转红（11 过 1 败），还原后 12/12。
-  - 用例用的是构造的 SSE 错误帧，**不是真实内核输出**；现役 0.5.7 内核是否会在 `details` 里带这些字段没有验证，未接真实 Gemini 账号，未在 `ph24` 灰度。
-- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+  - 发布前在合入这两个改动之后的 `dev` 上重跑：Gemini 关联 19 个测试文件 306 例、`npm run test:ci` 13 个文件 224 例、4 个 Python host 测试（`gemini-host-shards`、`gemini-host-license-align`、`gemini-host-native-smoke`、`gemini-host-evidence`）全部通过。手破：去掉 #2231 的 `details` 回退，新用例转红（11 过 1 败）；去掉 host 序列化器里 `worker_code` 的透传，#2229 的夹具用例转红（12 过 1 败）；两处还原后 `gemini-session-conflict.test.mjs` 均为 13/13。
+  - #2231 的用例用的是构造的 SSE 错误帧，**不是真实内核输出**；现役 0.5.7 内核是否会在 `details` 里带这些字段没有验证。#2229 的夹具用真实 host 的序列化器生成错误信封，但没有接真实 Gemini 账号与内核；两者都未在 `ph24` 灰度。
+- 部署说明：含控制面（Node）与 `scripts/gemini-host.py` 改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；更新镜像并重启 `vm2api` 生效。**Gemini host 服务需与控制面一起更新并重启**（#2229 改了 host 的错误信封，新增字段只在两端都升级后才完整生效。按代码，这些新字段都是可选的、读取时带类型判断，新旧混搭时应当只是缺少这些字段而不报错，但我没有实际做过新旧混搭的测试）。
 
 ## 1.4.296 — 2026-11-30 · CRAG 宿主额度“暂时核对不了”（`usage_unverified`）时换一个槽继续，不再直接返回 403（外部贡献）
 
