@@ -94,7 +94,7 @@
   "codex": {
     "enabled": true,
     "catalog_client_version": "auto",
-    "user_agent": "codex_cli_rs/0.170.0 (linux x86_64)",
+    "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
     "websocket": { "enabled": true },
     "client_features": { "enabled": false },

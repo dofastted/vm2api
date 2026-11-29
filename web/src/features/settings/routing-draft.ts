@@ -45,7 +45,7 @@ export const FAILOVER_DEFAULTS = {
   eager_tool_streaming: true,
 }
 
-export const DEFAULT_CODEX_USER_AGENT = 'codex_cli_rs/0.170.0 (linux x86_64)'
+export const DEFAULT_CODEX_USER_AGENT = 'auto'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
 
 export const REDACTION_WORD_LIMIT = 256
@@ -428,7 +428,8 @@ export function buildRoutingSavePayload(
     body.codex = {
       ...codex,
       catalog_client_version: version || 'auto',
-      user_agent: ua || DEFAULT_CODEX_USER_AGENT,
+      user_agent:
+        !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
     }
   }
 

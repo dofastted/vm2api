@@ -11,11 +11,13 @@ import { vmNodeId } from '../cluster/placement.mjs'
 import { assertProxyAllowed } from '../vm/proxy-policy.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
-import { codexKernelHealth, codexKernelPaths } from './codex-kernel-client.mjs'
+import { clearCodexKernelSocketCache, codexKernelHealth, codexKernelPaths } from './codex-kernel-client.mjs'
 import { computedUpstreamTransport, normalizeCodexRouting } from '../protocol/codex-route.mjs'
 
 const starts = new Map()
+const startedMeta = new Map()
 const stops = new Map()
+const binDigestCache = new Map()
 
 // The kernel exits only through config.proxy_url; inherited proxy variables would give it a second, unseen exit.
 function kernelEnv(env = process.env) {
@@ -118,12 +120,40 @@ export function writeCodexKernelConfig(projectRoot, vm, { token, proxyUrl, proxy
   return { runDir, socketPath, configPath, credentialPath, tokenPath, installationId: deviceId }
 }
 
-export function shouldRecycleCodexKernel({ wanted, stamped, inFlight } = {}) {
-  return wanted > 0 && stamped > 0 && wanted !== stamped && inFlight <= 1
+export function codexKernelBinDigest(bin) {
+  if (!bin) return ''
+  try {
+    const st = fs.statSync(bin)
+    const key = `${st.size}\0${st.mtimeMs}\0${st.ino}`
+    const cached = binDigestCache.get(bin)
+    if (cached?.key === key) return cached.digest
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(bin)).digest('hex')
+    binDigestCache.set(bin, { key, digest })
+    return digest
+  } catch {
+    return ''
+  }
+}
+
+export function shouldRecycleCodexKernel({
+  wanted = 0,
+  stamped = 0,
+  inFlight = 0,
+  binDigest = '',
+  stampedBinDigest = '',
+} = {}) {
+  if (!(inFlight <= 1)) return false
+  const limitChanged = wanted > 0 && stamped > 0 && wanted !== stamped
+  const binChanged = Boolean(binDigest && stampedBinDigest && binDigest !== stampedBinDigest)
+  return limitChanged || binChanged
 }
 
 function limitStampPath(configPath) {
   return configPath ? path.join(path.dirname(configPath), 'codex-kernel.limit') : ''
+}
+
+function binStampPath(configPath) {
+  return configPath ? path.join(path.dirname(configPath), 'codex-kernel.bin') : ''
 }
 
 function readLimitStamp(configPath) {
@@ -137,6 +167,20 @@ function readLimitStamp(configPath) {
 function writeLimitStamp(configPath, bytes) {
   if (!configPath || !(bytes > 0)) return
   fs.writeFileSync(limitStampPath(configPath), `${bytes}\n`, { mode: 0o600 })
+}
+
+function readBinStamp(configPath) {
+  try {
+    return fs.readFileSync(binStampPath(configPath), 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function writeBinStamp(configPath, digest) {
+  if (!configPath || !digest) return
+  if (!fs.existsSync(path.dirname(configPath))) return
+  fs.writeFileSync(binStampPath(configPath), `${digest}\n`, { mode: 0o600 })
 }
 
 function configRequestBytes(configPath) {
@@ -186,6 +230,7 @@ export async function finishCodexRecycle(child, socketPath, { termMs = 2000, kil
     try {
       fs.unlinkSync(socketPath)
     } catch {}
+    clearCodexKernelSocketCache(socketPath)
   }
   return { exited: true }
 }
@@ -206,7 +251,10 @@ export function stopCodexKernelAndWait(exec, opts = {}) {
     }
     const gone = await finishCodexRecycle(child, paths.socketPath, opts)
     if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
-    if (starts.get(vmId) === child) starts.delete(vmId)
+    if (starts.get(vmId) === child) {
+      starts.delete(vmId)
+      startedMeta.delete(vmId)
+    }
     return { ok: true, stopped: true }
   })()
   const settled = pending.finally(() => {
@@ -228,15 +276,19 @@ export async function ensureCodexKernel(exec, { timeoutMs = 8000 } = {}) {
   if (!paths.configPath) return { ok: false, reason: 'config_missing' }
   const wanted = configRequestBytes(paths.configPath)
   const stamped = readLimitStamp(paths.configPath)
+  const binDigest = codexKernelBinDigest(bin)
+  const stampedBinDigest = startedMeta.get(exec.vmId)?.binDigest || readBinStamp(paths.configPath)
   const inFlight = openAIRuntimeSignals(exec.vmId).inFlight
   // Only the request that holds this seat may recycle. A timeout is not an
   // exit: leave the socket and the tracked child in place.
-  if (shouldRecycleCodexKernel({ wanted, stamped, inFlight })) {
+  if (shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })) {
+    const prevMeta = startedMeta.get(exec.vmId)
     const child = stopCodexKernel(exec.vmId)
     if (child) {
       const gone = await finishCodexRecycle(child, paths.socketPath)
       if (!gone.exited) {
         starts.set(exec.vmId, child)
+        if (prevMeta) startedMeta.set(exec.vmId, prevMeta)
         return { ok: false, reason: 'recycle_timeout' }
       }
     }
@@ -248,6 +300,7 @@ export async function ensureCodexKernel(exec, { timeoutMs = 8000 } = {}) {
   try {
     if (paths.socketPath) fs.unlinkSync(paths.socketPath)
   } catch {}
+  clearCodexKernelSocketCache(paths.socketPath)
   const child = spawn(bin, [paths.configPath], {
     env: kernelEnv(),
     stdio: 'ignore',
@@ -255,7 +308,9 @@ export async function ensureCodexKernel(exec, { timeoutMs = 8000 } = {}) {
   })
   child.unref()
   starts.set(exec.vmId, child)
+  startedMeta.set(exec.vmId, { binDigest, socketPath: paths.socketPath, configPath: paths.configPath })
   writeLimitStamp(paths.configPath, wanted)
+  writeBinStamp(paths.configPath, binDigest)
   return waitForHealth(exec, timeoutMs)
 }
 
@@ -281,8 +336,56 @@ export function stopCodexKernel(vmId) {
       child.kill('SIGTERM')
     } catch {}
     starts.delete(vmId)
+    startedMeta.delete(vmId)
   }
   return child || null
+}
+
+/**
+ * Stop tracked Codex kernels whose on-disk binary changed while idle (inFlight === 0).
+ * Busy slots keep serving and recycle lazily in ensureCodexKernel once idle.
+ */
+export async function recycleStaleCodexKernels({ termMs = 2000, killMs = 1000, getInFlight = null } = {}) {
+  const bin = codexKernelBinPath()
+  const currentDigest = codexKernelBinDigest(bin)
+  if (!currentDigest) return { recycled: [], deferred: [], failed: [] }
+  const recycled = []
+  const deferred = []
+  const failed = []
+  for (const vmId of [...starts.keys()]) {
+    const child = starts.get(vmId)
+    const meta = startedMeta.get(vmId)
+    if (!child || childHasExited(child)) {
+      if (starts.get(vmId) === child) {
+        starts.delete(vmId)
+        startedMeta.delete(vmId)
+      }
+      continue
+    }
+    if (!meta?.binDigest || meta.binDigest === currentDigest) continue
+    const inFlight = typeof getInFlight === 'function' ? getInFlight(vmId) : openAIRuntimeSignals(vmId).inFlight
+    if (inFlight > 0 || stops.has(vmId)) {
+      deferred.push(vmId)
+      continue
+    }
+    const pending = (async () => {
+      const gone = await finishCodexRecycle(child, meta.socketPath, { termMs, killMs })
+      if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
+      if (starts.get(vmId) === child) {
+        starts.delete(vmId)
+        startedMeta.delete(vmId)
+      }
+      return { ok: true, stopped: true }
+    })()
+    const settled = pending.finally(() => {
+      if (stops.get(vmId) === settled) stops.delete(vmId)
+    })
+    stops.set(vmId, settled)
+    const result = await settled
+    if (result.ok) recycled.push(vmId)
+    else failed.push(vmId)
+  }
+  return { recycled, deferred, failed }
 }
 
 /** A child this process spawned for the VM that has not exited (it may still be starting or hung). */

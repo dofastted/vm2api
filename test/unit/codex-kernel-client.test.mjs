@@ -4,8 +4,10 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { codexKernelPaths, withCodexKernelExec } from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
+  codexKernelRequestOptions,
   ensureCodexKernel,
   finishCodexRecycle,
+  recycleStaleCodexKernels,
   stopCodexKernel,
   writeCodexKernelConfig,
   shouldRecycleCodexKernel,
@@ -83,12 +85,77 @@ test('writeCodexKernelConfig follows the panel request body limit', () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex kernel recycles a body-limit change only when the slot is alone', () => {
+test('codex kernel recycles a body-limit or binary change only when the slot is alone', () => {
   assert.equal(shouldRecycleCodexKernel({ wanted: 64 << 20, stamped: 32 << 20, inFlight: 1 }), true)
   assert.equal(shouldRecycleCodexKernel({ wanted: 64 << 20, stamped: 32 << 20, inFlight: 0 }), true)
   assert.equal(shouldRecycleCodexKernel({ wanted: 64 << 20, stamped: 32 << 20, inFlight: 2 }), false)
   assert.equal(shouldRecycleCodexKernel({ wanted: 32 << 20, stamped: 32 << 20, inFlight: 1 }), false)
   assert.equal(shouldRecycleCodexKernel({ wanted: 64 << 20, stamped: 0, inFlight: 1 }), false)
+  assert.equal(
+    shouldRecycleCodexKernel({
+      wanted: 32 << 20,
+      stamped: 32 << 20,
+      inFlight: 0,
+      binDigest: 'b2',
+      stampedBinDigest: 'b1',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldRecycleCodexKernel({
+      wanted: 32 << 20,
+      stamped: 32 << 20,
+      inFlight: 1,
+      binDigest: 'b2',
+      stampedBinDigest: 'b1',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldRecycleCodexKernel({
+      wanted: 32 << 20,
+      stamped: 32 << 20,
+      inFlight: 2,
+      binDigest: 'b2',
+      stampedBinDigest: 'b1',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldRecycleCodexKernel({
+      wanted: 32 << 20,
+      stamped: 32 << 20,
+      inFlight: 0,
+      binDigest: 'b1',
+      stampedBinDigest: 'b1',
+    }),
+    false,
+  )
+})
+
+test('codexKernelRequestOptions and writeCodexKernelConfig default to built-in auto UA and honor manual override', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ua-'))
+  try {
+    assert.equal(codexKernelRequestOptions({}).user_agent, 'auto')
+    assert.equal(codexKernelRequestOptions({ codex: { user_agent: '  ' } }).user_agent, 'auto')
+    assert.equal(
+      codexKernelRequestOptions({ codex: { user_agent: 'codex_cli_rs/0.160.0 (linux x86_64)' } }).user_agent,
+      'codex_cli_rs/0.160.0 (linux x86_64)',
+    )
+    const defWritten = writeCodexKernelConfig(root, { id: 'vm-ua-default' }, { token: 'secret' })
+    assert.equal(JSON.parse(fs.readFileSync(defWritten.configPath, 'utf8')).user_agent, 'auto')
+    const customWritten = writeCodexKernelConfig(
+      root,
+      { id: 'vm-ua-custom' },
+      { token: 'secret', routing: { codex: { user_agent: 'custom-codex/0.160.0 (linux x86_64)' } } },
+    )
+    assert.equal(
+      JSON.parse(fs.readFileSync(customWritten.configPath, 'utf8')).user_agent,
+      'custom-codex/0.160.0 (linux x86_64)',
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 function holdProcess(exitOnTerm) {
@@ -212,4 +279,85 @@ test('codex kernel starts without inherited proxy variables', async (t) => {
     keys.filter((k) => /_proxy$/i.test(k)),
     [],
   )
+})
+
+function writeFakeUdsKernel(binPath, version, udsPacked) {
+  const payload = JSON.stringify({
+    ok: true,
+    engine: 'codex',
+    worker_version: version,
+    version,
+    reachable: true,
+    accounts: 1,
+    ...(udsPacked ? { uds_packed_v1: true } : {}),
+  })
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs')
+const http = require('node:http')
+const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+try { fs.unlinkSync(cfg.socket_path) } catch {}
+const server = http.createServer((req, res) => {
+  if (req.url === '/internal/health') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(${JSON.stringify(payload)})
+    return
+  }
+  res.writeHead(404)
+  res.end()
+})
+server.listen(cfg.socket_path)
+process.on('SIGTERM', () => server.close(() => process.exit(0)))
+`
+  const tmp = `${binPath}.new`
+  fs.writeFileSync(tmp, script, { mode: 0o755 })
+  fs.renameSync(tmp, binPath)
+}
+
+test('codex kernel recycles stale binary when idle (proactive and lazy) without cutting busy slots', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Unix domain socket fake kernel requires POSIX')
+    return
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-upgrade-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vmId = 'vm-codex-upgrade'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, '0.1.2', false)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  writeCodexKernelConfig(root, { id: vmId }, { token: 'tok-upg', proxyUrl: '', proxyRequired: false })
+  const exec = {
+    vmId,
+    homeDir: path.join(root, 'vms', vmId, 'cli-home'),
+    vm: { id: vmId, runtime: {} },
+  }
+  t.after(() => stopCodexKernel(vmId))
+
+  const r1 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.health?.worker_version, '0.1.2')
+
+  // Replace binary on disk (simulating blue/green SIGHUP ensure_bin sync).
+  writeFakeUdsKernel(bin, '0.4.10', true)
+
+  // Busy slot must be deferred rather than interrupted.
+  const busy = await recycleStaleCodexKernels({ getInFlight: () => 1 })
+  assert.deepEqual(busy.recycled, [])
+  assert.deepEqual(busy.deferred, [vmId])
+
+  // Once idle, proactive recycle stops the old kernel cleanly.
+  const idle = await recycleStaleCodexKernels({ getInFlight: () => 0 })
+  assert.deepEqual(idle.recycled, [vmId])
+  assert.deepEqual(idle.failed, [])
+
+  // Next ensure spawns the new binary and observes updated capabilities.
+  const r2 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.health?.worker_version, '0.4.10')
+  assert.equal(r2.health?.uds_packed_v1, true)
+
+  // Lazy recycle inside ensureCodexKernel also swaps when binary changes on disk.
+  writeFakeUdsKernel(bin, '0.4.11', true)
+  const r3 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r3.ok, true)
+  assert.equal(r3.health?.worker_version, '0.4.11')
 })
