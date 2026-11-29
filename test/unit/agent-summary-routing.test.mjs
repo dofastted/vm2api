@@ -499,6 +499,33 @@ for (const mode of ['rebuild', 'passthrough']) {
   })
 }
 
+test('a subagent handback tool isolates only its progress summary while keeping the client verdict', async () => {
+  const h = harness({ agentId: 'writer-agent' })
+  const handback = { name: 'SubagentHandback', input_schema: { type: 'object' } }
+  const invoke = async (id, summary, extraHeaders, extraTools = []) => {
+    const body = agentBody({ summary })
+    body.tools.push(handback, ...extraTools)
+    const res = await h.invoke(id, body, extraHeaders)
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body))
+    return h.requests.find((request) => request.requestId === id)
+  }
+  try {
+    const progress = await invoke('progress', true)
+    assert.ok(progress.summarySession)
+    assert.equal(progress.inboundIdentity.sessionId, progress.summarySession)
+    assert.equal(progress.skipSessionSeat, false)
+    assert.equal(progress.countUsage, true)
+    assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+    assert.equal((await invoke('continue', false)).summarySession, null)
+    const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
+    assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
+    assert.equal((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession, null)
+    assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
+  } finally {
+    h.close()
+  }
+})
+
 test('summary still waits for actual VM capacity instead of bypassing admission', async () => {
   const h = harness({ capacity: 1 })
   const parent = h.invoke('parent')
