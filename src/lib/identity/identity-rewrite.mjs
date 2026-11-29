@@ -37,8 +37,11 @@ export const CALLER_SESSION_HEADER_KEYS = Object.freeze([
   'x-conversation-id',
   'x-claude-code-session-id',
   'session-id',
+  'session_id',
   'thread-id',
 ])
+
+export const CODEX_WINDOW_HEADER_KEY = 'x-codex-window-id'
 
 export const CALLER_SESSION_BODY_KEYS = Object.freeze([
   'conversation_id',
@@ -445,6 +448,8 @@ function rootCallerSession({ inbound, body, headers }) {
     const v = cleanIdentityValue(src?.[key])
     if (v) return v
   }
+  const codexWindow = cleanIdentityValue(headerValue(headers, CODEX_WINDOW_HEADER_KEY))
+  if (codexWindow) return codexWindow
   return ''
 }
 

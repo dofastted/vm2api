@@ -457,6 +457,64 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
 }
 
 #[tokio::test]
+async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
+    // Regression: a control plane with ~12k live sticky bindings sent ~4.5 MB in one
+    // bootstrap request and axum's default 2 MiB body limit rejected it, leaving the
+    // scheduler permanently fail-closed after every restart.
+    const BINDINGS: usize = 12_000;
+    let now = 4_000_000_000_000u64;
+    let bindings: Vec<StickyBindingDto> = (0..BINDINGS)
+        .map(|i| StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("p1"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!("session-identity-{i:08}-padding-padding")),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            machine_id: Some(CompactString::from(format!(
+                "machine-{i:08}-padding-padding"
+            ))),
+            stood_in: false,
+            bound_at_ms: now,
+            last_seen_ms: now,
+            expires_at_ms: now + 3_600_000,
+            hits: 1,
+            generation: 1,
+        })
+        .collect();
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-big"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: bindings,
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    };
+    let body = serde_json::to_value(&boot).unwrap();
+    let size = serde_json::to_vec(&body).unwrap().len();
+    assert!(
+        size > 2 * 1024 * 1024,
+        "payload must exceed axum's 2 MiB default, got {size}"
+    );
+
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+    let (st, br) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/bootstrap",
+        Some(TEST_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bootstrap body rejected: {br}");
+    assert_eq!(br["bootstrapped"], true);
+    assert_eq!(br["sticky_loaded"], BINDINGS);
+}
+
+#[tokio::test]
 async fn standby_drain_returns_http_403_standby_drain_forbidden() {
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
