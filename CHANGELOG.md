@@ -2,7 +2,7 @@
 
 ## 1.4.292 — 2026-11-30 · Codex 热路径缓存与内核回收不杀在途流、虚拟机列表批量操作、新建与导入的默认值预选（含外部贡献）
 
-> 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 3 个改动（#2223、#2219、#2220）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
+> 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 4 个改动（#2223、#2219、#2220、#2225）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
 
 - **Codex 热路径缓存、内核回收不再杀掉在途流，并对齐 PG 下的虚拟机镜像与冷却（#2223，Phase A，零 DDL）**：
   - `writeCodexKernelConfig` 缓存序列化后的内容（`configWriteCache`），`ensureCodexKernel` 的健康探测加 5 秒 TTL 缓存，并在二进制被替换（`statSync` 即时检查）、传输错误或进程退出时立即失效，去掉每一跳重复的磁盘写和 `/internal/health` UDS 往返。
@@ -17,6 +17,7 @@
   - 跨字段约束前后端一致：`openai` 平台把 `crag` / `crag-debian13` 退回 `wrap` / `ubuntu-24.04`；`crag-debian13` 锁定 `default_dataplane` 为 `crag`；非法补丁返回 400。
   - 规格页新增折叠区“默认平台与内核”“默认系统与环境”及右栏“新建 / 导入默认预选”摘要；新建与导入（导入流程第一步）通过 `useCreateVmDraft` 预选这 5 个默认值。目标宿主不支持 CRAG 时回退 `cli-node` / `ubuntu-24.04`。`POST /api/panel/vms/create` 省略字段时的行为不变。
   - **已知边界**：作者在编译产物上做过暗色目视验证，我方没有复现渲染。
+- **合并 `vm-list-table.tsx` 里对 `@/lib/gemini-account-status` 的重复导入（#2225）**：#2214 合入后该文件同时存在两条导入，触发 eslint `no-duplicate-imports`（web CI 不跑 eslint，所以一直没被发现）。现合并为一条，导入的 7 个符号不变，仅按字母序排列，无行为变化。`dev` 上另有 16 个历史遗留的 eslint 错误（13 个 `no-restricted-imports` 分层规则、2 个 `exhaustive-deps`、1 个 `preserve-manual-memoization`）不在本次范围，是否把 eslint 纳入 CI 另议。
 - 部署说明：含控制面（Node）与前端改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本改动；更新镜像并重启 `vm2api` 生效。已有 `routing.vm` 缺少新键时按默认值归一化，无需手动迁移。
 
 ## 1.4.291 — 2026-11-30 · CRAGGemini 错误契约封闭：未登记的 400 / 413 / 422 不再熔断与换号，会话绑定改为滚动 1800s，缓存读不再双计
