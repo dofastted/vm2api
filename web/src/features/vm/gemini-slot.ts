@@ -29,11 +29,18 @@ function pickTightestWindow(
   entries: ReadonlyArray<{
     remaining_fraction: number | null
     reset_at?: string | null
-  }>
+  }>,
+  now: number
 ): GeminiWindowPick {
+  // Reset windows no longer describe current capacity. Missing reset times
+  // retain their existing meaning, matching the scheduler's quota admission.
+  const currentEntries = entries.filter((entry) => {
+    const reset = Date.parse(entry.reset_at ?? '')
+    return !Number.isFinite(reset) || reset > now
+  })
   let minRemaining: number | null = null
   let resetAt: string | null = null
-  for (const entry of entries) {
+  for (const entry of currentEntries) {
     if (!isValidFraction(entry.remaining_fraction)) continue
     if (minRemaining == null || entry.remaining_fraction < minRemaining) {
       minRemaining = entry.remaining_fraction
@@ -48,7 +55,7 @@ function pickTightestWindow(
   }
   if (minRemaining == null) {
     const fallbackReset =
-      entries.find((entry) => entry.reset_at)?.reset_at ?? null
+      currentEntries.find((entry) => entry.reset_at)?.reset_at ?? null
     return { utilization: null, resetAt: fallbackReset }
   }
   return {
@@ -63,13 +70,15 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
 } {
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'stale'
+    environment.quota_status?.snapshot_state === 'stale' ||
+    environment.quota_status?.snapshot_state === 'unknown'
   ) {
     return {
       fiveHour: { utilization: null, resetAt: null },
       weekly: { utilization: null, resetAt: null },
     }
   }
+  const now = Date.now()
   const groups = environment.account?.quota_groups ?? []
   const fiveHourEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === '5h')
@@ -77,12 +86,12 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   const weeklyEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === 'weekly')
   )
-  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries)
+  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
   const fiveHour =
     fiveHourFromGroups.utilization != null
       ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [])
-  const weekly = pickTightestWindow(weeklyEntries)
+      : pickTightestWindow(environment.account?.quotas ?? [], now)
+  const weekly = pickTightestWindow(weeklyEntries, now)
   return { fiveHour, weekly }
 }
 

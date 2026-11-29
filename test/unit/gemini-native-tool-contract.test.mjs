@@ -36,6 +36,7 @@ function fixture({
   attemptsRepo,
   getRoutingConfig,
   native = false,
+  providerResultCapability = true,
   inferenceEvidence,
   onDispatch,
 } = {}) {
@@ -54,7 +55,7 @@ function fixture({
           resolveTarget: async () => ({
             protocolCapabilities: {
               internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
-              provider_result_v2: true,
+              provider_result_v2: providerResultCapability,
             },
           }),
           openDirectStream: async (_target, opts) => {
@@ -1127,3 +1128,96 @@ test('a late native error cannot become completion evidence or leak in-flight co
     null,
   )
 })
+
+for (const stream of [false, true]) {
+  const text = 'partial or complete answer'
+  const anthropicText = [
+    frame({ type: 'message_start', message: { id: 'msg_evidence', role: 'assistant', content: [] } }),
+    frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }),
+  ]
+  const anthropicReason = (stop_reason) => frame({ type: 'message_delta', delta: { stop_reason } })
+  const anthropicStop = frame({ type: 'message_stop' })
+  const responsesText = frame({ type: 'response.output_text.delta', delta: text })
+  const responseTerminal = (type, status) =>
+    frame({
+      type,
+      response: {
+        id: 'resp_evidence',
+        status,
+        output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
+        ...(status === 'incomplete' ? { incomplete_details: { reason: 'other' } } : {}),
+      },
+    })
+  const chatText = frame({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })
+  const chatFinish = (finish_reason) => frame({ choices: [{ index: 0, delta: {}, finish_reason }] })
+  const done = 'data: [DONE]\n\n'
+  for (const scenario of [
+    {
+      name: 'Anthropic complete',
+      path: '/v1/messages',
+      frames: [...anthropicText, anthropicReason('end_turn'), anthropicStop],
+      valid: true,
+    },
+    {
+      name: 'Anthropic missing message_stop',
+      path: '/v1/messages',
+      frames: [...anthropicText, anthropicReason('end_turn')],
+      valid: false,
+    },
+    {
+      name: 'Anthropic missing stop reason',
+      path: '/v1/messages',
+      frames: [...anthropicText, anthropicStop],
+      valid: false,
+    },
+    {
+      name: 'Anthropic paused turn',
+      path: '/v1/messages',
+      frames: [...anthropicText, anthropicReason('pause_turn'), anthropicStop],
+      valid: false,
+    },
+    {
+      name: 'Responses complete',
+      path: '/v1/responses',
+      frames: [responsesText, responseTerminal('response.completed', 'completed')],
+      valid: true,
+    },
+    {
+      name: 'Responses incomplete',
+      path: '/v1/responses',
+      frames: [responsesText, responseTerminal('response.incomplete', 'incomplete')],
+      valid: false,
+    },
+    {
+      name: 'Responses contradictory status',
+      path: '/v1/responses',
+      frames: [responsesText, responseTerminal('response.completed', 'incomplete')],
+      valid: false,
+    },
+    { name: 'Responses DONE only', path: '/v1/responses', frames: [responsesText, done], valid: false },
+    { name: 'Chat complete', path: '/v1/chat/completions', frames: [chatText, chatFinish('stop'), done], valid: true },
+    {
+      name: 'Chat unknown finish',
+      path: '/v1/chat/completions',
+      frames: [chatText, chatFinish('unknown'), done],
+      valid: false,
+    },
+    { name: 'Chat DONE only', path: '/v1/chat/completions', frames: [chatText, done], valid: false },
+  ]) {
+    test(`native evidence requires actual successful terminal: ${scenario.name} (stream=${stream})`, async () => {
+      const f = fixture({ native: true, providerResultCapability: false, frames: scenario.frames })
+      const response = await f.call(
+        { model, stream, max_tokens: 100, input: 'hello', messages: [{ role: 'user', content: 'hello' }] },
+        { path: scenario.path },
+      )
+      assert.equal(response.status, 200, response.text)
+      const evidence = f.scheduler.completionEvidence(
+        { id: 'env-validation', inference_binding: 'a'.repeat(64) },
+        'socks5h://192.0.2.1:1080',
+      )
+      assert.equal(evidence?.valid === true, scenario.valid)
+      assert.doesNotMatch(response.text, /nativeProtocolCompletion|protocolComplete/)
+      if (scenario.path === '/v1/messages') assert.equal(f.directCalls[0].providerResult, false)
+    })
+  }
+}

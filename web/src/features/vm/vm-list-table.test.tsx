@@ -99,6 +99,59 @@ describe('VM scheduling priority', () => {
 })
 
 describe('VM row interaction and health', () => {
+  it.each(['m', 'l'] as const)(
+    'shows quota notices in the visible %s card body',
+    (size) => {
+      const cases = [
+        {
+          state: 'partial',
+          snapshot_state: 'fresh',
+          label: '部分模型受限（1/2）',
+        },
+        { state: 'unknown', snapshot_state: 'fresh', label: '额度状态未知' },
+        {
+          state: 'unknown',
+          snapshot_state: 'stale',
+          label: '额度快照已过期，待刷新',
+        },
+      ] as const
+      for (const { state, snapshot_state, label } of cases) {
+        const vm = geminiSlot({
+          id: 'quota-gemini',
+          name: 'Gemini',
+          proxy_id: 'proxy-01',
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          runtime_ready: false,
+          billing_ready: false,
+          proxy_ready: true,
+          kernel_version: '0.3.0',
+          created_at: null,
+          updated_at: null,
+          models_discovered: true,
+          models: ['gemini-4-neon-high', 'gemini-4-flash'],
+          account: null,
+          quota_status: {
+            state,
+            snapshot_state,
+            model_count: 2,
+            exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+            unknown_count: state === 'unknown' ? 1 : 0,
+            reset_at: null,
+            checked_at: null,
+          },
+        })
+        const markup = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmRack vms={[vm]} size={size} filter='all' />
+          </QueryClientProvider>
+        )
+        // Attribute-only title text is not visible or accessible on touch cards.
+        expect(markup.replace(/<[^>]*>/g, '')).toContain(label)
+      }
+    }
+  )
+
   it('shows family limits and the waiting children on a Claude root seat', () => {
     const vm: Vm = {
       id: 'vm-01',

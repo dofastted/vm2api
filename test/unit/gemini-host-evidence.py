@@ -313,18 +313,27 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         run = start(host, OAUTH)
         assert host.request("test-chat-status", run) == COMPLETION
         assert evidence(host, OAUTH)["state"] == "completed"
+        oauth_binding = host.view(host.environments[OAUTH])["inference_binding"]
+        with patch.object(host, "_profile_token_state", return_value=(True, False)):
+            bound(host, "refresh", OAUTH)
+        assert host.view(host.environments[OAUTH])["inference_binding"] == oauth_binding
         attempt = "b" * 32
         login.return_value.attempt = attempt
         login.return_value.deadline = float("inf")
         login.return_value.proxy_url = PROXY
         login.return_value.challenge.return_value = {"attempt_id": attempt}
-        login.return_value.finished.return_value = True
+        login.return_value.finished.return_value = False
         assert bound(host, "authorize", OAUTH) == {"attempt_id": attempt}
+        authorizing_binding = host.view(host.environments[OAUTH])["inference_binding"]
+        assert authorizing_binding != oauth_binding
         assert evidence(host, OAUTH) is None
+        login.return_value.finished.return_value = True
         host.cleanup()
         assert host.request("get", {"id": OAUTH})["auth_state"] == "authorized"
         assert evidence(host, OAUTH) is None
         assert host.environments[OAUTH]["profile"] == attempt
+        completed_binding = host.view(host.environments[OAUTH])["inference_binding"]
+        assert completed_binding not in (oauth_binding, authorizing_binding)
 
         start(host)
         assert evidence(host)["state"] == "running"
@@ -332,3 +341,136 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         assert API not in host.last_inference
         assert [e["id"] for e in host.request("list", {})["environments"]] == [OAUTH]
         rejects(lambda: evidence(host), 404)
+
+# Persistent business evidence has a separate authorization generation: routine
+# account checks/model discovery must not erase it, while same-second changes do.
+with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporary:
+    directory = Path(temporary)
+    args = SimpleNamespace(
+        state=directory,
+        uid_base=1000,
+        payload=directory / "payload",
+        payload_source=None,
+        public_key=None,
+        default_public_key=None,
+        default_release_verifier=None,
+        release_verifier=None,
+        egress=None,
+    )
+    legacy = {
+        "id": API,
+        "name": "API",
+        "proxy_id": "first",
+        "slot": 0,
+        "auth_state": "authorized",
+        "auth_method": "api_key",
+        "call_models": [MODEL],
+        "updated_at": STARTED,
+    }
+    state_file = directory / "environments.json"
+    state_file.write_text(json.dumps({API: legacy}))
+    (directory / API).mkdir()
+    (directory / API / "credential.json").write_text(json.dumps({"api_key": KEY}))
+    with (
+        patch.object(impl, "check_root_owned"),
+        patch.object(
+            impl, "read_root_file", side_effect=lambda path, limit: path.read_bytes()
+        ),
+        patch.object(
+            impl,
+            "read_account",
+            return_value={"state": "ok", "models": [MODEL], "checked_at": FINISHED},
+        ),
+        patch.object(impl, "now", return_value=FINISHED),
+    ):
+        host = FixtureHost(args)
+
+        def digest(instance=None):
+            return (instance or host).request("get", {"id": API})["inference_binding"]
+
+        before = digest()
+        # Actually execute normal account refresh, not only the digest helper.
+        bound(host, "refresh")
+        assert digest() == before, "normal account refresh invalidated business evidence"
+        bound(host, "models")
+        assert digest() == before, "model discovery invalidated business evidence"
+        host._request("concurrency-set", {"id": API, "max_concurrency": 2})
+        assert digest() == before, "concurrency adjustment invalidated business evidence"
+        persisted = json.loads(state_file.read_text())[API]
+        assert isinstance(persisted.get("business_evidence_generation"), str)
+        assert len(persisted["business_evidence_generation"]) == 32
+        restarted = FixtureHost(args)
+        assert digest(restarted) == before, "process restart invalidated business evidence"
+
+        # Timestamp is deliberately frozen throughout the remaining changes.
+        bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="second")
+        rebound = digest()
+        assert rebound != before
+        bound(host, "proxy-bind", previous_proxy_id="second", proxy_id="first")
+        assert digest() != before, "same-second round trip resurrected old evidence"
+        stable = digest()
+        bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="first")
+        assert digest() == stable, "no-op proxy bind changed evidence generation"
+        rotated = PROXY.replace("private-proxy", "rotated-proxy")
+        bound(
+            host,
+            "proxy-bind",
+            previous_proxy_id="first",
+            proxy_id="first",
+            proxy_url=rotated,
+        )
+        assert digest() != stable, "same-ID proxy credential change retained evidence"
+        assert digest(FixtureHost(args)) == digest()
+
+        # Runtime cache disappears across restarts, but its egress identity must not.
+        host = FixtureHost(args)
+        before_restart_rebind = digest()
+        bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="first")
+        assert digest() != before_restart_rebind, "restart hid same-ID proxy change"
+        original_egress_binding = digest()
+        host = FixtureHost(args)
+        bound(
+            host,
+            "proxy-bind",
+            previous_proxy_id="first",
+            proxy_id="first",
+            proxy_url=rotated,
+        )
+        assert digest() != before_restart_rebind, (
+            "restart round trip resurrected prior proof"
+        )
+        host = FixtureHost(args)
+        bound(host, "proxy-bind", previous_proxy_id="first", proxy_id="first")
+        assert digest() != original_egress_binding
+        unchanged = digest()
+        host = FixtureHost(args)
+        bound(host, "refresh")
+        assert digest() == unchanged, "same egress refresh after restart invalidated proof"
+        host = FixtureHost(args)
+        bound(host, "refresh", egress_options={"domain_forward": True})
+        assert digest() != unchanged, "same URL changed egress options retained proof"
+        inference_snapshot = dict(host.environments[API])
+        before_infer = digest()
+        host._remember_runtime_proxy(inference_snapshot, rotated)
+        after_infer = digest()
+        assert after_infer != before_infer, (
+            "inference snapshot did not update persisted generation"
+        )
+        assert digest(FixtureHost(args)) == after_infer
+        host._remember_runtime_proxy(inference_snapshot, PROXY)
+        assert digest() == after_infer, (
+            "stale inference snapshot changed newer authorization binding"
+        )
+        assert host._runtime_proxy_entry(API)[1] == rotated
+        snapshot = json.dumps(host.request("list", {}))
+        assert "business_evidence_egress" not in snapshot
+        assert "private-proxy" not in state_file.read_text()
+        assert "rotated-proxy" not in state_file.read_text()
+
+        generation = host.environments[API]["business_evidence_generation"]
+        host.touch_environment(host.environments[API])
+        host.save()
+        assert host.environments[API]["business_evidence_generation"] != generation
+        assert digest(FixtureHost(args)) == digest()
+        host._request("disable", {"id": API})
+        assert digest() != stable

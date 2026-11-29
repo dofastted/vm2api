@@ -6,7 +6,7 @@ import {
   completedInferenceEvidence,
   INFERENCE_EVIDENCE_TTL_MS,
 } from '../../src/lib/gemini/inference-evidence.mjs'
-import { summarizeGeminiQuota } from '../../src/lib/gemini/quota-admission.mjs'
+import { summarizeGeminiQuota, evaluateGeminiQuota } from '../../src/lib/gemini/quota-admission.mjs'
 
 test('completion evidence survives store recreation but not identity/proxy changes or expiry', () => {
   let clock = Date.parse('2026-11-29T00:00:00Z')
@@ -221,5 +221,31 @@ test('completion evidence persists in SQLite settings across connection restart'
   } finally {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a known window does not hide other unknown or expired applicable quota windows', () => {
+  const now = Date.parse('2026-11-29T00:00:00Z')
+  const future = new Date(now + 3600000).toISOString()
+  const past = new Date(now - 1000).toISOString()
+  const model = 'gemini-4-neon-high'
+  for (const second of [
+    { id: 'gemini-weekly', remaining_fraction: null, reset_at: future },
+    { id: 'gemini-weekly', remaining_fraction: 0.5, reset_at: past },
+    { id: 'gemini-weekly', remaining_fraction: 0, reset_at: past },
+  ]) {
+    const account = {
+      checked_at: new Date(now).toISOString(),
+      quota_groups: [{ windows: [{ id: 'gemini-5h', remaining_fraction: 0.5, reset_at: future }, second] }],
+    }
+    const summary = summarizeGeminiQuota(account, [model], now)
+    assert.equal(summary.state, 'unknown')
+    assert.equal(summary.unknown_count, 1)
+    assert.equal(
+      evaluateGeminiQuota(account, { publicId: model, upstreamModel: model, quotaGroup: 'gemini' }, now).exhausted,
+      false,
+    )
+    account.quota_groups[0].windows[0].remaining_fraction = 0
+    assert.equal(summarizeGeminiQuota(account, [model], now).state, 'exhausted')
   }
 })

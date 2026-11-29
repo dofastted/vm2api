@@ -243,7 +243,7 @@ export function GeminiSlotStatus({
         <StatusMark variant='pill' tone={status.tone} />
         {note(aside, 'shrink-0')}
       </span>
-      {note(warn ?? run ?? inference.text)}
+      {note(warn ?? geminiQuotaLabel(environment) ?? run ?? inference.text)}
     </span>
   )
 }

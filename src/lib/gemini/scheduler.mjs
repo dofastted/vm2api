@@ -1055,6 +1055,10 @@ function nativeToolContract(body, protocol) {
   }
 }
 
+// Native protocol completion is stricter than response normalization. Keep this
+// evidence-only state private so it cannot leak through returned result spreads.
+const nativeProtocolCompletion = new WeakMap()
+
 async function consumePassthroughStreamResponse(
   response,
   {
@@ -1097,6 +1101,10 @@ async function consumePassthroughStreamResponse(
   let stopReason = 'stop'
   let finishReason = ''
   let sawFinish = false
+  let protocolComplete = false
+  let protocolIncomplete = false
+  let anthropicStopReason = ''
+  let anthropicMessageStop = false
   let sawChunk = false
   let committed = false
   let firstThinkingAt = 0
@@ -1351,6 +1359,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'message_delta') {
         const sr = payload?.delta?.stop_reason
         if (typeof sr === 'string' && sr) {
+          anthropicStopReason = sr
           sawFinish = true
           stopReason =
             sr === 'tool_use'
@@ -1383,6 +1392,7 @@ async function consumePassthroughStreamResponse(
         return
       }
       if (evType === 'message_stop') {
+        anthropicMessageStop = true
         sawFinish = true
         pushDownstreamFrame(wireFrame, { isTerminal: true })
         return
@@ -1573,6 +1583,8 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.completed' || evType === 'response.incomplete') {
         sawFinish = true
         const resp = payload?.response
+        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
+        protocolIncomplete ||= !protocolComplete
         if (resp && typeof resp === 'object') {
           responsesObject = resp
           if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
@@ -1781,6 +1793,8 @@ async function consumePassthroughStreamResponse(
           chunkHasFinish = true
           finishReason = choice.finish_reason
           const fr = choice.finish_reason.toLowerCase()
+          protocolComplete = ['stop', 'tool_calls', 'function_call'].includes(fr)
+          protocolIncomplete ||= !protocolComplete
           stopReason =
             fr === 'tool_calls' || fr === 'function_call'
               ? 'tool'
@@ -1892,6 +1906,8 @@ async function consumePassthroughStreamResponse(
         chunkHasFinish = true
         finishReason = cand.finishReason
         const fr = cand.finishReason.toUpperCase()
+        protocolComplete = fr === 'STOP'
+        protocolIncomplete ||= !protocolComplete
         stopReason =
           fr === 'MAX_TOKENS'
             ? 'length'
@@ -2206,7 +2222,7 @@ async function consumePassthroughStreamResponse(
   }
 
   const finalResponsesId = providerResponseId || responsesId
-  return {
+  const result = {
     id:
       wireProtocol === 'anthropic'
         ? anthropicMessageId
@@ -2240,6 +2256,13 @@ async function consumePassthroughStreamResponse(
     },
     timing: timing.snapshot(),
   }
+  nativeProtocolCompletion.set(
+    result,
+    wireProtocol === 'anthropic'
+      ? anthropicMessageStop && ['end_turn', 'tool_use', 'stop_sequence'].includes(anthropicStopReason)
+      : protocolComplete && !protocolIncomplete,
+  )
+  return result
 }
 
 async function consumeStreamResponse(
@@ -4151,7 +4174,11 @@ export function createGeminiScheduler({
               latency_ms: attemptLatencyMs,
             })
             if (
-              completedInferenceEvidence(collected, { localToolDrain: isLocalToolDrain, cancelled: signal?.aborted })
+              completedInferenceEvidence(collected, {
+                localToolDrain: isLocalToolDrain,
+                cancelled: signal?.aborted,
+                protocolComplete: nativeProtocolCompletion.get(collected) ?? true,
+              })
             ) {
               inferenceEvidence.record(id, inferenceEvidenceBinding(account, proxyUrl), {
                 model: resolved.publicId,

@@ -17,7 +17,11 @@ export function inferenceEvidenceBinding(environment, proxyUrl) {
     .digest('hex')
 }
 
-export function completedInferenceEvidence(result, { localToolDrain = false, cancelled = false } = {}) {
+export function completedInferenceEvidence(
+  result,
+  { localToolDrain = false, cancelled = false, protocolComplete = true } = {},
+) {
+  if (!protocolComplete) return false
   if (!result || localToolDrain || cancelled || result.error || result.sawFinish !== true) return false
   if (isPlanLimitMessage(result.text || '')) return false
   if (

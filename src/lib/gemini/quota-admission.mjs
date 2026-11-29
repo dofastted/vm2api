@@ -102,17 +102,22 @@ export function summarizeGeminiQuota(account, enabledModels, now = Date.now()) {
     const resolved = resolveUpstreamModel(classified.public_id, models, { catalogIndex })
     if (!resolved) continue
     const state = evaluateGeminiQuota(account, resolved, now)
-    const known = applicableQuotaWindows(account, resolved).some((window) => {
-      const fraction = window.remaining_fraction
-      const reset = Date.parse(window.reset_at || '')
-      return (
-        typeof fraction === 'number' &&
-        Number.isFinite(fraction) &&
-        fraction >= 0 &&
-        fraction <= 1 &&
-        (!Number.isFinite(reset) || reset > now)
-      )
-    })
+    const windows = applicableQuotaWindows(account, resolved)
+    // Admission can remain open while quota data is incomplete. Every supplied
+    // applicable window must be current and known before the panel claims availability.
+    const known =
+      windows.length > 0 &&
+      windows.every((window) => {
+        const fraction = window.remaining_fraction
+        const reset = Date.parse(window.reset_at || '')
+        return (
+          typeof fraction === 'number' &&
+          Number.isFinite(fraction) &&
+          fraction >= 0 &&
+          fraction <= 1 &&
+          (!Number.isFinite(reset) || reset > now)
+        )
+      })
     states.push({ model: resolved.publicId, ...state, known })
   }
   const exhausted = states.filter((state) => state.exhausted)
