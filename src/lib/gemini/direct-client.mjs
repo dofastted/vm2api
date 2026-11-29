@@ -439,16 +439,97 @@ const ERROR_TYPE_TO_HTTP = Object.freeze({
   timeout_error: 504,
 })
 
-const SESSION_CONFLICT_WORKER_CODES = new Set([
+export const SESSION_CONFLICT_WORKER_CODES = new Set([
   'tool_continuation_aborted',
+  'tool_continuation_expired',
   'gemini_session_conflict',
   'session_conflict',
   'tool_continuation_already_settled',
   'tool_continuation_in_flight',
-  'partial_output_nonretryable',
   'no_suspended_turn',
   'duplicate_request',
   'session_busy',
+])
+
+export const WORKER_INVALID_REQUEST_CODES = new Set([
+  'invalid_request',
+  'invalid_json',
+  'invalid_envelope',
+  'invalid_wire_protocol',
+  'body_read',
+  'invalid_request_id',
+  'invalid_model',
+  'model_not_compatible',
+  'invalid_stream',
+  'unsupported_field',
+  'unsupported_parameter',
+  'invalid_system_prompt',
+  'invalid_system_prompt_mode',
+  'invalid_crag_prompt',
+  'invalid_rules_config',
+  'invalid_image_request',
+  'invalid_web_request',
+  'invalid_tools',
+  'unsupported_tool',
+  'invalid_messages',
+  'empty_prompt',
+  'unmatched_tool_result',
+  'invalid_conversation',
+  'invalid_conversation_id',
+  'prompt_part_too_long',
+  'invalid_media',
+  'unsupported_media_type',
+  'gemini_invalid_request',
+])
+
+export const WORKER_INVALID_OUTPUT_502_CODES = new Set([
+  'empty_upstream_stream',
+  'acp_executor_error',
+  'acp_model_unspecified',
+  'acp_turn_failed',
+  'acp_process_failed',
+  'acp_missing_session_id',
+  'upstream_size',
+  'malformed_function_call',
+  'unexpected_tool_call',
+  'too_many_tool_calls',
+  'abnormal_finish_other',
+  'gemini_inference_invalid_output',
+])
+
+export const WORKER_BUSY_503_CODES = new Set(['queue_full', 'input_busy', 'ring_full', 'gemini_operation_busy'])
+
+export const WORKER_UNAVAILABLE_503_CODES = new Set([
+  'acp_worker_draining',
+  'native_unavailable',
+  'kernel_stopping',
+  'worker_channel_closed',
+  'account_circuit_open',
+  'account_pool_unavailable',
+  'no_calibrated_accounts',
+  'acp_spawn_failed',
+  'acp_stdio_error',
+  'acp_binary_unavailable',
+  'acp_binary_digest_mismatch',
+  'agy_binary_missing',
+  'agy_binary_unconfigured',
+  'slot_guard_error',
+  'slot_handshake_failed',
+  'slot_spawn_failed',
+  'slot_shm_required',
+  'slot_exe_digest_mismatch',
+  'gemini_native_worker_unavailable',
+])
+
+export const WORKER_TIMEOUT_CODES = new Set([
+  'first_byte_timeout',
+  'turn_timeout',
+  'idle_timeout',
+  'queue_timeout',
+  'body_timeout',
+  'control_timeout',
+  'upstream_timeout',
+  'gemini_inference_timeout',
 ])
 
 function validHttpErrorStatus(val) {
@@ -518,6 +599,31 @@ export function extractCragErrorFields(payload) {
   const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
   const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
 
+  const nestedDetailsObj =
+    nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
+      ? nested.details
+      : obj.details && typeof obj.details === 'object' && !Array.isArray(obj.details)
+        ? obj.details
+        : null
+
+  const retryable =
+    typeof obj.retryable === 'boolean'
+      ? obj.retryable
+      : typeof nested?.retryable === 'boolean'
+        ? nested.retryable
+        : typeof nestedDetailsObj?.retryable === 'boolean'
+          ? nestedDetailsObj.retryable
+          : null
+
+  const failoverable =
+    typeof obj.failoverable === 'boolean'
+      ? obj.failoverable
+      : typeof nested?.failoverable === 'boolean'
+        ? nested.failoverable
+        : typeof nestedDetailsObj?.failoverable === 'boolean'
+          ? nestedDetailsObj.failoverable
+          : null
+
   const contentRejected =
     obj.content_rejected === true ||
     nested?.content_rejected === true ||
@@ -534,6 +640,8 @@ export function extractCragErrorFields(payload) {
     errorType,
     retryAfterMs,
     contentRejected,
+    retryable,
+    failoverable,
   }
 }
 
@@ -696,7 +804,15 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
     if (code) err.workerCode = code
     if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
+    if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
+    if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
+    return err
+  }
+  const markNonRetryableRequestError = (err) => {
+    if (typeof extracted.retryable !== 'boolean') err.retryable = false
+    if (typeof extracted.failoverable !== 'boolean') err.failoverable = false
+    err.tripCircuit = false
     return err
   }
   if (code && LICENSE_ERROR_CODES.has(code)) {
@@ -706,41 +822,63 @@ export function mapCragWorkerError(httpStatus, payload) {
     return makeErr(503, code, message || GEMINI_LICENSE_MESSAGES[code] || code)
   }
   const effectiveStatus = upstream ?? httpStatus
-  if (code === 'unsupported_turn') return makeErr(400, 'gemini_unsupported_turn', message)
-  if (
-    code === 'invalid_envelope' ||
-    code === 'invalid_json' ||
-    code === 'invalid_wire_protocol' ||
-    code === 'invalid_conversation'
-  ) {
-    return makeErr(400, 'gemini_invalid_request', message)
+  if (code === 'unsupported_turn' || code === 'gemini_unsupported_turn') {
+    return markNonRetryableRequestError(makeErr(400, 'gemini_unsupported_turn', message))
   }
-  if (code === 'empty_upstream_stream' || code === 'acp_executor_error' || code === 'acp_model_unspecified') {
+  if (code === 'request_size') {
+    return markNonRetryableRequestError(makeErr(413, 'gemini_invalid_request', message))
+  }
+  if (code && WORKER_INVALID_REQUEST_CODES.has(code)) {
+    return markNonRetryableRequestError(makeErr(400, 'gemini_invalid_request', message))
+  }
+  if (code === 'partial_output_nonretryable') {
+    const err = makeErr(502, 'gemini_inference_invalid_output', message)
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return err
+  }
+  if (code === 'acp_builtin_tool_denied') {
+    const err = makeErr(502, 'gemini_inference_invalid_output', message)
+    if (typeof extracted.retryable !== 'boolean') err.retryable = true
+    err.failoverable = typeof extracted.failoverable === 'boolean' ? extracted.failoverable : false
+    err.tripCircuit = false
+    return err
+  }
+  if (code === 'acp_models_uninitialized') {
+    const err = makeErr(502, 'gemini_inference_invalid_output', message)
+    if (typeof extracted.retryable !== 'boolean') err.retryable = true
+    if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
+    return err
+  }
+  if (code && WORKER_INVALID_OUTPUT_502_CODES.has(code)) {
     return makeErr(502, 'gemini_inference_invalid_output', message)
   }
-  if (
-    code === 'queue_full' ||
-    code === 'native_unavailable' ||
-    code === 'kernel_stopping' ||
-    code === 'slot_shm_required' ||
-    code === 'account_circuit_open'
-  ) {
-    return makeErr(503, code === 'queue_full' ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
+  if (code && (WORKER_BUSY_503_CODES.has(code) || WORKER_UNAVAILABLE_503_CODES.has(code))) {
+    const err = makeErr(
+      503,
+      WORKER_BUSY_503_CODES.has(code) ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable',
+      message,
+    )
+    if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
+    return err
   }
-  if (
-    code === 'first_byte_timeout' ||
-    code === 'turn_timeout' ||
-    code === 'idle_timeout' ||
-    code === 'queue_timeout' ||
-    effectiveStatus === 504 ||
-    effectiveStatus === 408
-  ) {
+  if ((code && WORKER_TIMEOUT_CODES.has(code)) || effectiveStatus === 504 || effectiveStatus === 408) {
     return makeErr(504, 'gemini_inference_timeout', message)
   }
-  if (code === 'cancelled' || extracted.detailReasons.includes('cancelled')) {
-    return makeErr(499, 'gemini_inference_cancelled', message)
+  if (
+    code === 'cancelled' ||
+    code === 'caller_disconnected' ||
+    code === 'gemini_inference_cancelled' ||
+    extracted.detailReasons.includes('cancelled')
+  ) {
+    const err = makeErr(499, 'gemini_inference_cancelled', message)
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return err
   }
-  if (effectiveStatus === 429) {
+  if (effectiveStatus === 429 || code === 'gemini_quota_exhausted' || code === 'gemini_content_rejected') {
     const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
     if (extracted.retryAfterMs != null) {
@@ -750,7 +888,22 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (extracted.upstreamReason) {
       err.upstreamReason = extracted.upstreamReason
     }
-    if (contentRejected) err.contentRejected = true
+    if (contentRejected) {
+      err.contentRejected = true
+      err.retryable = false
+      err.failoverable = false
+      err.tripCircuit = false
+    } else {
+      const reasonUpper =
+        typeof extracted.upstreamReason === 'string' ? extracted.upstreamReason.trim().toUpperCase() : ''
+      const isHardQuota = reasonUpper === 'QUOTA_EXHAUSTED' || reasonUpper === 'INSUFFICIENT_G1_CREDITS_BALANCE'
+      if (typeof extracted.retryable !== 'boolean') {
+        err.retryable = !isHardQuota
+      }
+      if (typeof extracted.failoverable !== 'boolean') {
+        err.failoverable = true
+      }
+    }
     return err
   }
   if (
@@ -762,12 +915,35 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (effectiveStatus === 409) {
     return makeErr(409, 'gemini_inference_failed', message || `Upstream HTTP 409 (${code})`)
   }
-  if (effectiveStatus === 401 || code === 'gemini_oauth_required') return makeErr(401, 'gemini_oauth_required', message)
-  if (effectiveStatus === 403 || code === 'gemini_auth_failed' || code === 'gemini_account_suspended') {
+  if (
+    effectiveStatus === 401 ||
+    code === 'gemini_oauth_required' ||
+    code === 'oauth_refresh_failed' ||
+    code === 'unauthorized'
+  ) {
+    return makeErr(401, 'gemini_oauth_required', message)
+  }
+  if (
+    effectiveStatus === 403 ||
+    code === 'gemini_auth_failed' ||
+    code === 'gemini_account_suspended' ||
+    code === 'gemini_account_ineligible' ||
+    code === 'gemini_account_verification_required' ||
+    code === 'gemini_client_unsupported' ||
+    code === 'gemini_location_unsupported' ||
+    code === 'permission_denied' ||
+    code === 'forbidden'
+  ) {
     return mapEffective403(obj, message, makeErr, extracted)
+  }
+  if (code === 'conversation_not_found' || code === 'resume_not_found' || code === 'mcp_slot_not_found') {
+    return markNonRetryableRequestError(makeErr(404, 'gemini_invalid_request', message))
   }
   if (effectiveStatus === 404 || code === 'model_not_found' || code === 'gemini_model_unavailable') {
     return makeErr(404, 'gemini_model_unavailable', message)
+  }
+  if (effectiveStatus === 400 || effectiveStatus === 413 || effectiveStatus === 422) {
+    return markNonRetryableRequestError(makeErr(effectiveStatus === 413 ? 413 : 400, 'gemini_invalid_request', message))
   }
   if (code === 'upstream_overloaded' || code === 'overloaded' || effectiveStatus === 529) {
     const err = makeErr(529, 'gemini_upstream_unavailable', message || 'Upstream overloaded. Please retry shortly.')
@@ -830,13 +1006,37 @@ export function targetSupportsCleanAcpText(target) {
   )
 }
 
-function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
+export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
   const capabilities = Array.isArray(rawCaps) ? rawCaps.filter((c) => typeof c === 'string' && c.trim()) : []
   const pc = rawProtoCaps && typeof rawProtoCaps === 'object' && !Array.isArray(rawProtoCaps) ? rawProtoCaps : {}
   const internalWireProtocols = Array.isArray(pc.internal_wire_protocols)
     ? pc.internal_wire_protocols.filter((p) => typeof p === 'string' && VALID_WIRE_PROTOCOLS.has(p))
     : []
+  const extraProtoCaps = {}
+  for (const [key, val] of Object.entries(pc)) {
+    if (
+      !key ||
+      key === 'internal_wire_protocols' ||
+      key === 'provider_result_v2' ||
+      key === 'per_session_mcp' ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
+      continue
+    }
+    if (
+      typeof val === 'boolean' ||
+      (typeof val === 'number' && Number.isFinite(val)) ||
+      typeof val === 'string' ||
+      Array.isArray(val) ||
+      (val && typeof val === 'object')
+    ) {
+      extraProtoCaps[key] = val
+    }
+  }
   const protocolCapabilities = {
+    ...extraProtoCaps,
     ...(internalWireProtocols.length ? { internal_wire_protocols: internalWireProtocols } : {}),
     ...(pc.provider_result_v2 === true ? { provider_result_v2: true } : {}),
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),

@@ -407,7 +407,7 @@ INFER_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RUN_TTL = 150
 # Idle TTL for burst agy slots above min_warm_slots inside craggemini pool.
 # Resident NativeSession & min_warm_slots=1 base agy process are NEVER reaped for idle time.
-NATIVE_SESSION_TTL = 600
+NATIVE_SESSION_TTL = 1800
 NATIVE_HEALTH_FAIL_THRESHOLD = 3
 NATIVE_HEALTH_POLL_INTERVAL = 15.0
 NATIVE_WARM_BACKOFF_MIN = 2.0
@@ -440,7 +440,7 @@ DEFAULT_RUNTIME_POLICY = {
     "circuit_open_ms": 30000,
     "eligibility_probe_interval_secs": int(ELIGIBILITY_PROBE_INTERVAL),
     "sticky_enabled": True,
-    "sticky_ttl_secs": 3600,
+    "sticky_ttl_secs": 1800,
     "require_shm": True,
     "shm_request_mb": 16,
     "shm_response_mb": 16,
@@ -488,6 +488,38 @@ def normalize_runtime_policy(raw=None, base=None):
         MAX_CONCURRENCY,
         merged["max_sessions_per_account"],
     )
+    raw_live_acp = pool.get(
+        "max_live_acp_sessions_per_account",
+        raw.get("max_live_acp_sessions_per_account"),
+    )
+    if raw_live_acp is not None:
+        merged["max_live_acp_sessions_per_account"] = _clamp_policy_int(
+            raw_live_acp,
+            1,
+            MAX_CONCURRENCY,
+            merged.get(
+                "max_live_acp_sessions_per_account",
+                merged["max_sessions_per_account"],
+            ),
+        )
+    raw_rules_mode = pool.get("rules_mode", raw.get("rules_mode"))
+    if isinstance(raw_rules_mode, str) and raw_rules_mode.strip().lower() in (
+        "official",
+        "zero",
+    ):
+        merged["rules_mode"] = raw_rules_mode.strip().lower()
+        if merged["rules_mode"] == "zero":
+            merged.pop("rules_text", None)
+    if "rules_text" in pool or "rules_text" in raw:
+        raw_rules_text = pool.get("rules_text", raw.get("rules_text"))
+        if raw_rules_text is None or raw_rules_text == "":
+            merged.pop("rules_text", None)
+        elif (
+            isinstance(raw_rules_text, str)
+            and merged.get("rules_mode") != "zero"
+            and _valid_account_rules_text(raw_rules_text)
+        ):
+            merged["rules_text"] = raw_rules_text
     raw_probe_interval = pool.get(
         "eligibility_probe_interval_secs", raw.get("eligibility_probe_interval_secs")
     )
@@ -580,9 +612,255 @@ def normalize_runtime_policy(raw=None, base=None):
     return merged
 
 
-def runtime_policy_to_kernel_patch(policy):
+MAX_ACCOUNT_RULES_TEXT_BYTES = 24000
+ACCOUNT_RULES_MODES = frozenset({"official", "zero"})
+
+# Exact #[serde(deny_unknown_fields)] allowlists verified against CRAGGemini 0.5.7
+# (src/main.rs::Config, src/pool.rs::PolicyPatch, src/binding.rs::AccountBindingConfig).
+KERNEL_BASE_CONFIG_FIELDS = frozenset(
+    {
+        "run_dir",
+        "internal_token",
+        "external_api_token",
+        "session_id",
+        "model",
+        "agy_sha256",
+        "timeout_ms",
+        "first_byte_timeout_ms",
+        "idle_timeout_ms",
+        "queue_timeout_ms",
+        "max_queue",
+        "vm_id",
+        "license_dir",
+        "host_license_dir",
+        "shm_path",
+        "shm_request_bytes",
+        "shm_response_bytes",
+        "mcp_tool_timeout_ms",
+        "mcp_config_path",
+        "resume_conversation_id",
+        "agy_bin",
+        "bridge_so",
+        "verify_agy_sha256",
+        "acp_mode",
+        "allowed_agy_sha256s",
+        "acp_include_default_customizations",
+        "acp_startup_timeout_ms",
+        "acp_max_sessions_per_worker",
+        "strict_unique_proxy",
+        "require_proxy_calibration",
+        "auto_calibrate_on_start",
+        "max_concurrency",
+        "session_idle_ttl_secs",
+        "system_prompt_mode",
+        "strategy",
+        "max_accounts",
+        "sticky_enabled",
+        "sticky_ttl_secs",
+        "require_shm",
+        "circuit_failure_threshold",
+        "circuit_open_ms",
+        "memory_limit_bytes",
+        "memory_reserve_bytes",
+        "slot_memory_estimate_bytes",
+        "slot_rss_soft_limit_bytes",
+        "global_max_slots",
+        "accounts",
+    }
+)
+
+KERNEL_CAPABILITY_CONFIG_FIELDS = {
+    "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+}
+
+KERNEL_BASE_POLICY_PATCH_FIELDS = frozenset(
+    {
+        "strategy",
+        "max_accounts",
+        "sticky_enabled",
+        "sticky_ttl_secs",
+        "require_shm",
+        "circuit_failure_threshold",
+        "circuit_open_ms",
+    }
+)
+
+KERNEL_CAPABILITY_POLICY_PATCH_FIELDS = {
+    "acp_process_per_session_v1": frozenset(
+        {"max_live_acp_sessions_per_account", "session_idle_ttl_secs"}
+    ),
+}
+
+ACCOUNT_BINDING_BASE_FIELDS = frozenset(
+    {
+        "account_id",
+        "env_id",
+        "agy_home",
+        "work_dir",
+        "run_dir",
+        "proxy_id",
+        "proxy_url",
+        "proxy_sha256",
+        "netns_transparent_egress",
+        "max_concurrency",
+        "min_warm_slots",
+        "session_idle_ttl_secs",
+        "model",
+        "agy_bin",
+        "bridge_so",
+        "agy_args",
+        "netns",
+        "oauth_proxy_required",
+        "allow_loopback_proxy",
+        "calibration_target",
+        "vm_id",
+        "license_dir",
+        "enabled",
+    }
+)
+
+ACCOUNT_BINDING_CAPABILITY_FIELDS = {
+    "account_rules_v1": frozenset({"rules_mode", "rules_text"}),
+    "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+}
+
+
+def _valid_account_rules_text(text):
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if len(text.encode("utf-8")) > MAX_ACCOUNT_RULES_TEXT_BYTES:
+        return False
+    for ch in text:
+        code_pt = ord(ch)
+        if (code_pt < 0x20 or code_pt == 0x7F or 0x80 <= code_pt <= 0x9F) and ch not in (
+            "\n",
+            "\r",
+            "\t",
+        ):
+            return False
+    return True
+
+
+def extract_account_rules_fields(env, policy=None):
+    raw_mode = env.get("rules_mode") if isinstance(env, dict) else None
+    if raw_mode is None and isinstance(policy, dict):
+        raw_mode = policy.get("rules_mode")
+    mode = (
+        raw_mode.strip().lower()
+        if isinstance(raw_mode, str) and raw_mode.strip().lower() in ACCOUNT_RULES_MODES
+        else None
+    )
+    has_env_text = isinstance(env, dict) and "rules_text" in env
+    raw_text = (
+        env.get("rules_text")
+        if has_env_text
+        else (policy.get("rules_text") if isinstance(policy, dict) else None)
+    )
+    out = {}
+    if mode is not None:
+        out["rules_mode"] = mode
+    if mode != "zero" and _valid_account_rules_text(raw_text):
+        out["rules_text"] = raw_text
+    return out
+
+
+def normalize_capabilities_set(capabilities):
+    if not capabilities or not isinstance(capabilities, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(c.strip() for c in capabilities if isinstance(c, str) and c.strip())
+
+
+def read_payload_manifest_capabilities(payload_dir):
+    if payload_dir is None:
+        return frozenset()
+    manifest_path = Path(payload_dir) / "manifest.json"
+    try:
+        raw = read_root_file(manifest_path, 65536)
+        doc = json.loads(raw)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return frozenset()
+    caps = doc.get("capabilities") if isinstance(doc, dict) else None
+    return normalize_capabilities_set(caps)
+
+
+def _host_payload_capabilities(host):
+    if host is None:
+        return frozenset()
+    getter = getattr(host, "payload_capabilities", None)
+    if callable(getter):
+        try:
+            return normalize_capabilities_set(getter())
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return frozenset()
+    direct_caps = getattr(host, "capabilities", None)
+    if direct_caps is not None:
+        return normalize_capabilities_set(direct_caps)
+    payload_dir = getattr(host, "payload", None) or getattr(host, "payload_source", None)
+    return read_payload_manifest_capabilities(payload_dir)
+
+
+def _worker_effective_capabilities(worker, host=None):
+    if worker is not None:
+        last_health = getattr(worker, "_last_health", None)
+        if isinstance(last_health, dict) and isinstance(last_health.get("capabilities"), list):
+            return normalize_capabilities_set(last_health["capabilities"])
+        direct_caps = getattr(worker, "capabilities", None)
+        if direct_caps is not None:
+            return normalize_capabilities_set(direct_caps)
+    return _host_payload_capabilities(
+        host if host is not None else getattr(worker, "host", None)
+    )
+
+
+def strip_unsupported_account_binding(
+    binding, *, capabilities=None, allow_upsert_flags=False
+):
+    if not isinstance(binding, dict):
+        return binding
+    caps = normalize_capabilities_set(capabilities)
+    allowed = set(ACCOUNT_BINDING_BASE_FIELDS)
+    if allow_upsert_flags:
+        allowed.add("auto_calibrate")
+    for cap_name, fields in ACCOUNT_BINDING_CAPABILITY_FIELDS.items():
+        if cap_name in caps:
+            allowed.update(fields)
+    for key in list(binding.keys()):
+        if key not in allowed:
+            binding.pop(key, None)
+    if "rules_mode" in binding:
+        raw_mode = binding.get("rules_mode")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ACCOUNT_RULES_MODES:
+            binding.pop("rules_mode", None)
+        else:
+            binding["rules_mode"] = raw_mode.strip().lower()
+    if binding.get("rules_mode") == "zero" or (
+        "rules_text" in binding and not _valid_account_rules_text(binding.get("rules_text"))
+    ):
+        binding.pop("rules_text", None)
+    return binding
+
+
+def strip_unsupported_policy_patch(patch, version=None, *, capabilities=None):
+    if not isinstance(patch, dict):
+        return patch
+    if kernel_policy_rejected_by_payload(version):
+        for field in KERNEL_POLICY_FIELDS:
+            patch.pop(field, None)
+    caps = normalize_capabilities_set(capabilities)
+    allowed = set(KERNEL_BASE_POLICY_PATCH_FIELDS)
+    for cap_name, fields in KERNEL_CAPABILITY_POLICY_PATCH_FIELDS.items():
+        if cap_name in caps:
+            allowed.update(fields)
+    for key in list(patch.keys()):
+        if key not in allowed:
+            patch.pop(key, None)
+    return patch
+
+
+def runtime_policy_to_kernel_patch(policy, *, capabilities=None, version=None):
     pol = normalize_runtime_policy(policy)
-    return {
+    caps = normalize_capabilities_set(capabilities)
+    patch = {
         "strategy": pol["strategy"],
         "max_accounts": pol["accounts_per_daemon"],
         "sticky_enabled": pol["sticky_enabled"],
@@ -591,6 +869,12 @@ def runtime_policy_to_kernel_patch(policy):
         "circuit_failure_threshold": pol["circuit_failure_threshold"],
         "circuit_open_ms": pol["circuit_open_ms"],
     }
+    if "acp_process_per_session_v1" in caps:
+        patch["max_live_acp_sessions_per_account"] = pol.get(
+            "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
+        )
+        patch["session_idle_ttl_secs"] = pol["session_idle_ttl_secs"]
+    return strip_unsupported_policy_patch(patch, version=version, capabilities=caps)
 
 
 # The kernel understands these scheduling / SHM keys only from 0.4.5 on. #1704 began
@@ -649,12 +933,28 @@ def kernel_policy_rejected_by_payload(version):
     return parsed is not None and parsed < KERNEL_POLICY_MIN_PAYLOAD
 
 
-def strip_unsupported_kernel_policy(kernel_cfg, version):
-    """Drop policy keys a payload known to predate 0.4.5 would reject."""
-    if not kernel_policy_rejected_by_payload(version):
+def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
+    """Drop config & account keys unsupported by the target payload version or capabilities."""
+    if not isinstance(kernel_cfg, dict):
         return kernel_cfg
-    for field in KERNEL_POLICY_FIELDS:
-        kernel_cfg.pop(field, None)
+    if kernel_policy_rejected_by_payload(version):
+        for field in KERNEL_POLICY_FIELDS:
+            kernel_cfg.pop(field, None)
+    caps = normalize_capabilities_set(capabilities)
+    allowed_top = set(KERNEL_BASE_CONFIG_FIELDS)
+    for cap_name, fields in KERNEL_CAPABILITY_CONFIG_FIELDS.items():
+        if cap_name in caps:
+            allowed_top.update(fields)
+    for key in list(kernel_cfg.keys()):
+        if key not in allowed_top:
+            kernel_cfg.pop(key, None)
+    accounts = kernel_cfg.get("accounts")
+    if isinstance(accounts, list):
+        for account in accounts:
+            if isinstance(account, dict):
+                strip_unsupported_account_binding(
+                    account, capabilities=caps, allow_upsert_flags=False
+                )
     return kernel_cfg
 BLOCKING_ACCOUNT_ELIGIBILITIES = frozenset(
     {
@@ -2490,6 +2790,7 @@ class NativeAgy(Agy):
             "/tmp/craggemini/" + native_module_impl.ELIGIBILITY_LOG_FILE,
         ]
         pol = normalize_runtime_policy(getattr(self.host, "runtime_policy", None))
+        caps = _host_payload_capabilities(getattr(self, "host", None))
         kernel_cfg = {
             "run_dir": "/tmp/craggemini",
             "internal_token": self.native_token,
@@ -2512,6 +2813,9 @@ class NativeAgy(Agy):
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "max_live_acp_sessions_per_account": pol.get(
+                "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
+            ),
             "vm_id": self.environment["id"],
             "license_dir": "/run/kin/crag-license",
             "host_license_dir": "/run/kin/crag-host",
@@ -2519,40 +2823,42 @@ class NativeAgy(Agy):
         if self.pool_mode:
             # Inside vm2agy<slot>, kin-egress enforces kernel-level fail-closed SOCKS5 routing
             # under a separate UID; pass only the proxy_sha256 digest (never raw credentials).
+            acc_cfg = {
+                "account_id": self.environment["id"],
+                "env_id": self.environment["id"],
+                "agy_home": "/home/agy",
+                "work_dir": "/work",
+                "run_dir": "/tmp/craggemini/acc",
+                "proxy_id": self.environment["proxy_id"],
+                "proxy_sha256": hashlib.sha256(
+                    self.proxy_url.encode()
+                ).hexdigest(),
+                "netns_transparent_egress": True,
+                "max_concurrency": self.max_concurrency,
+                "min_warm_slots": min(
+                    self.max_concurrency, pol["min_warm_slots"]
+                ),
+                "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
+                "model": self.model,
+                "agy_args": agy_args,
+                "oauth_proxy_required": True,
+                "enabled": True,
+                **extract_account_rules_fields(self.environment, pol),
+            }
             kernel_cfg.update(
                 {
                     "agy_bin": "/opt/agy",
                     "bridge_so": "/opt/libagy_bridge.so",
                     "verify_agy_sha256": True,
                     "require_proxy_calibration": False,
-                    "accounts": [
-                        {
-                            "account_id": self.environment["id"],
-                            "env_id": self.environment["id"],
-                            "agy_home": "/home/agy",
-                            "work_dir": "/work",
-                            "run_dir": "/tmp/craggemini/acc",
-                            "proxy_id": self.environment["proxy_id"],
-                            "proxy_sha256": hashlib.sha256(
-                                self.proxy_url.encode()
-                            ).hexdigest(),
-                            "netns_transparent_egress": True,
-                            "max_concurrency": self.max_concurrency,
-                            "min_warm_slots": min(
-                                self.max_concurrency, pol["min_warm_slots"]
-                            ),
-                            "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
-                            "model": self.model,
-                            "agy_args": agy_args,
-                            "oauth_proxy_required": True,
-                            "enabled": True,
-                        }
-                    ],
+                    "accounts": [acc_cfg],
                 }
             )
         config = self.native_dir / "kernel.json"
         strip_unsupported_kernel_policy(
-            kernel_cfg, getattr(self.host, "payload_version", None)
+            kernel_cfg,
+            getattr(self.host, "payload_version", None),
+            capabilities=caps,
         )
         private_json(config, kernel_cfg)
         os.chown(config, self.uid, self.uid)
@@ -2978,16 +3284,24 @@ class NativeSession(NativeAgy):
     def apply_policy(self, policy):
         if not self.is_alive():
             return False
+        host = getattr(self, "host", None)
         pol = normalize_runtime_policy(
-            policy, base=getattr(self.host, "runtime_policy", None)
+            policy, base=getattr(host, "runtime_policy", None)
         )
-        patch = runtime_policy_to_kernel_patch(pol)
-        patch["max_accounts"] = 1
-        status, _ = native_module().worker_json_request(
-            self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+        caps = _worker_effective_capabilities(self, host=host)
+        ver = getattr(host, "payload_version", None)
+        patch = runtime_policy_to_kernel_patch(
+            pol, capabilities=caps, version=ver
         )
-        if status != 200:
-            return False
+        if not kernel_policy_rejected_by_payload(ver):
+            patch["max_accounts"] = 1
+        strip_unsupported_policy_patch(patch, version=ver, capabilities=caps)
+        if patch:
+            status, _ = native_module().worker_json_request(
+                self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+            )
+            if status != 200:
+                return False
         if getattr(self, "pool_mode", False):
             env_id = self.environment["id"]
             conc = max(
@@ -3182,10 +3496,16 @@ class CragDaemonShard:
         with self._lock:
             self._sync_account_license_files(env)
 
-    def _account_binding_payload(self, env, proxy_url, model):
+    def _account_binding_payload(self, env, proxy_url, model, *, capabilities=None):
         env_id = env["id"]
+        pol = getattr(self, "policy", None) or DEFAULT_RUNTIME_POLICY
         conc = max(env_concurrency(env), 1)
-        min_warm = min(conc, self.policy["min_warm_slots"])
+        min_warm = min(conc, pol["min_warm_slots"])
+        caps = (
+            normalize_capabilities_set(capabilities)
+            if capabilities is not None
+            else _worker_effective_capabilities(self)
+        )
         payload = {
             "account_id": env_id,
             "env_id": env_id,
@@ -3198,16 +3518,20 @@ class CragDaemonShard:
             "netns_transparent_egress": False,
             "max_concurrency": conc,
             "min_warm_slots": min_warm,
-            "session_idle_ttl_secs": self.policy["session_idle_ttl_secs"],
+            "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
             "model": model,
             "agy_args": self._agy_args_for(model),
             "oauth_proxy_required": True,
             "enabled": True,
+            **extract_account_rules_fields(env, pol),
         }
-        if getattr(self.host, "payload_mode", None) == "crag_subscription":
+        host = getattr(self, "host", None)
+        if getattr(host, "payload_mode", None) == "crag_subscription":
             payload["vm_id"] = env_id
             payload["license_dir"] = f"/accounts/{env_id}/crag-license"
-        return payload
+        return strip_unsupported_account_binding(
+            payload, capabilities=caps, allow_upsert_flags=False
+        )
 
     def _start(self, initial_members):
         shards_parent = self.directory.parent
@@ -3292,6 +3616,9 @@ class CragDaemonShard:
             "require_shm": pol["require_shm"],
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
+            "max_live_acp_sessions_per_account": pol.get(
+                "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
+            ),
             "agy_bin": "/opt/agy",
             "bridge_so": "/opt/libagy_bridge.so",
             "verify_agy_sha256": True,
@@ -3302,6 +3629,11 @@ class CragDaemonShard:
             "host_license_dir": "/run/kin/crag-host",
             "accounts": accounts_cfg,
         }
+        strip_unsupported_kernel_policy(
+            kernel_cfg,
+            getattr(self.host, "payload_version", None),
+            capabilities=_worker_effective_capabilities(self),
+        )
         config_path = self.native_dir / "kernel.json"
         private_json(config_path, kernel_cfg)
         os.chown(config_path, self.uid, self.uid)
@@ -3496,15 +3828,23 @@ class CragDaemonShard:
 
     def apply_policy(self, policy):
         with self._lock:
-            self.policy = normalize_runtime_policy(policy, base=self.policy)
+            self.policy = normalize_runtime_policy(
+                policy, base=getattr(self, "policy", None)
+            )
             if not self.is_alive():
                 return False
-            patch = runtime_policy_to_kernel_patch(self.policy)
-            status, _ = native_module().worker_json_request(
-                self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+            host = getattr(self, "host", None)
+            caps = _worker_effective_capabilities(self, host=host)
+            ver = getattr(host, "payload_version", None)
+            patch = runtime_policy_to_kernel_patch(
+                self.policy, capabilities=caps, version=ver
             )
-            if status != 200:
-                return False
+            if patch:
+                status, _ = native_module().worker_json_request(
+                    self.socket_path, self.native_token, "PUT", "/internal/v1/policy", patch
+                )
+                if status != 200:
+                    return False
             all_ok = True
             for env_id, meta in list(self.members.items()):
                 conc = max(int(meta.get("max_concurrency") or 1), 1)
@@ -3538,8 +3878,14 @@ class CragDaemonShard:
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
             if existing is None:
-                payload = self._account_binding_payload(env, proxy_url, effective_model)
+                caps = _worker_effective_capabilities(self)
+                payload = self._account_binding_payload(
+                    env, proxy_url, effective_model, capabilities=caps
+                )
                 payload["auto_calibrate"] = False
+                strip_unsupported_account_binding(
+                    payload, capabilities=caps, allow_upsert_flags=True
+                )
                 status, _ = native_module().worker_json_request(
                     self.socket_path,
                     self.native_token,
@@ -5098,9 +5444,42 @@ class Host:
         self.verified_payload = None
 
     def set_payload_version(self, version):
-        if version != self.payload_version:
-            self.last_inference.clear()
+        if version != getattr(self, "payload_version", None):
+            last_inf = getattr(self, "last_inference", None)
+            if isinstance(last_inf, dict):
+                last_inf.clear()
             self.payload_version = version
+            self._manifest_caps_cache = None
+
+    def payload_capabilities(self):
+        direct_caps = getattr(self, "capabilities", None)
+        if direct_caps is not None:
+            return normalize_capabilities_set(direct_caps)
+        payload_dir = getattr(self, "payload", None) or getattr(
+            self, "payload_source", None
+        )
+        if payload_dir is None:
+            return frozenset()
+        manifest_path = Path(payload_dir) / "manifest.json"
+        try:
+            info = manifest_path.lstat()
+        except OSError:
+            return frozenset()
+        if not stat.S_ISREG(info.st_mode):
+            return frozenset()
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        cached = getattr(self, "_manifest_caps_cache", None)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        caps = read_payload_manifest_capabilities(payload_dir)
+        self._manifest_caps_cache = (stat_key, caps)
+        return caps
 
     def inspect_payload(self):
         try:
@@ -9237,7 +9616,17 @@ class Host:
                     return "cancelled", "gemini_inference_cancelled"
                 return "completed", None
             except native_mod.NativeFailure as error:
-                had_error = error.code != "gemini_unsupported_turn"
+                had_error = (
+                    error.code
+                    not in (
+                        "gemini_unsupported_turn",
+                        "gemini_invalid_request",
+                        "gemini_invalid_model",
+                        "gemini_inference_output_limit",
+                        "gemini_inference_cancelled",
+                    )
+                    and getattr(error, "status", None) not in (400, 413, 422, 499)
+                )
                 if (
                     not stream_started
                     and error.status == 503
@@ -9340,7 +9729,17 @@ class Host:
                 session.native_diagnostic.clear_advisory()
             return "completed", None
         except native_mod.NativeFailure as error:
-            had_error = error.code != "gemini_unsupported_turn"
+            had_error = (
+                error.code
+                not in (
+                    "gemini_unsupported_turn",
+                    "gemini_invalid_request",
+                    "gemini_invalid_model",
+                    "gemini_inference_output_limit",
+                    "gemini_inference_cancelled",
+                )
+                and getattr(error, "status", None) not in (400, 413, 422, 499)
+            )
             diagnostic = (
                 session.native_diagnostic.poll(final=True)
                 if session.native_diagnostic is not None

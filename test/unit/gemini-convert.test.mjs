@@ -753,6 +753,7 @@ test('SSE decoder, collector, non-streaming renderers, and streaming encoders wo
     input_tokens: 60,
     output_tokens: 40,
     cache_read_tokens: 40,
+    cache_creation_input_tokens: 0,
     reasoning_tokens: 15,
     total_tokens: 140,
   })
@@ -2451,4 +2452,49 @@ test('P1 Anthropic CC parity: advisor degradation, web_search history, role:syst
   assert.ok(declNames.includes('DynamicTool'))
   assert.equal(declNames.includes('advisor'), false)
   assert.equal(declNames.includes('LegacyTool'), false)
+})
+
+test('Step 2 metering: normalizeGeminiUsage, provider_result decoder, and toAnthropicUsage extract cache_creation_input_tokens with default 0', () => {
+  const withWrite = normalizeGeminiUsage({
+    promptTokenCount: 200,
+    cachedContentTokenCount: 50,
+    cachedWriteTokens: 30,
+    candidatesTokenCount: 40,
+    thoughtsTokenCount: 10,
+  })
+  assert.deepEqual(withWrite, {
+    input_tokens: 150,
+    output_tokens: 50,
+    cache_read_tokens: 50,
+    cache_creation_input_tokens: 30,
+    reasoning_tokens: 10,
+    total_tokens: 280,
+  })
+  assert.deepEqual(toAnthropicUsage(withWrite), {
+    input_tokens: 150,
+    output_tokens: 50,
+    cache_read_input_tokens: 50,
+    cache_creation_input_tokens: 30,
+  })
+
+  const events = []
+  const decoder = createGeminiEventDecoder({ fallbackModel: 'gemini-2.5-pro' })
+  decoder.decodeSseFrame(
+    `event: kin_provider_result\ndata: ${JSON.stringify({
+      conversation_id: 'cs_0123456789abcdef01234567',
+      usage: {
+        input_tokens: 100,
+        output_tokens: 25,
+        cache_read_input_tokens: 40,
+        cachedWriteTokens: 15,
+        thinking_tokens: 5,
+      },
+    })}\n\n`,
+    (ev) => events.push(ev),
+  )
+  const usageEv = events.find((e) => e.kind === 'usage')
+  assert.ok(usageEv)
+  assert.equal(usageEv.usage.cache_read_input_tokens, 40)
+  assert.equal(usageEv.usage.cache_creation_input_tokens, 15)
+  assert.equal(usageEv.usage.total_tokens, 180)
 })

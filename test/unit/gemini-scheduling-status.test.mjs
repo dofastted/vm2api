@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { normalizeStickyPlatform, scopeStickyKey } from '../../src/lib/pool/sticky-router.mjs'
-import { mapCragWorkerError, buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
+import {
+  buildDirectEnvelope,
+  extractCragErrorFields,
+  mapCragWorkerError,
+  normalizeTargetCapabilities,
+} from '../../src/lib/gemini/direct-client.mjs'
 import {
   DEFAULT_GEMINI_ROUTING,
   mergeGeminiRouting,
@@ -1039,4 +1044,251 @@ test('account-level 403s (ToS disabled / suspended / location / auth_failed / pr
     (err) => err?.status === 403 && err?.code === 'gemini_account_ineligible' && err?.attemptCount === 3,
   )
   assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
+})
+
+test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circuit/zero-failover, retryable/failoverable flags, protocolCapabilities passthrough, and single cache_read releaseLease metering', async (t) => {
+  // 1. Direct error field extraction & mapping parity
+  const extracted = extractCragErrorFields({
+    error: {
+      code: 'acp_builtin_tool_denied',
+      message: 'builtin bash denied',
+      details: { retryable: true, failoverable: false },
+    },
+  })
+  assert.equal(extracted.code, 'acp_builtin_tool_denied')
+  assert.equal(extracted.retryable, true)
+  assert.equal(extracted.failoverable, false)
+
+  for (const valCode of [
+    'unsupported_field',
+    'invalid_messages',
+    'invalid_media',
+    'unsupported_media_type',
+    'prompt_part_too_long',
+    'invalid_system_prompt',
+    'invalid_rules_config',
+  ]) {
+    const m = mapCragWorkerError(400, { code: valCode, message: `bad ${valCode}` })
+    assert.equal(m.status, 400, valCode)
+    assert.equal(m.code, 'gemini_invalid_request', valCode)
+    assert.equal(m.retryable, false, valCode)
+    assert.equal(m.failoverable, false, valCode)
+  }
+
+  // Generic unmapped 400 / 413 / 422 must map to gemini_invalid_request, NEVER gemini_inference_failed
+  const unk400 = mapCragWorkerError(400, { code: 'future_unmapped_400', message: 'unknown 400' })
+  assert.equal(unk400.code, 'gemini_invalid_request')
+  assert.equal(unk400.status, 400)
+  assert.equal(unk400.failoverable, false)
+
+  const unk413 = mapCragWorkerError(413, { code: 'request_size', message: 'payload too large' })
+  assert.equal(unk413.code, 'gemini_invalid_request')
+  assert.equal(unk413.status, 413)
+  assert.equal(unk413.failoverable, false)
+
+  const unk422 = mapCragWorkerError(422, { code: 'future_unmapped_422', message: 'unprocessable' })
+  assert.equal(unk422.code, 'gemini_invalid_request')
+  assert.equal(unk422.status, 400)
+  assert.equal(unk422.failoverable, false)
+
+  const modelsUninit = mapCragWorkerError(502, { code: 'acp_models_uninitialized', message: 'availableModels empty' })
+  assert.equal(modelsUninit.status, 502)
+  assert.equal(modelsUninit.code, 'gemini_inference_invalid_output')
+  assert.equal(modelsUninit.failoverable, true)
+
+  const builtinDenied = mapCragWorkerError(502, { code: 'acp_builtin_tool_denied', message: 'denied' })
+  assert.equal(builtinDenied.status, 502)
+  assert.equal(builtinDenied.code, 'gemini_inference_invalid_output')
+  assert.equal(builtinDenied.failoverable, false)
+
+  // Literal 403 account codes without HTTP/upstream_status 403 still map to 403 (not 502)
+  for (const acc403Code of [
+    'gemini_account_ineligible',
+    'gemini_account_verification_required',
+    'gemini_client_unsupported',
+    'gemini_location_unsupported',
+  ]) {
+    const m403 = mapCragWorkerError(null, { code: acc403Code, message: acc403Code })
+    assert.equal(m403.status, 403, acc403Code)
+    assert.equal(m403.code, acc403Code, acc403Code)
+  }
+
+  // Legacy 0.5.7 429 QUOTA_EXHAUSTED / INSUFFICIENT_G1_CREDITS_BALANCE without explicit retryable defaults to retryable=false, failoverable=true
+  for (const hardReason of ['QUOTA_EXHAUSTED', 'INSUFFICIENT_G1_CREDITS_BALANCE']) {
+    const m429 = mapCragWorkerError(429, {
+      code: 'gemini_quota_exhausted',
+      upstream_reason: hardReason,
+      message: 'exhausted',
+    })
+    assert.equal(m429.status, 429, hardReason)
+    assert.equal(m429.code, 'gemini_quota_exhausted', hardReason)
+    assert.equal(m429.retryable, false, hardReason)
+    assert.equal(m429.failoverable, true, hardReason)
+  }
+
+  // 2. normalizeTargetCapabilities preserves extended protocol_capabilities while validating internal_wire_protocols
+  const normCaps = normalizeTargetCapabilities(['provider_result_v2'], {
+    internal_wire_protocols: ['anthropic', 'gemini', 'bogus_proto'],
+    provider_result_v2: true,
+    per_session_mcp: true,
+    acp_admission_v1: true,
+    error_contract_v2: true,
+    acp_process_per_session_v1: true,
+  })
+  assert.deepEqual(normCaps.protocolCapabilities, {
+    acp_admission_v1: true,
+    error_contract_v2: true,
+    acp_process_per_session_v1: true,
+    internal_wire_protocols: ['anthropic', 'gemini'],
+    provider_result_v2: true,
+    per_session_mcp: true,
+  })
+
+  // 3. Scheduler end-to-end: HTTP & SSE 400/422 zero-circuit/zero-failover, acp_models_uninitialized failover,
+  //    acp_builtin_tool_denied non-failover, 429 retryable:false direct failover, and releaseLease single cache_read count
+  const envs = [makeEnv('env-g1'), makeEnv('env-g2')]
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 30_000 })
+  for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  t.after(() => {
+    for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  })
+
+  const releasedPayloads = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, payload) {
+      releasedPayloads.push(payload)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+
+  let mode = 'http_unmapped_400'
+  const seenAccounts = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: pool,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      seenAccounts.push(payload.id)
+      if (mode === 'http_unmapped_400') {
+        return sseResponse([JSON.stringify({ code: 'future_unmapped_400', message: 'bad field' })], {
+          statusCode: 400,
+          contentType: 'application/json',
+        })
+      }
+      if (mode === 'sse_unmapped_422') {
+        return sseResponse([
+          `event: error\ndata: ${JSON.stringify({ status: 422, error: { code: 'future_unmapped_422', message: 'bad sse turn' } })}\n\n`,
+        ])
+      }
+      if (mode === 'models_uninit_first' && payload.id === 'env-g1') {
+        return sseResponse([JSON.stringify({ code: 'acp_models_uninitialized', message: 'models empty' })], {
+          statusCode: 502,
+          contentType: 'application/json',
+        })
+      }
+      if (mode === 'builtin_denied') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'acp_builtin_tool_denied',
+              message: 'denied',
+              retryable: true,
+              failoverable: false,
+            }),
+          ],
+          { statusCode: 502, contentType: 'application/json' },
+        )
+      }
+      if (mode === 'hard_429_first' && payload.id === 'env-g1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              upstream_reason: 'QUOTA_EXHAUSTED',
+              retryable: false,
+              failoverable: true,
+              message: 'quota exhausted',
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      return sseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: `ok-${payload.id}` }] }, finishReason: 'STOP' }],
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          conversation_id: 'cs_0123456789abcdef01234567',
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 1000,
+            cache_creation_input_tokens: 20,
+            thinking_tokens: 10,
+          },
+        })}\n\n`,
+      ])
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // (a) Unmapped HTTP 400 -> gemini_invalid_request, 0 failovers, 0 circuit failures
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:u400' }),
+    (err) => err?.code === 'gemini_invalid_request' && err?.status === 400,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (b) Unmapped mid-stream SSE 422 -> gemini_invalid_request, 0 failovers, 0 circuit failures
+  mode = 'sse_unmapped_422'
+  seenAccounts.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:u422' }),
+    (err) => err?.code === 'gemini_invalid_request' && err?.status === 400,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (c) acp_models_uninitialized -> fails over from env-g1 to env-g2; releaseLease counts cache_read ONCE (100+50+1000+20+10 = 1180, NOT 2180!)
+  mode = 'models_uninit_first'
+  seenAccounts.length = 0
+  releasedPayloads.length = 0
+  const okAfterUninit = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:uninit' })
+  assert.equal(okAfterUninit.account_id, 'env-g2')
+  assert.deepEqual(seenAccounts, ['env-g1', 'env-g2'])
+  const okRelease = releasedPayloads.find((p) => p.outcome === 'ok')
+  assert.equal(okRelease?.tokens_used, 1180, 'cache_read_input_tokens must be counted once in tokens_used')
+
+  // (d) acp_builtin_tool_denied (failoverable: false) -> stops on env-g1 without failover or circuit trip
+  mode = 'builtin_denied'
+  seenAccounts.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:denied' }),
+    (err) => err?.code === 'gemini_inference_invalid_output' && err?.status === 502,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (e) 429 QUOTA_EXHAUSTED (retryable: false, failoverable: true) -> skips same-account retry and switches straight to env-g2
+  mode = 'hard_429_first'
+  seenAccounts.length = 0
+  const okAfter429 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:hard429' })
+  assert.equal(okAfter429.account_id, 'env-g2')
+  assert.deepEqual(
+    seenAccounts,
+    ['env-g1', 'env-g2'],
+    'retryable:false 429 must switch directly without same-account retry',
+  )
 })
