@@ -542,8 +542,9 @@ export function prepareOutboundAttempt({
       extractCallerSession({ inbound, body: canonicalBody, headers: reqHeaders }),
       sessionContext,
     )
+  const isClassifier = requestContext?.purpose === 'auto_mode_classifier'
   let identified = applyCrsIdentityReplace(
-    officialMessagesBody(canonicalBody, { stream }),
+    officialMessagesBody(canonicalBody, { stream, preserveConsecutiveUser: isClassifier }),
     identity,
     inbound,
     reqHeaders,
@@ -558,8 +559,7 @@ export function prepareOutboundAttempt({
   if (stampOwnedBilling) {
     identified = stampBillingPromptId(identified, sessionId, firstUserText)
   }
-  if (requestContext?.purpose === 'auto_mode_classifier')
-    return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
+  if (isClassifier) return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
   // Official Claude Code places its own breakpoints; adding ours would shift the
   // prefix it already caches.
   let cleaned = prepareAnthropicRequest(identified, {

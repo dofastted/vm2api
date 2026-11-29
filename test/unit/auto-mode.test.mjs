@@ -20,6 +20,7 @@ import { isOfficialClaudeCodeTraffic, isProxiedOfficialClaudeCode } from '../../
 const context = { purpose: 'auto_mode_classifier', format: 'xml', stage: 'xml_s1' }
 test('classifier assembly retains caller fields across both outbound paths', () => {
   const input = classifierFixture()
+  input.messages.unshift({ role: 'user', content: [{ ...input.system[0], text: 'Fixture project instructions' }] })
   for (const body of [
     prepareCliHopBody(input, { requestContext: context }),
     prepareOutboundAttempt({ canonicalBody: input, identity: {}, requestContext: context }).body,
@@ -155,6 +156,20 @@ test('recognizes the actual string encoding of WebSearch, WebFetch and JSONL act
   const input = classifierFixture()
   input.messages[0].content[2].text = '{"user":"search documentation"}\n'
   assert.equal(classifyClaudeRequestPurpose(input, { officialTraffic: true }), null)
+})
+
+test('a trailing JSONL user record requires a tool record inside the XML transcript', () => {
+  const input = classifierFixture()
+  const user = '{"user":"fixture follow-up"}'
+  const tool = '{"Bash":"date"}'
+  const classify = (content) =>
+    classifyClaudeRequestPurpose({ ...input, messages: [{ role: 'user', content }] }, { officialTraffic: true })
+  for (const history of [user, 'Some ordinary prose', '{"Bash":"date"', '{"Bash":42}']) {
+    assert.equal(classify(`<transcript>\n${history}\n${user}\n</transcript>`), null)
+  }
+  assert.equal(classify(`${tool}\n<transcript>\n${user}\n</transcript>`), null)
+  assert.equal(classify(`<transcript>\n${tool}\n{"user":\n</transcript>`), null)
+  assert.deepEqual(classify(`<transcript>\n${tool}\n${user}\n</transcript>`), context)
 })
 
 test('strong classifier rules identify relayed official traffic without billing', () => {

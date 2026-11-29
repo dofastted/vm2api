@@ -14,6 +14,18 @@ const TRANSCRIPT_CLOSE = '</transcript>'
 // The action is a compact tool record (plain or JSONL), never a user turn.
 const ACTION_RE = /^(?:(?!User:)[A-Za-z][\w.:-]* [^\n]+|\{(?!"user":)"[^"\n]+":)/
 
+// XML reviews can end with a user record immediately after the tool being reviewed.
+function transcriptRecordName(line) {
+  if (!line?.startsWith('{')) return null
+  try {
+    const record = JSON.parse(line)
+    const keys = Object.keys(record)
+    return keys.length === 1 && typeof record[keys[0]] === 'string' ? keys[0] : null
+  } catch {
+    return null
+  }
+}
+
 function isClassifyResultContract(body) {
   const schema = body.tools?.find((t) => t?.name === 'classify_result')?.input_schema
   return (
@@ -51,7 +63,13 @@ export function classifyClaudeRequestPurpose(body, { officialTraffic = false } =
   const close = content.lastIndexOf(TRANSCRIPT_CLOSE)
   const open = close < 0 ? -1 : content.lastIndexOf(TRANSCRIPT_OPEN, close)
   const transcript = open < 0 ? content : content.slice(open + TRANSCRIPT_OPEN.length, close)
-  if (!ACTION_RE.test(transcript.trim().split('\n').at(-1) || '')) return null
+  const lines = transcript.trim().split('\n')
+  const last = lines.at(-1)
+  if (!ACTION_RE.test(last)) {
+    if (open < 0 || body.tool_choice !== undefined || transcriptRecordName(last) !== 'user') return null
+    const tool = transcriptRecordName(lines.at(-2))
+    if (!tool || tool === 'user' || !/^[A-Za-z][\w.:-]*$/.test(tool)) return null
+  }
   if (body.tool_choice !== undefined) {
     return isClassifyResultContract(body) ? { purpose: 'auto_mode_classifier', format: 'tool' } : null
   }
