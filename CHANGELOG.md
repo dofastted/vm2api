@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.290 — 2026-11-29 · AFO 后端模式与 crag-debian13 KVM 默认、Gemini 面板状态拆分、原生工具契约校验与多项修复（含外部贡献）
+
+> 本版为积压合并发布：自 v1.4.287 起已陆续合入 `dev` 的 12 个改动合成一版（hotfix v1.4.288 / v1.4.289 已单独发布）。此后每个功能或修复单独发一版。
+
+- **AFO 后端模式、供应商标记与 `crag-debian13` KVM 默认（#2210）**：新增低冲突模块 `src/lib/afo/{backend-mode,supplier-tags,integration-ext,gemini-mock}.mjs` 与 `web/src/features/afo/*`，零数据库迁移（基于 `SettingsRepo`，SQLite 与 PG18 一致）。
+  - `VM2API_BACKEND_MODE=standalone|afo`，**默认 `standalone`，不改变现有行为**；`GET/PATCH/PUT /afo/mode` 可在运行时切换，并在 `/api/panel/me`、`/api/integration/v1/{ping,overview}`、`/vms/create-options` 暴露当前模式。`afo` 模式下创建 Anthropic 槽默认 `crag-debian13` + `crag` 数据面；`default_anthropic_runtime=auto` 仅在本机有 `crag-debian13` EROFS 资产且 KVM 探测通过时选 KVM。
+  - 修复委托请求的 CRAG 席位自动绑定、显式代理的属主校验与平台代理回落、外部 `owner_user_id` 与 `PATCH /vms/:id`。
+  - VM 与 Gemini 环境的统一供应商归属标记（`PATCH …/:id/supplier`、`?supplier_id=` 筛选、`GET /suppliers`），前端增加 `BackendModeBanner`、`SupplierBadge`、`SupplierTagDialog`、`SupplierFilterSelect`、`GeminiMockBadge`。
+  - 修复 `GET /api/panel/gemini/environments/:id` 404，补齐 Gemini 环境的 `POST /:id/import`、`PATCH /:id`，并提供**默认关闭**的实验性 `gemini_mock`（响应带 `mock: true, experimental: true`）。
+  - **KVM 沙箱放行 `AF_VSOCK`（`4f36dcb1e`）**：启用 vhost-vsock 的本机 `kin-kvm` 容器里，`socat` 用 `socket(AF_VSOCK)` 桥接 `agent.sock` / `kernel.sock`，被 Docker 默认 seccomp（`EPERM`）与宿主 AppArmor `docker-default`（`EACCES`）拦下。现新增 `src/lib/vm/kvm-vsock-seccomp.json`（Docker 默认策略 + 放行 `AF_VSOCK`），宿主启用 AppArmor 时追加 `apparmor=unconfined`，并透传 `/dev/vsock`；缺少这些选项的既有 vsock KVM 容器会在下次启动或热重载时重建，legacy / TCG / 非 vsock 槽不变。同提交让面板 test-chat 的回环地址遵循显式 `HOST`，不再写死 `127.0.0.1`。
+  - **已知边界**：真实使用只在独立 staging KVM 宿主验证，未在 `ph24` 灰度；`apparmor=unconfined` 放宽了该容器的 AppArmor 约束（`cap-drop ALL`、6 个 cap 与 `no-new-privileges` 保留）；远程集群 KVM 节点（`remote-slot.mjs`）未改。
+  - 配套：`docs/DEVELOPMENT.md` 注明 `feat-afo-runway`（及 `feat/afo*`）为长期保留分支，禁止清理（#2212，仅文档）。
+- **Gemini 账号面板把授权检查、调度限制、最近推理证据与在途请求数分开显示（#2214，外部贡献 `DNAlec`）**：此前真实业务请求成功后仍可能显示“待验证”，部分模型额度耗尽没有独立分类，过期额度仍画 100% 已用，执行位缺失值显示为 0。
+  - 账号状态与调度器使用同一套模型解析与额度准入逻辑，未知额度不当作零额度；全部启用模型额度耗尽进入独立“额度”分类。
+  - 通过现有 `SettingsRepo` 保存每个账号最近一次业务完成的模型、来源、时间与内部绑定摘要（有效期 24 小时，不存请求、响应正文或凭据）；重新授权与代理变化使旧证据失效。原生成功证据要求真实协议终态（Anthropic 须有 `message_stop`，Responses 不能是 incomplete，仅 `[DONE]` 不算）。
+  - 账号卡片使用控制面在途请求数，维护视图保留 worker 物理槽位，兼容 `total_active_slots` / `total_idle_slots` 与旧字段；未知值不伪装成 0。
+  - **已知边界**：Python host（`scripts/gemini-host.py`）与控制面、前端需配套升级，旧 host 回退路径未在真实旧 host 上跑；未接真实 Gemini 账号、未在 `ph24` 灰度。语义见 `docs/gemini-panel-status.md`。
+- **Gemini 原生 Chat 保留旧式 `function_call`（#2197，外部贡献 `DNAlec`）**：`functions` / `function_call` 请求的响应里合法的 `delta.function_call`（`finish_reason:"function_call"`）此前只收集 `tool_calls`，被判为空响应返回 502。现校验函数名后收集并拼接参数分片，非流式聚合仍返回原有的 `message.function_call`、`null` content 与 `function_call` 结束原因。
+- **Gemini 原生 Responses 校验工具命名空间（#2196，外部贡献 `DNAlec`）**：此前只比对裸工具名，声明 `safe.run` 与 `unsafe.run` 并强制 `namespace:"safe"` 时，来自 `unsafe` 命名空间的调用也会被放行。现对 `function` / `custom` 工具以命名空间 + 名称整体校验（含 `allowed_tools` 与指定选择），带点号的全局名与命名空间成员保持区分，不匹配返回本地工具契约错误。
+- **Gemini 直连流被中止时不再触发未捕获异常（#2202）**：`openDirectStream()` 收到已中止的 `signal`（例如首跳取消后切槽继续）时直接短路，不再先拨号再销毁请求触发 `socket hang up`；提前声明 `timer` / `req` 消除 `Cannot access 'timer' before initialization`；`direct-client.mjs` 与 `routes.mjs` 的错误监听改为常驻并带防重入。
+- **第三方分支的中途 `role:"system"` 文本不再并进首个 user 轮（#2205，修复 #2204）**：此前客户端每新增一条 reminder 就改写 `messages[0]`，整段前缀缓存失效。现追加到它之前最近的 user 轮末尾，没有更早 user 轮的文本与顶层 system 仍排在首个 user 轮最前；放置位置只取决于历史本身，同一历史每次请求结果一致。**已知边界**：只证明请求前缀字节稳定，线上缓存读取量未实测。
+- **CRAG 启动恢复在无事可做时不再持独占锁（#2199，外部贡献 `Niutopia`）**：每次重启都在 `exclusive()` 下执行 `cragSubscription.recover()`，没有可恢复内容时仍持锁逐个重新发布本机 KVM CRAG 来宾（几十个槽约 1 分钟），期间 `admitInference()` 等锁最多 15 秒后返回 `403 license_crag_host_usage_unverified`。现无兑换 / 名册意图、同步待决标记与延迟释放时直接返回，准入时按需发布各槽绑定。
+- **fleet reconcile 校验请求的版本与缓存包一致（#2198，外部贡献 `DNAlec`）**：缓存里是 `v1.4.274` 时，以 `cragTag:"v1.4.286", pullCrag:false` 调用也会报 `ok:true`、`skip/up_to_date`。现在跳过或重建前先核对缓存身份，不一致返回 `kernel_release_changed` / `crag_payload_changed`；拉取后重新读取实际目录；`dryRun + pullCrag` 仍可预览；`crag_target` 增加 `requested_tag`（新增字段，原字段改为报告实际缓存的 `release_tag` / `payload_tag`）。
+- **fleet reconcile dry-run 的 `summary.updated` 保持为 0（#2203）**：dry-run 下计划中的 `hot_reload` / `update_stopped` / `recreate` 此前被计入 `summary.updated`，现仅在非 dry-run 实际成功时递增。
+- **Gemini 工具描述替换规则（默认关闭）与只读预览（#2191，外部贡献 `Niutopia`，#1784）**：新增 `gemini.tool_description_rules`（`enabled:false`、`rules:[]` 为默认）与面板只读预览接口 `tool-description-rules/preview`；**尚未接入线上请求链路**。同版修正了正则规则的运行时预算：此前 50ms 预算只在两次 `regex.exec` 之间检查，`[a-z]*[a-z]*[a-z]*[a-z]*!` 这类多项式回溯规则对 2000 字符描述即卡死超过 15 秒；现把 `exec` 放进一次性 `node:vm` 上下文并带剩余预算的 `timeout`，超时则放弃该规则、文本保持原样并标记 `budget_exceeded`。
+- **CRAG 预览画布对齐新买家订阅页形态（#2207）**：`web/src/features/billing/crag-preview.tsx` 对齐现役买家页（双产品切换、KPI 概况条、购买订阅主卡、历史订单与本机订阅），预览路由仍保持零网络请求；纯前端，不改正式买家页与后端接口。
+- 部署说明：含控制面（Node）、前端与 `scripts/gemini-host.py` 改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更；更新镜像并重启 `vm2api` 生效。`gemini-host.py` 有改动，Gemini host 服务需与控制面一起更新并重启（#2214 要求配套升级）。`afo` 模式需显式设置 `VM2API_BACKEND_MODE=afo`，默认 `standalone` 行为不变；已有的 vsock KVM 容器会在下次启动或热重载时按新沙箱选项重建。
+
 ## 1.4.289 — 2026-11-29 · 恢复 Codex 出站会话粘性账本，修复上游 WebSocket 长连接每轮重握手与缓存 Miss
 
 - **修复 `handleCodexProtocol` 在默认 `outbound_session = rebuild` 模式下每轮重铸随机 `outbound_session_id` 的回归**：切 Rust `kin-scheduler` 时 `src/lib/protocol/handle-codex.mjs` 将 `boundSessionId` / `boundVmId` 写死为空字符串，导致同一会话连续回合的出站 `session-id` 与 `prompt_cache_key` 每轮都变成新 UUID。结果一方面 `kin-codex-kernel` 按 `session-id` 索引的空闲上游 WSS 池永远无法命中（每轮 `ws_reused: false`、`ws_handshakes: 1`，多花 ~1.3s 握手），另一方面 OpenAI 提示词缓存 `prompt_cache_key` 每轮失效。
