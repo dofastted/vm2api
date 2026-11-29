@@ -863,7 +863,7 @@ export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operat
   return vm
 }
 
-function isQuotaParkReason(reason) {
+export function isQuotaParkReason(reason) {
   return /^quota_\d+[mhd]|account_quota_exhausted|^rate_limited$/i.test(String(reason || ''))
 }
 

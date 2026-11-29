@@ -11,6 +11,7 @@ import {
   hasCredentialPresence,
   hasRefreshPresence,
   clearVmQuotaRestriction,
+  isQuotaParkReason,
   markVmRestriction,
   expiresAtToMs,
   ensureSlotSubscriptionType,
@@ -49,6 +50,7 @@ import {
 
 import { summarizeCodexSlot } from './codex-slot.mjs'
 import { evaluateCodexQuotaSchedule } from '../pool/codex-slot-pool.mjs'
+import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
@@ -77,8 +79,10 @@ export function getVm(projectRoot, id) {
   return readJsonCached(path.join(projectRoot, 'vms', `${id}.json`))
 }
 
-export function summarizeVm(vm, projectRoot = null, routing = null) {
-  const kind = normalizeVmKind(vm)
+export function summarizeVm(rawVm, projectRoot = null, routing = null) {
+  const kind = normalizeVmKind(rawVm)
+  const runtimeStore = kind.kind === 'codex' ? getActiveCodexRuntimeStore() : null
+  const vm = runtimeStore ? runtimeStore.mergeVm(rawVm) : rawVm
   const codex = kind.kind === 'codex' ? summarizeCodexSlot(projectRoot, vm) : null
   const quota = codex?.usage?.quota || {}
   const globalOpenAI = normalizeOpenAIQuotaPolicy(routing?.codex?.quota)
@@ -286,7 +290,16 @@ export function persistCodexUsage(
   if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   if (!fs.existsSync(file)) return null
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  let vm
+  if (store) {
+    const baseVm = readJsonCached(file)
+    if (!baseVm || typeof baseVm !== 'object') return null
+    vm = structuredClone(store.mergeVm(baseVm))
+  } else {
+    vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+  }
   vm.codex = { ...(vm.codex || {}) }
   const fromHeaders = extraFromCodexHeaders(headers || {}, now)
   const cached = { ...(vm.codex.extra || {}) }
@@ -326,9 +339,24 @@ export function persistCodexUsage(
     now,
   )
   vm.updated_at = new Date(now).toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.put(vmId, buildCodexRuntimeFromVm(vm, { now }), {
+      critical: Boolean(limitedUntil || quotaExceeded),
+      now,
+    })
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.put(vmId, buildCodexRuntimeFromVm(vm, { now }), {
+        critical: Boolean(limitedUntil || quotaExceeded),
+        now,
+      })
+    }
+  }
   syncCodexQuotaSchedule(projectRoot, vm, { now, policy })
-  return getVm(projectRoot, vmId) || vm
+  const latest = getVm(projectRoot, vmId) || vm
+  return store ? store.mergeVm(latest) : latest
 }
 
 /**
@@ -338,17 +366,60 @@ export function persistCodexUsage(
  */
 export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), policy = null } = {}) {
   if (!projectRoot || !vm?.id) return { action: 'keep', reason: null }
-  const ev = evaluateCodexQuotaSchedule(vm, now, policy)
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const effectiveVm = store ? store.mergeVm(vm) : vm
+  const ev = evaluateCodexQuotaSchedule(effectiveVm, now, policy)
   const file = path.join(projectRoot, 'vms', `${vm.id}.json`)
-  const leftover = isLeftoverQuotaScheduleOff(vm)
+  const leftover = isLeftoverQuotaScheduleOff(effectiveVm)
   if (ev.action === 'restrict' || ev.action === 'restore') {
     const until = ev.until
-    if (until == null && /_local$/.test(ev.reason || '')) clearVmQuotaRestriction(file)
-    const next = markVmRestriction(file, { until, reason: ev.reason })
-    if (next) {
-      vm.claude = next.claude
-      vm.temp_unschedulable_until = next.temp_unschedulable_until
-      vm.temp_unschedulable_reason = next.temp_unschedulable_reason
+    if (bypassVmJson) {
+      const untilMs = Number(until) > now ? Math.floor(Number(until)) : null
+      const why = ev.reason || 'restricted'
+      store.noteVmJsonWriteAvoided(1)
+      store.patch(
+        vm.id,
+        effectiveVm,
+        (draft) => {
+          if (until == null && /_local$/.test(ev.reason || '')) {
+            draft.temp_unschedulable_until_ms = null
+          } else if (untilMs != null) {
+            draft.temp_unschedulable_until_ms = untilMs
+          }
+          draft.temp_unschedulable_reason = why
+        },
+        { critical: true, now },
+      )
+      vm.claude = { ...(vm.claude || {}) }
+      if (until == null && /_local$/.test(ev.reason || '')) {
+        delete vm.claude.temp_unschedulable_until
+        delete vm.temp_unschedulable_until
+      } else if (untilMs != null) {
+        vm.claude.temp_unschedulable_until = untilMs
+        vm.temp_unschedulable_until = untilMs
+      }
+      vm.claude.temp_unschedulable_reason = why
+      vm.temp_unschedulable_reason = why
+    } else {
+      if (until == null && /_local$/.test(ev.reason || '')) clearVmQuotaRestriction(file)
+      const next = markVmRestriction(file, { until, reason: ev.reason })
+      if (next) {
+        vm.claude = next.claude
+        vm.temp_unschedulable_until = next.temp_unschedulable_until
+        vm.temp_unschedulable_reason = next.temp_unschedulable_reason
+        if (store) {
+          store.patch(
+            vm.id,
+            next,
+            (draft) => {
+              draft.temp_unschedulable_until_ms = Number(next.temp_unschedulable_until) || null
+              draft.temp_unschedulable_reason = next.temp_unschedulable_reason || null
+            },
+            { critical: true, now },
+          )
+        }
+      }
     }
     if (leftover) {
       migrateVmSchedule(projectRoot, vm.id)
@@ -358,11 +429,45 @@ export function syncCodexQuotaSchedule(projectRoot, vm, { now = Date.now(), poli
     return { ...ev, action: leftover ? 'restore' : 'restrict' }
   }
   if (ev.action === 'clear' || ev.action === 'enable') {
-    const next = clearVmQuotaRestriction(file)
-    if (next) {
-      vm.claude = next.claude
-      delete vm.temp_unschedulable_until
-      delete vm.temp_unschedulable_reason
+    if (bypassVmJson) {
+      const existingReason =
+        effectiveVm.claude?.temp_unschedulable_reason || effectiveVm.temp_unschedulable_reason || ''
+      if (isQuotaParkReason(existingReason)) {
+        store.noteVmJsonWriteAvoided(1)
+        store.patch(
+          vm.id,
+          effectiveVm,
+          (draft) => {
+            draft.temp_unschedulable_until_ms = null
+            draft.temp_unschedulable_reason = null
+          },
+          { critical: true, now },
+        )
+        if (vm.claude && typeof vm.claude === 'object') {
+          delete vm.claude.temp_unschedulable_until
+          delete vm.claude.temp_unschedulable_reason
+        }
+        delete vm.temp_unschedulable_until
+        delete vm.temp_unschedulable_reason
+      }
+    } else {
+      const next = clearVmQuotaRestriction(file)
+      if (next) {
+        vm.claude = next.claude
+        delete vm.temp_unschedulable_until
+        delete vm.temp_unschedulable_reason
+        if (store) {
+          store.patch(
+            vm.id,
+            next,
+            (draft) => {
+              draft.temp_unschedulable_until_ms = Number(next.temp_unschedulable_until) || null
+              draft.temp_unschedulable_reason = next.temp_unschedulable_reason || null
+            },
+            { critical: true, now },
+          )
+        }
+      }
     }
     if (leftover || ev.action === 'enable') {
       migrateVmSchedule(projectRoot, vm.id)

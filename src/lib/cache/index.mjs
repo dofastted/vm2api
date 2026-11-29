@@ -150,6 +150,7 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
     if (
       set.has('accounts') ||
       set.has('account_runtime') ||
+      set.has('codex_slot_runtime') ||
       set.has('account_groups') ||
       set.has('groups') ||
       set.has('vms') ||

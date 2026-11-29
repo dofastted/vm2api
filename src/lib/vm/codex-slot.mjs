@@ -13,6 +13,7 @@ import {
 } from '../protocol/codex-usage.mjs'
 import { openaiClaimsFromIdToken, openaiIdentityFromOauthTokens } from '../oauth/openai-jwt.mjs'
 import { applyUnschedulable } from '../pool/schedule-state.mjs'
+import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 export { isCodexVm }
 
@@ -306,6 +307,29 @@ export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCrede
   if (!accounts.length) accounts.push(cur)
   else accounts[0] = cur
   writeCodexAccounts(projectRoot, vmId, accounts)
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    let baseVm = null
+    try {
+      baseVm = readJsonCached(path.join(projectRoot, 'vms', `${vmId}.json`))
+    } catch {}
+    store.patch(
+      vmId,
+      baseVm,
+      (draft) => {
+        draft.email = cur.email || (replaceCredentials ? null : draft.email)
+        draft.chatgpt_account_id = cur.chatgpt_account_id || (replaceCredentials ? null : draft.chatgpt_account_id)
+        draft.chatgpt_plan_type = cur.chatgpt_plan_type || (replaceCredentials ? null : draft.chatgpt_plan_type)
+        draft.subscription_active_until =
+          cur.chatgpt_subscription_active_until || (replaceCredentials ? null : draft.subscription_active_until)
+        if (replaceCredentials) {
+          draft.refresh_error = null
+          draft.refresh_error_at = null
+        }
+      },
+      { critical: replaceCredentials },
+    )
+  }
   return cur
 }
 
@@ -332,26 +356,54 @@ function reconcileCodexLimitedUntil(vm, now = Date.now()) {
 export function persistCodexCredentialState(projectRoot, vmId, { error = null, at = null } = {}) {
   if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  let vm
+  let rawVm
   try {
-    vm = readJsonCached(file)
+    rawVm = readJsonCached(file)
   } catch {
     return null
   }
-  if (!vm || typeof vm !== 'object') return null
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   const code = error ? String(error) : null
   if ((vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) return vm
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
+  const errorAt = code ? at || new Date().toISOString() : null
   if (code) {
     vm.refresh_error = code
     vm.codex.refresh_error = code
-    vm.codex.refresh_error_at = at || new Date().toISOString()
+    vm.codex.refresh_error_at = errorAt
   } else {
     delete vm.refresh_error
     delete vm.codex.refresh_error
     delete vm.codex.refresh_error_at
   }
-  atomicWriteJson(file, vm, { mode: 0o600 })
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = code
+        draft.refresh_error_at = errorAt
+      },
+      { critical: true },
+    )
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.patch(
+        vmId,
+        vm,
+        (draft) => {
+          draft.refresh_error = code
+          draft.refresh_error_at = errorAt
+        },
+        { critical: true },
+      )
+    }
+  }
   return vm
 }
 
@@ -382,6 +434,18 @@ export function markCodexGrantDead(projectRoot, vmId, detail = null, { tokenVers
   applyUnschedulable(vm, 'oauth_revoked', { message, upstream: detail?.status || null })
   if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
   atomicWriteJson(file, vm, { mode: 0o600 })
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = 'oauth_revoked'
+        draft.refresh_error_at = new Date().toISOString()
+      },
+      { critical: true },
+    )
+  }
   return vm
 }
 
@@ -389,13 +453,16 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
   const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
-  let vm
+  let rawVm
   try {
-    vm = readJsonCached(file)
+    rawVm = readJsonCached(file)
   } catch {
     return null
   }
-  if (!vm || typeof vm !== 'object') return null
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   if (extra && typeof extra === 'object') {
     vm.codex.extra = { ...(vm.codex.extra || {}), ...extra }
@@ -428,12 +495,22 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
     delete vm.codex.refresh_error
     delete vm.codex.refresh_error_at
   }
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
+  vm.updated_at = new Date(stampNow).toISOString()
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+    }
+  }
   return vm
 }
 
-export function summarizeCodexSlot(projectRoot, vm = {}) {
+export function summarizeCodexSlot(projectRoot, rawVm = {}) {
+  const store = getActiveCodexRuntimeStore()
+  const vm = store && rawVm?.id ? store.mergeVm(rawVm) : rawVm
   const accounts = projectRoot && vm?.id ? readCodexAccounts(projectRoot, vm.id) : []
   const first = enrichCodexAccountIdentity(accounts[0] || {})
   const extra = vm.codex?.extra || vm.codex_extra || {}
@@ -449,8 +526,9 @@ export function summarizeCodexSlot(projectRoot, vm = {}) {
     email: first.email || vm.codex?.email || vm.email || null,
     expires_at: first.expires_at || vm.codex?.expires_at || null,
     chatgpt_account_id: first.chatgpt_account_id || vm.codex?.chatgpt_account_id || null,
-    chatgpt_subscription_active_until: first.chatgpt_subscription_active_until || null,
-    chatgpt_plan_type: first.chatgpt_plan_type || null,
+    chatgpt_subscription_active_until:
+      first.chatgpt_subscription_active_until || vm.codex?.chatgpt_subscription_active_until || null,
+    chatgpt_plan_type: first.chatgpt_plan_type || vm.codex?.chatgpt_plan_type || null,
     account_count: accounts.length,
     usage,
     reset_credits: vm.codex?.reset_credits || null,
