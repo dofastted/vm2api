@@ -1,3 +1,5 @@
+import type { AfoBackendMode, AfoModeConfig } from '@/features/afo/types'
+
 export type PanelRole = 'admin' | 'super' | 'user'
 
 export type MeResponse = {
@@ -7,6 +9,8 @@ export type MeResponse = {
   capabilities?: string[]
   vm_create_quota?: number
   version?: string
+  backend_mode?: AfoBackendMode
+  afo_mode?: AfoModeConfig
 }
 
 /** 当前账号的两步验证状态（`GET /api/panel/2fa`）。 */

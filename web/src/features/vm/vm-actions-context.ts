@@ -26,9 +26,10 @@ export type VmActions = {
   /** 取消全局活跃槽，不影响调度。 */
   deactivate?: (vm: Vm) => void
   activatingId?: string | null
-  /** admin：打开分配租户对话框 / 收回确认。 */
+  /** admin：打开分配租户对话框 / 收回确认 / 供应商标记。 */
   openAssignOwner?: (vm: Vm) => void
   reclaimOwner?: (vm: Vm) => void
+  openSupplierTag?: (vm: Vm) => void
   ownerBusyId?: string | null
 }
 

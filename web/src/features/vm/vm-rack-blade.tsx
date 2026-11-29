@@ -4,6 +4,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
@@ -26,6 +27,8 @@ import {
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
   SchedulableSwitch,
@@ -580,6 +583,10 @@ export const VmBlade = memo(function VmBlade({
   now: number
 }) {
   const open = useOpenOnKey(vm)
+  const actions = useVmActions()
+  const me = useQuery(meQueryOptions())
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const state = bladeState(vm)
   const large = size === 'l'
   const restricted = zoneOf(vm) === 'restricted'
@@ -603,6 +610,18 @@ export const VmBlade = memo(function VmBlade({
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div className='col-span-2 min-w-0'>
           <VmAccountIdentity vm={vm} />
+        </div>
+        <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <GeminiMockBadge vm={vm} />
+          <SupplierBadge
+            vm={vm}
+            showUntagged={isAfoMode}
+            onClick={
+              actions.openSupplierTag
+                ? () => actions.openSupplierTag?.(vm)
+                : undefined
+            }
+          />
         </div>
         {vm.gemini ? (
           <div className='col-span-2 min-w-0'>

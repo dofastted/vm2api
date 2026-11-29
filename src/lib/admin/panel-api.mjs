@@ -50,6 +50,7 @@ import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { filterVmsForPanel } from './resource-owner.mjs'
+import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -770,6 +771,7 @@ export async function buildDashboard({
   poolScheduler = null,
   proxyPool = null,
   clusterNodes = [],
+  supplierTagStore = null,
   bypass = false,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
@@ -794,6 +796,7 @@ export async function buildDashboard({
   // One snapshot + one batched async runtime lookup for the whole response:
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const supplierById = supplierTagStore?.mapFor?.('vm') || null
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
@@ -806,6 +809,7 @@ export async function buildDashboard({
       role: 'admin',
       accountSnap: snap,
       runtimeById,
+      supplierTag: supplierById?.get(v.id) || null,
     }),
   )
   const accounts = liveAccounts(snap.accounts, listed)
@@ -907,6 +911,7 @@ export async function buildVmList({
   role = 'admin',
   requestLog = null,
   clusterNodes = [],
+  supplierTagStore = null,
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
@@ -919,6 +924,7 @@ export async function buildVmList({
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const supplierById = supplierTagStore?.mapFor?.('vm') || null
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
@@ -931,6 +937,7 @@ export async function buildVmList({
       role,
       accountSnap: snap,
       runtimeById,
+      supplierTag: supplierById?.get(v.id) || null,
     }),
   )
   const accounts = snap?.accounts || []
@@ -968,6 +975,7 @@ export async function buildVmDetail({
   kernelHealth = null,
   slotProcessStatus = readSlotProcessStatus,
   clusterNodes = [],
+  supplierTagStore = null,
   role = 'admin',
   bypass = false,
 }) {
@@ -1003,6 +1011,7 @@ export async function buildVmDetail({
     role,
     accountSnap: snap,
     runtimeById,
+    supplierTag: supplierTagStore?.get?.('vm', id) || null,
   })
   const acc = findAccount(accountQuota, summary, snap)
   const billing = await (async () => {
@@ -2329,6 +2338,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     node_platform: v.node_id ? nodePlatform(v.node_id) : null,
     owner_user_id: v.owner_user_id || null,
     origin: v.origin || null,
+    ...attachSupplierFields({}, extras.supplierTag ?? v.supplier ?? null),
     ...(canRevealClusterNodes(extras.role || 'admin') && v.node_id
       ? { node_name: nodeNameOf(extras.clusterNodes, v.node_id) }
       : {}),

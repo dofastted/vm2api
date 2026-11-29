@@ -129,6 +129,8 @@ const PUBLIC_IP = process.env.PUBLIC_HOST || '166.88.96.199'
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const CRAG_V2_SECCOMP_PATH = fileURLToPath(new URL('./crag-v2-seccomp.json', import.meta.url))
 const CRAG_V2_SECCOMP = JSON.parse(fs.readFileSync(CRAG_V2_SECCOMP_PATH, 'utf8'))
+const KVM_VSOCK_SECCOMP_PATH = fileURLToPath(new URL('./kvm-vsock-seccomp.json', import.meta.url))
+const KVM_VSOCK_SECCOMP = JSON.parse(fs.readFileSync(KVM_VSOCK_SECCOMP_PATH, 'utf8'))
 function apparmorUserNamespaceRestricted() {
   try {
     return fs.readFileSync('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', 'utf8').trim() === '1'
@@ -655,6 +657,48 @@ export function nativeSlotSandboxNeedsRecreate(existing, vm, routing = {}, optio
   return (profile !== null && !opts.includes(`apparmor=${profile}`)) || existing.init !== true
 }
 
+/**
+ * Security flags for a local KVM runner container when vhost-vsock is active.
+ * `socat` inside `kin-kvm` opens `socket(AF_VSOCK, SOCK_STREAM, 0)` to bridge
+ * `/slot/run/kernel.sock` and `/slot/kvm/agent.sock` into the guest:
+ * - Docker default seccomp denies `AF_VSOCK` (40) with `EPERM`, so we apply a
+ *   narrow profile (`kvm-vsock-seccomp.json` = Docker default + `AF_VSOCK` only).
+ * - Host `docker-default` AppArmor denies `AF_VSOCK` with `EACCES`, so we pass
+ *   `apparmor=unconfined` only when host AppArmor is enabled.
+ */
+export function kvmVsockSecurityArgs({ vsockActive = false, appArmorEnabled } = {}) {
+  if (!vsockActive) return []
+  const aaEnabled = typeof appArmorEnabled === 'boolean' ? appArmorEnabled : hostAppArmorEnabled()
+  return [
+    '--security-opt',
+    `seccomp=${KVM_VSOCK_SECCOMP_PATH}`,
+    ...(aaEnabled ? ['--security-opt', 'apparmor=unconfined'] : []),
+  ]
+}
+
+/** Docker cannot change seccomp or AppArmor on restart for KVM vsock runners. */
+export function kvmVsockSandboxNeedsRecreate(existing, vm, options = {}) {
+  if (!existing || !isKvmRuntime(vm) || !isCustomKvmMode({ vm, ...options })) return false
+  const accel = options.accel || vm.runtime?.accel || 'kvm'
+  if (accel !== 'kvm') return false
+  const vhostReady =
+    typeof options.vhostVsockAvailable === 'boolean' ? options.vhostVsockAvailable : isVhostVsockUsable()
+  if (!vhostReady) return false
+  const opts = existing.securityOpts || []
+  const seccompOk = opts.some((option) => {
+    if (option === `seccomp=${KVM_VSOCK_SECCOMP_PATH}`) return true
+    if (!String(option).startsWith('seccomp=')) return false
+    try {
+      return isDeepStrictEqual(JSON.parse(String(option).slice('seccomp='.length)), KVM_VSOCK_SECCOMP)
+    } catch {
+      return false
+    }
+  })
+  if (!seccompOk) return true
+  const aaEnabled = typeof options.appArmorEnabled === 'boolean' ? options.appArmorEnabled : hostAppArmorEnabled()
+  return aaEnabled && !opts.includes('apparmor=unconfined')
+}
+
 /** Migrate existing local slots in place, including paused ones; never start or recreate them. */
 export function syncLocalSlotRestartPolicies(vms, { routing, run = sh } = {}) {
   const changed = []
@@ -937,7 +981,11 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
   if (!existing) return startVmRuntimeAdmitted(vm, projectRoot, { recreate: false, routing })
   // Before the KVM branch so a runner on the wrong kin-eg-* is recreated too.
   // Docker restart keeps HostConfig, so a pre-sandbox CRAG v2 container stays EPERM until rm.
-  if (slotWorkerNeedsRecreate(existing, vm, paths) || nativeSlotSandboxNeedsRecreate(existing, vm, routing)) {
+  if (
+    slotWorkerNeedsRecreate(existing, vm, paths) ||
+    nativeSlotSandboxNeedsRecreate(existing, vm, routing) ||
+    kvmVsockSandboxNeedsRecreate(existing, vm)
+  ) {
     return startVmRuntimeAdmitted(vm, projectRoot, { recreate: true, routing })
   }
   // A stopped local Docker slot with a host permit may still need the read-only entitlement bind.
@@ -1557,6 +1605,8 @@ export function buildKvmRunArgs({
   vsockPort = DEFAULT_KVM_VSOCK_PORT,
   agentVsockPort = DEFAULT_KVM_AGENT_VSOCK_PORT,
   vhostVsockAvailable,
+  vsockDeviceAvailable,
+  appArmorEnabled,
   storeMode = DEFAULT_KVM_STORE_MODE,
   sharedStoreHostDir = '',
   osAssetsHostDir = '',
@@ -1661,10 +1711,13 @@ export function buildKvmRunArgs({
       }
     }
   }
+  const hasVsockDevice =
+    vsockActive && (typeof vsockDeviceAvailable === 'boolean' ? vsockDeviceAvailable : fs.existsSync('/dev/vsock'))
   const capAdd = KVM_CAPS.flatMap((cap) => ['--cap-add', cap])
   const device = [
     ...(accel === 'kvm' ? ['--device', '/dev/kvm'] : []),
     ...(vsockActive ? ['--device', '/dev/vhost-vsock'] : []),
+    ...(hasVsockDevice ? ['--device', '/dev/vsock'] : []),
   ]
   return [
     'docker',
@@ -1689,6 +1742,7 @@ export function buildKvmRunArgs({
     String(slotCreationLimits(vm, routing).pids),
     '--security-opt',
     'no-new-privileges',
+    ...kvmVsockSecurityArgs({ vsockActive, appArmorEnabled }),
     '--cap-drop',
     'ALL',
     ...capAdd,
@@ -1903,7 +1957,8 @@ async function startVmRuntimeAdmitted(
     existing?.restarting ||
     (existing?.running && !slotKernelAlive(existing, paths, vm)) ||
     codexContainerStale(existing, vm) ||
-    nativeSlotSandboxNeedsRecreate(existing, vm, resolvedRouting)
+    nativeSlotSandboxNeedsRecreate(existing, vm, resolvedRouting) ||
+    kvmVsockSandboxNeedsRecreate(existing, vm, { accel: accelOpt })
   // A valid host permit still needs the shared entitlement inside the slot.
   // Docker start cannot add bind mounts to an existing stopped container.
   if (!replace && existing && !existing.running && !kvm && !vm.node_id && licensed.license?.scope === 'host') {

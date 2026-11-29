@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_KVM_VSOCK_PORT,
   KVM_MODE_CUSTOM_EROFS,
@@ -17,6 +18,9 @@ import { allocateCid, getCidLease } from '../../src/lib/vm/kvm-vsock-cid.mjs'
 import {
   buildKvmRunArgs,
   finalizeKvmCidAfterStart,
+  inspectContainerOutcome,
+  kvmVsockSandboxNeedsRecreate,
+  kvmVsockSecurityArgs,
   reconcileStoppedKvmContainerCid,
 } from '../../src/lib/vm/vm-runtime.mjs'
 import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
@@ -406,4 +410,191 @@ test('failed docker run releases unowned custom KVM CID lease without leaking or
   assert.equal(protectedRes.ok, false)
   assert.equal(protectedRes.code, 'vsock_cid_owner_alive')
   assert.equal(getCidLease(baseVm.id, { projectRoot: root })?.cid, liveAlloc.cid)
+})
+
+test('kvm-vsock-seccomp.json narrows Docker default + AF_VSOCK (40) only and wires buildKvmRunArgs security/device opts', (t) => {
+  const { root, kvmDir } = makeTempProject(t)
+  const profileUrl = new URL('../../src/lib/vm/kvm-vsock-seccomp.json', import.meta.url)
+  const profilePath = fileURLToPath(profileUrl)
+  const profile = JSON.parse(fs.readFileSync(profileUrl, 'utf8'))
+
+  assert.equal(profile.defaultAction, 'SCMP_ACT_ERRNO')
+  const allowsAfVsock = profile.syscalls.some(
+    (rule) =>
+      rule.action === 'SCMP_ACT_ALLOW' &&
+      Array.isArray(rule.names) &&
+      rule.names.includes('socket') &&
+      Array.isArray(rule.args) &&
+      rule.args.some((arg) => arg.index === 0 && arg.value === 40 && arg.op === 'SCMP_CMP_EQ'),
+  )
+  assert.equal(allowsAfVsock, true, 'kvm-vsock-seccomp.json must allow socket(AF_VSOCK=40)')
+
+  // Must NOT inherit CRAG v2 Docker userns unshare/mount overrides.
+  assert.equal(
+    profile.syscalls.some(
+      (rule) => rule.names?.length === 1 && rule.names[0] === 'unshare' && rule.args?.[0]?.value === 268566528,
+    ),
+    false,
+  )
+  assert.equal(
+    profile.syscalls.some(
+      (rule) =>
+        rule.names?.length === 1 && rule.names[0] === 'mount' && [278528, 4096, 4129].includes(rule.args?.[0]?.value),
+    ),
+    false,
+  )
+
+  assert.deepEqual(kvmVsockSecurityArgs({ vsockActive: false, appArmorEnabled: true }), [])
+  assert.deepEqual(kvmVsockSecurityArgs({ vsockActive: true, appArmorEnabled: false }), [
+    '--security-opt',
+    `seccomp=${profilePath}`,
+  ])
+  assert.deepEqual(kvmVsockSecurityArgs({ vsockActive: true, appArmorEnabled: true }), [
+    '--security-opt',
+    `seccomp=${profilePath}`,
+    '--security-opt',
+    'apparmor=unconfined',
+  ])
+
+  const common = {
+    vm: baseVm,
+    name: 'kin-custom-01',
+    image: 'ghcr.io/example/kin-kvm-debian:13',
+    hostName: 'ws-custom-01',
+    network: 'kin-eg-px',
+    memory: '2g',
+    accel: 'kvm',
+    uid: 10001,
+    gid: 987,
+    home: path.join(root, 'vms', baseVm.id, 'cli-home'),
+    runDir: path.join(root, 'vms', baseVm.id, 'run'),
+    kvmDir,
+    projectRoot: root,
+    kvmMode: KVM_MODE_CUSTOM_EROFS,
+    vhostVsockAvailable: true,
+  }
+
+  const withAaAndVsockDev = buildKvmRunArgs({
+    ...common,
+    appArmorEnabled: true,
+    vsockDeviceAvailable: true,
+  })
+  assert.ok(withAaAndVsockDev.includes(`seccomp=${profilePath}`))
+  assert.ok(withAaAndVsockDev.includes('apparmor=unconfined'))
+  assert.ok(withAaAndVsockDev.includes('/dev/vhost-vsock'))
+  assert.ok(withAaAndVsockDev.includes('/dev/vsock'))
+
+  const withoutAaOrVsockDev = buildKvmRunArgs({
+    ...common,
+    appArmorEnabled: false,
+    vsockDeviceAvailable: false,
+  })
+  assert.ok(withoutAaOrVsockDev.includes(`seccomp=${profilePath}`))
+  assert.equal(withoutAaOrVsockDev.includes('apparmor=unconfined'), false)
+  assert.ok(withoutAaOrVsockDev.includes('/dev/vhost-vsock'))
+  assert.equal(withoutAaOrVsockDev.includes('/dev/vsock'), false)
+
+  // Legacy / TCG / no vhost-vsock must NOT attach vsock seccomp, AppArmor, or /dev/vsock.
+  for (const overrides of [
+    { kvmMode: KVM_MODE_LEGACY, vhostVsockAvailable: true, vsockDeviceAvailable: true, appArmorEnabled: true },
+    { accel: 'tcg', vhostVsockAvailable: true, vsockDeviceAvailable: true, appArmorEnabled: true },
+    { vhostVsockAvailable: false, vsockDeviceAvailable: true, appArmorEnabled: true },
+  ]) {
+    const args = buildKvmRunArgs({ ...common, ...overrides })
+    assert.equal(
+      args.some((a) => String(a).startsWith('seccomp=')),
+      false,
+    )
+    assert.equal(args.includes('apparmor=unconfined'), false)
+    assert.equal(args.includes('/dev/vsock'), false)
+  }
+})
+
+test('kvmVsockSandboxNeedsRecreate upgrades pre-vsock KVM containers and preserves already-secured ones', () => {
+  const profileUrl = new URL('../../src/lib/vm/kvm-vsock-seccomp.json', import.meta.url)
+  const profilePath = fileURLToPath(profileUrl)
+  const profile = JSON.parse(fs.readFileSync(profileUrl, 'utf8'))
+  const reordered = Object.fromEntries(Object.entries(profile).reverse())
+  const inspectOut = (securityOpts) =>
+    `true|1234|kin-eg-px||ghcr.io/example/kin-kvm-debian:13|ws-custom-01|kvm||false|unless-stopped|${JSON.stringify(securityOpts)}|false`
+
+  for (const securityOpts of [
+    [],
+    ['no-new-privileges'],
+    ['no-new-privileges', 'seccomp=unconfined'],
+    ['no-new-privileges', 'seccomp={"defaultAction":"SCMP_ACT_ALLOW"}'],
+  ]) {
+    const observed = inspectContainerOutcome('kin-custom-01', {
+      run: () => ({ ok: true, stdout: inspectOut(securityOpts) }),
+    })
+    assert.equal(observed.status, 'found')
+    assert.equal(
+      kvmVsockSandboxNeedsRecreate(observed.container, baseVm, {
+        kvmMode: KVM_MODE_CUSTOM_EROFS,
+        accel: 'kvm',
+        vhostVsockAvailable: true,
+        appArmorEnabled: false,
+      }),
+      true,
+    )
+  }
+
+  for (const seccomp of [
+    `seccomp=${JSON.stringify(profile)}`,
+    `seccomp=${JSON.stringify(reordered)}`,
+    `seccomp=${profilePath}`,
+  ]) {
+    const withoutAa = inspectContainerOutcome('kin-custom-01', {
+      run: () => ({ ok: true, stdout: inspectOut(['no-new-privileges', seccomp]) }),
+    })
+    assert.equal(
+      kvmVsockSandboxNeedsRecreate(withoutAa.container, baseVm, {
+        kvmMode: KVM_MODE_CUSTOM_EROFS,
+        accel: 'kvm',
+        vhostVsockAvailable: true,
+        appArmorEnabled: false,
+      }),
+      false,
+    )
+    assert.equal(
+      kvmVsockSandboxNeedsRecreate(withoutAa.container, baseVm, {
+        kvmMode: KVM_MODE_CUSTOM_EROFS,
+        accel: 'kvm',
+        vhostVsockAvailable: true,
+        appArmorEnabled: true,
+      }),
+      true,
+      'host AppArmor enabled requires apparmor=unconfined for AF_VSOCK',
+    )
+
+    const withAa = inspectContainerOutcome('kin-custom-01', {
+      run: () => ({ ok: true, stdout: inspectOut(['no-new-privileges', seccomp, 'apparmor=unconfined']) }),
+    })
+    assert.equal(
+      kvmVsockSandboxNeedsRecreate(withAa.container, baseVm, {
+        kvmMode: KVM_MODE_CUSTOM_EROFS,
+        accel: 'kvm',
+        vhostVsockAvailable: true,
+        appArmorEnabled: true,
+      }),
+      false,
+    )
+  }
+
+  const missingOpts = { securityOpts: ['no-new-privileges'] }
+  assert.equal(kvmVsockSandboxNeedsRecreate(null, baseVm, { vhostVsockAvailable: true }), false)
+  assert.equal(
+    kvmVsockSandboxNeedsRecreate(
+      missingOpts,
+      { ...baseVm, runtime: { type: 'docker' } },
+      { vhostVsockAvailable: true },
+    ),
+    false,
+  )
+  assert.equal(
+    kvmVsockSandboxNeedsRecreate(missingOpts, baseVm, { kvmMode: KVM_MODE_LEGACY, vhostVsockAvailable: true }),
+    false,
+  )
+  assert.equal(kvmVsockSandboxNeedsRecreate(missingOpts, baseVm, { accel: 'tcg', vhostVsockAvailable: true }), false)
+  assert.equal(kvmVsockSandboxNeedsRecreate(missingOpts, baseVm, { accel: 'kvm', vhostVsockAvailable: false }), false)
 })
