@@ -2,7 +2,9 @@
  * Host-side Codex kernel lifecycle. Dedicated Codex VMs listen on
  * vms/<id>/run/codex-kernel.sock; Claude workers are never reused.
  */
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,6 +12,7 @@ import { boundProxyUrl, isLocalEgressProxy, localEgressProxyUrl } from '../vm/eg
 import { vmNodeId } from '../cluster/placement.mjs'
 import { assertProxyAllowed } from '../vm/proxy-policy.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
+import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
 import {
   clearCodexKernelSocketCache,
@@ -17,6 +20,7 @@ import {
   codexKernelPaths,
   getCachedCodexKernelHealth,
   getCodexKernelInFlight,
+  ownsCodexKernelInFlight,
   invalidateCodexKernelHealthCache,
   recordCodexKernelHealthCache,
 } from './codex-kernel-client.mjs'
@@ -24,6 +28,9 @@ import { computedUpstreamTransport, normalizeCodexRouting } from '../protocol/co
 
 const DEFAULT_HEALTH_CACHE_TTL_MS = 5_000
 const starts = new Map()
+const ensuring = new Map()
+const runFile = promisify(execFile)
+const ownerHelper = fileURLToPath(new URL('../../../scripts/codex-kernel-owner.py', import.meta.url))
 const startedMeta = new Map()
 const stops = new Map()
 const binDigestCache = new Map()
@@ -309,19 +316,51 @@ export async function finishCodexRecycle(child, socketPath, { termMs = 2000, kil
   return { exited: true }
 }
 
+// A detached process survives its controller. Verify actual socket ownership instead
+// of trusting persisted PIDs (which may already belong to an unrelated process).
+async function stopDetachedKernel(paths, { termMs = 2000, killMs = 1000 } = {}) {
+  let original
+  try {
+    original = fs.statSync(paths.socketPath)
+  } catch {
+    return { ok: false, reason: 'untracked_kernel' }
+  }
+  try {
+    const { stdout } = await runFile(
+      'python3',
+      [ownerHelper, paths.socketPath, paths.configPath, String(termMs), String(killMs)],
+      {
+        timeout: termMs + killMs + 5000,
+      },
+    )
+    const result = JSON.parse(stdout)
+    if (!result.ok)
+      return { ...result, reason: result.reason === 'recycle_timeout' ? result.reason : 'untracked_kernel' }
+    try {
+      const current = fs.statSync(paths.socketPath)
+      if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
+    } catch {}
+    clearCodexKernelSocketCache(paths.socketPath)
+    return { ok: true, stopped: true }
+  } catch {
+    return { ok: false, reason: 'untracked_kernel' }
+  }
+}
+
 /** Explicit reload must stop the host process, not just its slot container. */
 export function stopCodexKernelAndWait(exec, opts = {}) {
   const vmId = exec?.vmId
   if (stops.has(vmId)) return stops.get(vmId)
+  invalidateCodexKernelHealthCache(vmId)
   const pending = (async () => {
     const child = starts.get(vmId)
     const paths = codexKernelPaths(exec)
     if (!child) {
       const health = await codexKernelHealth(exec, { timeoutMs: 500 })
       if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
-      // A prior Node process may have left a detached kernel. Do not unlink a
-      // listening socket or claim success when we cannot verify its owner's exit.
-      return { ok: false, reason: 'untracked_kernel' }
+      // Verify the detached owner; do not interrupt the draining controller.
+      if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
+      return stopDetachedKernel(paths, opts)
     }
     const gone = await finishCodexRecycle(child, paths.socketPath, opts)
     if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
@@ -338,9 +377,28 @@ export function stopCodexKernelAndWait(exec, opts = {}) {
   return settled
 }
 
-export async function ensureCodexKernel(
+export function ensureCodexKernel(exec, opts = {}) {
+  const vmId = exec?.vmId
+  const previous = ensuring.get(vmId)
+  // Serialize starts, but re-evaluate each caller's own lease and current users.
+  const run = previous
+    ? previous.catch(() => {}).then(() => ensureCodexKernelOnce(exec, opts))
+    : ensureCodexKernelOnce(exec, opts)
+  const pending = run.finally(() => {
+    if (ensuring.get(vmId) === pending) ensuring.delete(vmId)
+  })
+  ensuring.set(vmId, pending)
+  return pending
+}
+
+async function ensureCodexKernelOnce(
   exec,
-  { timeoutMs = 8000, healthCacheTtlMs = DEFAULT_HEALTH_CACHE_TTL_MS, forceHealthCheck = false } = {},
+  {
+    timeoutMs = 8000,
+    healthCacheTtlMs = DEFAULT_HEALTH_CACHE_TTL_MS,
+    forceHealthCheck = false,
+    requestLease = null,
+  } = {},
 ) {
   const vmId = exec?.vmId
   const stopping = stops.get(vmId)
@@ -361,19 +419,14 @@ export async function ensureCodexKernel(
   const binDigest = codexKernelBinDigest(bin)
   const stampedBinDigest = (trackedAlive && meta?.binDigest) || readBinStamp(paths.configPath)
   const inFlight = effectiveCodexInFlight(vmId)
-  // Only the request that holds this seat may recycle. A timeout is not an
-  // exit: leave the socket and the tracked child in place.
-  if (shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })) {
-    const prevMeta = startedMeta.get(vmId)
-    const child = stopCodexKernel(vmId)
-    if (child) {
-      const gone = await finishCodexRecycle(child, paths.socketPath)
-      if (!gone.exited) {
-        starts.set(vmId, child)
-        if (prevMeta) startedMeta.set(vmId, prevMeta)
-        return { ok: false, reason: 'recycle_timeout' }
-      }
-    }
+  const ownSeat = ownsCodexKernelInFlight(vmId, requestLease) ? 1 : 0
+  // A successor's local count cannot see the draining controller. Only recycle
+  // while exclusive, including legacy kernels without a digest/PID record.
+  const stale =
+    !stampedBinDigest || shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })
+  if (stale && inFlight <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
+    const stopped = await stopCodexKernelAndWait(exec)
+    if (!stopped.ok) return stopped
   } else if (trackedAlive && !forceHealthCheck && healthCacheTtlMs > 0) {
     const cachedHealth = getCachedCodexKernelHealth(vmId, paths.socketPath, healthCacheTtlMs)
     if (cachedHealth) {
@@ -392,6 +445,8 @@ export async function ensureCodexKernel(
     if (waited.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, waited.health)
     return waited
   }
+  // A slow or unhealthy listener still owns the path; never unlink its live socket.
+  if (!['ENOENT', 'ECONNREFUSED'].includes(live.health?.code)) return live
   try {
     if (paths.socketPath) fs.unlinkSync(paths.socketPath)
   } catch {}
@@ -457,47 +512,55 @@ export function stopCodexKernel(vmId) {
  * Stop tracked Codex kernels whose on-disk binary changed while idle (inFlight === 0).
  * Busy slots keep serving and recycle lazily in ensureCodexKernel once idle.
  */
-export async function recycleStaleCodexKernels({ termMs = 2000, killMs = 1000, getInFlight = null } = {}) {
+export async function recycleStaleCodexKernels({
+  termMs = 2000,
+  killMs = 1000,
+  getInFlight = null,
+  projectRoot = null,
+} = {}) {
   const bin = codexKernelBinPath()
   const currentDigest = codexKernelBinDigest(bin)
   if (!currentDigest) return { recycled: [], deferred: [], failed: [] }
   const recycled = []
   const deferred = []
   const failed = []
-  for (const vmId of [...starts.keys()]) {
-    const child = starts.get(vmId)
-    const meta = startedMeta.get(vmId)
-    if (!child || childHasExited(child)) {
-      if (starts.get(vmId) === child) {
-        starts.delete(vmId)
-        startedMeta.delete(vmId)
+  const candidates = new Map([...startedMeta].map(([vmId, meta]) => [vmId, { ...meta }]))
+  if (projectRoot) {
+    let ids = []
+    try {
+      ids = fs.readdirSync(path.join(projectRoot, 'vms'))
+    } catch {}
+    for (const vmId of ids) {
+      const runDir = path.join(projectRoot, 'vms', vmId, 'run')
+      const configPath = path.join(runDir, 'codex-kernel.json')
+      if (!candidates.has(vmId) && fs.existsSync(configPath)) {
+        candidates.set(vmId, {
+          configPath,
+          socketPath: path.join(runDir, 'codex-kernel.sock'),
+          binDigest: readBinStamp(configPath),
+        })
       }
-      invalidateCodexKernelHealthCache(vmId)
-      continue
     }
-    if (!meta?.binDigest || meta.binDigest === currentDigest) continue
-    const inFlight = typeof getInFlight === 'function' ? getInFlight(vmId) : effectiveCodexInFlight(vmId)
-    if (inFlight > 0 || stops.has(vmId)) {
+  }
+  for (const [vmId, meta] of candidates) {
+    if (meta.binDigest === currentDigest) continue
+    const inFlight = Math.max(
+      getCodexKernelInFlight(vmId),
+      typeof getInFlight === 'function' ? getInFlight(vmId) : effectiveCodexInFlight(vmId),
+    )
+    if (inFlight > 0 || stops.has(vmId) || isOverlap() || handoverRole() !== 'leader') {
       deferred.push(vmId)
       continue
     }
-    const pending = (async () => {
-      invalidateCodexKernelHealthCache(vmId)
-      const gone = await finishCodexRecycle(child, meta.socketPath, { termMs, killMs })
-      if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
-      if (starts.get(vmId) === child) {
-        starts.delete(vmId)
-        startedMeta.delete(vmId)
-      }
-      return { ok: true, stopped: true }
-    })()
-    const settled = pending.finally(() => {
-      if (stops.get(vmId) === settled) stops.delete(vmId)
-    })
-    stops.set(vmId, settled)
-    const result = await settled
-    if (result.ok) recycled.push(vmId)
-    else failed.push(vmId)
+    const exec = { vmId, homeDir: path.join(path.dirname(path.dirname(meta.configPath)), 'cli-home') }
+    const result = await stopCodexKernelAndWait(exec, { termMs, killMs })
+    if (result.ok && result.stopped) recycled.push(vmId)
+    else if (!result.ok) failed.push(vmId)
+  }
+  if (isOverlap() && handoverRole() === 'leader') {
+    deferUntilExclusive('codex-kernel-recycle', () =>
+      recycleStaleCodexKernels({ termMs, killMs, getInFlight, projectRoot }),
+    )
   }
   return { recycled, deferred, failed }
 }
