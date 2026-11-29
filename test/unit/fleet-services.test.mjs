@@ -383,3 +383,113 @@ test('reconcileFleet plans skip/hot_reload/needs_recreate conservatively and exe
   )
   assert.equal(response.body.data.summary.updated, 2)
 })
+
+test('reconcileFleet verifies requested tags against the cache before skipping or recreating', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-target-pin-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const oldPayload = 'payload-2026.11.28-crag-3.1.30'
+  const newPayload = 'payload-2026.11.29-crag-3.1.31'
+  const oldRelease = 'v1.4.274'
+  const newRelease = 'v1.4.286'
+  const vm = {
+    id: 'vm-01',
+    status: 'running',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    runtime: { type: 'kvm' },
+    kernel_installation: { kernel: 'crag', payload_tag: oldPayload, version: '3.1.30' },
+  }
+  fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  let catalog
+  let pulls
+  let installs
+  let imageOutdated
+  const reset = () => {
+    catalog = { id: 'crag', ready: true, version: '3.1.30', payload_tag: oldPayload, release_tag: oldRelease }
+    pulls = 0
+    installs = []
+    imageOutdated = false
+  }
+  const ops = {
+    describeKernelCatalog: () => [catalog],
+    inspectContainer: () => ({ running: true }),
+    slotContainerImageMismatch: () => imageOutdated,
+    pullKernelRelease: async () => {
+      pulls++
+      return { ok: true, release: {} }
+    },
+    installKernelTargets: async ({ targets }) => {
+      installs.push(...targets)
+      return { items: targets.map(({ id }) => ({ id, ok: true })) }
+    },
+  }
+  for (const [cragTag, code] of [
+    [newRelease, 'kernel_release_changed'],
+    [newPayload, 'crag_payload_changed'],
+  ]) {
+    for (const dryRun of [false, true]) {
+      for (const outdated of [false, true]) {
+        reset()
+        imageOutdated = outdated
+        const result = await reconcileFleet(root, {
+          components: ['crag'],
+          cragTag,
+          dryRun,
+          recreateOutdatedImages: true,
+          ops,
+        })
+        assert.equal(result.ok, false)
+        assert.equal(result.items[0].action, 'blocked')
+        assert.equal(result.items[0].code, code)
+        assert.equal(result.summary.failed, 1)
+        assert.equal(result.crag_target.release_tag, oldRelease)
+        assert.equal(result.crag_target.payload_tag, oldPayload)
+        assert.equal(result.crag_target.requested_tag, cragTag)
+        assert.equal(pulls, 0)
+        assert.deepEqual(installs, [])
+      }
+    }
+    reset()
+    const preview = await reconcileFleet(root, { components: ['crag'], cragTag, dryRun: true, pullCrag: true, ops })
+    assert.equal(preview.ok, true)
+    assert.equal(preview.crag_target.would_pull, true)
+    assert.equal(preview.items[0].action, 'hot_reload')
+    assert.equal(pulls, 0)
+    assert.deepEqual(installs, [])
+
+    reset()
+    const stalePull = await reconcileFleet(root, { components: ['crag'], cragTag, pullCrag: true, ops })
+    assert.equal(stalePull.ok, false, 'a reported successful pull must still be checked against the refreshed catalog')
+    assert.equal(stalePull.items[0].code, code)
+    assert.equal(pulls, 1)
+    assert.deepEqual(installs, [])
+
+    reset()
+    const applied = await reconcileFleet(root, {
+      components: ['crag'],
+      cragTag,
+      pullCrag: true,
+      ops: {
+        ...ops,
+        pullKernelRelease: async () => {
+          pulls++
+          catalog = { ...catalog, version: '3.1.31', payload_tag: newPayload, release_tag: newRelease }
+          return { ok: true, release: {} }
+        },
+      },
+    })
+    assert.equal(applied.ok, true)
+    assert.equal(applied.summary.updated, 1)
+    assert.equal(applied.crag_target.release_tag, newRelease)
+    assert.equal(installs.length, 1)
+    assert.equal(installs[0][cragTag === newRelease ? 'expected_tag' : 'payload_tag'], cragTag)
+  }
+  for (const cragTag of ['', oldRelease, oldPayload]) {
+    reset()
+    const current = await reconcileFleet(root, { components: ['crag'], cragTag, ops })
+    assert.equal(current.ok, true)
+    assert.equal(current.items[0].reason, 'up_to_date')
+    assert.deepEqual(installs, [])
+  }
+})
