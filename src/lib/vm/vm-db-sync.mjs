@@ -21,11 +21,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDbOpen, getDb, getPgPool } from '../db/database.mjs'
 import { notifyDbTablesMutated } from '../cache/index.mjs'
-import { maybeEncrypt, encryptionEnabled } from '../db/secure.mjs'
-import { VmsRepo } from '../db/repos/vms-repo.mjs'
+import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
-import { hasAccessPresence, hasRefreshPresence, stripCredentialSecrets } from '../oauth/oauth-credentials.mjs'
-import { normalizeOwnerId, vmOriginOf } from '../admin/resource-owner.mjs'
 import { setVmWriteHook, atomicWriteJson, isVmRecordFile } from './vm-file.mjs'
 import { migrateScheduleFields, reclaimAssignedVms, repairSlotSmbios, repairVmProxyCliEnabled } from './vm-registry.mjs'
 
@@ -68,43 +65,6 @@ function resolvePgPool() {
 /** Optional test/runtime seam to bind or clear an explicit async pgPool. */
 export function setVmDbSyncPgPool(pgPool = null) {
   _explicitPgPool = pgPool || null
-}
-
-function buildSafeVmRowParams(vm, mtimeMs, now) {
-  const c = vm.claude || {}
-  const safeClaude = stripCredentialSecrets({
-    ...c,
-    has_access: hasAccessPresence(c),
-    has_refresh: hasRefreshPresence(c),
-  })
-  const safeVm = { ...vm, claude: safeClaude }
-  const enc = encryptionEnabled()
-  return {
-    id: String(vm.id),
-    name: vm.name ?? null,
-    status: vm.status ?? null,
-    schedulable: vm.schedulable === false ? 0 : 1,
-    email: safeClaude.email ?? null,
-    account_uuid: safeClaude.account_uuid ?? null,
-    org_uuid: safeClaude.org_uuid ?? null,
-    access_token: null,
-    refresh_token: null,
-    session_key: null,
-    oauth_expires_at: c.expires_at != null ? String(c.expires_at) : null,
-    oauth_source: safeClaude.source ?? null,
-    proxy_id: vm.proxy?.id ?? null,
-    claude_code_version: vm.claude_code_version ?? null,
-    timezone: vm.timezone ?? null,
-    locale: vm.locale ?? null,
-    owner_user_id: normalizeOwnerId(vm.owner_user_id),
-    origin: vmOriginOf(vm),
-    vm_json: enc ? maybeEncrypt(JSON.stringify(safeVm)) : JSON.stringify(safeVm),
-    encrypted: enc ? 1 : 0,
-    file_mtime_ms: mtimeMs != null ? Math.floor(mtimeMs) : null,
-    synced_at: now,
-    created_at: vm.created_at ?? now,
-    updated_at: now,
-  }
 }
 
 async function upsertVmsPgAsync(pgPool, entries) {

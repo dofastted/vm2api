@@ -2,12 +2,20 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { codexKernelPaths, withCodexKernelExec } from '../../src/lib/transport/codex-kernel-client.mjs'
+import {
+  acquireCodexKernelInFlight,
+  codexKernelPaths,
+  getCodexKernelInFlight,
+  invalidateCodexKernelHealthCache,
+  withCodexKernelExec,
+} from '../../src/lib/transport/codex-kernel-client.mjs'
 import {
   codexKernelRequestOptions,
+  codexKernelSupervisorStats,
   ensureCodexKernel,
   finishCodexRecycle,
   recycleStaleCodexKernels,
+  resetCodexKernelSupervisorCachesForTests,
   stopCodexKernel,
   writeCodexKernelConfig,
   shouldRecycleCodexKernel,
@@ -360,4 +368,83 @@ test('codex kernel recycles stale binary when idle (proactive and lazy) without 
   const r3 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
   assert.equal(r3.ok, true)
   assert.equal(r3.health?.worker_version, '0.4.11')
+})
+
+test('steady-state writeCodexKernelConfig & ensureCodexKernel skip redundant disk writes and health UDS probes, and real inFlight protects busy kernels from recycle', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Unix domain socket fake kernel requires POSIX')
+    return
+  }
+  resetCodexKernelSupervisorCachesForTests()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-hot-'))
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    resetCodexKernelSupervisorCachesForTests()
+  })
+  const vmId = 'vm-codex-hot'
+  const bin = path.join(root, 'kin-codex-kernel')
+  writeFakeUdsKernel(bin, '0.4.10', true)
+  setEnv(t, { KIN_CODEX_KERNEL_BIN: bin })
+  const vm = { id: vmId, platform: 'openai' }
+  const exec = {
+    vmId,
+    homeDir: path.join(root, 'vms', vmId, 'cli-home'),
+    vm: { id: vmId, runtime: {} },
+  }
+  t.after(() => stopCodexKernel(vmId))
+
+  const w1 = writeCodexKernelConfig(root, vm, { token: 'tok-hot', proxyUrl: '', proxyRequired: false })
+  const r1 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r1.ok, true)
+  const statsAfterCold = codexKernelSupervisorStats()
+  assert.equal(statsAfterCold.configWrites, 1)
+
+  // Steady-state second hop: 0 config writes, 0 extra UDS health probes.
+  const w2 = writeCodexKernelConfig(root, vm, { token: 'tok-hot', proxyUrl: '', proxyRequired: false })
+  assert.equal(w2.installationId, w1.installationId)
+  const r2 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.cachedHealth, true)
+  const statsAfterHot = codexKernelSupervisorStats()
+  assert.equal(statsAfterHot.configWrites, statsAfterCold.configWrites)
+  assert.equal(statsAfterHot.configCacheHits, statsAfterCold.configCacheHits + 1)
+  assert.equal(statsAfterHot.healthProbes, statsAfterCold.healthProbes)
+  assert.equal(statsAfterHot.healthCacheHits, statsAfterCold.healthCacheHits + 1)
+
+  // Invalidating health cache forces a real probe again.
+  invalidateCodexKernelHealthCache(vmId)
+  const r3 = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(r3.ok, true)
+  assert.equal(r3.cachedHealth, undefined)
+  assert.ok(codexKernelSupervisorStats().healthProbes > statsAfterHot.healthProbes)
+
+  // Real inFlight tracking blocks both proactive and lazy recycle while a stream is active.
+  writeFakeUdsKernel(bin, '0.4.11', true)
+  const release1 = acquireCodexKernelInFlight(vmId)
+  assert.equal(getCodexKernelInFlight(vmId), 1)
+  try {
+    const busyProactive = await recycleStaleCodexKernels()
+    assert.deepEqual(busyProactive.recycled, [])
+    assert.deepEqual(busyProactive.deferred, [vmId])
+
+    // Second concurrent request (inFlight === 2) must NOT kill the active kernel.
+    const release2 = acquireCodexKernelInFlight(vmId)
+    try {
+      const rBusy = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+      assert.equal(rBusy.ok, true)
+      assert.equal(rBusy.health?.worker_version, '0.4.10')
+    } finally {
+      release2()
+    }
+  } finally {
+    release1()
+  }
+  assert.equal(getCodexKernelInFlight(vmId), 0)
+
+  // Once idle (inFlight === 0), default recycleStaleCodexKernels() recycles cleanly.
+  const idleProactive = await recycleStaleCodexKernels()
+  assert.deepEqual(idleProactive.recycled, [vmId])
+  const rAfter = await ensureCodexKernel(exec, { timeoutMs: 3000 })
+  assert.equal(rAfter.ok, true)
+  assert.equal(rAfter.health?.worker_version, '0.4.11')
 })

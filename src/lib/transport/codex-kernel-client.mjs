@@ -26,16 +26,70 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 const socketCapabilities = new Map()
 const slotBasePools = new Map()
+const localInFlightByVm = new Map()
+const kernelHealthCache = new Map()
+
+export function acquireCodexKernelInFlight(vmId) {
+  const key = String(vmId || '').trim()
+  if (!key) return () => {}
+  localInFlightByVm.set(key, (localInFlightByVm.get(key) || 0) + 1)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const next = (localInFlightByVm.get(key) || 0) - 1
+    if (next > 0) localInFlightByVm.set(key, next)
+    else localInFlightByVm.delete(key)
+  }
+}
+
+export function getCodexKernelInFlight(vmId) {
+  const key = String(vmId || '').trim()
+  return key ? localInFlightByVm.get(key) || 0 : 0
+}
+
+export function getCachedCodexKernelHealth(vmId, socketPath, ttlMs, now = Date.now()) {
+  const key = String(vmId || '').trim()
+  if (!key || !(ttlMs > 0)) return null
+  const entry = kernelHealthCache.get(key)
+  if (!entry) return null
+  if (socketPath && entry.socketPath !== socketPath) return null
+  if (now - entry.at >= ttlMs) {
+    kernelHealthCache.delete(key)
+    return null
+  }
+  return entry.health
+}
+
+export function recordCodexKernelHealthCache(vmId, socketPath, health, now = Date.now()) {
+  const key = String(vmId || '').trim()
+  if (!key || !health || health.ok === false) return
+  kernelHealthCache.set(key, { socketPath: socketPath || '', health, at: now })
+}
+
+export function invalidateCodexKernelHealthCache(vmId = null) {
+  if (vmId == null) {
+    kernelHealthCache.clear()
+    return
+  }
+  const key = String(vmId || '').trim()
+  if (key) kernelHealthCache.delete(key)
+}
 
 export function clearCodexKernelSocketCache(socketPath) {
   if (!socketPath) return
   socketCapabilities.delete(socketPath)
   slotBasePools.delete(socketPath)
+  for (const [vmId, entry] of kernelHealthCache.entries()) {
+    if (entry.socketPath === socketPath) kernelHealthCache.delete(vmId)
+  }
 }
 
 export function resetCodexKernelClientCachesForTests() {
   socketCapabilities.clear()
   slotBasePools.clear()
+  localInFlightByVm.clear()
+  kernelHealthCache.clear()
 }
 
 export function codexKernelPaths(exec = {}) {
@@ -340,33 +394,53 @@ function remapVia(result) {
 export async function callCodexKernel(opts = {}) {
   const exec = withCodexKernelExec(opts.exec)
   const usePacked = canUseUdsPacked(exec, opts)
-  return remapVia(
-    await callGoWorker({
-      ...opts,
-      maxRequestBytes: maxRequestBytes(opts.routing),
-      exec,
-      requestPath: usePacked
-        ? '/internal/v1/codex/responses/packed'
-        : opts.requestPath || '/internal/v1/codex/responses',
-      ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
-    }),
-  )
+  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
+  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  try {
+    const out = remapVia(
+      await callGoWorker({
+        ...opts,
+        maxRequestBytes: maxRequestBytes(opts.routing),
+        exec,
+        requestPath: usePacked
+          ? '/internal/v1/codex/responses/packed'
+          : opts.requestPath || '/internal/v1/codex/responses',
+        ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
+      }),
+    )
+    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
+      invalidateCodexKernelHealthCache(vmId)
+    }
+    return out
+  } finally {
+    release?.()
+  }
 }
 
 export async function streamCodexKernel(opts = {}) {
   const exec = withCodexKernelExec(opts.exec)
   const usePacked = canUseUdsPacked(exec, opts)
-  return remapVia(
-    await streamGoWorker({
-      ...opts,
-      maxRequestBytes: maxRequestBytes(opts.routing),
-      exec,
-      requestPath: usePacked
-        ? '/internal/v1/codex/responses/packed'
-        : opts.requestPath || '/internal/v1/codex/responses',
-      ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
-    }),
-  )
+  const vmId = String(opts?.exec?.vmId || opts?.exec?.vm?.id || '').trim()
+  const release = opts?.exec?._codexInFlightTracked === true ? null : acquireCodexKernelInFlight(vmId)
+  try {
+    const out = remapVia(
+      await streamGoWorker({
+        ...opts,
+        maxRequestBytes: maxRequestBytes(opts.routing),
+        exec,
+        requestPath: usePacked
+          ? '/internal/v1/codex/responses/packed'
+          : opts.requestPath || '/internal/v1/codex/responses',
+        ...(usePacked ? { packedCodec: udsPackedCodec } : {}),
+      }),
+    )
+    if (vmId && (out?.transportError === true || Number(out?.status) === 0)) {
+      invalidateCodexKernelHealthCache(vmId)
+    }
+    return out
+  } finally {
+    release?.()
+  }
 }
 
 export async function interruptCodexKernel(exec, opts = {}) {

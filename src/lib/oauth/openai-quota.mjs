@@ -324,7 +324,12 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
     const latest = readCodexAccounts(projectRoot, vmId)[0] || {}
     if (latest.refresh_token && latest.refresh_token !== liveRefresh) {
       // 并发方已轮换：内存态采用其新票，本方轮换结果作废（不再写盘）。
-      return { ok: true, rotatedBy: 'concurrent', access_token: latest.access_token, refresh_token: latest.refresh_token }
+      return {
+        ok: true,
+        rotatedBy: 'concurrent',
+        access_token: latest.access_token,
+        refresh_token: latest.refresh_token,
+      }
     }
     const expiresAt = result.expires_at || latest.expires_at || slot.first.expires_at
     upsertCodexAccount(projectRoot, vmId, {
@@ -440,6 +445,7 @@ export function needsStaleCodexCreditsRefresh(vm, policy = null, now = Date.now(
   if (expMs && expMs <= now && !hasRefresh) return false
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
   if (vm.id && openAIAccountHold(vm.id, now)) return false
+  if (Number(vm.node_cooldown?.until) > now) return false
   const tempReason =
     vm?.claude?.temp_unschedulable_reason || vm?.temp_unschedulable_reason || vm?.cooldown_reason || null
   const tempUntil = Number(
