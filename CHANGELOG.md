@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.294 — 2026-11-30 · Gemini 会话冲突被内核明确标记为不可重试时，不再在同账号上重放一次（外部贡献）
+
+- **`retryable:false` 的会话冲突不再触发同账号重放（#2230，外部贡献 `DNAlec`）**：Gemini 调度器遇到 `gemini_session_conflict` 时，会在同一账号上把请求重放一次（`sessionConflictRetried`）。此前这条恢复路径只排除了 `partial_output_nonretryable`，没有看内核给出的 `retryable` 字段，所以内核明确标记为不可重试的冲突（例如 `409 tool_continuation_aborted`，`retryable:false`、`failoverable:false`）也会被原样重放，可能重复一次已经出错的续接轮。
+  - `src/lib/gemini/scheduler.mjs`：`canSessionConflictRetry` 增加 `failure?.retryable !== false`。`retryable` 缺省（`undefined`）时 `!== false` 为真，**旧行为不变**；只有内核显式给出 `retryable:false` 才跳过重放。`partial_output_nonretryable` 的原有排除、损坏会话绑定的清理（`invalidateConversationBinding`）不变。
+  - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：桩 host 返回 `409 tool_continuation_aborted`（`retryable:false`、`failoverable:false`），断言只发 1 次推理请求，错误码仍为 `gemini_session_conflict` 且 `retryable === false`。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.293）后重跑：该测试文件 11/11、Gemini 关联 19 个文件 304 例、`npm run test:ci` 13 个文件 224 例通过；手破（删掉新增的 `retryable !== false` 条件）使新用例转红（10 过 1 败），还原后通过。
+  - **用例用的是桩 host，不是真实内核输出**。v1.4.291 的说明里提到，内核侧输出 `retryable` / `failoverable` 的部分尚未落地，所以现役 0.5.7 内核未必会在 409 上带 `retryable:false`，本修复要等内核带上该字段后才会在线上起作用；在此之前行为与 v1.4.293 相同。未接真实 Gemini 账号，未在 `ph24` 灰度。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
 ## 1.4.293 — 2026-11-30 · Codex PG 18 + Redis 8 优化 Phase B：新增 `codex_slot_runtime` 运行态表与 Redis 镜像，PG 模式下热路径不再写 `vms/<id>.json`
 
 - **新增 Codex 运行态存储 `codex_slot_runtime`（#2227，Phase B）**：把 Codex 虚拟机的高频运行态（额度与窗口、停放、刷新健康）从静态的 `vms/<id>.json` 与只服务 Claude 的 `accounts` 表中拆出来，放进专用表。
