@@ -65,6 +65,8 @@ const TOOL_CONTINUATION_MAX = 2048
 const MAX_TRACKED_CONVERSATION_IDS = 32
 const CONV_MEMORY_TTL_MS = 24 * 60 * 60_000
 const CONV_MEMORY_MAX = 4096
+const RESPONSE_ID_BINDING_TTL_MS = 24 * 60 * 60_000
+const RESPONSE_ID_BINDING_MAX = 4096
 
 function ownerScopeKey(ownerScope) {
   if (!ownerScope || typeof ownerScope !== 'object') return 'platform'
@@ -803,16 +805,62 @@ function parseRawSseFrameMeta(frame) {
 // history and normalized IR aliases must not authorize additional native calls.
 function nativeToolContract(body, protocol) {
   const tools = Array.isArray(body?.tools) ? body.tools : []
-  const declarations =
-    protocol === 'anthropic'
-      ? tools
-      : tools.flatMap((tool) => {
-          const functions = tool?.functionDeclarations || tool?.function_declarations
-          return Array.isArray(functions) ? functions : []
-        })
-  const declared = new Set(declarations.map((tool) => tool?.name).filter((name) => typeof name === 'string' && name))
   if (protocol === 'anthropic') {
-    const choice = body.tool_choice || {}
+    const declared = new Set()
+    const addAnthropicName = (tool) => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return
+      const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
+      if (typeLower.startsWith('advisor') || typeLower.startsWith('web_search') || typeLower.startsWith('web_fetch')) {
+        return
+      }
+      const nm =
+        typeLower === 'function' && tool.function && typeof tool.function === 'object'
+          ? tool.function.name
+          : tool.name ||
+            (typeLower.startsWith('bash_')
+              ? 'bash'
+              : typeLower.startsWith('text_editor_') || typeLower === 'str_replace_editor'
+                ? 'str_replace_based_edit_tool'
+                : typeLower.startsWith('memory_')
+                  ? 'memory'
+                  : typeLower.startsWith('computer_')
+                    ? 'computer'
+                    : '')
+      if (typeof nm === 'string' && nm) declared.add(nm)
+    }
+    for (const tool of tools) addAnthropicName(tool)
+    if (Array.isArray(body?.messages)) {
+      for (const msg of body.messages) {
+        if (!msg || !Array.isArray(msg.content)) continue
+        for (const block of msg.content) {
+          if (!block || typeof block !== 'object') continue
+          if (block.type === 'tool_addition') {
+            const added = Array.isArray(block.tools)
+              ? block.tools
+              : block.tool_definition && typeof block.tool_definition === 'object'
+                ? [block.tool_definition]
+                : block.tool && typeof block.tool === 'object'
+                  ? [block.tool]
+                  : typeof block.name === 'string' && block.name
+                    ? [block]
+                    : []
+            for (const t of added) addAnthropicName(t)
+          } else if (block.type === 'tool_removal') {
+            const removeList = [
+              ...(typeof block.name === 'string' ? [block.name] : []),
+              ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
+              ...(Array.isArray(block.names) ? block.names : []),
+              ...(Array.isArray(block.tool_names) ? block.tool_names : []),
+              ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+            ]
+            for (const nm of removeList) {
+              if (typeof nm === 'string' && nm) declared.delete(nm)
+            }
+          }
+        }
+      }
+    }
+    const choice = body?.tool_choice || {}
     return {
       declared,
       allowed: choice.type === 'tool' ? new Set([choice.name]) : null,
@@ -820,7 +868,156 @@ function nativeToolContract(body, protocol) {
       required: declared.size > 0 && (choice.type === 'any' || choice.type === 'tool'),
     }
   }
-  const config = body.toolConfig || body.tool_config || {}
+  if (protocol === 'openai-responses') {
+    const declared = new Set()
+    const addResponsesTool = (tool, ns = '') => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return
+      if (tool.type === 'namespace' && typeof tool.name === 'string' && Array.isArray(tool.tools)) {
+        const nsName = tool.name.trim()
+        for (const child of tool.tools) addResponsesTool(child, nsName)
+        return
+      }
+      if (typeof tool.type === 'string' && (tool.type.startsWith('web_search') || tool.type === 'image_generation')) {
+        return
+      }
+      if (tool.type === 'computer_use_preview' || tool.type === 'computer') {
+        declared.add('computer')
+        return
+      }
+      if (['local_shell', 'shell', 'apply_patch', 'tool_search'].includes(tool.type)) {
+        declared.add(tool.type)
+        return
+      }
+      const rawName =
+        tool.type === 'custom'
+          ? String(tool.name || tool.custom?.name || '').trim()
+          : String(
+              (tool.type === 'function' && tool.function && typeof tool.function === 'object'
+                ? tool.function.name
+                : tool.name) || '',
+            ).trim()
+      if (!rawName) return
+      declared.add(rawName)
+      if (ns && ns !== 'functions') declared.add(`${ns}.${rawName}`)
+    }
+    for (const tool of tools) addResponsesTool(tool)
+    const tc = body?.tool_choice
+    if (typeof tc === 'string') {
+      const lower = tc.toLowerCase()
+      return {
+        declared,
+        allowed: null,
+        disabled: lower === 'none',
+        required: declared.size > 0 && lower === 'required',
+      }
+    }
+    if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
+      if (tc.type === 'allowed_tools') {
+        const mode = String(tc.mode || 'auto').toLowerCase()
+        const allowed = new Set()
+        for (const item of Array.isArray(tc.tools) ? tc.tools : []) {
+          if (item?.type === 'computer_use_preview') allowed.add('computer')
+          else if (['local_shell', 'shell', 'apply_patch', 'computer', 'tool_search'].includes(item?.type)) {
+            allowed.add(item.type)
+          } else {
+            const ns =
+              typeof item?.namespace === 'string' && item.namespace && item.namespace !== 'functions'
+                ? item.namespace
+                : ''
+            const nm = item?.name || item?.function?.name || item?.custom?.name || ''
+            if (nm) {
+              allowed.add(nm)
+              if (ns) allowed.add(`${ns}.${nm}`)
+            }
+          }
+        }
+        return {
+          declared,
+          allowed: allowed.size > 0 ? allowed : null,
+          disabled: mode === 'none',
+          required: declared.size > 0 && mode === 'required',
+        }
+      }
+      if (tc.type === 'computer_use_preview') {
+        return { declared, allowed: new Set(['computer']), disabled: false, required: declared.size > 0 }
+      }
+      if (['local_shell', 'shell', 'apply_patch', 'computer', 'tool_search'].includes(tc.type)) {
+        return { declared, allowed: new Set([tc.type]), disabled: false, required: declared.size > 0 }
+      }
+      const ns = typeof tc.namespace === 'string' && tc.namespace && tc.namespace !== 'functions' ? tc.namespace : ''
+      const nm = tc.name || tc.function?.name || tc.custom?.name || ''
+      if (nm) {
+        const allowed = new Set([nm])
+        if (ns) allowed.add(`${ns}.${nm}`)
+        return { declared, allowed, disabled: false, required: declared.size > 0 }
+      }
+      if (tc.type === 'none' || tc.type === 'required') {
+        return {
+          declared,
+          allowed: null,
+          disabled: tc.type === 'none',
+          required: declared.size > 0 && tc.type === 'required',
+        }
+      }
+    }
+    return { declared, allowed: null, disabled: false, required: false }
+  }
+  if (protocol === 'openai-chat') {
+    const declared = new Set()
+    const rawList = tools.length ? tools : Array.isArray(body?.functions) ? body.functions : []
+    for (const tool of rawList) {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) continue
+      if (typeof tool.type === 'string' && tool.type.startsWith('web_search')) continue
+      const nm = tool.function?.name || tool.custom?.name || tool.name || ''
+      if (typeof nm === 'string' && nm.trim()) declared.add(nm.trim())
+    }
+    const tc = body?.tool_choice ?? body?.function_call
+    if (typeof tc === 'string') {
+      const lower = tc.toLowerCase()
+      return {
+        declared,
+        allowed: null,
+        disabled: lower === 'none',
+        required: declared.size > 0 && lower === 'required',
+      }
+    }
+    if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
+      if (tc.type === 'allowed_tools') {
+        const cfg = tc.allowed_tools && typeof tc.allowed_tools === 'object' ? tc.allowed_tools : tc
+        const mode = String(cfg.mode || 'auto').toLowerCase()
+        const allowed = new Set()
+        for (const item of Array.isArray(cfg.tools) ? cfg.tools : []) {
+          const nm = item?.function?.name || item?.custom?.name || item?.name || ''
+          if (nm) allowed.add(nm)
+        }
+        return {
+          declared,
+          allowed: allowed.size > 0 ? allowed : null,
+          disabled: mode === 'none',
+          required: declared.size > 0 && mode === 'required',
+        }
+      }
+      const nm = tc.function?.name || tc.custom?.name || tc.name || ''
+      if (nm) {
+        return { declared, allowed: new Set([nm]), disabled: false, required: declared.size > 0 }
+      }
+      if (tc.type === 'none' || tc.type === 'required' || tc.type === 'any') {
+        return {
+          declared,
+          allowed: null,
+          disabled: tc.type === 'none',
+          required: declared.size > 0 && (tc.type === 'required' || tc.type === 'any'),
+        }
+      }
+    }
+    return { declared, allowed: null, disabled: false, required: false }
+  }
+  const declarations = tools.flatMap((tool) => {
+    const functions = tool?.functionDeclarations || tool?.function_declarations
+    return Array.isArray(functions) ? functions : []
+  })
+  const declared = new Set(declarations.map((tool) => tool?.name).filter((name) => typeof name === 'string' && name))
+  const config = body?.toolConfig || body?.tool_config || {}
   const choice = config.functionCallingConfig || config.function_calling_config || {}
   const names = choice.allowedFunctionNames || choice.allowed_function_names
   return {
@@ -848,9 +1045,27 @@ async function consumePassthroughStreamResponse(
 ) {
   const timing = createStreamTiming(Number.isFinite(startedAt) ? startedAt : now())
   const headerProviderResult = parseProviderResultHeader(response.headers)
+  if (response?.headers && typeof response.headers === 'object') {
+    delete response.headers['x-kin-provider-result']
+    delete response.headers['X-Kin-Provider-Result']
+  }
   let providerResult = headerProviderResult
-  let meta = null
-  let usage = null
+  let meta = headerProviderResult
+    ? {
+        conversationId:
+          typeof headerProviderResult.conversation_id === 'string' ? headerProviderResult.conversation_id : '',
+        nativeConversationId:
+          typeof headerProviderResult.native_conversation_id === 'string'
+            ? headerProviderResult.native_conversation_id
+            : '',
+        awaitingToolResults: headerProviderResult.awaiting_tool_results === true,
+      }
+    : null
+  let usage = usageFromProviderResult(headerProviderResult)
+  let providerResponseId =
+    typeof headerProviderResult?.response_id === 'string' && headerProviderResult.response_id.trim()
+      ? headerProviderResult.response_id.trim()
+      : null
   let reportedModel = null
   let stopReason = 'stop'
   let finishReason = ''
@@ -871,6 +1086,13 @@ async function consumePassthroughStreamResponse(
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
+  let responsesId = `resp_${crypto.randomBytes(10).toString('hex')}`
+  let responsesObject = null
+  const responsesSeenToolKeys = new Set()
+  const responsesOutputItems = []
+  let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
+  let chatCreated = null
+  const chatToolCallsByIdx = new Map()
 
   const toolFailure = (code, message, reason = null) => {
     const err = fail(502, code, message)
@@ -936,6 +1158,9 @@ async function consumePassthroughStreamResponse(
           const parsed = JSON.parse(dataText)
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             providerResult = parsed
+            if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
+              providerResponseId = parsed.response_id.trim()
+            }
             meta = {
               conversationId:
                 typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
@@ -1030,6 +1255,11 @@ async function consumePassthroughStreamResponse(
           }
           return
         }
+        if (block.type === 'server_tool_use' || block.type === 'web_search_tool_result') {
+          anthropicBlocks.set(idx, { type: 'raw', block: { ...block }, _partialJson: '' })
+          pushDownstreamFrame(wireFrame)
+          return
+        }
         pushDownstreamFrame(wireFrame)
         return
       }
@@ -1050,7 +1280,8 @@ async function consumePassthroughStreamResponse(
         }
         if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           if (tracked?.tc) tracked.tc._partialJson += delta.partial_json
-          pushDownstreamFrame(wireFrame, { substantive: true })
+          else if (tracked?.type === 'raw') tracked._partialJson += delta.partial_json
+          pushDownstreamFrame(wireFrame, { substantive: Boolean(tracked?.tc) })
           return
         }
         if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
@@ -1075,6 +1306,11 @@ async function consumePassthroughStreamResponse(
           try {
             const parsedArgs = JSON.parse(tracked.tc._partialJson)
             if (parsedArgs && typeof parsedArgs === 'object') tracked.tc.args = parsedArgs
+          } catch {}
+        } else if (tracked?.type === 'raw' && tracked._partialJson && tracked.block?.type === 'server_tool_use') {
+          try {
+            const parsedInput = JSON.parse(tracked._partialJson)
+            if (parsedInput && typeof parsedInput === 'object') tracked.block.input = parsedInput
           } catch {}
         }
         pushDownstreamFrame(wireFrame)
@@ -1120,6 +1356,359 @@ async function consumePassthroughStreamResponse(
         return
       }
       pushDownstreamFrame(wireFrame)
+      return
+    }
+
+    if (wireProtocol === 'openai-responses') {
+      if (!dataText) return
+      if (dataText === '[DONE]') {
+        sawFinish = true
+        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
+        return
+      }
+      let payload
+      try {
+        payload = JSON.parse(dataText)
+      } catch {
+        return
+      }
+      const evType = eventName || String(payload?.type || '')
+      if (evType === 'error' || evType === 'response.failed') {
+        if (!streamError) {
+          const errObj = payload?.error || payload?.response?.error || {}
+          streamError = {
+            status: Number.isInteger(payload?.status) ? payload.status : 502,
+            code: errObj?.code || errObj?.type || 'gemini_inference_failed',
+            message: errObj?.message || payload?.message || 'Upstream OpenAI Responses stream error',
+          }
+        }
+        return
+      }
+      const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
+      const recordResponsesToolItem = (item, fallbackIdx = null) => {
+        if (!item || typeof item !== 'object') return false
+        const type = String(item.type || '')
+        let toolName = ''
+        if (type === 'function_call' || type === 'custom_tool_call') {
+          toolName = typeof item.name === 'string' ? item.name : ''
+        } else if (type === 'apply_patch_call') {
+          toolName = 'apply_patch'
+        } else if (type === 'local_shell_call') {
+          toolName = 'local_shell'
+        } else if (type === 'shell_call') {
+          toolName = 'shell'
+        } else if (type === 'computer_call') {
+          toolName = 'computer'
+        } else if (type === 'tool_search_call') {
+          toolName = 'tool_search'
+        } else {
+          return false
+        }
+        if (toolName) validateToolCall(toolName)
+        const dedupeKey =
+          (typeof item.call_id === 'string' && item.call_id) ||
+          (typeof item.id === 'string' && item.id) ||
+          `${type}:${fallbackIdx ?? toolCalls.length}`
+        if (!responsesSeenToolKeys.has(dedupeKey)) {
+          responsesSeenToolKeys.add(dedupeKey)
+          let parsedArgs = {}
+          if (typeof item.arguments === 'string' && item.arguments.trim()) {
+            try {
+              const parsed = JSON.parse(item.arguments)
+              if (parsed && typeof parsed === 'object') parsedArgs = parsed
+            } catch {}
+          } else if (item.operation && typeof item.operation === 'object') {
+            parsedArgs = item.operation
+          } else if (item.action && typeof item.action === 'object') {
+            parsedArgs = item.action
+          } else if (typeof item.input === 'string') {
+            parsedArgs = { input: item.input }
+          }
+          toolCalls.push({
+            kind: 'tool_call',
+            id: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
+            signedId: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
+            name: toolName,
+            args: parsedArgs,
+          })
+        }
+        return true
+      }
+
+      if (evType === 'response.created' || evType === 'response.in_progress') {
+        timing.observe({ type: 'message_start' }, now())
+        if (typeof payload?.response?.id === 'string' && payload.response.id) responsesId = payload.response.id
+        if (typeof payload?.response?.model === 'string' && payload.response.model) {
+          reportedModel = payload.response.model
+        }
+        pushDownstreamFrame(wireFrame)
+        return
+      }
+      if (evType === 'response.output_text.delta') {
+        const delta = typeof payload?.delta === 'string' ? payload.delta : ''
+        collectedText += delta
+        const substantive = delta.trim().length > 0
+        if (substantive) {
+          sawVisibleText = true
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { substantive })
+        return
+      }
+      if (evType === 'response.output_text.done') {
+        const doneText = typeof payload?.text === 'string' ? payload.text : ''
+        if (doneText.trim()) {
+          sawVisibleText = true
+          if (!collectedText) collectedText = doneText
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { substantive: doneText.trim().length > 0 })
+        return
+      }
+      if (
+        evType === 'response.reasoning_summary_text.delta' ||
+        evType === 'response.reasoning_text.delta' ||
+        evType === 'response.reasoning_summary_text.done' ||
+        evType === 'response.reasoning_text.done' ||
+        evType === 'response.reasoning_summary_part.added' ||
+        evType === 'response.reasoning_summary_part.done'
+      ) {
+        if (typeof payload?.delta === 'string') collectedThinking += payload.delta
+        timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        pushDownstreamFrame(wireFrame, { isThinking: true })
+        return
+      }
+      if (
+        evType === 'response.function_call_arguments.delta' ||
+        evType === 'response.function_call_arguments.done' ||
+        evType === 'response.custom_tool_call_input.delta' ||
+        evType === 'response.custom_tool_call_input.done'
+      ) {
+        timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        pushDownstreamFrame(wireFrame, { substantive: true })
+        return
+      }
+      if (evType === 'response.output_item.added') {
+        const item = payload?.item
+        if (item?.type === 'reasoning') {
+          pushDownstreamFrame(wireFrame, { isThinking: true })
+          return
+        }
+        if (recordResponsesToolItem(item, payload?.output_index)) {
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          pushDownstreamFrame(wireFrame, { substantive: true })
+          return
+        }
+        pushDownstreamFrame(wireFrame)
+        return
+      }
+      if (evType === 'response.output_item.done') {
+        const item = payload?.item
+        if (item && typeof item === 'object') responsesOutputItems.push(item)
+        if (item?.type === 'reasoning') {
+          pushDownstreamFrame(wireFrame, { isThinking: true })
+          return
+        }
+        if (recordResponsesToolItem(item, payload?.output_index)) {
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          pushDownstreamFrame(wireFrame, { substantive: true })
+          return
+        }
+        let itemHasText = false
+        if (item?.type === 'message' && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (typeof part?.text === 'string' && part.text.trim()) {
+              itemHasText = true
+              sawVisibleText = true
+              if (!collectedText) collectedText += part.text
+            }
+          }
+        }
+        pushDownstreamFrame(wireFrame, { substantive: itemHasText })
+        return
+      }
+      if (evType === 'response.completed' || evType === 'response.incomplete') {
+        sawFinish = true
+        const resp = payload?.response
+        if (resp && typeof resp === 'object') {
+          responsesObject = resp
+          if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
+          if (typeof resp.model === 'string' && resp.model) reportedModel = resp.model
+          if (Array.isArray(resp.output)) {
+            for (let i = 0; i < resp.output.length; i += 1) {
+              const item = resp.output[i]
+              if (recordResponsesToolItem(item, i)) continue
+              if (item?.type === 'message' && Array.isArray(item.content)) {
+                for (const part of item.content) {
+                  if (typeof part?.text === 'string' && part.text.trim()) {
+                    sawVisibleText = true
+                    if (!collectedText) collectedText += part.text
+                  }
+                }
+              }
+            }
+          }
+          if (resp.usage && typeof resp.usage === 'object') {
+            const u = resp.usage
+            const rawIn = Number(u.input_tokens || 0)
+            const cached = Number(u.input_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
+            const uncachedIn = u.input_tokens_details?.cached_tokens != null ? Math.max(0, rawIn - cached) : rawIn
+            const outTok = Number(u.output_tokens || 0)
+            const thinkTok = Number(u.output_tokens_details?.reasoning_tokens ?? 0)
+            usage = {
+              input_tokens: uncachedIn,
+              output_tokens: outTok,
+              total_tokens: uncachedIn + cached + outTok,
+              cache_read_tokens: cached,
+              cache_read_input_tokens: cached,
+              reasoning_tokens: thinkTok,
+            }
+          }
+          const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
+          if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
+            stopReason = 'length'
+            finishReason = 'MAX_TOKENS'
+          } else if (evType === 'response.incomplete' && incReason === 'content_filter') {
+            stopReason = 'filter'
+            finishReason = 'SAFETY'
+          } else {
+            stopReason = toolCalls.length > 0 ? 'tool' : 'stop'
+            finishReason = 'STOP'
+          }
+          timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
+        }
+        pushDownstreamFrame(wireFrame, { isTerminal: true })
+        return
+      }
+      pushDownstreamFrame(wireFrame)
+      return
+    }
+
+    if (wireProtocol === 'openai-chat') {
+      if (!dataText) return
+      if (dataText === '[DONE]') {
+        sawFinish = true
+        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
+        return
+      }
+      let payload
+      try {
+        payload = JSON.parse(dataText)
+      } catch {
+        return
+      }
+      const evType = eventName || String(payload?.type || '')
+      if (evType === 'error' || (payload?.error && typeof payload.error === 'object')) {
+        if (!streamError) {
+          const errObj = payload?.error || {}
+          streamError = {
+            status: Number.isInteger(payload?.status) ? payload.status : 502,
+            code: errObj?.code || errObj?.type || 'gemini_inference_failed',
+            message: errObj?.message || payload?.message || 'Upstream OpenAI Chat stream error',
+          }
+        }
+        return
+      }
+      const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
+      if (typeof payload?.id === 'string' && payload.id) chatId = payload.id
+      if (typeof payload?.model === 'string' && payload.model) reportedModel = payload.model
+      if (Number.isInteger(payload?.created)) chatCreated = payload.created
+      if (payload?.usage && typeof payload.usage === 'object') {
+        const u = payload.usage
+        const rawPrompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0)
+        const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
+        const uncachedIn = Math.max(0, rawPrompt - cached)
+        const outTok = Number(u.completion_tokens ?? u.output_tokens ?? 0)
+        const thinkTok = Number(u.completion_tokens_details?.reasoning_tokens ?? 0)
+        usage = {
+          input_tokens: uncachedIn,
+          output_tokens: outTok,
+          total_tokens: uncachedIn + cached + outTok,
+          cache_read_tokens: cached,
+          cache_read_input_tokens: cached,
+          reasoning_tokens: thinkTok,
+        }
+      }
+      let chunkSubstantive = false
+      let chunkThinking = false
+      let chunkHasFinish = false
+      const choices = Array.isArray(payload?.choices) ? payload.choices : []
+      for (const choice of choices) {
+        const delta = choice?.delta || choice?.message || {}
+        const reasoningText =
+          typeof delta.reasoning_content === 'string'
+            ? delta.reasoning_content
+            : typeof delta.reasoning === 'string'
+              ? delta.reasoning
+              : ''
+        if (reasoningText) {
+          chunkThinking = true
+          collectedThinking += reasoningText
+          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+        }
+        if (typeof delta.content === 'string' && delta.content) {
+          collectedText += delta.content
+          if (delta.content.trim()) {
+            sawVisibleText = true
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tcDelta of delta.tool_calls) {
+            if (!tcDelta || typeof tcDelta !== 'object') continue
+            const tcIdx = Number.isInteger(tcDelta.index) ? tcDelta.index : chatToolCallsByIdx.size
+            let entry = chatToolCallsByIdx.get(tcIdx)
+            if (!entry) {
+              entry = {
+                kind: 'tool_call',
+                id: '',
+                signedId: '',
+                name: '',
+                args: {},
+                _partialJson: '',
+              }
+              chatToolCallsByIdx.set(tcIdx, entry)
+            }
+            if (typeof tcDelta.id === 'string' && tcDelta.id) {
+              entry.id = tcDelta.id
+              entry.signedId = tcDelta.id
+            }
+            const fnName = tcDelta.function?.name || tcDelta.custom?.name || ''
+            if (typeof fnName === 'string' && fnName && !entry.name) {
+              validateToolCall(fnName)
+              entry.name = fnName
+              toolCalls.push(entry)
+            }
+            const argPiece = tcDelta.function?.arguments ?? tcDelta.custom?.input ?? ''
+            if (typeof argPiece === 'string' && argPiece) {
+              entry._partialJson += argPiece
+            }
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
+        if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+          sawFinish = true
+          chunkHasFinish = true
+          finishReason = choice.finish_reason
+          const fr = choice.finish_reason.toLowerCase()
+          stopReason =
+            fr === 'tool_calls' || fr === 'function_call'
+              ? 'tool'
+              : fr === 'length'
+                ? 'length'
+                : fr === 'content_filter'
+                  ? 'filter'
+                  : 'stop'
+          timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
+        }
+      }
+      pushDownstreamFrame(wireFrame, {
+        isTerminal: chunkHasFinish || (sawFinish && choices.length === 0),
+        substantive: chunkSubstantive,
+        isThinking: chunkThinking,
+      })
       return
     }
 
@@ -1347,6 +1936,8 @@ async function consumePassthroughStreamResponse(
             name: blk.tc.name,
             input: blk.tc.args || {},
           })
+        } else if (blk.type === 'raw' && blk.block) {
+          content.push(blk.block)
         }
       }
       const anthStop =
@@ -1371,6 +1962,110 @@ async function consumePassthroughStreamResponse(
           input_tokens: usage?.input_tokens || 0,
           output_tokens: usage?.output_tokens || 0,
           ...(usage?.cache_read_input_tokens ? { cache_read_input_tokens: usage.cache_read_input_tokens } : {}),
+        },
+      }
+    } else if (wireProtocol === 'openai-responses') {
+      const effectiveRespId = providerResponseId || responsesId
+      if (responsesObject && typeof responsesObject === 'object') {
+        passthroughJson = {
+          ...responsesObject,
+          id: effectiveRespId,
+          model: responsesObject.model || reportedModel || model,
+        }
+      } else {
+        const output = responsesOutputItems.length
+          ? responsesOutputItems
+          : [
+              ...(collectedText
+                ? [
+                    {
+                      id: `msg_${crypto.randomBytes(8).toString('hex')}`,
+                      type: 'message',
+                      status: 'completed',
+                      role: 'assistant',
+                      content: [{ type: 'output_text', text: collectedText, annotations: [] }],
+                    },
+                  ]
+                : []),
+              ...toolCalls.map((tc, i) => ({
+                id: `fc_${crypto.randomBytes(6).toString('hex')}`,
+                type: 'function_call',
+                status: 'completed',
+                call_id: tc.id || `call_${i}`,
+                name: tc.name,
+                arguments: JSON.stringify(tc.args || {}),
+              })),
+            ]
+        const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
+        const totalOut = usage?.output_tokens || 0
+        passthroughJson = {
+          id: effectiveRespId,
+          object: 'response',
+          created_at: Math.floor(now() / 1000),
+          status: stopReason === 'length' || stopReason === 'filter' ? 'incomplete' : 'completed',
+          model: reportedModel || model,
+          output,
+          output_text: collectedText,
+          usage: {
+            input_tokens: totalIn,
+            input_tokens_details: { cached_tokens: usage?.cache_read_tokens || 0 },
+            output_tokens: totalOut,
+            output_tokens_details: { reasoning_tokens: usage?.reasoning_tokens || 0 },
+            total_tokens: totalIn + totalOut,
+          },
+        }
+      }
+    } else if (wireProtocol === 'openai-chat') {
+      const sortedChatTools = [...chatToolCallsByIdx.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, tc]) => {
+          if (tc._partialJson) {
+            try {
+              const parsedArgs = JSON.parse(tc._partialJson)
+              if (parsedArgs && typeof parsedArgs === 'object') tc.args = parsedArgs
+            } catch {}
+          }
+          return tc
+        })
+      const message = {
+        role: 'assistant',
+        content: collectedText || (sortedChatTools.length ? null : ''),
+        ...(collectedThinking ? { reasoning_content: collectedThinking } : {}),
+        ...(sortedChatTools.length
+          ? {
+              tool_calls: sortedChatTools.map((tc, i) => ({
+                id: tc.id || `call_${i}`,
+                type: 'function',
+                function: {
+                  name: tc.name,
+                  arguments: tc._partialJson || JSON.stringify(tc.args || {}),
+                },
+              })),
+            }
+          : {}),
+      }
+      const promptTokens = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
+      const completionTokens = usage?.output_tokens || 0
+      passthroughJson = {
+        id: chatId,
+        object: 'chat.completion',
+        created: chatCreated || Math.floor(now() / 1000),
+        model: reportedModel || model,
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason: finishReason || (sortedChatTools.length ? 'tool_calls' : 'stop'),
+          },
+        ],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+          ...(usage?.cache_read_tokens ? { prompt_tokens_details: { cached_tokens: usage.cache_read_tokens } } : {}),
+          ...(usage?.reasoning_tokens
+            ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+            : {}),
         },
       }
     } else {
@@ -1399,8 +2094,17 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const finalResponsesId = providerResponseId || responsesId
   return {
-    id: wireProtocol === 'anthropic' ? anthropicMessageId : geminiResponseId,
+    id:
+      wireProtocol === 'anthropic'
+        ? anthropicMessageId
+        : wireProtocol === 'openai-responses'
+          ? finalResponsesId
+          : wireProtocol === 'openai-chat'
+            ? chatId
+            : geminiResponseId,
+    ...(wireProtocol === 'openai-responses' || providerResponseId ? { responseId: finalResponsesId } : {}),
     model: reportedModel || model,
     reportedModel,
     text: collectedText,
@@ -1688,10 +2392,11 @@ export function createGeminiScheduler({
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
 
-  // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations
-  // and same-account turn continuity (zero routing/scheduling authority).
+  // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
+  // Responses `previous_response_id` stickiness, and same-account turn continuity.
   const toolContinuationBindings = new Map()
   const outboundConversationMemory = new Map()
+  const responseIdBindings = new Map()
 
   function invalidateCatalogCache() {
     hostListCache = null
@@ -1923,6 +2628,47 @@ export function createGeminiScheduler({
 
   function clearConversationMemory(stickyKey) {
     if (stickyKey) outboundConversationMemory.delete(stickyKey)
+  }
+
+  function responseIdBindingKey({ ownerScope = null, poolId = '', apiKeyId = '', responseId = '' } = {}) {
+    const rid = typeof responseId === 'string' ? responseId.trim() : ''
+    if (!rid) return null
+    return `${ownerScopeKey(ownerScope)}|${String(poolId || '')}|${String(apiKeyId || '')}|${rid}`
+  }
+
+  function resolveResponseIdBinding(scopeArgs, ts) {
+    const key = responseIdBindingKey(scopeArgs)
+    if (!key) return null
+    const entry = responseIdBindings.get(key)
+    if (!entry) return null
+    if (entry.expiresAt <= ts) {
+      responseIdBindings.delete(key)
+      return null
+    }
+    responseIdBindings.delete(key)
+    responseIdBindings.set(key, entry)
+    return entry
+  }
+
+  function recordResponseIdBinding(scopeArgs, { accountId, conversationId }, ts) {
+    const key = responseIdBindingKey(scopeArgs)
+    if (!key || !accountId) return
+    if (responseIdBindings.has(key)) {
+      responseIdBindings.delete(key)
+    } else if (responseIdBindings.size >= RESPONSE_ID_BINDING_MAX) {
+      for (const [k, v] of responseIdBindings.entries()) {
+        if (v.expiresAt <= ts) responseIdBindings.delete(k)
+      }
+      while (responseIdBindings.size >= RESPONSE_ID_BINDING_MAX) {
+        const oldestKey = responseIdBindings.keys().next().value
+        responseIdBindings.delete(oldestKey)
+      }
+    }
+    responseIdBindings.set(key, {
+      accountId,
+      conversationId: typeof conversationId === 'string' && CONV_ID.test(conversationId) ? conversationId : null,
+      expiresAt: ts + RESPONSE_ID_BINDING_TTL_MS,
+    })
   }
 
   function currentPolicy() {
@@ -2208,6 +2954,8 @@ export function createGeminiScheduler({
       restoreContext = null,
       continuationCallIds = [],
       inboundConversationId = null,
+      previousResponseId = null,
+      passthroughHeaders = null,
       requiredCapabilities = [],
       unsupportedFields = [],
       plainText = null,
@@ -2447,10 +3195,25 @@ export function createGeminiScheduler({
 
         const resolvedOriginPoolId =
           originPoolId || poolAccess?.originPool?.id || poolAccess?.effectivePool?.id || VIRTUAL_POOL_IDS.gemini
+        const effectivePreviousResponseId =
+          (typeof previousResponseId === 'string' && previousResponseId.trim()) ||
+          (typeof rawInboundBody?.previous_response_id === 'string' && rawInboundBody.previous_response_id.trim()) ||
+          null
+        const responseBindingScope = {
+          ownerScope,
+          poolId: resolvedOriginPoolId,
+          apiKeyId: apiKeyRecord?.id || apiKeyKind || 'anon',
+        }
+        const responseIdBinding = effectivePreviousResponseId
+          ? resolveResponseIdBinding({ ...responseBindingScope, responseId: effectivePreviousResponseId }, ts)
+          : null
+        if (responseIdBinding?.conversationId) attemptUsedConversationIds.add(responseIdBinding.conversationId)
+
         const resolvedSessionId =
           inboundIdentity?.sessionId ||
           (typeof inboundConversationId === 'string' && inboundConversationId.trim()) ||
           (effectiveStickyKey ? String(effectiveStickyKey) : '') ||
+          effectivePreviousResponseId ||
           crypto.randomUUID()
         const isDerivedSession =
           typeof inboundIdentity?.sessionSource === 'string' && inboundIdentity.sessionSource.startsWith('derived_')
@@ -2487,11 +3250,16 @@ export function createGeminiScheduler({
         }
 
         // Step 1: Acquire lease strictly from Rust `kin-scheduler`, pinning the suspended
-        // tool-continuation environment when eligible so continuations never drift across nodes.
-        const continuationPinNodeKey =
-          continuationBinding?.accountId && itemByEnvId.has(continuationBinding.accountId)
-            ? formatNodeKey('gemini_env', continuationBinding.accountId)
-            : null
+        // tool-continuation or `previous_response_id` environment when eligible so continuations
+        // stay on the same account (degrading cleanly to unpinned when unavailable).
+        const preferredPinAccountId =
+          (continuationBinding?.accountId && itemByEnvId.has(continuationBinding.accountId)
+            ? continuationBinding.accountId
+            : null) ||
+          (responseIdBinding?.accountId && itemByEnvId.has(responseIdBinding.accountId)
+            ? responseIdBinding.accountId
+            : null)
+        const preferredPinNodeKey = preferredPinAccountId ? formatNodeKey('gemini_env', preferredPinAccountId) : null
         let acquired
         const acquireInitial = async (pinNodeKey = null) =>
           rt.acquireNode(
@@ -2504,13 +3272,16 @@ export function createGeminiScheduler({
             { signal },
           )
         try {
-          if (continuationPinNodeKey) {
+          if (preferredPinNodeKey) {
             try {
-              acquired = await acquireInitial(continuationPinNodeKey)
+              acquired = await acquireInitial(preferredPinNodeKey)
             } catch (pinErr) {
               if (
                 pinErr instanceof SchedulerApiError &&
-                (pinErr.code === 'pool_exhausted' || pinErr.code === 'pinned_node_unavailable')
+                (pinErr.code === 'pool_exhausted' ||
+                  pinErr.code === 'pinned_node_unavailable' ||
+                  pinErr.code === 'node_unavailable' ||
+                  pinErr.code === 'node_cooldown')
               ) {
                 acquired = await acquireInitial(null)
               } else {
@@ -2615,6 +3386,13 @@ export function createGeminiScheduler({
               ) {
                 outboundConversationId = continuationBinding.conversationId
               } else if (
+                responseIdBinding &&
+                !sessionConflictRetried &&
+                responseIdBinding.accountId === id &&
+                CONV_ID.test(responseIdBinding.conversationId || '')
+              ) {
+                outboundConversationId = responseIdBinding.conversationId
+              } else if (
                 prevConvMem &&
                 prevConvMem.accountId === id &&
                 attempts === 1 &&
@@ -2628,6 +3406,7 @@ export function createGeminiScheduler({
                 !prevConvMem?.pendingReset &&
                 (!prevConvMem || prevConvMem.accountId === id) &&
                 (!continuationBinding || continuationBinding.accountId === id) &&
+                (!responseIdBinding || responseIdBinding.accountId === id) &&
                 !attemptUsedConversationIds.has(canonicalConvId)
               ) {
                 outboundConversationId = canonicalConvId
@@ -2638,12 +3417,13 @@ export function createGeminiScheduler({
                 switchedAccount = Boolean(
                   (prevConvMem?.accountId && prevConvMem.accountId !== id) ||
                     (continuationBinding && continuationBinding.accountId !== id) ||
+                    (responseIdBinding && responseIdBinding.accountId !== id) ||
                     attempts > 1,
                 )
                 sessionReset = false
               } else {
                 const nextRec = nextRecoveryConversationId(
-                  canonicalConvId,
+                  responseIdBinding?.conversationId || canonicalConvId,
                   attemptUsedConversationIds,
                   recoveryEpoch + 1,
                 )
@@ -2652,6 +3432,7 @@ export function createGeminiScheduler({
                 switchedAccount = Boolean(
                   (prevConvMem?.accountId && prevConvMem.accountId !== id) ||
                     (continuationBinding && continuationBinding.accountId !== id) ||
+                    (responseIdBinding && responseIdBinding.accountId !== id) ||
                     attempts > 1,
                 )
                 sessionReset = Boolean(sessionConflictRetried || switchedAccount || prevConvMem?.pendingReset)
@@ -2688,6 +3469,10 @@ export function createGeminiScheduler({
             const supportsAnthropicWire =
               target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'anthropic')
             const supportsGeminiWire = target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'gemini')
+            const supportsOpenAIResponsesWire =
+              target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-responses')
+            const supportsOpenAIChatWire =
+              target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-chat')
             const supportsCleanAcpText = target === 'antigravity' && targetSupportsCleanAcpText(directTarget)
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
 
@@ -2697,12 +3482,22 @@ export function createGeminiScheduler({
 
             const lockedPromptMode = promptPolicy?.preset === 'zero' ? 'zero' : 'official_full'
             const sanitizePassthroughInbound = (src) => {
+              // Security: strip internal control keys AND raw client session/conversation hints
+              // (`previous_response_id`, `prompt_cache_key`, `conversation_id`, `session_id`, `thread_id`)
+              // so a shared CRAGGemini worker can never resolve another tenant's session via body hints;
+              // tenant-isolated `envelope.conversation_id` (`cs_<sha256>`) is the sole session key.
               const {
                 system_prompt_mode: _dropPromptMode,
                 crag_prompt: _dropCragPrompt,
                 gateway_policy: _dropGatewayPolicy,
                 restart_resume: _dropRestartResume,
                 request_id: _dropRequestId,
+                previous_response_id: _dropPrevResponseId,
+                conversation_id: _dropConversationId,
+                conversationId: _dropConversationIdCamel,
+                session_id: _dropSessionId,
+                thread_id: _dropThreadId,
+                prompt_cache_key: _dropPromptCacheKey,
                 ...clean
               } = src
               return clean
@@ -2724,6 +3519,48 @@ export function createGeminiScheduler({
                 system_prompt_mode: lockedPromptMode,
               }
               onOutboundBody?.(outboundBody, { target, wireProtocol: 'anthropic', source: 'craggemini_anthropic' })
+            } else if (
+              target === 'antigravity' &&
+              inboundProtocol === 'openai-responses' &&
+              supportsOpenAIResponsesWire &&
+              rawInboundBody &&
+              typeof rawInboundBody === 'object' &&
+              !Array.isArray(rawInboundBody) &&
+              (typeof rawInboundBody.input === 'string' || Array.isArray(rawInboundBody.input))
+            ) {
+              wireProtocol = 'openai-responses'
+              passthroughProtocol = 'openai-responses'
+              outboundBody = {
+                ...sanitizePassthroughInbound(rawInboundBody),
+                model: resolved.upstreamModel,
+                system_prompt_mode: lockedPromptMode,
+              }
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: 'openai-responses',
+                source: 'craggemini_openai_responses',
+              })
+            } else if (
+              target === 'antigravity' &&
+              inboundProtocol === 'openai-chat' &&
+              supportsOpenAIChatWire &&
+              rawInboundBody &&
+              typeof rawInboundBody === 'object' &&
+              !Array.isArray(rawInboundBody) &&
+              Array.isArray(rawInboundBody.messages)
+            ) {
+              wireProtocol = 'openai-chat'
+              passthroughProtocol = 'openai-chat'
+              outboundBody = {
+                ...sanitizePassthroughInbound(rawInboundBody),
+                model: resolved.upstreamModel,
+                system_prompt_mode: lockedPromptMode,
+              }
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: 'openai-chat',
+                source: 'craggemini_openai_chat',
+              })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'gemini' &&
@@ -2769,6 +3606,9 @@ export function createGeminiScheduler({
                   : rawOutboundBody
             }
 
+            const sendProviderResult =
+              useProviderResult || wireProtocol === 'openai-responses' || wireProtocol === 'openai-chat'
+
             let streamResponse = null
             if (streamHost) {
               if (directTarget) {
@@ -2779,9 +3619,10 @@ export function createGeminiScheduler({
                   gatewayPolicy,
                   restartResume: isRestartResumeRetry,
                   wireProtocol,
-                  providerResult: useProviderResult,
+                  providerResult: sendProviderResult,
                   sessionReset,
                   conversationId: outboundConversationId,
+                  ...(passthroughHeaders ? { passthroughHeaders } : {}),
                   signal,
                   timeoutMs: turnTimeoutMs,
                 })
@@ -2819,7 +3660,7 @@ export function createGeminiScheduler({
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
                     ...(isRestartResumeRetry ? { restart_resume: true } : {}),
                     ...(wireProtocol ? { wire_protocol: wireProtocol } : {}),
-                    ...(useProviderResult ? { provider_result: true } : {}),
+                    ...(sendProviderResult ? { provider_result: true } : {}),
                     ...(sessionReset ? { session_reset: true } : {}),
                     ...(outboundConversationId ? { conversation_id: outboundConversationId } : {}),
                     body: outboundBody,
@@ -3059,6 +3900,20 @@ export function createGeminiScheduler({
               attemptUsedConversationIds,
               recoveryEpoch,
             )
+            const recordedResponseId =
+              (typeof collected?.providerResult?.response_id === 'string' &&
+                collected.providerResult.response_id.trim()) ||
+              (typeof collected?.responseId === 'string' && collected.responseId.trim()) ||
+              (typeof collected?.passthroughJson?.id === 'string' && collected.passthroughJson.id.trim()) ||
+              (inboundProtocol === 'openai-responses' && typeof collected?.id === 'string' && collected.id.trim()) ||
+              null
+            if (inboundProtocol === 'openai-responses' && recordedResponseId) {
+              recordResponseIdBinding(
+                { ...responseBindingScope, responseId: recordedResponseId },
+                { accountId: id, conversationId: reportedConvId },
+                finishedAt,
+              )
+            }
             recordToolContinuation(
               id,
               collected,

@@ -1070,7 +1070,8 @@ test('antigravity target sanitizes CLI slash tokens by default for legacy kernel
 
   // Tool call args preserve literal absolute path and strip `[undefined]` keys.
   const fcTurn = agReq.contents.find((c) => c.parts.some((p) => p.functionCall))
-  assert.deepEqual(fcTurn.parts[0].functionCall.args, { path: '/mnt/x/vm2api/src/server.mjs' })
+  const firstFc = fcTurn.parts.find((p) => p.functionCall)
+  assert.deepEqual(firstFc.functionCall.args, { path: '/mnt/x/vm2api/src/server.mjs' })
 
   // Every text part and functionResponse string passes CRAGGemini's valid_text check.
   for (const turn of agReq.contents) {
@@ -2339,4 +2340,115 @@ test('parseInboundToGemini accepts Anthropic compaction blocks with string, arra
   assert.ok(Array.isArray(req.contents) && req.contents.length >= 2)
   assert.match(JSON.stringify(req.contents), /Summary of earlier conversation turns\./)
   assert.match(JSON.stringify(req.contents), /Line one\.\\nLine two\./)
+})
+
+test('P1 Anthropic CC parity: advisor degradation, web_search history, role:system inline tools, and output_config', () => {
+  const ir = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-hydrogen-high',
+    max_tokens: 1024,
+    output_config: {
+      effort: 'high',
+      format: {
+        type: 'json_schema',
+        schema: {
+          type: 'object',
+          properties: { answer: { type: 'string' } },
+          required: ['answer'],
+        },
+      },
+    },
+    tools: [
+      { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-4-6' },
+      { type: 'web_search_20250305', name: 'web_search', max_uses: 3 },
+      {
+        name: 'Read',
+        description: 'Read file',
+        input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+      },
+      { name: 'LegacyTool', description: 'To be removed', input_schema: { type: 'object', properties: {} } },
+    ],
+    messages: [
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'System setup.' },
+          {
+            type: 'tool_addition',
+            tool_definition: {
+              name: 'DynamicTool',
+              description: 'Added inline in system message',
+              input_schema: { type: 'object', properties: { q: { type: 'string' } } },
+            },
+          },
+          { type: 'tool_removal', tool_name: 'LegacyTool' },
+        ],
+      },
+      { role: 'user', content: 'Check docs and advise.' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'server_tool_use', id: 'srv_ws_1', name: 'web_search', input: { query: 'vm2api five wire' } },
+          {
+            type: 'web_search_tool_result',
+            tool_use_id: 'srv_ws_1',
+            content: [
+              {
+                type: 'web_search_result',
+                title: 'VM2API Docs',
+                url: 'https://vm.vm2api.org/docs',
+                snippet: 'Five internal wire protocols supported.',
+              },
+            ],
+          },
+          { type: 'server_tool_use', id: 'srv_adv_1', name: 'advisor', input: {} },
+          {
+            type: 'advisor_tool_result',
+            tool_use_id: 'srv_adv_1',
+            content: { type: 'advisor_result', text: 'Prefer direct wire passthrough.' },
+          },
+          {
+            type: 'advisor_tool_result',
+            tool_use_id: 'srv_adv_2',
+            content: { type: 'advisor_redacted_result', encrypted_content: 'opaque' },
+          },
+          { type: 'text', text: 'Ready to answer.' },
+        ],
+      },
+      { role: 'user', content: 'Give final JSON.' },
+    ],
+  })
+
+  // 1. Advisor stripped from client tools; LegacyTool removed; DynamicTool added in order
+  assert.deepEqual(
+    ir.tools.map((t) => t.name),
+    ['Read', 'DynamicTool'],
+  )
+  assert.equal(ir.webSearch, true)
+  // 2. System message text preserved without inline tool blocks polluting text
+  assert.equal(ir.system, 'System setup.')
+  // 3. Web search & advisor history losslessly preserved as context text (no 400, no silent drop)
+  const assistantTexts = ir.messages
+    .find((m) => m.role === 'assistant')
+    .parts.map((p) => p.text)
+    .join('\n')
+  assert.match(assistantTexts, /web_search.*vm2api five wire/)
+  assert.match(
+    assistantTexts,
+    /VM2API Docs \(https:\/\/vm\.vm2api\.org\/docs\): Five internal wire protocols supported\./,
+  )
+  assert.match(assistantTexts, /\[Server tool advisor\]/)
+  assert.match(assistantTexts, /Prefer direct wire passthrough\./)
+  assert.match(assistantTexts, /\[Advisor redacted result\]/)
+  // 4. output_config.format + output_config.effort mapped cleanly
+  assert.equal(ir.thinking?.effort, 'high')
+  assert.equal(ir.responseFormat?.type, 'json_schema')
+  assert.deepEqual(ir.responseFormat?.schema?.required, ['answer'])
+
+  // 5. Old-kernel buildGeminiRequest compiles cleanly with DynamicTool, no advisor, and schema instructions
+  const req = buildGeminiRequest(ir, { target: 'antigravity' })
+  const declNames = req.tools.flatMap((t) => (t.functionDeclarations || []).map((f) => f.name))
+  assert.ok(declNames.includes('Read'))
+  assert.ok(declNames.includes('DynamicTool'))
+  assert.equal(declNames.includes('advisor'), false)
+  assert.equal(declNames.includes('LegacyTool'), false)
 })

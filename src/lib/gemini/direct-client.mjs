@@ -6,7 +6,9 @@ const TOKEN_RE = /^[!-~]{24,4096}$/
 const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic'])
+const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
+const PASSTHROUGH_CODEX_HEADERS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+const MAX_PASSTHROUGH_HEADER_LEN = 4096
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 64 * 1024
 const DEFAULT_TARGET_TTL_MS = 30_000
@@ -330,8 +332,23 @@ export function buildDirectEnvelope({
   }
   let wireBody
   let mode
-  if (wireProtocol === 'anthropic') {
+  if (wireProtocol === 'anthropic' || wireProtocol === 'openai-chat') {
     if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj) || !Array.isArray(bodyObj.messages)) {
+      return null
+    }
+    mode = bodyObj.system_prompt_mode
+    if (mode !== undefined && mode !== null && mode !== 'official_full' && mode !== 'zero') {
+      return null
+    }
+    wireBody = { ...bodyObj, model }
+    delete wireBody.system_prompt_mode
+  } else if (wireProtocol === 'openai-responses') {
+    if (
+      !bodyObj ||
+      typeof bodyObj !== 'object' ||
+      Array.isArray(bodyObj) ||
+      !(typeof bodyObj.input === 'string' || Array.isArray(bodyObj.input))
+    ) {
       return null
     }
     mode = bodyObj.system_prompt_mode
@@ -529,6 +546,8 @@ export function targetSupportsWireProtocol(target, wireProtocol) {
   const caps = Array.isArray(target.capabilities) ? target.capabilities : []
   if (wireProtocol === 'anthropic') return caps.includes('internal_anthropic_wire_v1')
   if (wireProtocol === 'gemini') return caps.includes('internal_gemini_wire_v1')
+  if (wireProtocol === 'openai-responses') return caps.includes('internal_openai_responses_wire_v1')
+  if (wireProtocol === 'openai-chat') return caps.includes('internal_openai_chat_wire_v1')
   if (wireProtocol === 'raw') return true
   return false
 }
@@ -549,7 +568,9 @@ export function targetSupportsCleanAcpText(target) {
   return (
     caps.includes('internal_wire_protocol_v1') ||
     caps.includes('internal_anthropic_wire_v1') ||
-    caps.includes('internal_gemini_wire_v1')
+    caps.includes('internal_gemini_wire_v1') ||
+    caps.includes('internal_openai_responses_wire_v1') ||
+    caps.includes('internal_openai_chat_wire_v1')
   )
 }
 
@@ -695,6 +716,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       providerResult = false,
       sessionReset = false,
       conversationId = null,
+      passthroughHeaders = null,
       signal,
       timeoutMs = 300_000,
     },
@@ -736,6 +758,16 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     }
     if (sessionReset === true) {
       headers['X-Craggemini-Session-Reset'] = '1'
+    }
+    if (passthroughHeaders && typeof passthroughHeaders === 'object') {
+      for (const name of PASSTHROUGH_CODEX_HEADERS) {
+        const rawVal = passthroughHeaders[name]
+        if (typeof rawVal !== 'string') continue
+        const cleanVal = rawVal.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim()
+        if (cleanVal && cleanVal.length <= MAX_PASSTHROUGH_HEADER_LEN) {
+          headers[name] = cleanVal
+        }
+      }
     }
     return new Promise((resolve) => {
       let settled = false

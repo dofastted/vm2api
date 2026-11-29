@@ -341,14 +341,23 @@ function extractInboundConversationId(body, headers = {}) {
     if (v == null || v === '') continue
     lowerHeaders[String(k).toLowerCase()] = Array.isArray(v) ? String(v[0] || '') : String(v)
   }
-  for (const key of ['x-claude-code-session-id', 'x-session-id', 'x-conversation-id', 'session-id', 'thread-id']) {
+  for (const key of [
+    'x-claude-code-session-id',
+    'x-session-id',
+    'x-conversation-id',
+    'session-id',
+    'session_id',
+    'thread-id',
+  ]) {
     const clean = sanitizeConversationId(lowerHeaders[key])
     if (clean) return clean
   }
-  for (const key of ['conversation_id', 'conversationId', 'session_id', 'thread_id']) {
+  for (const key of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
     const clean = sanitizeConversationId(body?.[key])
     if (clean) return clean
   }
+  const codexWindow = sanitizeConversationId(lowerHeaders['x-codex-window-id'])
+  if (codexWindow) return codexWindow
   return null
 }
 
@@ -2570,9 +2579,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
     responseFormat,
     safetySettings: null,
     cachedContent: null,
-    conversationId: sanitizeConversationId(
-      body.conversation_id ?? body.previous_response_id ?? headers?.['x-conversation-id'],
-    ),
+    conversationId: extractInboundConversationId(body, headers) ?? sanitizeConversationId(body.previous_response_id),
   }
 }
 
@@ -2625,9 +2632,18 @@ function parseAnthropicInbound(body, { headers }) {
   const googleTools = []
   const tools = []
 
+  const pushAnthropicTool = (entry) => {
+    const existingIdx = tools.findIndex((t) => t.name === entry.name)
+    if (existingIdx >= 0) tools.splice(existingIdx, 1)
+    tools.push(entry)
+  }
+
   const addAnthropicTool = (tool) => {
     if (!isPlainObject(tool)) throw makeProtocolError(400, 'gemini_invalid_request', 'Each tool must be an object.')
     const typeLower = typeof tool.type === 'string' ? tool.type.trim().toLowerCase() : ''
+    if (typeLower.startsWith('advisor')) {
+      return
+    }
     if (typeLower.startsWith('web_search')) {
       webSearch = true
       searchOptions = mergeSearchOptions(searchOptions, tool)
@@ -2638,7 +2654,7 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeLower === 'function' && isPlainObject(tool.function) && tool.function.name) {
-      tools.push({
+      pushAnthropicTool({
         name: String(tool.function.name),
         description: typeof tool.function.description === 'string' ? tool.function.description : '',
         schema: tool.function.parameters || { type: 'object', properties: {} },
@@ -2649,7 +2665,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('bash_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_bash
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'bash',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2660,7 +2676,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('text_editor_') || typeLower === 'str_replace_editor') {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_text_editor
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'str_replace_based_edit_tool',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2671,7 +2687,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('memory_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_memory
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'memory',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2682,7 +2698,7 @@ function parseAnthropicInbound(body, { headers }) {
     }
     if (typeLower.startsWith('computer_')) {
       const spec = BUILTIN_CLIENT_TOOL_SCHEMAS.anthropic_computer
-      tools.push({
+      pushAnthropicTool({
         name: typeof tool.name === 'string' && tool.name ? tool.name : 'computer',
         description: typeof tool.description === 'string' && tool.description ? tool.description : spec.description,
         schema: tool.input_schema || spec.schema,
@@ -2692,13 +2708,51 @@ function parseAnthropicInbound(body, { headers }) {
       return
     }
     if (typeof tool.name === 'string' && tool.name) {
-      tools.push({
+      pushAnthropicTool({
         name: tool.name,
         description: typeof tool.description === 'string' ? tool.description : '',
         schema: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
         strict: tool.strict === true,
         kind: 'anthropic_tool',
       })
+    }
+  }
+
+  const applyInlineToolAddition = (block) => {
+    const added = Array.isArray(block.tools)
+      ? block.tools
+      : isPlainObject(block.tool_definition)
+        ? [block.tool_definition]
+        : isPlainObject(block.tool)
+          ? [block.tool]
+          : typeof block.name === 'string' && block.name
+            ? [
+                {
+                  name: block.name,
+                  ...(typeof block.description === 'string' ? { description: block.description } : {}),
+                  ...(block.input_schema ? { input_schema: block.input_schema } : {}),
+                  ...(block.parameters ? { parameters: block.parameters } : {}),
+                  ...(block.strict === true ? { strict: true } : {}),
+                },
+              ]
+            : []
+    for (const t of added) addAnthropicTool(t)
+  }
+
+  const applyInlineToolRemoval = (block) => {
+    const names = new Set(
+      [
+        ...(typeof block.name === 'string' ? [block.name] : []),
+        ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
+        ...(Array.isArray(block.names) ? block.names : []),
+        ...(Array.isArray(block.tool_names) ? block.tool_names : []),
+        ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+      ].filter(Boolean),
+    )
+    if (names.size) {
+      for (let idx = tools.length - 1; idx >= 0; idx--) {
+        if (names.has(tools[idx].name)) tools.splice(idx, 1)
+      }
     }
   }
 
@@ -2713,15 +2767,26 @@ function parseAnthropicInbound(body, { headers }) {
     const msgEff = normalizeEffort(raw.output_config?.effort)
     if (msgEff) midTurnEffort = msgEff
     if (raw.role === 'system') {
-      const sysText =
-        typeof raw.content === 'string'
-          ? raw.content
-          : Array.isArray(raw.content)
-            ? raw.content
-                .map((b) => (isPlainObject(b) && b.type === 'text' && typeof b.text === 'string' ? b.text : ''))
-                .filter(Boolean)
-                .join('\n')
-            : ''
+      const sysChunks = []
+      if (typeof raw.content === 'string') {
+        if (raw.content.trim()) sysChunks.push(raw.content)
+      } else if (Array.isArray(raw.content)) {
+        for (const block of raw.content) {
+          if (!isPlainObject(block)) continue
+          if (block.type === 'tool_addition') {
+            applyInlineToolAddition(block)
+            continue
+          }
+          if (block.type === 'tool_removal') {
+            applyInlineToolRemoval(block)
+            continue
+          }
+          if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            sysChunks.push(block.text)
+          }
+        }
+      }
+      const sysText = sysChunks.join('\n')
       if (sysText.trim()) {
         if (inLeadingSystem) {
           extraSystemParts.push(sysText)
@@ -2745,25 +2810,11 @@ function parseAnthropicInbound(body, { headers }) {
         if (!isPlainObject(block))
           throw makeProtocolError(400, 'gemini_invalid_request', 'Content block must be an object.')
         if (block.type === 'tool_addition') {
-          const added = Array.isArray(block.tools) ? block.tools : block.tool ? [block.tool] : []
-          for (const t of added) addAnthropicTool(t)
+          applyInlineToolAddition(block)
           continue
         }
         if (block.type === 'tool_removal') {
-          const names = new Set(
-            [
-              ...(typeof block.name === 'string' ? [block.name] : []),
-              ...(typeof block.tool_name === 'string' ? [block.tool_name] : []),
-              ...(Array.isArray(block.names) ? block.names : []),
-              ...(Array.isArray(block.tool_names) ? block.tool_names : []),
-              ...(Array.isArray(block.tools) ? block.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
-            ].filter(Boolean),
-          )
-          if (names.size) {
-            for (let idx = tools.length - 1; idx >= 0; idx--) {
-              if (names.has(tools[idx].name)) tools.splice(idx, 1)
-            }
-          }
+          applyInlineToolRemoval(block)
           continue
         }
         if (block.type === 'text') {
@@ -2879,8 +2930,74 @@ function parseAnthropicInbound(body, { headers }) {
             parts.push({ kind: 'text', text: compactionText, signature: pendingThinkingSig })
             pendingThinkingSig = ''
           }
-        } else if (block.type === 'server_tool_use' || block.type === 'web_search_tool_result') {
-          // Do not send foreign server tool replay blocks back to Gemini.
+        } else if (block.type === 'server_tool_use') {
+          const toolName = typeof block.name === 'string' && block.name.trim() ? block.name.trim() : 'server_tool'
+          const query = typeof block.input?.query === 'string' ? block.input.query.trim() : ''
+          const summary =
+            toolName === 'web_search' && query
+              ? `[Server tool web_search] query: ${query}`
+              : `[Server tool ${toolName}] ${JSON.stringify(block.input ?? {})}`
+          parts.push({ kind: 'text', text: summary, signature: pendingThinkingSig })
+          pendingThinkingSig = ''
+        } else if (block.type === 'web_search_tool_result') {
+          const lines = []
+          const rawContent = block.content
+          if (Array.isArray(rawContent)) {
+            for (const entry of rawContent) {
+              if (!isPlainObject(entry)) continue
+              if (entry.type === 'web_search_tool_result_error') {
+                lines.push(`Error: ${entry.error_code || entry.message || 'search_failed'}`)
+                continue
+              }
+              const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+              const url = typeof entry.url === 'string' ? entry.url.trim() : ''
+              const snippet =
+                typeof entry.snippet === 'string'
+                  ? entry.snippet.trim()
+                  : typeof entry.text === 'string'
+                    ? entry.text.trim()
+                    : ''
+              const head = title && url ? `${title} (${url})` : title || url
+              const line =
+                head && snippet ? `- ${head}: ${snippet}` : head ? `- ${head}` : snippet ? `- ${snippet}` : ''
+              if (line) lines.push(line)
+            }
+          } else if (isPlainObject(rawContent)) {
+            if (rawContent.type === 'web_search_tool_result_error') {
+              lines.push(`Error: ${rawContent.error_code || rawContent.message || 'search_failed'}`)
+            } else {
+              lines.push(JSON.stringify(rawContent))
+            }
+          } else if (typeof rawContent === 'string' && rawContent.trim()) {
+            lines.push(rawContent.trim())
+          }
+          if (lines.length) {
+            parts.push({ kind: 'text', text: `[Web search results]\n${lines.join('\n')}`, signature: '' })
+          }
+        } else if (block.type === 'advisor_tool_result') {
+          const extractAdvisorText = (val) => {
+            if (typeof val === 'string') return val.trim()
+            if (Array.isArray(val)) {
+              return val.map(extractAdvisorText).filter(Boolean).join('\n')
+            }
+            if (!isPlainObject(val)) return ''
+            if (val.type === 'advisor_redacted_result') return '[Advisor redacted result]'
+            if (val.type === 'advisor_tool_result_error') {
+              return `[Advisor error: ${val.error_code || val.message || 'unavailable'}]`
+            }
+            if (val.type === 'advisor_result') {
+              if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+              if (val.content !== undefined) return extractAdvisorText(val.content)
+              return ''
+            }
+            if (typeof val.text === 'string' && val.text.trim()) return val.text.trim()
+            if (val.content !== undefined) return extractAdvisorText(val.content)
+            return ''
+          }
+          const advisorText = extractAdvisorText(block.content)
+          if (advisorText) {
+            parts.push({ kind: 'text', text: `[Advisor result]\n${advisorText}`, signature: '' })
+          }
         } else if (
           block.type === 'search_result' ||
           block.type === 'tool_reference' ||
@@ -2980,10 +3097,11 @@ function parseAnthropicInbound(body, { headers }) {
   const outFmt = body.output_config?.format ?? body.output_format
   if (isPlainObject(outFmt)) {
     if (outFmt.type === 'json_schema') {
-      if (outFmt.schema !== undefined && !isPlainObject(outFmt.schema)) {
+      const rawSchema = outFmt.schema !== undefined ? outFmt.schema : outFmt.json_schema?.schema
+      if (rawSchema !== undefined && !isPlainObject(rawSchema)) {
         throw makeProtocolError(400, 'gemini_invalid_request', 'output_format.schema must be a JSON object.')
       }
-      responseFormat = { type: 'json_schema', schema: outFmt.schema || { type: 'object' } }
+      responseFormat = { type: 'json_schema', schema: rawSchema || { type: 'object' } }
     } else if (outFmt.type === 'json_object') {
       responseFormat = { type: 'json_object' }
     }

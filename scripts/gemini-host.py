@@ -213,7 +213,9 @@ _NATIVE_ALLOWED_TOOL_KEYS = frozenset(
 )
 _NATIVE_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NATIVE_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_NATIVE_VALID_WIRE_PROTOCOLS = frozenset({"raw", "gemini", "anthropic"})
+_NATIVE_VALID_WIRE_PROTOCOLS = frozenset(
+    {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
+)
 _SSE_STREAM_READ_BYTES = 65536
 AUTH_LINK = re.compile(
     rb"\x1b\]8;[^;\x1b]*;(https://accounts\.google\.com/o/oauth2/auth\?[^\x07\x1b]{1,4096})(?:\x07|\x1b\\)"
@@ -8854,8 +8856,14 @@ class Host:
             conversation_id = None
         native_body = None
         if not key:
-            if wire_protocol == "anthropic":
+            if wire_protocol in ("anthropic", "openai-chat"):
                 if not isinstance(infer_body.get("messages"), list) or not infer_body["messages"]:
+                    raise Failure(400, "gemini_unsupported_turn")
+                native_body = dict(infer_body)
+                native_body["model"] = model
+            elif wire_protocol == "openai-responses":
+                raw_input = infer_body.get("input")
+                if not (isinstance(raw_input, str) or isinstance(raw_input, list)):
                     raise Failure(400, "gemini_unsupported_turn")
                 native_body = dict(infer_body)
                 native_body["model"] = model

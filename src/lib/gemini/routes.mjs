@@ -2476,10 +2476,31 @@ function logProtocolName(protocol) {
   }
 }
 
+const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+
+function extractCodexPassthroughHeaders(rawHeaders) {
+  if (!rawHeaders || typeof rawHeaders !== 'object') return null
+  const out = {}
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = String(k).toLowerCase()
+    if (!CODEX_PASSTHROUGH_HEADER_KEYS.includes(lower)) continue
+    const rawVal = Array.isArray(v) ? v[0] : v
+    if (typeof rawVal !== 'string') continue
+    const clean = rawVal.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim()
+    if (clean) out[lower] = clean.slice(0, 4096)
+  }
+  return Object.keys(out).length ? out : null
+}
+
 function extractGeminiSessionId(req, body, sessionPathId = '') {
   const fromMeta = parseUserId(body?.metadata?.user_id)?.session_id
   if (typeof fromMeta === 'string' && fromMeta.trim()) return fromMeta.trim()
-  const headers = req?.headers || {}
+  const rawHeaders = req?.headers || {}
+  const headers = {}
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const rawVal = Array.isArray(v) ? v[0] : v
+    if (typeof rawVal === 'string' && rawVal.trim()) headers[String(k).toLowerCase()] = rawVal.trim()
+  }
   for (const key of [
     'x-claude-code-session-id',
     'x-session-id',
@@ -2487,12 +2508,17 @@ function extractGeminiSessionId(req, body, sessionPathId = '') {
     'x-opencode-session',
     'x-opencode-session-id',
     'session-id',
+    'session_id',
     'thread-id',
   ]) {
-    if (typeof headers[key] === 'string' && headers[key].trim()) return headers[key].trim()
+    if (headers[key]) return headers[key]
   }
   for (const field of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
     if (typeof body?.[field] === 'string' && body[field].trim()) return body[field].trim()
+  }
+  if (headers['x-codex-window-id']) return headers['x-codex-window-id']
+  if (typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()) {
+    return body.previous_response_id.trim()
   }
   if (typeof body?.metadata?.user_id === 'string' && body.metadata.user_id.trim()) {
     const rawUser = body.metadata.user_id.trim()
@@ -3410,11 +3436,12 @@ export function createGeminiPublicHandler({
       return ''
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
-    const stickySeed =
-      stickyHeader ||
-      deriveFirstUserFingerprint() ||
-      (typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()) ||
-      ''
+    const previousResponseId =
+      typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
+        ? body.previous_response_id.trim()
+        : null
+    const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
+    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
     const stickyKey =
       codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
 
@@ -3489,6 +3516,8 @@ export function createGeminiPublicHandler({
         restoreContext: parsed.restoreContext,
         continuationCallIds,
         inboundConversationId: parsed.conversationId || null,
+        previousResponseId,
+        passthroughHeaders,
         requiredCapabilities: parsed.requiredCapabilities,
         unsupportedFields: parsed.unsupportedFields,
         plainText: parsed.plainText,

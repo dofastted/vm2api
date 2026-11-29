@@ -27,7 +27,9 @@ MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\Z")
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CONV_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-VALID_WIRE_PROTOCOLS = frozenset({"raw", "gemini", "anthropic"})
+VALID_WIRE_PROTOCOLS = frozenset(
+    {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
+)
 MAX_WORKER_STDERR = 4096
 LAUNCHER_EXIT_FILE = "launcher-exit"
 LAUNCHER_EXIT_REASONS = frozenset(
