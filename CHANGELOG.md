@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.284 — 2026-11-29 · 带 `SubagentHandback` 的子代理进度摘要不再排队超时（外部贡献）
+
+- **子代理的进度摘要请求使用独立会话，不再在父请求后面排队约 60 秒后超时（#2185，外部贡献 `Gitforxuyang`）**：Claude Code 子代理工作期间会复制当前对话和工具列表，发起一条只生成进度文字的 `agent_summary`。在 2.1.326 的一次请求中，继承的工具列表含有 `SubagentHandback`，该请求因客户端校验未通过而错过 #791 引入的临时会话，排在父请求后面约 60 秒后以 `session_queue_timeout` 结束，上游尝试次数为 0。
+  - `src/lib/protocol/agent-summary.mjs`、`src/lib/protocol/handle-protocol.mjs`：仅当同时满足以下条件，才为摘要路由单独复核一次直连 CLI 请求：校验唯一不合规的原因是 `non_official_tool:SubagentHandback`；请求带子代理 ID；末尾符合现有完整摘要指令；去掉 `SubagentHandback` 后直连校验通过。复核只用于摘要的会话路由，**下游策略仍使用原始的客户端判定**，不会把这类请求当作官方流量；摘要沿用现有的席位、计量和临时会话处理，席位已满时仍按正常容量限制排队。
+  - 测试 `test/unit/agent-summary-routing.test.mjs`（新增 1 个）：验证独立会话、席位、用量计量和客户端分类，并覆盖普通续聊、额外的非官方工具、缺少子代理 ID 和会话不匹配；还原为旧代码时该用例失败。
+  - 发布前在 `dev` 头上验证：982 个相关测试 981 通过、1 个 skipped、0 失败；`test:ci` 通过；格式与语法检查通过。
+  - **已知边界**：只覆盖 `SubagentHandback` 这一项继承的工具；其他继承工具造成的校验不通过不在本次范围。未用线上真实流量验证。
+- 部署说明：仅 `src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.283 — 2026-11-29 · 声明式升级调和：`POST /api/panel/fleet/reconcile` 与 `install.sh fleet-reconcile`，降低安装与升级负担
 
 - **新增一个统一的「先预览、再幂等收敛」的升级入口（#2176）**：此前每次升级后，需要在 `install.sh` 与面板的多个零散接口之间人工串联——拉 CRAG 包、逐槽 `crag-update` / `wrap-cli/sync`、`fleet-update` 遥测、KVM 基础镜像拉取。现在一条命令完成核对与收敛。
