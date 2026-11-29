@@ -57,6 +57,7 @@ import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
+import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { fableRequiresMaxEnabled, modelMatchesAllowlist, slotAllowsModel } from '../pool/slot-model-gate.mjs'
 import { isConcurrencyPinned } from '../pool/tier-limits.mjs'
@@ -85,7 +86,7 @@ import {
   quotaGuardConfigOf,
   quotaGuardLevel,
 } from '../pool/pool-scheduler.mjs'
-import { claudeNodeGate, claudeModelWaitGate } from './node-gates.mjs'
+import { claudeNodeGate, claudeModelWaitGate, claudeQuotaGate } from './node-gates.mjs'
 
 export { SchedulerApiError, SchedulerUnavailableError }
 
@@ -332,8 +333,18 @@ function normalizeQuotaPercentField(val) {
   return Math.max(0, Math.min(100, Math.round(n * 10) / 10))
 }
 
-function extractQuotaPctsForVm(vm, acct) {
+function extractQuotaPctsForVm(vm, acct, now) {
   const unified = acct?.unified || vm?.unified || null
+  if (!isCodexVm(vm)) {
+    // Flat /usage observations can outlive their windows. Claude admission
+    // follows effective passive windows, as AccountQuota does. Send explicit
+    // zero for missing/elapsed readings so Rust cannot retain an old percentage.
+    const listed = listQuotaFromHeaders(unified || {}, { now })
+    return {
+      u5: normalizeQuotaRatioToPct(listed.utilization_5h) ?? 0,
+      u7: normalizeQuotaRatioToPct(listed.utilization_7d) ?? 0,
+    }
+  }
   let u5 = normalizeQuotaRatioToPct(unified?.['5h']?.utilization)
   let u7 = normalizeQuotaRatioToPct(unified?.['7d']?.utilization)
   if (u5 == null) u5 = normalizeQuotaRatioToPct(vm?.utilization_5h)
@@ -2182,7 +2193,7 @@ export class SchedulerRuntime {
       const node_type = codex ? 'codex_vm' : 'claude_vm'
       const node_key = formatNodeKey(node_type, vm.id)
       const acct = findAccountForVm(vm, acctLookup)
-      const { u5, u7 } = extractQuotaPctsForVm(vm, acct)
+      const { u5, u7 } = extractQuotaPctsForVm(vm, acct, now)
 
       const statusLower = String(vm.status || '').toLowerCase()
       const hardDown =
@@ -2236,6 +2247,14 @@ export class SchedulerRuntime {
           } else if (guard === 'continuing') {
             newSessionsBlocked = true
           }
+        }
+      }
+
+      if (schedulable && !codex) {
+        const reason = claudeQuotaGate({ vm, account: acct, routing, now })
+        if (reason) {
+          schedulable = false
+          unschedReason = reason
         }
       }
 

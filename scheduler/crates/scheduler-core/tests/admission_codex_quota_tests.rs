@@ -206,7 +206,7 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
 }
 
 #[test]
-fn claude_nodes_keep_legacy_95_gate() {
+fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
     let node = claude_node("v1");
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
         config_version: 1,
@@ -229,8 +229,31 @@ fn claude_nodes_keep_legacy_95_gate() {
             ..Default::default()
         },
     );
-    let (_, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 5_000);
+    let (admitted, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 5_000);
+    assert_eq!(
+        admitted.len(),
+        1,
+        "a disabled Claude gate must admit above 95%"
+    );
+    assert!(excluded.is_empty());
+
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("quota_7d_safety"))),
+            ..Default::default()
+        },
+    );
+    let (_, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 6_000);
     assert_eq!(excluded.len(), 1);
+    assert_eq!(
+        excluded[0].reason,
+        scheduler_proto::ExcludeReason::NotSchedulable
+    );
+    assert_eq!(excluded[0].detail, "quota_7d_safety");
 }
 
 #[test]

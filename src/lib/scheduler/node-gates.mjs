@@ -11,6 +11,9 @@
  * Order follows 238 so the reported reason is the one 238 would have named.
  */
 import { vmNodeDataPath } from '../cluster/placement.mjs'
+import { GATE_GATED, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
+import { resolveTierPolicy } from '../pool/quota-tiers.mjs'
+import { headerHardBlocked, listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import {
   evaluateCredentialEligibility,
   evaluateProxySync,
@@ -18,6 +21,7 @@ import {
   slotHasBoundProxy,
 } from '../pool/schedule-eligibility.mjs'
 import { FABLE_FAMILY_KEY, isFableModel, modelCooldownKeys, normalizeModelKey } from '../pool/upstream-error-policy.mjs'
+import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { splitBlocksModel } from '../pool/weekly-split.mjs'
 import { vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 import { rustKernelBusy, rustKernelProcessUp, rustKernelReachable } from '../transport/rust-kernel-client.mjs'
@@ -30,6 +34,26 @@ function cooldownActive(until, now) {
 /** 238 `directWorkerAnswered`. */
 function directWorkerAnswered(value) {
   return value?.ok === true || value?.engine === 'rust' || !!value?.worker_version
+}
+
+/** AccountQuota window admission, without reservations, counter changes or persistence. */
+export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.now() } = {}) {
+  // Production getVms() returns listVms summaries; other callers may supply vm.json.
+  const override = vmQuotaOverrideOf(vm) || vmQuotaOverrideOf({ policy: { quota: vm?.quota_override } })
+  const quota = applyVmQuotaConfig(routing.quota, override)
+  const tier = account?.unified?.account_tier || account?.account_tier || vm?.claude?.account_tier || vm?.account_tier
+  const policy = applyVmQuotaPolicy(resolveTierPolicy(routing, tier), override)
+  const unified = account?.unified || vm?.unified || {}
+  const listed = listQuotaFromHeaders(unified, { now })
+  const gate = quotaGateOf(quota)
+  for (const key of ['5h', '7d']) {
+    if (!quota[`block_on_${key}`]) continue
+    if (headerHardBlocked(unified, key, now)) return `quota_${key}_cli`
+    const raw = Number(listed[`utilization_${key}`])
+    const utilization = raw > 1.5 ? raw / 100 : raw
+    if (gateZone(utilization, policy[`limit_${key}`], gate) === GATE_GATED) return `quota_${key}_safety`
+  }
+  return null
 }
 
 /**
