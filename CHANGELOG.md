@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.282 — 2026-11-29 · Gemini 面板在宿主瞬时变慢时不再闪烁成「Gemini 0」（#2114）
+
+- **宿主瞬时错误时，在 60 秒内返回最近一次成功的 Gemini 列表快照（#2177，Fixes #2114，报告者 `nanobanana123`）**：此前 `GET /api/panel/gemini` 对所有宿主错误都返回 `200` + `available:false` + `environments:[]`。宿主变慢或重启时（超时、拒绝连接、socket 暂缺），前端用空数组覆盖已显示的列表，下一轮轮询恢复后又出现，表现为「Gemini 2 → 0 → 2」反复闪烁。
+  - `src/lib/gemini/routes.mjs`：仅对 `gemini_host_timeout` / `gemini_host_socket_refused` / `gemini_host_socket_missing` 三类瞬时错误，在 **60 秒**内返回最近一次成功的快照，并附 `stale: true`、`stale_age_ms` 与原 `host_error` / `host_message`。快照按 `owner_user_id` 过滤维度分键，不会跨租户串数据。
+  - **没有改成的**：确定性错误（`socket_denied`、`protocol_error`、`host_unavailable`）以及超过 60 秒仍无成功的情况，行为不变，仍如实显示宿主不可用。没有采用 issue 建议的返回 503：前端多处用 `available === true` 决定维护面板能否操作，改成非 200 会让整块维护页报错。
+  - **设计依据**：与 Anthropic 一侧对瞬时故障的处理一致——作用域隔离、按时限过期、如实透出（Gemini 502 标记 10 分钟过期、`node_cooldown`、`crag-shop` 的陈旧目录先例）。
+  - **未解决的**：issue 的第 2 点（让 `list` 读内存快照、消除 30ms ↔ 8s 的长尾）没有做，根因在宿主 `list` 本身和同步订阅状态查询，需单独评估。前端没有改，也没有给 `stale` 加提示；多出的字段会被忽略。未连真实 Gemini 宿主验证 8 秒长尾，只用注入时钟和模拟宿主错误验证。
+  - 测试 `test/unit/gemini-host.test.mjs`（新增 2 个）：瞬时错误返回陈旧快照、恢复后清除标记、60 秒后如实报不可用、确定性错误不返回陈旧数据、不同 owner 过滤互不串用；未修复代码上第一个用例失败。
+- **测试修复（#2178，无运行时变化）**：`gemini-native-eligibility.test.mjs` 自 1.4.281 起一直是红的——#2172 把 worker 的 `first_byte_timeout` 在 Python 宿主里映射为 `gemini_inference_timeout`（504），与 `direct-client.mjs` 早已有的映射一致，夹具却还断言 `gemini_upstream_unavailable`。该文件不在 `test:ci` 核心集内，所以 CI 一直绿；已更新夹具期望，测试仍断言「位置不支持的诊断必须胜出，最终是 `403 gemini_location_unsupported`」。
+- 部署说明：仅 `src/lib/gemini/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.281 — 2026-11-29 · Gemini 账号级 403 自动切号、续链去非管理员 pinNodeKey 与 KVM CRAG 热更新
 
 - **修复普通工具续接 / `previous_response_id` 续链触发 Rust `pin_node_key` 403，补齐多账号池账号级 403 自动切号与 5 协议嵌套错误解包（#2172）**：

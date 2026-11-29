@@ -136,7 +136,7 @@ test('the native transport uses the internal Unix socket and returns Gemini SSE 
   assert.deepEqual(received, [['POST', '/internal/v1/messages', internalToken, prepareGeminiNativeTurn(turn)]])
 })
 
-function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl) {
+function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl, extra = {}) {
   const response = { setHeader() {} }
   const panel = createGeminiPanelHandler({
     json: (_response, status, body) => ({ status, body }),
@@ -149,8 +149,9 @@ function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl) {
       getProxyByIdWithAuth: (id) => (id === proxy.id ? { url: getProxyUrl() } : null),
     }),
     callHost,
+    ...extra,
   })
-  return (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
+  return (method, pathname, body, url) => panel({ method, pathname, body, url }, response, pathname)
 }
 
 test('Gemini import is admin-only and unavailable without the host service', async () => {
@@ -2232,4 +2233,82 @@ test('Gemini multi-tenant proxy egress isolation, owner-aware warm/terminal, cat
   const modelsPayload = syncCalls.find(([op]) => op === 'models')?.[1]
   assert.equal(modelsPayload?.id, 'env-tenant-a')
   assert.deepEqual(modelsPayload?.egress_options, { domain_forward: true, dns_empty_types: [64, 65] })
+})
+
+test('a transient host error serves the last good inventory marked stale, then tells the truth after the window', async () => {
+  let clock = 1_000_000
+  let fail = null
+  const run = setup(
+    () => {
+      if (fail) throw Object.assign(new Error('x'), { code: fail })
+      return { payload_state: 'installed', environments: [record] }
+    },
+    bound,
+    () => proxyUrl,
+    { now: () => clock },
+  )
+  const first = await run('GET', root)
+  assert.equal(first.body.data.available, true)
+  assert.equal(first.body.data.environments.length, 1)
+  assert.equal(first.body.data.stale, undefined)
+
+  // A slow or restarting host must not blank the list the panel already shows.
+  fail = 'gemini_host_timeout'
+  clock += 10_000
+  const during = await run('GET', root)
+  assert.equal(during.status, 200)
+  assert.equal(during.body.data.available, true)
+  assert.equal(during.body.data.stale, true)
+  assert.equal(during.body.data.host_error, 'gemini_host_timeout')
+  assert.equal(during.body.data.environments.length, 1)
+  assert.equal(during.body.data.environments[0].id, record.id)
+
+  // Recovery clears the marker.
+  fail = null
+  clock += 1_000
+  const recovered = await run('GET', root)
+  assert.equal(recovered.body.data.stale, undefined)
+  assert.equal(recovered.body.data.environments.length, 1)
+
+  // A host that stays down past the window is reported as down, not hidden behind old data.
+  fail = 'gemini_host_timeout'
+  clock += 61_000
+  const expired = await run('GET', root)
+  assert.equal(expired.body.data.available, false)
+  assert.equal(expired.body.data.stale, undefined)
+  assert.deepEqual(expired.body.data.environments, [])
+})
+
+test('stale inventory is never served for deterministic host errors or across owner filters', async () => {
+  let clock = 2_000_000
+  let fail = null
+  const run = setup(
+    () => {
+      if (fail) throw Object.assign(new Error('x'), { code: fail })
+      return { payload_state: 'installed', environments: [record] }
+    },
+    bound,
+    () => proxyUrl,
+    { now: () => clock },
+  )
+  await run('GET', root)
+
+  // Misconfiguration is not a blip: show it at once.
+  for (const code of ['gemini_host_socket_denied', 'gemini_host_protocol_error', 'gemini_host_unavailable']) {
+    fail = code
+    clock += 1_000
+    const out = await run('GET', root)
+    assert.equal(out.body.data.available, false, code)
+    assert.equal(out.body.data.stale, undefined, code)
+    assert.deepEqual(out.body.data.environments, [], code)
+  }
+
+  // A snapshot taken for one owner filter must not answer another.
+  fail = null
+  await run('GET', root, undefined, `${root}?owner_user_id=tenant-a`)
+  fail = 'gemini_host_timeout'
+  clock += 1_000
+  const other = await run('GET', root, undefined, `${root}?owner_user_id=tenant-b`)
+  assert.equal(other.body.data.available, false)
+  assert.deepEqual(other.body.data.environments, [])
 })
