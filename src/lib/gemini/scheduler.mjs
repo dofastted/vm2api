@@ -359,7 +359,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
         ? mapped.status
         : effectiveErrStatus || FAILURES[errCode][0]
   const err = fail(finalStatus, errCode, errMsg)
-  if (extracted.code) err.workerCode = extracted.code
+  if (mapped.workerCode) err.workerCode = mapped.workerCode
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
@@ -416,6 +416,7 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
             : {}),
           ...(typeof streamError?.message === 'string' && streamError.message ? { message: streamError.message } : {}),
           ...(Number.isInteger(streamError?.upstream_status) ? { upstream_status: streamError.upstream_status } : {}),
+          ...(typeof streamError?.worker_code === 'string' ? { worker_code: streamError.worker_code } : {}),
           ...(typeof streamError?.retryable === 'boolean' ? { retryable: streamError.retryable } : {}),
           ...(typeof streamError?.failoverable === 'boolean' ? { failoverable: streamError.failoverable } : {}),
           ...(streamError?.content_rejected === true ? { content_rejected: true } : {}),

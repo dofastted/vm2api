@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
@@ -434,6 +436,47 @@ test('gemini_session_conflict is only retried once (no infinite retry)', async (
   }
   assert.equal(inferCalls.length, 2)
   assert.equal(inferCalls[0], inferCalls[1])
+})
+
+test('real host resident/shard error envelopes stop replay and invalidate damaged conversations', async () => {
+  const fixtures = JSON.parse(
+    execFileSync(
+      'python3',
+      ['-B', fileURLToPath(new URL('../fixtures/gemini-host-error-envelope.py', import.meta.url))],
+      { encoding: 'utf8' },
+    ),
+  )
+  for (const { mode, status, body, stream } of fixtures.flatMap((item) => [item, { ...item, stream: true }])) {
+    assert.equal(status, 502, mode)
+    assert.equal(body.worker_code, 'partial_output_nonretryable', mode)
+    assert.equal(body.retryable, false, mode)
+    assert.equal(body.failoverable, false, mode)
+    assert.equal(body.upstream_status, 409, mode)
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-host-error-b' }], async (_op, payload) => {
+        seen.push(payload.body?.conversation_id)
+        if (seen.length !== 2) return sseOk('ok')
+        if (!stream) return jsonInferError(status, body)
+        const response = Readable.from([`event: error\ndata: ${JSON.stringify({ error: body })}\n\n`])
+        response.statusCode = 200
+        response.headers = { 'content-type': 'text/event-stream' }
+        return response
+      }),
+    })
+    const params = { model: 'gemini-4-neon', text: 'continue', stickyKey: `host-${mode}` }
+    await scheduler.complete(params)
+    await assert.rejects(
+      () => scheduler.complete(params),
+      (err) =>
+        err.code === 'gemini_inference_invalid_output' &&
+        err.workerCode === 'partial_output_nonretryable' &&
+        err.attemptCount === 1,
+    )
+    assert.equal(seen.length, 2, mode)
+    await scheduler.complete(params)
+    assert.notEqual(seen[2], seen[0], `${mode}: caller retry must not reuse the damaged binding`)
+  }
 })
 
 test('Step 2: partial_output_nonretryable maps to non-retryable 502 without _r1 auto-retry while invalidating damaged session binding', async () => {

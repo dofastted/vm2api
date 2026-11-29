@@ -4097,6 +4097,10 @@ function geminiErrorControlFields(outer, inner = null) {
         ? inner.failoverable
         : undefined
   if (typeof failoverable === 'boolean') out.failoverable = failoverable
+  const workerCode =
+    (typeof outer?.worker_code === 'string' && outer.worker_code.trim()) ||
+    (typeof inner?.worker_code === 'string' && inner.worker_code.trim())
+  if (workerCode) out.worker_code = workerCode
   const upstreamStatus = Number.isInteger(outer?.upstream_status)
     ? outer.upstream_status
     : Number.isInteger(inner?.upstream_status)
