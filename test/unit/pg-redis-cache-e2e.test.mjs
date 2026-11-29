@@ -13,9 +13,17 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ApiKeyCache, BillingCache, ConcurrencyCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
+import {
+  ApiKeyCache,
+  BillingCache,
+  ConcurrencyCache,
+  MultiTierCacheClient,
+  SchedulerCache,
+} from '../../src/lib/cache/index.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { CodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 
 const REDIS_URL = process.env.VM2API_TEST_REDIS_URL || ''
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
@@ -161,5 +169,94 @@ test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled'
     await clientA.close()
     await clientB.close()
     await pool.end()
+  }
+})
+
+test('CodexRuntimeStore propagates critical park from Instance A to Instance B via real PG 18 + Redis 8 Pub/Sub', {
+  skip: !PG_URL || !REDIS_URL,
+}, async () => {
+  const schema = `codex_rt_e2e_${Date.now()}_${Math.floor(Math.random() * 1e5)}`
+  const adminPool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 4 })
+  await adminPool.query(`CREATE SCHEMA "${schema}"`)
+  const u = new URL(PG_URL)
+  u.searchParams.set('options', `-c search_path=${schema}`)
+  const pool = createPgPool(resolvePgConfig({ connectionString: u.toString() }), { maxOverride: 6 })
+
+  const prefix = `vm2api_codex_rt_${Date.now()}_${Math.floor(Math.random() * 1e4)}:`
+  const redisCfg = {
+    url: REDIS_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+  const clientA = new MultiTierCacheClient({ redisConfig: redisCfg })
+  const clientB = new MultiTierCacheClient({ redisConfig: redisCfg })
+  let storeA = null
+  let storeB = null
+
+  try {
+    await applyPgMigrations(pool)
+    await clientA.connect({ pgPool: pool })
+    await clientB.connect({ pgPool: pool })
+    const schedA = new SchedulerCache(clientA, { pgPool: pool })
+    const schedB = new SchedulerCache(clientB, { pgPool: pool })
+    storeA = new CodexRuntimeStore({
+      pgPool: pool,
+      cacheRuntime: { client: clientA, scheduler: schedA },
+      flushIntervalMs: 50,
+    })
+    storeB = new CodexRuntimeStore({
+      pgPool: pool,
+      cacheRuntime: { client: clientB, scheduler: schedB },
+      flushIntervalMs: 50,
+    })
+
+    const now = Date.now()
+    storeA.put(
+      'vm-codex-sync-1',
+      {
+        vm_id: 'vm-codex-sync-1',
+        chatgpt_account_id: 'acct-sync-1',
+        email: 'sync@example.com',
+        plan_type: 'pro',
+        extra: { codex_5h_used_percent: 98 },
+        used_5h_pct: 98,
+        used_7d_pct: 40,
+        limited_until_ms: now + 300_000,
+        temp_unschedulable_until_ms: now + 300_000,
+        temp_unschedulable_reason: 'quota_5h_local',
+        usage_updated_at: new Date(now).toISOString(),
+        updated_at: new Date(now).toISOString(),
+      },
+      { critical: true, now },
+    )
+    await storeA.flush()
+
+    // Redis L2 key must exist
+    const rawRedis = await clientB.getRaw('quota:codex:vm-codex-sync-1')
+    assert.ok(rawRedis && JSON.parse(rawRedis).used_5h_pct === 98, 'Redis L2 must contain quota:codex:<vmId>')
+
+    // Instance B L1 must auto-refresh from PG via Redis Pub/Sub `sched:` invalidation
+    let synced = null
+    for (let i = 0; i < 40; i += 1) {
+      const hit = storeB.get('vm-codex-sync-1')
+      if (hit?.used_5h_pct === 98 && hit?.temp_unschedulable_reason === 'quota_5h_local') {
+        synced = hit
+        break
+      }
+      await sleep(25)
+    }
+    assert.ok(synced, 'Instance B CodexRuntimeStore must receive Instance A park via PG 18 + Redis 8 Pub/Sub')
+    assert.equal(synced.plan_type, 'pro')
+    assert.equal(synced.limited_until_ms, now + 300_000)
+  } finally {
+    await storeA?.close?.()
+    await storeB?.close?.()
+    await clientA.close()
+    await clientB.close()
+    await pool.end()
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
+    await adminPool.end()
   }
 })

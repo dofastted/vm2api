@@ -8,7 +8,9 @@ import { localDocker } from '../../src/lib/cluster/docker-remote.mjs'
 import { raiseDockerSlotMemory } from '../../src/lib/vm/docker-slot-memory.mjs'
 import { powerOnSlot } from '../../src/lib/vm/slot-recovery.mjs'
 import { runtimePatch } from '../../src/lib/vm/vm-runtime.mjs'
-import { getVm, patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, listVms, patchVmRecord, persistCodexUsage, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
+import { persistCodexCredentialState, persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
+import { CodexRuntimeStore, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import {
   AccountRuntimeRepo,
@@ -770,4 +772,223 @@ test('SchedulerRuntime caches empty/live api_endpoints and gemini_environment_ow
   await runtime.syncConfigNow('bootstrap_refresh')
   const gemNode2 = syncedConfigs.at(-1).config_snapshot.nodes.find((n) => n.node_key === 'gemini_env:gem-1')
   assert.equal(gemNode2?.owner_id, 'tenant-99')
+})
+
+test('Phase B: CodexRuntimeStore PG async write-behind eliminates hot vm.json writes & Atomics.wait and integrates with SchedulerRuntime', async (t) => {
+  await closeCacheRuntime()
+  const cacheRt = await initCacheRuntime({ redisConfig: null })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-pg-phase-b-'))
+  fs.mkdirSync(path.join(root, 'vms', 'codex-01'), { recursive: true })
+  const vmFile = path.join(root, 'vms', 'codex-01.json')
+  const vmDiskInitial = {
+    id: 'codex-01',
+    name: 'Codex 01',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: { has_access: true, has_refresh: true },
+  }
+  fs.writeFileSync(vmFile, JSON.stringify(vmDiskInitial, null, 2))
+  fs.writeFileSync(
+    path.join(root, 'vms', 'codex-01', 'codex-credentials.json'),
+    JSON.stringify({
+      accounts: [
+        {
+          id: 'codex-user@example.com',
+          email: 'codex-user@example.com',
+          chatgpt_account_id: 'acct-codex-01',
+          chatgpt_plan_type: 'plus',
+          access_token: 'secret-at-never-in-pg',
+          refresh_token: 'secret-rt-never-in-pg',
+          id_token: 'secret-id-never-in-pg',
+        },
+      ],
+    }),
+  )
+  const initialVmText = fs.readFileSync(vmFile, 'utf8')
+
+  const pgRows = new Map()
+  const pgQueries = []
+  const fakePgPool = {
+    async query(sql, params) {
+      const text = String(sql)
+      pgQueries.push({ sql: text, params })
+      if (/INSERT INTO codex_slot_runtime[\s\S]*UNNEST/i.test(text)) {
+        const ids = params[0] || []
+        for (let i = 0; i < ids.length; i += 1) {
+          pgRows.set(ids[i], {
+            vm_id: params[0][i],
+            chatgpt_account_id: params[1][i],
+            email: params[2][i],
+            plan_type: params[3][i],
+            chatgpt_plan_type: params[4][i],
+            subscription_active_until: params[5][i],
+            extra_json: params[6][i],
+            credits_json: params[7][i],
+            reset_credits_json: params[8][i],
+            window_history_json: params[9][i],
+            used_5h_pct: params[10][i],
+            used_7d_pct: params[11][i],
+            reset_5h_at: params[12][i],
+            reset_7d_at: params[13][i],
+            limited_until_ms: params[14][i],
+            temp_unschedulable_until_ms: params[15][i],
+            temp_unschedulable_reason: params[16][i],
+            refresh_error: params[17][i],
+            refresh_error_at: params[18][i],
+            usage_updated_at: params[19][i],
+            updated_at: params[20][i],
+          })
+        }
+        return { rows: [], rowCount: ids.length }
+      }
+      if (/FROM codex_slot_runtime/i.test(text)) {
+        return { rows: [...pgRows.values()] }
+      }
+      if (/DELETE FROM scheduler_sticky_bindings/i.test(text)) {
+        return { rows: [], rowCount: 1 }
+      }
+      if (/FROM scheduler_pools\b/i.test(text) || /FROM scheduler_pool_members\b/i.test(text)) {
+        return { rows: [] }
+      }
+      if (/FROM scheduler_sticky_bindings\b/i.test(text) || /FROM scheduler_node_penalties\b/i.test(text)) {
+        return { rows: [] }
+      }
+      if (/FROM vms\b/i.test(text)) {
+        return {
+          rows: [{ id: 'codex-01', name: 'Codex 01', status: 'running', schedulable: 1, vm_json: initialVmText }],
+        }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  let syncDbCalls = 0
+  const forbidSyncPgDb = {
+    engine: 'postgres',
+    prepare(sql) {
+      syncDbCalls += 1
+      throw new Error(`Must NOT invoke sync PgSyncDb.prepare: ${sql}`)
+    },
+    exec(sql) {
+      syncDbCalls += 1
+      throw new Error(`Must NOT invoke sync PgSyncDb.exec: ${sql}`)
+    },
+  }
+
+  const store = new CodexRuntimeStore({
+    db: forbidSyncPgDb,
+    pgPool: fakePgPool,
+    cacheRuntime: cacheRt,
+    flushIntervalMs: 50,
+  })
+  setActiveCodexRuntimeStore(store)
+  t.after(async () => {
+    await store.close()
+    await closeCacheRuntime()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1. Startup hydrate & backfill extracts non-secret identity and NEVER persists raw tokens
+  const hydrated = await store.hydrateAndBackfill(root)
+  assert.equal(hydrated.backfilled, 1)
+  const backfilledRow = pgRows.get('codex-01')
+  assert.ok(backfilledRow)
+  assert.equal(backfilledRow.email, 'codex-user@example.com')
+  assert.equal(backfilledRow.chatgpt_account_id, 'acct-codex-01')
+  assert.equal(backfilledRow.chatgpt_plan_type, 'plus')
+  assert.equal(JSON.stringify(backfilledRow).includes('secret-at-never-in-pg'), false)
+  assert.equal(JSON.stringify(backfilledRow).includes('secret-rt-never-in-pg'), false)
+  assert.equal(JSON.stringify(backfilledRow).includes('secret-id-never-in-pg'), false)
+
+  // 2. Hot-path persistCodexUsage, persistCodexQuotaSnapshot, persistCodexCredentialState do 0 vm.json writes
+  const now = Date.now()
+  const resetAtSec = Math.floor((now + 3_600_000) / 1000)
+  const revBefore = cacheRt.scheduler.revision
+  const afterUsage = persistCodexUsage(root, 'codex-01', {
+    headers: {
+      'x-codex-primary-used-percent': '42',
+      'x-codex-primary-window-minutes': '300',
+      'x-codex-primary-reset-at': String(resetAtSec),
+      'x-codex-secondary-used-percent': '65',
+      'x-codex-secondary-window-minutes': '10080',
+      'x-codex-secondary-reset-at': String(resetAtSec + 86_400),
+    },
+    now,
+    policy: { limit_5h: 0.85, limit_7d: 0.9 },
+  })
+  assert.equal(afterUsage.codex.usage.quota.utilization_5h, 0.42)
+  assert.equal(afterUsage.codex.usage.quota.utilization_7d, 0.65)
+
+  // Trigger a 95% 5h usage -> local quota restriction (critical transition bumps scheduler rev & flushes immediately)
+  persistCodexUsage(root, 'codex-01', {
+    headers: {
+      'x-codex-primary-used-percent': '95',
+      'x-codex-primary-window-minutes': '300',
+      'x-codex-primary-reset-at': String(resetAtSec),
+    },
+    now: now + 100,
+    policy: { limit_5h: 0.85, limit_7d: 0.9 },
+  })
+  persistCodexCredentialState(root, 'codex-01', { error: 'refresh_rejected' })
+  persistCodexQuotaSnapshot(root, 'codex-01', {
+    planType: 'pro',
+    credits: { has_credits: true, unlimited: false, balance: '25.00', fetched_at: new Date(now + 200).toISOString() },
+    now: now + 200,
+  })
+  await store.flush()
+
+  // Static vm.json MUST NOT have been written at all!
+  assert.equal(fs.readFileSync(vmFile, 'utf8'), initialVmText, 'PG hot path must perform 0 writes to vms/<id>.json')
+  assert.ok(store.stats().hot_vm_json_writes_avoided >= 4)
+  assert.ok(cacheRt.scheduler.revision > revBefore, 'critical transitions must bump scheduler revision')
+
+  // summarizeVm & listVms read live runtime transparently
+  const listed = listVms(root)[0]
+  assert.equal(listed.utilization_5h, 0.95)
+  assert.equal(listed.plan_type, 'pro')
+  assert.equal(listed.codex_credits?.balance, '25.00')
+  assert.equal(listed.refresh_error, null, 'live quota snapshot clears refresh_error in CodexRuntimeStore')
+  assert.ok(summarizeVm(getVm(root, 'codex-01'), root).temp_unschedulable_until > now)
+
+  // 3. SchedulerRuntime PG async syncConfigNow, pushTelemetryNow, deleteSticky execute 0 sync PgSyncDb calls
+  const synced = []
+  const telemetries = []
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { project: root } },
+    getDb: () => forbidSyncPgDb,
+    pgPool: fakePgPool,
+    codexRuntimeStore: store,
+    getVms: () => listVms(root),
+    getRoutingConfig: () => ({ codex: { quota: { limit_5h: 0.85, limit_7d: 0.9 } } }),
+    client: {
+      stopped: false,
+      isStandby: false,
+      async syncConfig(payload) {
+        synced.push(payload)
+        return { ok: true, applied: true }
+      },
+      async pushTelemetry(batch) {
+        telemetries.push(batch)
+        return { ok: true, updated: batch.length }
+      },
+      async deleteSticky() {
+        return { deleted: 1 }
+      },
+    },
+    telemetryIntervalMs: 0,
+  })
+
+  await rt.syncConfigNow('codex_test')
+  await rt.pushTelemetryNow()
+  const delRes = await rt.deleteSticky({ node_key: 'codex_vm:codex-01' })
+  assert.equal(syncDbCalls, 0, 'SchedulerRuntime PG operations must perform 0 sync PgSyncDb Atomics.wait calls')
+  assert.equal(delRes.db_deleted, 1)
+  const codexNode = synced.at(-1).config_snapshot.nodes.find((n) => n.node_key === 'codex_vm:codex-01')
+  assert.equal(codexNode?.plan_tier, 'pro')
+  assert.ok(codexNode?.temp_unschedulable_until_ms > now)
+  const codexTele = telemetries.at(-1).find((u) => u.node_key === 'codex_vm:codex-01')
+  assert.equal(codexTele?.schedulable, false)
+  assert.equal(codexTele?.quota_util_5h_pct, 95)
+  assert.equal(codexTele?.temp_unschedulable_reason, 'quota_5h_local')
 })

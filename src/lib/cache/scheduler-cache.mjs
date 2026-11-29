@@ -63,7 +63,7 @@ function normalizeAccountEntry(entry) {
 
 /**
  * Normalize raw loader output into the canonical pre-decoded scheduling snapshot shape:
- * `{ byAccountId, byVmId, byAccountVmId, accountIdByVmId, authoritative, rev, loadedAt }`.
+ * `{ byAccountId, byVmId, byAccountVmId, accountIdByVmId, byCodexRuntimeByVmId, authoritative, rev, loadedAt }`.
  */
 export function normalizeSchedulingSnapshot(raw, { rev = 0, now = Date.now() } = {}) {
   const srcAccounts =
@@ -71,6 +71,12 @@ export function normalizeSchedulingSnapshot(raw, { rev = 0, now = Date.now() } =
   const srcVms = raw instanceof Map ? null : raw && typeof raw === 'object' ? (raw.byVmId ?? raw.vms ?? null) : null
   const srcAccountIdByVmId =
     raw instanceof Map ? null : raw && typeof raw === 'object' ? (raw.accountIdByVmId ?? null) : null
+  const srcCodexRuntimes =
+    raw instanceof Map
+      ? null
+      : raw && typeof raw === 'object'
+        ? (raw.byCodexRuntimeByVmId ?? raw.codexRuntimes ?? null)
+        : null
 
   const byAccountId = new Map()
   const byAccountVmId = new Map()
@@ -88,6 +94,12 @@ export function normalizeSchedulingSnapshot(raw, { rev = 0, now = Date.now() } =
   for (const [key, val] of toMap(srcVms)) {
     if (!key || !val) continue
     byVmId.set(String(key), val)
+  }
+
+  const byCodexRuntimeByVmId = new Map()
+  for (const [key, val] of toMap(srcCodexRuntimes)) {
+    if (!key || !val) continue
+    byCodexRuntimeByVmId.set(String(key), val)
   }
 
   const accountIdByVmId = new Map()
@@ -112,6 +124,7 @@ export function normalizeSchedulingSnapshot(raw, { rev = 0, now = Date.now() } =
     byVmId,
     byAccountVmId,
     accountIdByVmId,
+    byCodexRuntimeByVmId,
     authoritative: Boolean(raw && typeof raw === 'object' && raw.authoritative === true),
     rev: effectiveRev,
     remoteRev: raw && typeof raw === 'object' && Number.isFinite(Number(raw.remoteRev)) ? Number(raw.remoteRev) : null,
@@ -132,6 +145,10 @@ function serializeSnapshotForL2(snapshot, remoteRev) {
   for (const [vmId, acctId] of snapshot.accountIdByVmId) {
     accountIdByVmId.push([vmId, acctId])
   }
+  const codexRuntimes = []
+  for (const [vmId, rt] of snapshot.byCodexRuntimeByVmId || []) {
+    codexRuntimes.push([vmId, rt])
+  }
   return JSON.stringify({
     v: 1,
     rev: snapshot.rev,
@@ -141,6 +158,7 @@ function serializeSnapshotForL2(snapshot, remoteRev) {
     accounts,
     vms,
     accountIdByVmId,
+    codexRuntimes,
   })
 }
 
@@ -158,6 +176,7 @@ function deserializeSnapshotFromL2(raw, localRev) {
       byAccountId: parsed.accounts,
       byVmId: parsed.vms,
       accountIdByVmId: parsed.accountIdByVmId,
+      byCodexRuntimeByVmId: parsed.codexRuntimes,
       authoritative: parsed.authoritative === true,
       rev: localRev,
       remoteRev: Number(parsed.remoteRev) || 0,
@@ -497,6 +516,7 @@ export class SchedulerSnapshotCache {
       loaded_at: this._snapshot?.loadedAt ?? null,
       accounts_cached: this._snapshot?.byAccountId?.size ?? 0,
       vms_cached: this._snapshot?.byVmId?.size ?? 0,
+      codex_runtimes_cached: this._snapshot?.byCodexRuntimeByVmId?.size ?? 0,
     }
   }
 }

@@ -70,6 +70,7 @@ import {
   refreshCodexAccessToken,
 } from './codex-models.mjs'
 import { codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
@@ -231,7 +232,7 @@ function applyCodexRebuildBody(body, sessionId, mode) {
   return out
 }
 
-function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null) {
+function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = null, schedulerRuntime = null) {
   const headers = result?.headers || {}
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
@@ -245,7 +246,15 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
     quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
-  return persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
+  const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
+  if (
+    updated &&
+    schedulerRuntime?.enqueueCodexVmTelemetry &&
+    (limitedUntil || quotaExceeded || updated.temp_unschedulable_until || updated.codex?.extra?.codex_limited_until)
+  ) {
+    schedulerRuntime.enqueueCodexVmTelemetry(updated, { now })
+  }
+  return updated
 }
 
 function execFor(projectRoot, vm) {
@@ -1097,7 +1106,9 @@ export async function handleCodexProtocol({
       hops += 1
       logBag.vm_id = vm.id
       logBag.attempt_count += 1
-      logBag.usage_account_id = openaiUsageAccountId(searchCredentials(projectRoot, vm).accountId)
+      const cachedAccountId =
+        getActiveCodexRuntimeStore()?.get?.(vm.id)?.chatgpt_account_id || vm.codex?.chatgpt_account_id || ''
+      logBag.usage_account_id = openaiUsageAccountId(cachedAccountId || searchCredentials(projectRoot, vm).accountId)
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
@@ -1347,7 +1358,7 @@ export async function handleCodexProtocol({
       if (result?.transportError === true || Number(result?.status) === 0) {
         invalidateCodexKernelHealthCache(vm.id)
       }
-      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
+      ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota, rt)
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
       }
@@ -1848,12 +1859,19 @@ export async function handleCodexSearch({
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(projectRoot, vm.id, {
-        ok: last.status >= 200 && last.status < 300,
-        status: last.status,
-        headers: last.headers || {},
-        body: parsedBody,
-      })
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        {
+          ok: last.status >= 200 && last.status < 300,
+          status: last.status,
+          headers: last.headers || {},
+          body: parsedBody,
+        },
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+      )
       parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
 
       if (!isSearchFailover(last)) {
@@ -1958,7 +1976,15 @@ const CODEX_IMAGES_URLS = Object.freeze({
 })
 
 function isFreePlanSlot(projectRoot, vm) {
-  const plan = vm?.codex?.plan_type || readCodexAccounts(projectRoot, vm.id)[0]?.chatgpt_plan_type || ''
+  const rt = vm?.id ? getActiveCodexRuntimeStore()?.get?.(vm.id) : null
+  const plan =
+    rt?.plan_type ||
+    rt?.chatgpt_plan_type ||
+    vm?.codex?.plan_type ||
+    vm?.plan_type ||
+    vm?.chatgpt_plan_type ||
+    readCodexAccounts(projectRoot, vm.id)[0]?.chatgpt_plan_type ||
+    ''
   return String(plan).trim().toLowerCase() === 'free'
 }
 
@@ -2184,12 +2210,19 @@ export async function handleCodexImages({
       logBag.usage_account_id = openaiUsageAccountId(last.accountId)
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
-      ingestCodexHop(projectRoot, vm.id, {
-        ok: last.status >= 200 && last.status < 300,
-        status: last.status,
-        headers: last.headers || {},
-        body: parsedBody,
-      })
+      ingestCodexHop(
+        projectRoot,
+        vm.id,
+        {
+          ok: last.status >= 200 && last.status < 300,
+          status: last.status,
+          headers: last.headers || {},
+          body: parsedBody,
+        },
+        Date.now(),
+        normalizeCodexRouting(routing.codex).quota,
+        rt,
+      )
       parkCodexGrantDeadIfHit(projectRoot, vm.id, last)
 
       if (!isSearchFailover(last)) {

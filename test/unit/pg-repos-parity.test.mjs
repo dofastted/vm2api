@@ -24,6 +24,7 @@ import {
   closeDatabase,
   closeDatabaseAsync,
   getDb,
+  getPgPool,
 } from '../../src/lib/db/database.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
@@ -38,6 +39,11 @@ import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import {
+  CodexRuntimeRepo,
+  listAllCodexRuntimeAsync,
+  upsertCodexRuntimeBatchPgAsync,
+} from '../../src/lib/db/repos/codex-runtime-repo.mjs'
 import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { ApiEndpointsRepo } from '../../src/lib/db/repos/api-endpoints-repo.mjs'
 import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
@@ -1167,6 +1173,43 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
       rcAfter.id > rcOrig.id,
       `expected post-restore BIGSERIAL id (${rcAfter.id}) > pre-restore id (${rcOrig.id})`,
     )
+
+    // 4. Verify CodexRuntimeRepo + PG UNNEST monotonic upsert + retargetVmId parity
+    const codexRepo = new CodexRuntimeRepo(db)
+    const tNew = '2026-11-30T00:05:00.000Z'
+    const tOld = '2026-11-30T00:01:00.000Z'
+    const pgPool = getPgPool()
+    await upsertCodexRuntimeBatchPgAsync(pgPool, [
+      {
+        vm_id: 'vm-codex-parity',
+        chatgpt_account_id: 'acct-parity',
+        email: 'parity@example.com',
+        plan_type: 'pro',
+        extra: { codex_5h_used_percent: 45, access_token: 'must-strip' },
+        used_5h_pct: 45,
+        used_7d_pct: 30,
+        limited_until_ms: 1_800_000_000_000,
+        updated_at: tNew,
+      },
+    ])
+    // Stale out-of-order flush MUST be rejected by WHERE updated_at <= EXCLUDED.updated_at
+    await upsertCodexRuntimeBatchPgAsync(pgPool, [
+      {
+        vm_id: 'vm-codex-parity',
+        plan_type: 'free',
+        used_5h_pct: 5,
+        updated_at: tOld,
+      },
+    ])
+    const loaded = await listAllCodexRuntimeAsync(pgPool)
+    const row = loaded.get('vm-codex-parity')
+    assert.ok(row)
+    assert.equal(row.plan_type, 'pro')
+    assert.equal(row.used_5h_pct, 45)
+    assert.equal(row.extra.access_token, undefined, 'tokens must be stripped')
+    retargetVmId('vm-codex-parity', 'vm-codex-parity-renamed')
+    assert.equal(codexRepo.get('vm-codex-parity'), null)
+    assert.equal(codexRepo.get('vm-codex-parity-renamed')?.plan_type, 'pro')
   } finally {
     await closeDatabaseAsync().catch(() => {})
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})

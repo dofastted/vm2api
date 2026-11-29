@@ -23,6 +23,8 @@ import { isDbOpen, getDb, getPgPool } from '../db/database.mjs'
 import { notifyDbTablesMutated } from '../cache/index.mjs'
 import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
+import { deleteCodexRuntimePgAsync } from '../db/repos/codex-runtime-repo.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { setVmWriteHook, atomicWriteJson, isVmRecordFile } from './vm-file.mjs'
 import { migrateScheduleFields, reclaimAssignedVms, repairSlotSmbios, repairVmProxyCliEnabled } from './vm-registry.mjs'
 
@@ -282,8 +284,21 @@ export function removeVmFromDb(id) {
   const r = repo()
   if (!r || !id) return false
   const removed = r.remove(id)
-  // A deleted slot must not linger in named pools: the panel cannot render or
-  // uncheck an unknown id, and every save of that pool used to fail.
+  // A deleted slot must not linger in named pools or codex_slot_runtime: the panel
+  // cannot render or uncheck an unknown id, and every save of that pool used to fail.
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    void store.delete(id).catch(() => {})
+  } else if (isDbOpen()) {
+    const pgPool = resolvePgPool()
+    if (pgPool) {
+      void deleteCodexRuntimePgAsync(pgPool, id).catch(() => {})
+    } else {
+      try {
+        getDb().prepare('DELETE FROM codex_slot_runtime WHERE vm_id = ?').run(String(id))
+      } catch {}
+    }
+  }
   if (isDbOpen()) {
     try {
       new VmPoolsRepo(getDb()).removeVm(id)
