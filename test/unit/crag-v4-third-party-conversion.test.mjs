@@ -1506,10 +1506,15 @@ test('P0 regression: relayed/third-party role=system tool_addition/tool_removal 
   assert.equal(out.messages[0].content[0].type, 'tool_addition')
   assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__lookup_doc')
 
-  // Relocated third-party text landed in the first user turn (never left inside role:system)
+  // Leading third-party text landed in the first user turn (never left inside role:system); the
+  // mid-conversation text joined the user turn before its system turn, leaving the first turn untouched (#2204)
   const firstUser = out.messages.find((m) => m.role === 'user')
   assert.ok(JSON.stringify(firstUser).includes('relayed third-party system note'))
-  assert.ok(JSON.stringify(firstUser).includes('Mid-turn third-party prose'))
+  assert.equal(JSON.stringify(firstUser).includes('Mid-turn third-party prose'), false)
+  const toolResultTurn = out.messages.find(
+    (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b?.type === 'tool_result'),
+  )
+  assert.ok(JSON.stringify(toolResultTurn).includes('Mid-turn third-party prose'))
 
   // Mid-conversation system turn kept tool_removal, clear_at, and output_config in place
   const midSystem = out.messages.find(
