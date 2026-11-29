@@ -234,3 +234,80 @@ describe('memory raise', () => {
     expect(memoryRaiseTarget('2g', [])).toBeNull()
   })
 })
+
+describe('slot creation defaults in normalizeVmConfig / vmConfigFieldErrors', () => {
+  it('preserves legal slot defaults and enforces platform/CRAG invariants', () => {
+    expect(
+      normalizeVmConfig({
+        default_platform: 'anthropic',
+        default_dataplane: 'crag',
+        default_kernel: 'debian-12',
+        default_region: 'us-east',
+        default_locale: 'zh_CN.UTF-8',
+      })
+    ).toMatchObject({
+      default_platform: 'anthropic',
+      default_dataplane: 'crag',
+      default_kernel: 'debian-12',
+      default_region: 'us-east',
+      default_locale: 'zh_CN.UTF-8',
+    })
+
+    expect(
+      normalizeVmConfig({
+        default_platform: 'anthropic',
+        default_dataplane: 'wrap',
+        default_kernel: 'debian-13',
+      })
+    ).toMatchObject({
+      default_kernel: 'crag-debian13',
+      default_dataplane: 'crag',
+    })
+
+    expect(
+      normalizeVmConfig({
+        default_platform: 'openai',
+        default_dataplane: 'crag',
+        default_kernel: 'crag-debian13',
+        default_region: 'invalid',
+        default_locale: 'invalid',
+      })
+    ).toMatchObject({
+      default_platform: 'openai',
+      default_dataplane: 'wrap',
+      default_kernel: 'ubuntu-24.04',
+      default_region: 'auto',
+      default_locale: 'en_US.UTF-8',
+    })
+  })
+
+  it('rejects illegal slot creation default patches', () => {
+    expect(
+      vmConfigFieldErrors({ default_platform: 'gemini' }).default_platform
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_dataplane: 'bad' }).default_dataplane
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_kernel: 'alpine' }).default_kernel
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_region: 'moon' }).default_region
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_locale: 'de_DE.UTF-8' }).default_locale
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({
+        default_platform: 'openai',
+        default_dataplane: 'crag',
+      }).default_dataplane
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({
+        default_platform: 'openai',
+        default_kernel: 'crag-debian13',
+      }).default_kernel
+    ).toBeTruthy()
+  })
+})

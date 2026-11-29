@@ -29,15 +29,13 @@ import { credentialRegistrationOf } from '@/lib/cred-type'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
-  geminiQuotaLabel,
-  geminiEvidenceDetail,
-  geminiBusinessEvidenceValid,
-} from '@/lib/gemini-account-status'
-import {
   geminiAccountStatus,
+  geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
+  geminiEvidenceDetail,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
+  geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
@@ -61,6 +59,7 @@ import {
 import { vmCostLedger, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
@@ -74,6 +73,7 @@ import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import {
   emptyZoneCounts,
   GEMINI_EVIDENCE_ZONES,
@@ -90,7 +90,7 @@ import { windowTiming } from '@/features/vm/window-timing'
 
 /** 行内点到这些元素时不切换展开。 */
 const ROW_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="menuitem"], [data-row-stop]'
+  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
 
 /**
  * 固定网格：一行 38px，主读数常显，次要信息（邮箱、代理、成功数、倒计时、
@@ -99,6 +99,11 @@ const ROW_INTERACTIVE =
 const GRID: CSSProperties = {
   gridTemplateColumns:
     '34px minmax(240px,1.5fr) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 48px 46px 40px 40px 80px 60px 62px 64px 56px',
+}
+
+const GRID_SELECT: CSSProperties = {
+  gridTemplateColumns:
+    '34px 34px minmax(240px,1.5fr) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 48px 46px 40px 40px 80px 60px 62px 64px 56px',
 }
 
 /** 悬停才出现的次要信息。 */
@@ -926,11 +931,13 @@ export function VmTable({
   vms,
   accounts,
   zoom = 100,
+  selection,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
+  selection?: VmBatchSelection
 }) {
   const actions = useVmActions()
   const now = useNow()
@@ -992,6 +999,10 @@ export function VmTable({
   const onRowClick = (e: MouseEvent<HTMLDivElement>, vm: Vm) => {
     if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
     if (String(window.getSelection?.() ?? '')) return
+    if (selection) {
+      selection.onToggle(vm.id, e.shiftKey)
+      return
+    }
     toggle(vm.id)
   }
   const onRowKey = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
@@ -999,6 +1010,9 @@ export function VmTable({
     if (e.key === 'Enter' && e.shiftKey) {
       e.preventDefault()
       actions.openDetail(vm)
+    } else if (selection && e.key === ' ') {
+      e.preventDefault()
+      selection.onToggle(vm.id, e.shiftKey)
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       toggle(vm.id)
@@ -1020,6 +1034,14 @@ export function VmTable({
   }
 
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
+  const gridStyle = selection ? GRID_SELECT : GRID
+  const allRowIds = rows.map((r) => r.vm.id)
+  const selectedRowCount = selection
+    ? allRowIds.filter((id) => selection.selectedIds.has(id)).length
+    : 0
+  const allSelected =
+    allRowIds.length > 0 && selectedRowCount === allRowIds.length
+  const someSelected = selectedRowCount > 0 && !allSelected
   return (
     <div className='space-y-2'>
       <SummaryBar a={total} />
@@ -1041,7 +1063,7 @@ export function VmTable({
         className='group/tbl overflow-x-auto rounded-lg border border-border/60 bg-card text-[12.5px]'
       >
         <div
-          className='min-w-[1408px]'
+          className={selection ? 'min-w-[1442px]' : 'min-w-[1408px]'}
           role='table'
           aria-label='槽位列表'
           style={zoom === 100 ? undefined : { zoom: zoom / 100 }}
@@ -1049,14 +1071,42 @@ export function VmTable({
           <div
             role='row'
             className='sticky top-0 z-[6] grid h-8 border-b bg-muted/40 text-[11.5px] text-muted-foreground [--row-bg:var(--card)]'
-            style={GRID}
+            style={gridStyle}
           >
-            <div role='columnheader' className={cn(stickyLeft, 'left-0')}>
+            {selection ? (
+              <div
+                role='columnheader'
+                className={cn(
+                  stickyLeft,
+                  'left-0 flex items-center justify-center'
+                )}
+              >
+                <Checkbox
+                  aria-label='全选当前列表槽位'
+                  className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
+                  checked={
+                    allSelected ? true : someSelected ? 'indeterminate' : false
+                  }
+                  disabled={allRowIds.length === 0}
+                  onCheckedChange={() =>
+                    selection.onToggleMany?.(allRowIds, !allSelected)
+                  }
+                />
+              </div>
+            ) : null}
+            <div
+              role='columnheader'
+              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
+            >
               <span className='sr-only'>详情页</span>
             </div>
             <div
               role='columnheader'
-              className={cn(stickyLeft, 'left-[34px] flex items-center px-2')}
+              className={cn(
+                stickyLeft,
+                selection ? 'left-[68px]' : 'left-[34px]',
+                'flex items-center px-2'
+              )}
             >
               槽位
             </div>
@@ -1165,6 +1215,27 @@ export function VmTable({
                           已折叠
                         </span>
                       ) : null}
+                      {selection?.onToggleMany
+                        ? (() => {
+                            const secIds = sec.rows.map((r) => r.vm.id)
+                            const secAll =
+                              secIds.length > 0 &&
+                              secIds.every((id) =>
+                                selection.selectedIds.has(id)
+                              )
+                            return (
+                              <button
+                                type='button'
+                                className='rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
+                                onClick={() =>
+                                  selection.onToggleMany?.(secIds, !secAll)
+                                }
+                              >
+                                {secAll ? '取消本组' : '全选本组'}
+                              </button>
+                            )
+                          })()
+                        : null}
                     </div>
                   </div>
                 ) : null}
@@ -1173,6 +1244,8 @@ export function VmTable({
                   : sec.rows.map((r) => {
                       const vm = r.vm
                       const open = expanded.has(vm.id)
+                      const selected =
+                        selection?.selectedIds.has(vm.id) ?? false
                       const label = vm.gemini
                         ? poolStatus(vm).text
                         : scheduleStateLabel(vm)
@@ -1188,24 +1261,62 @@ export function VmTable({
                             role='row'
                             tabIndex={0}
                             aria-expanded={open}
-                            aria-label={`${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`}
+                            aria-selected={selection ? selected : undefined}
+                            aria-label={
+                              selection
+                                ? `${vm.id}，${label}。点击或按空格切换勾选`
+                                : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
+                            }
                             className={cn(
                               'group relative grid h-[38px] cursor-pointer border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
                               open &&
-                                '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'
+                                '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]',
+                              selected &&
+                                '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
                             )}
-                            style={GRID}
+                            style={gridStyle}
                             onClick={(e) => onRowClick(e, vm)}
                             onKeyDown={(e) => onRowKey(e, vm)}
                           >
+                            {selection ? (
+                              <div
+                                role='cell'
+                                className={cn(
+                                  stickyLeft,
+                                  'left-0 flex items-center justify-center',
+                                  max &&
+                                    'shadow-[inset_2px_0_0_var(--tier-max-border)]',
+                                  vm.gemini &&
+                                    'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                )}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  selection.onToggle(vm.id, e.shiftKey)
+                                }}
+                              >
+                                <Checkbox
+                                  checked={selected}
+                                  aria-label={`选择 ${vm.name || vm.id}`}
+                                  tabIndex={-1}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    selection.onToggle(vm.id, e.shiftKey)
+                                  }}
+                                />
+                              </div>
+                            ) : null}
                             <div
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                'left-0 flex items-center justify-center',
-                                max &&
+                                selection
+                                  ? 'left-[34px] flex items-center justify-center'
+                                  : 'left-0 flex items-center justify-center',
+                                !selection &&
+                                  max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                vm.gemini &&
+                                !selection &&
+                                  vm.gemini &&
                                   'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
                               )}
                             >
@@ -1225,7 +1336,8 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                'left-[34px] flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
+                                selection ? 'left-[68px]' : 'left-[34px]',
+                                'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
                                 dim && 'opacity-50'
                               )}
                             >

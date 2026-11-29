@@ -1,0 +1,112 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { VmBatchBar } from './vm-batch-bar'
+import { batchActionPermissions } from './vm-batch-model'
+import { VmTable } from './vm-list-table'
+import { VmRack } from './vm-rack'
+
+vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
+vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
+vi.mock('./vm-perms', () => ({ useVmPerms: () => ({ admin: true }) }))
+
+const sampleVms: Vm[] = [
+  {
+    id: 'vm-01',
+    name: 'Alpha',
+    has_token: true,
+    schedule_state: 'on',
+    cooldown_until: Date.now() + 60_000,
+    cooldown_reason: 'rate_limit',
+  },
+  {
+    id: 'vm-02',
+    name: 'Beta',
+    has_token: false,
+    schedulable: false,
+    schedule_state: 'unschedulable',
+    unschedulable_reason: 'oauth_revoked',
+  },
+]
+
+function wrap(node: React.ReactNode) {
+  return renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>
+  )
+}
+
+describe('VM batch UI components', () => {
+  it('renders admin vs non-admin batch bar actions and counts', () => {
+    const adminHtml = wrap(
+      <VmBatchBar
+        visibleVms={sampleVms}
+        selectedVms={[sampleVms[0]]}
+        hiddenSelectedCount={1}
+        perms={batchActionPermissions('admin')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(adminHtml).toContain('已选 1 台')
+    expect(adminHtml).toContain('含 1 台不在当前筛选')
+    expect(adminHtml).toContain('勾选受限 (1)')
+    expect(adminHtml).toContain('勾选异常 (1)')
+    expect(adminHtml).toContain('恢复状态 (1)')
+    expect(adminHtml).toContain('关闭调度 (1)')
+    expect(adminHtml).toContain('重置槽位 (1)')
+    expect(adminHtml).toContain('删除 (1)')
+
+    const userHtml = wrap(
+      <VmBatchBar
+        visibleVms={sampleVms}
+        selectedVms={[sampleVms[0]]}
+        hiddenSelectedCount={0}
+        perms={batchActionPermissions('user')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(userHtml).toContain('恢复状态 (1)')
+    expect(userHtml).toContain('关闭调度 (1)')
+    expect(userHtml).not.toContain('重置槽位')
+    expect(userHtml).not.toContain('删除 (')
+  })
+
+  it('renders checkboxes in VmTable and VmRack only when selection mode is active', () => {
+    const defaultTable = wrap(<VmTable vms={sampleVms} />)
+    expect(defaultTable).not.toContain('role="checkbox"')
+
+    const selection = {
+      selectedIds: new Set(['vm-01']),
+      onToggle: () => undefined,
+      onToggleMany: () => undefined,
+    }
+    const batchTable = wrap(<VmTable vms={sampleVms} selection={selection} />)
+    expect(batchTable).toContain('aria-label="全选当前列表槽位"')
+    expect(batchTable).toContain('aria-label="选择 Alpha"')
+    expect(batchTable).toContain('aria-selected="true"')
+
+    const defaultRackL = wrap(<VmRack vms={sampleVms} filter='all' size='l' />)
+    expect(defaultRackL).not.toContain('role="checkbox"')
+
+    for (const size of ['l', 's'] as const) {
+      const batchRack = wrap(
+        <VmRack
+          vms={sampleVms}
+          filter='all'
+          size={size}
+          selection={selection}
+        />
+      )
+      expect(batchRack).toContain('role="checkbox"')
+      expect(batchRack).toContain('aria-label="选择 Alpha"')
+      expect(batchRack).toContain('取消本区')
+    }
+  })
+})
