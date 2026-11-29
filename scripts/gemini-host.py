@@ -9487,6 +9487,10 @@ class Host:
         retry_after_ms=None,
         upstream_reason=None,
         content_rejected=False,
+        worker_code=None,
+        retryable=None,
+        failoverable=None,
+        upstream_status=None,
     ):
         extra = {}
         if retry_after_ms is not None:
@@ -9495,6 +9499,14 @@ class Host:
             extra["upstream_reason"] = upstream_reason
         if content_rejected:
             extra["content_rejected"] = True
+        if isinstance(worker_code, str) and worker_code.strip():
+            extra["worker_code"] = worker_code.strip()
+        if isinstance(retryable, bool):
+            extra["retryable"] = retryable
+        if isinstance(failoverable, bool):
+            extra["failoverable"] = failoverable
+        if type(upstream_status) is int and 400 <= upstream_status <= 599:
+            extra["upstream_status"] = upstream_status
         handler.send_json_error(status, code, message, **extra)
 
     def _stream_api_key_infer(self, ctx, handler):
@@ -9723,6 +9735,10 @@ class Host:
                         retry_after_ms=error.retry_after_ms,
                         upstream_reason=getattr(error, "upstream_reason", None),
                         content_rejected=getattr(error, "content_rejected", False),
+                        worker_code=getattr(error, "worker_code", None),
+                        retryable=getattr(error, "retryable", None),
+                        failoverable=getattr(error, "failoverable", None),
+                        upstream_status=getattr(error, "upstream_status", None),
                     )
                     return "failed", error.code
             except (BrokenPipeError, ConnectionResetError):
@@ -9839,6 +9855,10 @@ class Host:
                 retry_after_ms=error.retry_after_ms,
                 upstream_reason=getattr(error, "upstream_reason", None),
                 content_rejected=getattr(error, "content_rejected", False),
+                worker_code=getattr(error, "worker_code", None),
+                retryable=getattr(error, "retryable", None),
+                failoverable=getattr(error, "failoverable", None),
+                upstream_status=getattr(error, "upstream_status", None),
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
@@ -9891,6 +9911,10 @@ class ControlHandler(BaseHTTPRequestHandler):
         retry_after_ms=None,
         upstream_reason=None,
         content_rejected=False,
+        worker_code=None,
+        retryable=None,
+        failoverable=None,
+        upstream_status=None,
     ):
         if self._headers_sent:
             return
@@ -9903,6 +9927,14 @@ class ControlHandler(BaseHTTPRequestHandler):
             payload["upstream_reason"] = upstream_reason
         if content_rejected:
             payload["content_rejected"] = True
+        if isinstance(worker_code, str) and worker_code.strip():
+            payload["worker_code"] = worker_code.strip()
+        if isinstance(retryable, bool):
+            payload["retryable"] = retryable
+        if isinstance(failoverable, bool):
+            payload["failoverable"] = failoverable
+        if type(upstream_status) is int and 400 <= upstream_status <= 599:
+            payload["upstream_status"] = upstream_status
         retry_after_sec = None
         if type(retry_after_ms) is int and retry_after_ms > 0:
             payload["retry_after_ms"] = retry_after_ms
