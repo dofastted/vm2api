@@ -388,16 +388,176 @@ export function buildDirectEnvelope({
   return envelope
 }
 
-const UPSTREAM_403_REASON_TOKENS = ['TOS_VIOLATION', 'UNSUPPORTED_REGION', 'VALIDATION_REQUIRED', 'UNSUPPORTED_CLIENT']
+const UPSTREAM_403_REASON_TOKENS = [
+  'TOS_VIOLATION',
+  'ACCOUNT_SUSPENDED',
+  'ACCOUNT_INELIGIBLE',
+  'SUBSCRIPTION_REQUIRED',
+  'INSUFFICIENT_TIER',
+  'VALIDATION_REQUIRED',
+  'UNSUPPORTED_CLIENT',
+  'CLIENT_NOT_ALLOWED',
+  'APP_VERSION_OUTDATED',
+  'UNSUPPORTED_REGION',
+  'LOCATION_NOT_SUPPORTED',
+  'USER_LOCATION_UNSUPPORTED',
+]
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
 const EMBEDDED_UPSTREAM_5XX_RE = /\b(?:http|status)[\s:=]+(520|521|522|523|524|529|503|504)\b/i
+const TOS_DISABLED_TEXT_RE = /terms of service|service has been disabled in this account/i
+const ACCOUNT_SUSPENDED_TEXT_RE = /\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b/i
 
-function payloadUpstreamReason(obj) {
-  const raw = typeof obj.upstream_reason === 'string' ? obj.upstream_reason.trim() : ''
-  if (raw.length > 0) return raw.toUpperCase()
-  for (const key of ['message', 'error']) {
-    const val = typeof obj[key] === 'string' ? obj[key].trim() : ''
-    if (val.length === 0) continue
+const GRPC_STATUS_TO_HTTP = Object.freeze({
+  INVALID_ARGUMENT: 400,
+  FAILED_PRECONDITION: 400,
+  OUT_OF_RANGE: 400,
+  UNAUTHENTICATED: 401,
+  PERMISSION_DENIED: 403,
+  NOT_FOUND: 404,
+  ALREADY_EXISTS: 409,
+  ABORTED: 409,
+  RESOURCE_EXHAUSTED: 429,
+  CANCELLED: 499,
+  INTERNAL: 500,
+  DATA_LOSS: 500,
+  UNIMPLEMENTED: 501,
+  UNAVAILABLE: 503,
+  DEADLINE_EXCEEDED: 504,
+})
+
+const ERROR_TYPE_TO_HTTP = Object.freeze({
+  invalid_request_error: 400,
+  authentication_error: 401,
+  permission_error: 403,
+  not_found_error: 404,
+  conflict_error: 409,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  insufficient_quota: 429,
+  quota_error: 429,
+  overloaded_error: 503,
+  timeout_error: 504,
+})
+
+const SESSION_CONFLICT_WORKER_CODES = new Set([
+  'tool_continuation_aborted',
+  'gemini_session_conflict',
+  'session_conflict',
+  'tool_continuation_already_settled',
+  'tool_continuation_in_flight',
+  'partial_output_nonretryable',
+  'no_suspended_turn',
+  'duplicate_request',
+  'session_busy',
+])
+
+function validHttpErrorStatus(val) {
+  return Number.isInteger(val) && val >= 400 && val <= 599 ? val : null
+}
+
+/**
+ * Unwrap raw CRAGGemini or protocol-native nested JSON error payloads
+ * (Gemini `google.rpc.Status`, Anthropic, OpenAI Chat/Responses).
+ */
+export function extractCragErrorFields(payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const nested =
+    obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? obj.error
+      : obj.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
+        ? obj.response.error
+        : null
+  const details = Array.isArray(nested?.details) ? nested.details : Array.isArray(obj.details) ? obj.details : []
+  const detailReasons = []
+  for (const item of details) {
+    if (!item || typeof item !== 'object') continue
+    if (typeof item.reason === 'string' && item.reason.trim()) {
+      detailReasons.push(item.reason.trim())
+    }
+  }
+
+  const rawCode =
+    (typeof obj.code === 'string' && obj.code.trim()) ||
+    (typeof nested?.code === 'string' && nested.code.trim()) ||
+    detailReasons[0] ||
+    '' ||
+    null
+
+  const message =
+    (typeof obj.error === 'string' && obj.error.trim()) ||
+    (typeof nested?.message === 'string' && nested.message.trim()) ||
+    (typeof obj.message === 'string' && obj.message.trim()) ||
+    (typeof nested?.error === 'string' && nested.error.trim()) ||
+    undefined
+
+  const grpcStatus =
+    (typeof nested?.status === 'string' && nested.status.trim().toUpperCase()) ||
+    (typeof obj.status === 'string' && obj.status.trim().toUpperCase()) ||
+    null
+  const errorType =
+    (typeof nested?.type === 'string' && nested.type.trim().toLowerCase()) ||
+    (typeof obj.type === 'string' && obj.type.trim().toLowerCase()) ||
+    null
+
+  const upstreamStatus =
+    validHttpErrorStatus(obj.upstream_status) ??
+    validHttpErrorStatus(nested?.upstream_status) ??
+    validHttpErrorStatus(nested?.code) ??
+    validHttpErrorStatus(obj.status) ??
+    (grpcStatus && GRPC_STATUS_TO_HTTP[grpcStatus]) ??
+    (errorType && ERROR_TYPE_TO_HTTP[errorType]) ??
+    null
+
+  const explicitReason =
+    (typeof obj.upstream_reason === 'string' && obj.upstream_reason.trim()) ||
+    (typeof nested?.upstream_reason === 'string' && nested.upstream_reason.trim()) ||
+    detailReasons[0] ||
+    (typeof nested?.code === 'string' && nested.code.trim()) ||
+    null
+
+  const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
+  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
+
+  const contentRejected =
+    obj.content_rejected === true ||
+    nested?.content_rejected === true ||
+    rawCode === 'gemini_content_rejected' ||
+    detailReasons.includes('gemini_content_rejected')
+
+  return {
+    code: rawCode,
+    message,
+    upstreamStatus,
+    upstreamReason: explicitReason,
+    detailReasons,
+    grpcStatus,
+    errorType,
+    retryAfterMs,
+    contentRejected,
+  }
+}
+
+function payloadUpstreamReason(obj, extracted = null) {
+  const info = extracted || extractCragErrorFields(obj)
+  const candidates = [info.upstreamReason, ...info.detailReasons, info.code]
+  for (const cand of candidates) {
+    if (typeof cand !== 'string') continue
+    const token = cand.trim()
+    if (!token) continue
+    const upper = token.toUpperCase()
+    if (UPSTREAM_403_REASON_TOKENS.includes(upper)) return upper
+  }
+  if (typeof info.upstreamReason === 'string' && info.upstreamReason.trim()) {
+    return info.upstreamReason.trim().toUpperCase()
+  }
+  const texts = [
+    typeof obj?.message === 'string' ? obj.message : '',
+    typeof obj?.error === 'string' ? obj.error : '',
+    info.message || '',
+  ]
+  for (const rawText of texts) {
+    const val = rawText.trim()
+    if (!val) continue
     const upper = val.toUpperCase()
     for (const token of UPSTREAM_403_REASON_TOKENS) {
       if (upper.includes(token)) return token
@@ -406,20 +566,113 @@ function payloadUpstreamReason(obj) {
   return null
 }
 
-function mapEffective403(obj, message, makeErr) {
-  const reason = payloadUpstreamReason(obj)
-  if (reason === 'TOS_VIOLATION') return makeErr(403, 'gemini_account_ineligible', message)
-  if (reason === 'VALIDATION_REQUIRED') return makeErr(403, 'gemini_account_verification_required', message)
-  if (reason === 'UNSUPPORTED_CLIENT') return makeErr(403, 'gemini_client_unsupported', message)
-  if (reason === 'UNSUPPORTED_REGION') return makeErr(403, 'gemini_location_unsupported', message)
-  const hay = `${typeof obj.error === 'string' ? obj.error : ''} ${typeof obj.message === 'string' ? obj.message : ''} ${message || ''}`
+/**
+ * Classify any upstream HTTP 403 error into a Gemini account/proxy failure code.
+ * Shared SSOT between direct-client, scheduler SSE error frames, and /infer fallback.
+ */
+export function classifyUpstream403(obj, message, extracted = null) {
+  const info = extracted || extractCragErrorFields(obj)
+  const code = info.code
+  const reason = payloadUpstreamReason(obj, info)
+  const hay = `${typeof obj?.error === 'string' ? obj.error : ''} ${typeof obj?.message === 'string' ? obj.message : ''} ${message || info.message || ''}`
+
+  if (code === 'gemini_auth_failed' || reason === 'AUTH_FAILED' || reason === 'GEMINI_AUTH_FAILED') {
+    return { status: 403, code: 'gemini_auth_failed', reason: reason || 'AUTH_FAILED', proxyEdgeForbidden: false }
+  }
+  if (code === 'gemini_account_suspended' || reason === 'ACCOUNT_SUSPENDED' || reason === 'GEMINI_ACCOUNT_SUSPENDED') {
+    return {
+      status: 403,
+      code: 'gemini_account_suspended',
+      reason: reason || 'ACCOUNT_SUSPENDED',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_account_ineligible' ||
+    reason === 'TOS_VIOLATION' ||
+    reason === 'ACCOUNT_INELIGIBLE' ||
+    reason === 'SUBSCRIPTION_REQUIRED' ||
+    reason === 'INSUFFICIENT_TIER' ||
+    TOS_DISABLED_TEXT_RE.test(hay)
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_account_ineligible',
+      reason: reason || (TOS_DISABLED_TEXT_RE.test(hay) ? 'TOS_VIOLATION' : 'ACCOUNT_INELIGIBLE'),
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (code === 'gemini_account_verification_required' || reason === 'VALIDATION_REQUIRED') {
+    return {
+      status: 403,
+      code: 'gemini_account_verification_required',
+      reason: reason || 'VALIDATION_REQUIRED',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_client_unsupported' ||
+    reason === 'UNSUPPORTED_CLIENT' ||
+    reason === 'CLIENT_NOT_ALLOWED' ||
+    reason === 'APP_VERSION_OUTDATED'
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_client_unsupported',
+      reason: reason || 'UNSUPPORTED_CLIENT',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (
+    code === 'gemini_location_unsupported' ||
+    reason === 'UNSUPPORTED_REGION' ||
+    reason === 'LOCATION_NOT_SUPPORTED' ||
+    reason === 'USER_LOCATION_UNSUPPORTED'
+  ) {
+    return {
+      status: 403,
+      code: 'gemini_location_unsupported',
+      reason: reason || 'UNSUPPORTED_REGION',
+      proxyEdgeForbidden: false,
+    }
+  }
+  if (ACCOUNT_SUSPENDED_TEXT_RE.test(hay)) {
+    return {
+      status: 403,
+      code: 'gemini_account_suspended',
+      reason: reason || 'ACCOUNT_SUSPENDED',
+      proxyEdgeForbidden: false,
+    }
+  }
   if (PROXY_EDGE_403_RE.test(hay)) {
-    const err = makeErr(502, 'gemini_proxy_error', message || 'Upstream proxy or edge rejected request (HTTP 403)')
+    return {
+      status: 502,
+      code: 'gemini_proxy_error',
+      reason: reason || 'PROXY_FORBIDDEN',
+      proxyEdgeForbidden: true,
+    }
+  }
+  return {
+    status: 403,
+    code: 'gemini_location_unsupported',
+    reason: reason || info.grpcStatus || 'PERMISSION_DENIED',
+    proxyEdgeForbidden: false,
+  }
+}
+
+function mapEffective403(obj, message, makeErr, extracted = null) {
+  const cls = classifyUpstream403(obj, message, extracted)
+  const err = makeErr(
+    cls.status,
+    cls.code,
+    cls.proxyEdgeForbidden ? message || 'Upstream proxy or edge rejected request (HTTP 403)' : message,
+  )
+  if (cls.proxyEdgeForbidden) {
     err.upstreamStatus = 403
     err.proxyEdgeForbidden = true
-    return err
   }
-  return makeErr(403, 'gemini_location_unsupported', message)
+  if (cls.reason) err.upstreamReason = cls.reason
+  return err
 }
 
 /**
@@ -428,12 +681,10 @@ function mapEffective403(obj, message, makeErr) {
  */
 export function mapCragWorkerError(httpStatus, payload) {
   const obj = payload && typeof payload === 'object' ? payload : {}
-  const code = typeof obj.code === 'string' ? obj.code : null
-  const message = typeof obj.error === 'string' && obj.error ? obj.error : undefined
-  let upstream =
-    Number.isInteger(obj.upstream_status) && obj.upstream_status >= 400 && obj.upstream_status <= 599
-      ? obj.upstream_status
-      : null
+  const extracted = extractCragErrorFields(obj)
+  const code = extracted.code
+  const message = extracted.message
+  let upstream = extracted.upstreamStatus
   if (upstream == null && (httpStatus === 502 || httpStatus == null) && message) {
     const m = EMBEDDED_UPSTREAM_5XX_RE.exec(message)
     if (m) upstream = Number(m[1])
@@ -444,6 +695,7 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.code = errCode
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
     if (code) err.workerCode = code
+    if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
     return err
   }
@@ -485,39 +737,43 @@ export function mapCragWorkerError(httpStatus, payload) {
   ) {
     return makeErr(504, 'gemini_inference_timeout', message)
   }
-  if (code === 'cancelled') return makeErr(499, 'gemini_inference_cancelled', message)
+  if (code === 'cancelled' || extracted.detailReasons.includes('cancelled')) {
+    return makeErr(499, 'gemini_inference_cancelled', message)
+  }
   if (effectiveStatus === 429) {
-    const contentRejected = obj.content_rejected === true || code === 'gemini_content_rejected'
+    const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
-    if (Number.isInteger(obj.retry_after_ms) && obj.retry_after_ms >= 1 && obj.retry_after_ms <= 3_600_000) {
-      err.retryAfterMs = obj.retry_after_ms
-      err.retryAfter = Math.ceil(obj.retry_after_ms / 1000)
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
     }
-    if (typeof obj.upstream_reason === 'string' && obj.upstream_reason) {
-      err.upstreamReason = obj.upstream_reason
+    if (extracted.upstreamReason) {
+      err.upstreamReason = extracted.upstreamReason
     }
     if (contentRejected) err.contentRejected = true
     return err
   }
   if (
-    code === 'tool_continuation_aborted' ||
-    code === 'gemini_session_conflict' ||
-    code === 'session_conflict' ||
-    code === 'tool_continuation_already_settled' ||
-    code === 'duplicate_request' ||
-    code === 'session_busy' ||
-    effectiveStatus === 409
+    (code && SESSION_CONFLICT_WORKER_CODES.has(code)) ||
+    (effectiveStatus === 409 && (!code || code === 'ABORTED' || code === 'ALREADY_EXISTS' || code === 'conflict_error'))
   ) {
     return makeErr(409, 'gemini_session_conflict', message)
   }
-  if (effectiveStatus === 401) return makeErr(401, 'gemini_oauth_required', message)
-  if (effectiveStatus === 403) return mapEffective403(obj, message, makeErr)
-  if (effectiveStatus === 404) return makeErr(404, 'gemini_model_unavailable', message)
+  if (effectiveStatus === 409) {
+    return makeErr(409, 'gemini_inference_failed', message || `Upstream HTTP 409 (${code})`)
+  }
+  if (effectiveStatus === 401 || code === 'gemini_oauth_required') return makeErr(401, 'gemini_oauth_required', message)
+  if (effectiveStatus === 403 || code === 'gemini_auth_failed' || code === 'gemini_account_suspended') {
+    return mapEffective403(obj, message, makeErr, extracted)
+  }
+  if (effectiveStatus === 404 || code === 'model_not_found' || code === 'gemini_model_unavailable') {
+    return makeErr(404, 'gemini_model_unavailable', message)
+  }
   if (code === 'upstream_overloaded' || code === 'overloaded' || effectiveStatus === 529) {
     const err = makeErr(529, 'gemini_upstream_unavailable', message || 'Upstream overloaded. Please retry shortly.')
-    if (Number.isInteger(obj.retry_after_ms) && obj.retry_after_ms >= 1 && obj.retry_after_ms <= 3_600_000) {
-      err.retryAfterMs = obj.retry_after_ms
-      err.retryAfter = Math.ceil(obj.retry_after_ms / 1000)
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
     }
     return err
   }
@@ -527,9 +783,9 @@ export function mapCragWorkerError(httpStatus, payload) {
       'gemini_upstream_unavailable',
       message || 'Gemini upstream service temporarily unavailable',
     )
-    if (Number.isInteger(obj.retry_after_ms) && obj.retry_after_ms >= 1 && obj.retry_after_ms <= 3_600_000) {
-      err.retryAfterMs = obj.retry_after_ms
-      err.retryAfter = Math.ceil(obj.retry_after_ms / 1000)
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
     }
     return err
   }

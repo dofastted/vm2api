@@ -3272,14 +3272,26 @@ function ccJsonResponder(res, status, body) {
 
 function ccMakeRecordingRuntime(recordedAcquires = []) {
   let seq = 0
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   return {
     async acquireNode(params) {
       recordedAcquires.push({ ...params })
+      if (params.pinNodeKey && !params.isAdminDiagnostic) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
+      }
       const excluded = new Set(params.excludeNodes || [])
       const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
       let key = null
       if (params.pinNodeKey && allowed.includes(params.pinNodeKey) && !excluded.has(params.pinNodeKey)) {
         key = params.pinNodeKey
+      } else if (sticky && allowed.includes(sticky) && !excluded.has(sticky)) {
+        key = sticky
       } else {
         key = allowed.find((k) => !excluded.has(k))
       }
@@ -3292,19 +3304,31 @@ function ccMakeRecordingRuntime(recordedAcquires = []) {
         })
       }
       const id = key.split(':').slice(1).join(':')
+      const leaseId = `gem-lease-${++seq}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: key })
       return {
-        lease_id: `gem-lease-${++seq}`,
+        lease_id: leaseId,
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId || '__default_gemini__',
         selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
-        explain: { affinity: { why: params.pinNodeKey === key ? 'pinned' : 'balanced' } },
+        explain: {
+          affinity: { why: params.pinNodeKey === key ? 'pinned' : sticky === key ? 'session_sticky' : 'balanced' },
+        },
       }
     },
     async switchNode(body) {
+      activeLeases.delete(body.release_lease_id)
       return this.acquireNode(body.next_attempt || {})
     },
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
   }
 }
 
@@ -3957,9 +3981,10 @@ test('(B) inbound conversationId extraction enforces metadata.user_id > headers 
   assert.equal(fromBody, 'body-conv')
 })
 
-test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and pins continuation account', async () => {
+test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and keeps sessionId stickiness without non-admin pinNodeKey', async () => {
   const envs = [ccMakeEnv('env-pin-a'), ccMakeEnv('env-pin-b')]
   const acquires = []
+  const hostCalls = []
   let turn = 0
 
   const scheduler = createRawGeminiScheduler({
@@ -3969,7 +3994,8 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
       throw new Error(`unexpected op ${op}`)
     },
-    callHostStream: async () => {
+    callHostStream: async (_op, payload) => {
+      hostCalls.push({ id: payload.id, conversationId: payload.conversation_id || payload.body?.conversation_id })
       turn += 1
       if (turn === 1) {
         return ccMakeSseStream([
@@ -4017,6 +4043,7 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   assert.equal(r1.statusCode, 200)
 
   // Turn 2 sends [user(tool_result), user(<system-reminder>)] (Magpie / CC style trailing reminder turn)
+  // even without repeating metadata.user_id, continuation binding reuses Turn 1 sessionId (NO pinNodeKey).
   const r2 = ccMakeRes()
   await handler(
     ccMakeReq({
@@ -4024,7 +4051,6 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       body: {
         model: 'gemini-4-hydrogen-high',
         max_tokens: 1024,
-        metadata: { user_id: 'user_a_session_33333333-4444-4555-8666-777777777777' },
         tools: [{ name: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
         messages: [
           { role: 'user', content: 'Read /etc/hosts' },
@@ -4047,7 +4073,14 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   )
   assert.equal(r2.statusCode, 200)
   assert.equal(acquires.length, 2)
-  assert.equal(acquires[1].pinNodeKey, 'gemini_env:env-pin-a')
+  assert.equal(acquires[1].pinNodeKey ?? null, null, 'non-admin tool continuation must never send pinNodeKey')
+  assert.equal(
+    acquires[1].sessionId,
+    acquires[0].sessionId,
+    'tool continuation must reuse Turn 1 sessionId for Rust sticky affinity',
+  )
+  assert.equal(hostCalls[1].id, 'env-pin-a')
+  assert.equal(hostCalls[1].conversationId, 'sess-pin-1')
 })
 
 // ---------------------------------------------------------------------------
@@ -5066,7 +5099,7 @@ test('(P0-3) openai-chat passthrough locks system_prompt_mode, strips kin_provid
   assert.equal(chatJson.usage.completion_tokens, 15)
 })
 
-test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant isolation & _r<epoch> degradation', async () => {
+test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (no non-admin pinNodeKey), tenant isolation & _r<epoch> degradation', async () => {
   // 1. Unified identity extraction from prompt_cache_key, x-codex-window-id, session_id, x-session-id, previous_response_id
   assert.equal(resolveSchedulerIdentity({ inbound: { prompt_cache_key: 'pck_abc' } }).sessionId, 'pck_abc')
   assert.equal(resolveSchedulerIdentity({ headers: { 'x-codex-window-id': 'win_xyz' } }).sessionId, 'win_xyz')
@@ -5082,39 +5115,58 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     'pck_thread_1',
   )
 
-  // 2. previous_response_id stickiness with pinNodeKey, tenant isolation, and degraded _r<epoch> recovery
+  // 2. previous_response_id stickiness via Rust sessionId sticky bindings (strictly enforcing
+  // Rust's 403 forbidden when pinNodeKey is passed without isAdminDiagnostic=true), tenant isolation,
+  // degraded _r<epoch> recovery, and forbidden fallback on admin pinNodeKey.
   const envs = [ccMakeEnv('env-p0-a'), ccMakeEnv('env-p0-b')]
-  let blockEnvAPin = false
+  let blockEnvASticky = false
+  let forbidAdminPin = false
   const acquireLog = []
   const directCalls = []
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   let nextRespId = 'resp_turn_1'
 
   const runtime = {
     async acquireNode(params) {
-      acquireLog.push({ pinNodeKey: params.pinNodeKey || null, sessionId: params.sessionId })
-      if (params.pinNodeKey === 'gemini_env:env-p0-a') {
-        if (blockEnvAPin) {
-          throw new SchedulerApiError({
-            status: 409,
-            code: 'pinned_node_unavailable',
-            message: 'pinned node unavailable',
-          })
-        }
-        return {
-          lease_id: `lease_${acquireLog.length}`,
-          selected_node: { node_type: 'gemini_env', node_id: 'env-p0-a', node_key: 'gemini_env:env-p0-a' },
-          explain: { affinity: { why: 'pinned' } },
-        }
+      acquireLog.push({
+        pinNodeKey: params.pinNodeKey || null,
+        isAdminDiagnostic: Boolean(params.isAdminDiagnostic),
+        sessionId: params.sessionId,
+      })
+      if (params.pinNodeKey && (!params.isAdminDiagnostic || forbidAdminPin)) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
       }
-      const chosen = blockEnvAPin ? 'env-p0-b' : 'env-p0-a'
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      let chosen = 'env-p0-b'
+      let why = 'rust-scheduler'
+      if (sticky === 'gemini_env:env-p0-a' && !blockEnvASticky) {
+        chosen = 'env-p0-a'
+        why = 'session_sticky'
+      } else if (!sticky && !blockEnvASticky && params.sessionId === 'win-tenant-a') {
+        chosen = 'env-p0-a'
+      }
+      const leaseId = `lease_${acquireLog.length}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: `gemini_env:${chosen}` })
       return {
-        lease_id: `lease_${acquireLog.length}`,
+        lease_id: leaseId,
         selected_node: { node_type: 'gemini_env', node_id: chosen, node_key: `gemini_env:${chosen}` },
-        explain: { affinity: { why: 'rust-scheduler' } },
+        explain: { affinity: { why } },
       }
     },
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
     async switchNode() {
       throw new Error('unexpected switchNode')
     },
@@ -5172,7 +5224,7 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   })
   const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
 
-  // Turn 1 (Tenant A with x-codex-window-id): lands on env-p0-a and records resp_turn_1
+  // Turn 1 (Tenant A with x-codex-window-id): lands on env-p0-a and records resp_turn_1 + sessionId
   nextRespId = 'resp_turn_1'
   const r1 = ccMakeRes()
   await handler(
@@ -5188,7 +5240,8 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   const turn1ConvId = directCalls[0].conversationId
   assert.match(turn1ConvId, /^cs_[a-f0-9]{24}$/)
 
-  // Turn 2 (Tenant A with ONLY previous_response_id): pins env-p0-a & reuses exact turn1ConvId
+  // Turn 2 (Tenant A with ONLY previous_response_id): reuses Turn 1 sessionId (NO pinNodeKey -> no 403),
+  // lands on env-p0-a via Rust sticky binding & reuses exact turn1ConvId.
   nextRespId = 'resp_turn_2'
   const r2 = ccMakeRes()
   await handler(
@@ -5205,11 +5258,16 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     r2,
   )
   assert.equal(r2.statusCode, 200)
-  assert.equal(acquireLog[1].pinNodeKey, 'gemini_env:env-p0-a')
+  assert.equal(acquireLog[1].pinNodeKey, null, 'normal previous_response_id must NEVER send pinNodeKey')
+  assert.equal(
+    acquireLog[1].sessionId,
+    'win-tenant-a',
+    'previous_response_id must reuse Turn 1 sessionId for Rust sticky routing',
+  )
   assert.equal(directCalls[1].envId, 'env-p0-a')
   assert.equal(directCalls[1].conversationId, turn1ConvId)
 
-  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT conversationId,
+  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT sessionId & conversationId,
   // AND forged previous_response_id / prompt_cache_key / conversation_id MUST NOT be forwarded in outbound body.
   nextRespId = 'resp_turn_other'
   const rOther = ccMakeRes()
@@ -5232,6 +5290,11 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   assert.equal(rOther.statusCode, 200)
   assert.equal(acquireLog[2].pinNodeKey, null, 'cross-tenant previous_response_id must not pin another tenant node')
   assert.notEqual(
+    acquireLog[2].sessionId,
+    'win-tenant-a',
+    'cross-tenant request must never inherit another tenant sessionId',
+  )
+  assert.notEqual(
     directCalls[2].conversationId,
     turn1ConvId,
     'cross-tenant previous_response_id must never reuse another tenant conversation_id',
@@ -5245,8 +5308,8 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   assert.equal(directCalls[2].bodyObj.conversation_id, undefined)
   assert.equal(directCalls[2].bodyObj.session_id, undefined)
 
-  // Turn 3 (Tenant A when pinned env-p0-a is unavailable): degrades unpinned -> env-p0-b + _r1 (zero colons)
-  blockEnvAPin = true
+  // Turn 3 (Tenant A when sticky env-p0-a is unavailable): Rust degrades cleanly to env-p0-b + _r1 (zero colons)
+  blockEnvASticky = true
   nextRespId = 'resp_turn_3'
   const r3 = ccMakeRes()
   await handler(
@@ -5263,13 +5326,31 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     r3,
   )
   assert.equal(r3.statusCode, 200)
-  assert.equal(acquireLog[3].pinNodeKey, 'gemini_env:env-p0-a')
-  assert.equal(acquireLog[4].pinNodeKey, null, 'unavailable pinned node must degrade cleanly to unpinned acquire')
+  assert.equal(acquireLog[3].pinNodeKey, null)
+  assert.equal(acquireLog[3].sessionId, 'win-tenant-a')
   assert.equal(directCalls[3].envId, 'env-p0-b')
   assert.equal(directCalls[3].conversationId, `${turn1ConvId}_r1`)
   assert.equal(directCalls[3].conversationId.includes(':'), false, 'recovery conversation_id must never contain ":"')
   assert.equal(directCalls[3].bodyObj.previous_response_id, undefined)
   assert.equal(directCalls[3].sessionReset, true)
+
+  // Turn 4 (Explicit admin pinNodeKey rejected with 403 forbidden): safely degrades to unpinned acquire
+  forbidAdminPin = true
+  const beforePinFallback = acquireLog.length
+  const rAdminFallback = await scheduler.complete({
+    model: 'gemini-4-hydrogen-high',
+    text: 'admin pin fallback',
+    pinNodeKey: 'gemini_env:env-p0-a',
+    isAdminDiagnostic: true,
+    apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+  })
+  assert.equal(rAdminFallback.account_id, 'env-p0-b')
+  assert.equal(acquireLog[beforePinFallback].pinNodeKey, 'gemini_env:env-p0-a')
+  assert.equal(
+    acquireLog[beforePinFallback + 1].pinNodeKey,
+    null,
+    '403 forbidden on pinNodeKey must degrade to unpinned acquire',
+  )
 })
 
 test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/web_search history & output_config without 400 or false tool contract rejection', async () => {
@@ -5395,4 +5476,130 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
   assert.equal(outJson.content[2].type, 'tool_use')
   assert.equal(outJson.content[2].name, 'DynamicTool')
   assert.deepEqual(outJson.content[2].input, { q: 'ok' })
+})
+
+test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gemini 409 non-conflict unwrapping', async () => {
+  const envs = [ccMakeEnv('env-s1'), ccMakeEnv('env-s0'), ccMakeEnv('env-s2')]
+  const acquires = []
+  const switchFailures = []
+  const baseRt = ccMakeRecordingRuntime(acquires)
+  const runtime = {
+    ...baseRt,
+    async switchNode(body) {
+      switchFailures.push(body.failure)
+      return baseRt.switchNode(body)
+    },
+  }
+
+  let directMode = 'sse_403_tos_on_s1'
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_anthropic_wire_v1', 'internal_gemini_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, wireProtocol: opts.wireProtocol })
+      if (directMode === 'sse_403_tos_on_s1' && target.envId === 'env-s1') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `event: error\ndata: ${JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'permission_error',
+                code: 'TOS_VIOLATION',
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+              },
+            })}\n\n`,
+          ]),
+        }
+      }
+      if (directMode === 'nb2_409_cancelled') {
+        const mapped = mapCragWorkerError(409, {
+          error: {
+            code: 409,
+            message: 'native turn cancelled',
+            status: 'ABORTED',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'cancelled' }],
+          },
+        })
+        return { ok: false, fallback: false, error: mapped }
+      }
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `ok-from-${target.envId}` } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: opts.conversationId, visible_output: true, provider_complete: true, finish_reason: 'STOP' })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // 1. Anthropic passthrough SSE 403 ToS error on env-s1 -> fails over cleanly to env-s0 (200)
+  const r1 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+    }),
+    r1,
+  )
+  assert.equal(r1.statusCode, 200)
+  assert.deepEqual(
+    directCalls.map((c) => c.envId),
+    ['env-s1', 'env-s0'],
+  )
+  assert.equal(switchFailures[0]?.error_class, 'permanent_ban')
+  assert.equal(r1.jsonBody().content[0].text, 'ok-from-env-s0')
+
+  // 2. Nested Gemini 409 cancelled error must NOT masquerade as suspended-tool gemini_session_conflict
+  directMode = 'nb2_409_cancelled'
+  directCalls.length = 0
+  const r2 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1beta/models/gemini-4-hydrogen-high:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'NB2 test' }] }] },
+    }),
+    r2,
+  )
+  assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
+  assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })
