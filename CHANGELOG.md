@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.292 — 2026-11-30 · Codex 热路径缓存与内核回收不杀在途流、虚拟机列表批量操作、新建与导入的默认值预选（含外部贡献）
+
+> 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 4 个改动（#2223、#2219、#2220、#2225）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
+
+- **Codex 热路径缓存、内核回收不再杀掉在途流，并对齐 PG 下的虚拟机镜像与冷却（#2223，Phase A，零 DDL）**：
+  - `writeCodexKernelConfig` 缓存序列化后的内容（`configWriteCache`），`ensureCodexKernel` 的健康探测加 5 秒 TTL 缓存，并在二进制被替换（`statSync` 即时检查）、传输错误或进程退出时立即失效，去掉每一跳重复的磁盘写和 `/internal/health` UDS 往返。
+  - 新增对本机 Codex 内核真实在途并发的计数（`acquireCodexKernelInFlight` / `getCodexKernelInFlight`），覆盖 `handle-codex.mjs` 与 `codex-kernel-client.mjs`；`codex-kernel-supervisor.mjs` 的主动 / 惰性回收按“真实在途”与原有信号取较大值判断，不会在仍有流进行时杀掉内核。此前只看 `openAIRuntimeSignals(vmId).inFlight`，内核上仍有流而该信号为 0 时（回归用例复现）会被回收。面板同时展示 Codex 的实时在途数。
+  - `vms-repo.mjs` 收口 `buildSafeVmRowParams` 为单一来源，Codex 虚拟机行补齐 `email`、`org_uuid`、`oauth_expires_at`、`oauth_source`，并通过 `stripCodexSecrets` 去掉原始令牌。
+  - PG 模式新增异步 `refreshActiveNodePenaltiesAsync`（2 秒 L1 缓存，PG 模式下不再 `Atomics.wait`）与异步 `unrestNode` 删除；`activeNodePenalties()`、`panel-api.mjs` 与 `needsStaleCodexCreditsRefresh()` 暴露 `codex_vm` 冷却。
+  - **已知边界**：PG 相关路径只在 SQLite 与模拟的异步 `pgPool` 上测过，**没有在真实 PostgreSQL 18 + Redis 8 上做端到端验证**（作者明确推迟到后续阶段）；本阶段无 DDL、无 Redis 键变化，回退是整体 revert 单个提交。未部署 `ph24`。
+- **虚拟机列表与机架视图支持批量操作（#2219，外部贡献 `Niutopia`，纯前端）**：多选后可批量恢复冷却 / 熔断、启用调度、停用调度、重置、删除。逐台调用服务端已有接口，权限仍由服务端校验，不新增后端路径。
+  - 安全设计：重置与删除需输入 `RESET N` / `DELETE N` 确认短语；重置与删除串行执行，恢复与启停调度并发 3；按动作把选中项分为可执行与自动跳过（附原因）；删除范围含全局活跃槽时先切走活跃槽，切换失败则整批中止、不强删；`force` 只对用户勾选且确属“节点不可达”的普通槽生效；可中途停止剩余项，逐项显示结果与警告（例如 CRAG 额度待回收、节点不可达未清理容器）。
+  - **已知边界**：只有单测、类型检查与构建层面的验证，没有渲染真实面板、没有对真实虚拟机批量重置或删除，也没有看移动端与暗色下的呈现；与 AFO 模式（v1.4.290）同在列表页，自动合并无冲突但未做同屏交互验证。
+- **新建与导入虚拟机支持默认平台、数据面、系统、区域与语言（#2220，外部贡献 `Niutopia`）**：`routing.vm` 新增 `default_platform`（`anthropic` / `openai`）、`default_dataplane`（`wrap` / `crag`）、`default_kernel`（`ubuntu-24.04` / `debian-12` / `archlinux` / `fedora-41` / `crag-debian13`，`debian-13` 归一为 `crag-debian13`）、`default_region`（`auto` / `us-west` / `us-central` / `us-east` / `eu-west` / `ap-east` / `ap-southeast`）、`default_locale`（`en_US.UTF-8` / `zh_CN.UTF-8` / `ja_JP.UTF-8` / `C.UTF-8`），在 `src/lib/vm/machine-spec.mjs` 做归一化与严格校验，缺省按各自默认值归一。
+  - 跨字段约束前后端一致：`openai` 平台把 `crag` / `crag-debian13` 退回 `wrap` / `ubuntu-24.04`；`crag-debian13` 锁定 `default_dataplane` 为 `crag`；非法补丁返回 400。
+  - 规格页新增折叠区“默认平台与内核”“默认系统与环境”及右栏“新建 / 导入默认预选”摘要；新建与导入（导入流程第一步）通过 `useCreateVmDraft` 预选这 5 个默认值。目标宿主不支持 CRAG 时回退 `cli-node` / `ubuntu-24.04`。`POST /api/panel/vms/create` 省略字段时的行为不变。
+  - **已知边界**：作者在编译产物上做过暗色目视验证，我方没有复现渲染。
+- **合并 `vm-list-table.tsx` 里对 `@/lib/gemini-account-status` 的重复导入（#2225）**：#2214 合入后该文件同时存在两条导入，触发 eslint `no-duplicate-imports`（web CI 不跑 eslint，所以一直没被发现）。现合并为一条，导入的 7 个符号不变，仅按字母序排列，无行为变化。`dev` 上另有 16 个历史遗留的 eslint 错误（13 个 `no-restricted-imports` 分层规则、2 个 `exhaustive-deps`、1 个 `preserve-manual-memoization`）不在本次范围，是否把 eslint 纳入 CI 另议。
+- 部署说明：含控制面（Node）与前端改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本改动；更新镜像并重启 `vm2api` 生效。已有 `routing.vm` 缺少新键时按默认值归一化，无需手动迁移。
+
 ## 1.4.291 — 2026-11-30 · CRAGGemini 错误契约封闭：未登记的 400 / 413 / 422 不再熔断与换号，会话绑定改为滚动 1800s，缓存读不再双计
 
 - **未登记的 400 / 413 / 422 不再跌成 502，也不再触发熔断与跨号换号（#2208）**：CRAGGemini 内核返回的未登记校验错误码（如 `unsupported_field`、`invalid_messages`、`prompt_part_too_long`、`unsupported_media_type`）此前在 `direct-client.mjs`、`scheduler.mjs`、`gemini_host_native.py` 三处都落成 `502 gemini_inference_failed`，被计入 `unitCircuit` 并触发换号；建流前的 HTTP 错误与流内 SSE `error` 帧各有一套不完整的映射，内核给出的 `retryable` / `failoverable` 也被丢弃。
