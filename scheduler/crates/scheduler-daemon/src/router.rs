@@ -1,6 +1,6 @@
 use crate::auth::require_internal_token;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -53,6 +53,14 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Body limit for the internal control-plane API.
+///
+/// axum's default is 2 MiB, but bootstrap carries every live sticky binding plus the full
+/// config snapshot (about 370 B per binding), so ~6k bindings already exceeded it and the
+/// scheduler stayed fail-closed after every restart. This API is reachable only through the
+/// local UDS with the internal token, so a generous cap is safe.
+const INTERNAL_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -> Router {
     let state = AppState { engine };
 
@@ -78,6 +86,7 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
             internal_token,
             require_internal_token,
         ))
+        .layer(DefaultBodyLimit::max(INTERNAL_BODY_LIMIT_BYTES))
         .with_state(state)
 }
 
