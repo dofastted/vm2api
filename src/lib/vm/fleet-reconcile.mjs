@@ -96,7 +96,7 @@ function classifySlotCragAction(
   }
 }
 
-function summarizePlan(items) {
+function summarizePlan(items, { dryRun = false } = {}) {
   const counts = {
     total: items.length,
     skip: 0,
@@ -112,7 +112,9 @@ function summarizePlan(items) {
   for (const item of items) {
     if (Object.hasOwn(counts, item.action)) counts[item.action] += 1
     if (item.deferred) counts.deferred += 1
-    if (item.ok === true && ['hot_reload', 'update_stopped', 'recreate'].includes(item.action)) counts.updated += 1
+    if (!dryRun && item.ok === true && ['hot_reload', 'update_stopped', 'recreate'].includes(item.action)) {
+      counts.updated += 1
+    }
     if (item.ok === false) counts.failed += 1
   }
   return counts
@@ -322,7 +324,7 @@ export async function reconcileFleet(
     }
   }
 
-  const summary = summarizePlan(items)
+  const summary = summarizePlan(items, { dryRun })
   const telemetryFailed = Number(telemetryReport?.failed_count || 0)
   summary.failed += telemetryFailed
   const ok = summary.failed === 0
