@@ -291,9 +291,10 @@ describe('draft canvas shared presentation', () => {
     expect(html).not.toMatch(/<button[^>]*>创建订单<\/button>/)
   })
 
-  it('renders CRAGGemini 1m/10-slot stackable plan and redemption preview on the canvas', () => {
+  it('renders the new dual-product buyer page morphology for CRAG and CRAGGemini', () => {
     const parsed = parseDraftMessage({
       ...message,
+      product: 'craggemini',
       draft: {
         plans: [
           {
@@ -309,6 +310,13 @@ describe('draft canvas shared presentation', () => {
       },
     })
     expect(parsed).not.toBeNull()
+    expect(parsed?.product).toBe('craggemini')
+    expect(
+      parseDraftMessage({
+        ...message,
+        product: 'unknown-product',
+      })
+    ).toBeNull()
     expect(
       parseDraftMessage({
         ...message,
@@ -316,19 +324,35 @@ describe('draft canvas shared presentation', () => {
       })
     ).toBeNull()
 
-    const defaultHtml = renderToStaticMarkup(
+    const cragHtml = renderToStaticMarkup(
       <PreviewCanvas
         draft={{ plans: [plan] }}
+        product='crag-v2'
         selected={null}
         onPick={vi.fn()}
       />
     )
-    expect(defaultHtml).toContain('兑换码兑换（CRAG / CRAGGemini）')
-    expect(defaultHtml).toContain('CRAGGemini 1个月兑换码 · 10 槽')
-    expect(defaultHtml).toContain('¥100')
-    expect(defaultHtml).toContain('¥10 / 槽')
-    expect(defaultHtml).toContain('可叠加')
-    expect(defaultHtml).toContain('7 天 / 10 槽')
-    expect(defaultHtml).toContain('100')
+    expect(cragHtml).toContain('Claude CRAG')
+    expect(cragHtml).toContain('CRAGGemini')
+    expect(cragHtml).toContain('CRAG 订阅与运行概况')
+    expect(cragHtml).toContain('宿主机身份与云端历史订单')
+    expect(cragHtml).toContain('迁移宿主机 ID')
+    expect(cragHtml).toContain('微信支付')
+    expect(cragHtml).toContain('支付宝')
+    expect(cragHtml).toContain('本机订阅')
+
+    const geminiHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [] }}
+        product='craggemini'
+        selected={null}
+        onPick={vi.fn()}
+      />
+    )
+    expect(geminiHtml).toContain('CRAGGemini 订阅')
+    expect(geminiHtml).toContain('CRAGGemini 订阅与席位概况')
+    expect(geminiHtml).toContain('CRAGGemini 宿主机身份与云端历史订单')
+    expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
+    expect(geminiHtml).toContain('按订单号取回订阅')
   })
 })

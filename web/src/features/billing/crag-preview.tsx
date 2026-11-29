@@ -1,16 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Eye, EyeOff, Info, KeyRound, ReceiptText } from 'lucide-react'
+import {
+  ArrowRightLeft,
+  Eye,
+  EyeOff,
+  Info,
+  KeyRound,
+  ReceiptText,
+  RefreshCw,
+} from 'lucide-react'
 import { IconTelegram } from '@/assets/brand-icons'
 import {
-  CRAG_GEMINI_DEFAULT_PLAN,
-  CRAG_GEMINI_UNIT_PRICE_MINOR,
   copyDefaults,
   copyLabels,
   formatPlanDetails,
   monthlyFor,
   termLabel,
-  yuan,
   type CopyKey,
+  type CragProduct,
   type DraftPlan,
 } from './crag-catalog'
 import {
@@ -79,7 +85,7 @@ export function CragPreviewPage() {
     window.addEventListener('message', onMessage)
     if (window.parent !== window)
       window.parent.postMessage(
-        { type: 'crag-preview:ready', caps: ['layout-1'] },
+        { type: 'crag-preview:ready', caps: ['layout-1', 'product-1'] },
         '*'
       )
     return () => {
@@ -114,6 +120,7 @@ export function CragPreviewPage() {
   return (
     <PreviewCanvas
       draft={message.draft}
+      product={message.product}
       selected={selected}
       edit={message.edit}
       onPick={(sku) => {
@@ -126,24 +133,31 @@ export function CragPreviewPage() {
       onEdit={(change) => {
         if (message.edit) send({ type: 'crag-preview:edit', ...change })
       }}
+      onSwitchProduct={(product) =>
+        send({ type: 'crag-preview:product', product })
+      }
     />
   )
 }
 
 export function PreviewCanvas({
   draft,
+  product,
   selected,
   edit = false,
   onPick,
   onFocus,
   onEdit,
+  onSwitchProduct,
 }: {
   draft: PreviewDraft
+  product?: CragProduct
   selected: string | null
   edit?: boolean
   onPick: (sku: string) => void
   onFocus?: (sku: string) => void
   onEdit?: (change: PreviewEdit) => void
+  onSwitchProduct?: (product: CragProduct) => void
 }) {
   const presentation = draft.presentation ?? {}
   const commerce = draft.commerce
@@ -153,6 +167,12 @@ export function PreviewCanvas({
   )
   const customEnabled = !!commerce && commerce.custom_enabled !== false
   const empty = !plans.length && !customEnabled
+  const activeProduct: CragProduct =
+    product ??
+    (draft.plans.some((plan) => plan.product === 'craggemini')
+      ? 'craggemini'
+      : 'crag-v2')
+  const isGemini = activeProduct === 'craggemini'
 
   // 纯函数，不包 useMemo：本文件的测试用手搓的 react mock 按调用顺序分配
   // useState/useRef/useEffect 游标，这里新增任何 hook 都会让既有断言错位。
@@ -163,14 +183,23 @@ export function PreviewCanvas({
     layout.featuredSku && plans.some((plan) => plan.sku === layout.featuredSku)
       ? layout.featuredSku
       : null
-  // 与正式买家页走同一张表、同一套缺省语义，这样父页未开布局时画布与真实
-  // 买家页也一致（本页原先恒单列、恒旁置，与买家页默认并不相符）。
+  // 与正式买家页（crag-shop.tsx）走同一张表、同一套缺省语义与全新区块布局：
+  // 顶栏操作 + 产品切换 + 宿主机概况 KPI 条 + 全宽购买订阅卡（含付款方式预览）
+  // + 下方「历史订单」与「宿主机身份与云端历史订单 / 本机订阅」两栏（orders_position 控制）。
   const planGrid = join(
     'grid',
     space.grid,
     pickerColumnClass[layout.planColumns]
   )
   const ordersSide = layout.ordersPosition === 'side'
+
+  const copyFallback = (key: CopyKey) => {
+    if (isGemini && key === 'title') return 'CRAGGemini 订阅'
+    if (isGemini && key === 'description')
+      return '购买或续费 CRAGGemini 宿主机订阅，付款后自动到账并支持云端历史订单与原价续费。'
+    if (key === 'plans_title') return '购买订阅'
+    return copyDefaults[key]
+  }
 
   function copy(key: CopyKey) {
     const maxLength = key.includes('title') ? 120 : 500
@@ -179,7 +208,7 @@ export function PreviewCanvas({
         key={key}
         label={copyLabels[key]}
         value={presentation[key] ?? ''}
-        fallback={copyDefaults[key]}
+        fallback={copyFallback(key)}
         editable={edit}
         maxLength={maxLength}
         multiline={maxLength === 500}
@@ -343,102 +372,301 @@ export function PreviewCanvas({
     )
   }
 
+  const selectedPlan = plans.find((plan) => plan.sku === selected) ?? plans[0]
+  const unitLabel = isGemini ? '席位' : '槽位'
+  const summaryFields: Array<[string, string]> = isGemini
+    ? [
+        ['订阅状态', '订阅有效（预览）'],
+        ['席位额度', '10'],
+        ['已占用席位', '0'],
+        ['可用席位', '10'],
+        ['到期', '—'],
+      ]
+    : [
+        ['订阅状态', '订阅有效（预览）'],
+        [
+          '订阅套餐',
+          selectedPlan
+            ? selectedPlan.name ||
+              termLabel(
+                selectedPlan.term,
+                selectedPlan.sku,
+                selectedPlan.months
+              )
+            : '待配置',
+        ],
+        ['使用中的槽位', '0'],
+        [
+          '充值可用槽位',
+          selectedPlan?.slot_limit === 'unlimited'
+            ? '不限'
+            : selectedPlan?.slot_limit != null && selectedPlan.slot_limit > 0
+              ? String(selectedPlan.slot_limit)
+              : '—',
+        ],
+        ['到期', '—'],
+      ]
+
+  const previewChip =
+    'inline-flex h-8 items-center gap-1.5 rounded-md border bg-background px-2.5 text-xs font-medium text-muted-foreground'
+
   return (
-    <main className='min-h-svh bg-muted/40 text-foreground'>
-      <div className='mx-auto max-w-5xl px-4 py-5 sm:px-6 sm:py-8'>
+    <main
+      data-product={activeProduct}
+      className='min-h-svh bg-muted/40 text-foreground'
+    >
+      <div className='mx-auto max-w-6xl space-y-5 px-4 py-5 sm:px-6 sm:py-7'>
         <div
           role='note'
-          className='mb-6 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-100'
+          className='flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-100'
         >
           <Eye className='mt-0.5 size-3.5 shrink-0' aria-hidden />
           <span>
             未发布草稿 · 仅预览，不可购买；库存为草稿配置，不是实时余量。
           </span>
         </div>
-        <header className='mb-6 flex flex-wrap items-start justify-between gap-3'>
+
+        <header className='flex flex-wrap items-start justify-between gap-3'>
           <div className='min-w-0'>
             <h2 className='text-2xl font-bold tracking-tight sm:text-3xl'>
               {copy('title')}
             </h2>
-            <p className='mt-2 max-w-prose text-sm leading-6 text-muted-foreground'>
+            <p className='mt-1.5 max-w-prose text-sm leading-6 text-muted-foreground'>
               {copy('description')}
             </p>
           </div>
-          <a
-            href='https://t.me/vm2api'
-            target='_blank'
-            rel='noreferrer'
-            title='Telegram 群 @vm2api'
-            className='inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[#229ED9]/40 bg-[#229ED9]/10 px-2.5 text-sm font-medium text-[#229ED9] outline-hidden transition-colors hover:bg-[#229ED9]/18 focus-visible:ring-2 focus-visible:ring-ring'
-          >
-            <IconTelegram aria-hidden className='size-4 shrink-0' />
-            TG 群
-          </a>
+          <div className='flex flex-wrap items-center gap-2'>
+            <a
+              href='https://t.me/vm2api'
+              target='_blank'
+              rel='noreferrer'
+              title='Telegram 群 @vm2api'
+              className='inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[#229ED9]/40 bg-[#229ED9]/10 px-2.5 text-sm font-medium text-[#229ED9] outline-hidden transition-colors hover:bg-[#229ED9]/18 focus-visible:ring-2 focus-visible:ring-ring'
+            >
+              <IconTelegram aria-hidden className='size-4 shrink-0' />
+              TG 群
+            </a>
+            <span className={previewChip}>查看订单</span>
+            {!isGemini ? (
+              <span className={previewChip}>免登录购买到本机</span>
+            ) : null}
+            <span className={previewChip}>
+              <KeyRound className='size-3.5' aria-hidden />
+              兑换 CRAGGemini
+            </span>
+          </div>
         </header>
+
         <div
-          className={`grid min-w-0 items-start gap-5 ${ordersSide ? ordersSideClass : ''}`}
+          role='tablist'
+          aria-label='订阅产品'
+          className='inline-flex w-fit items-center gap-1 rounded-lg border bg-card p-1 shadow-xs'
         >
-          <section className='min-w-0 space-y-4 rounded-2xl border bg-card p-4 text-card-foreground shadow-sm sm:p-5'>
-            <div className='flex items-center justify-between gap-3'>
-              <h2 className='min-w-0 flex-1 text-base leading-6 font-semibold'>
+          {(
+            [
+              ['crag-v2', 'Claude CRAG'],
+              ['craggemini', 'CRAGGemini'],
+            ] as const
+          ).map(([key, label]) => {
+            const active = activeProduct === key
+            return (
+              <button
+                key={key}
+                type='button'
+                role='tab'
+                aria-selected={active}
+                onClick={() => {
+                  if (!active) onSwitchProduct?.(key)
+                }}
+                className={`inline-flex h-8 items-center rounded-md px-3 text-sm font-medium transition-colors ${
+                  active
+                    ? 'bg-primary text-primary-foreground shadow-xs'
+                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                }`}
+              >
+                {label}
+              </button>
+            )
+          })}
+        </div>
+
+        <section
+          aria-label={
+            isGemini ? 'CRAGGemini 订阅与席位概况' : 'CRAG 订阅与运行概况'
+          }
+          className='overflow-hidden rounded-xl border bg-card shadow-xs'
+        >
+          <dl className='grid grid-cols-2 gap-px bg-border sm:grid-cols-3 lg:grid-cols-5'>
+            {summaryFields.map(([label, value], index) => (
+              <div key={label} className='min-w-0 bg-card px-4 py-3'>
+                <dt className='text-xs text-muted-foreground'>{label}</dt>
+                <dd className='mt-1 font-semibold wrap-anywhere tabular-nums'>
+                  {index === 0 ? (
+                    <span className='inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary'>
+                      {value}
+                    </span>
+                  ) : (
+                    value
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t px-4 py-2 text-xs text-muted-foreground'>
+            <p className='min-w-0'>
+              {isGemini
+                ? 'CRAGGemini 订阅与 Claude CRAG 互相独立，仅用于本机 Google OAuth Gemini 环境席位，不占用 Claude 槽位。'
+                : '本机与集群的 Docker、KVM 槽共享同一份订阅额度'}
+            </p>
+            <span className='font-medium text-primary'>
+              {isGemini
+                ? '前往 Gemini 宿主环境管理席位'
+                : '前往内核页切换 VM 内核'}
+            </span>
+          </div>
+        </section>
+
+        <section
+          aria-label='购买订阅预览'
+          className='min-w-0 space-y-4 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'
+        >
+          <div className='flex flex-wrap items-start justify-between gap-3'>
+            <div className='min-w-0 flex-1 space-y-1'>
+              <h2 className='text-lg leading-6 font-semibold'>
                 {copy('plans_title')}
               </h2>
+              <p className='text-sm text-muted-foreground'>
+                选择套餐后，点击付款方式并在确认弹窗中核对信息后进入收银台。
+              </p>
+            </div>
+            <div className='flex items-center gap-2'>
               {plans.length ? (
-                <span className='shrink-0 rounded-full bg-muted px-2 py-0.5 text-xs leading-5 text-muted-foreground tabular-nums'>
+                <span className='shrink-0 rounded-full bg-muted px-2.5 py-0.5 text-xs leading-5 text-muted-foreground tabular-nums'>
                   {plans.length} 个套餐
                 </span>
               ) : null}
+              <span className={previewChip}>
+                <RefreshCw className='size-3' aria-hidden />
+                刷新套餐
+              </span>
             </div>
-            {empty ? (
-              <p className='rounded-xl border border-dashed px-4 py-6 text-center text-sm text-muted-foreground'>
-                {copy('empty_plans_text')}
-              </p>
-            ) : null}
-            {commerce ? (
-              <CommerceRulesSummary rules={commerce} />
-            ) : edit ? (
-              <p className='flex items-center gap-1.5 text-xs text-muted-foreground'>
-                <Info className='size-3.5 shrink-0' aria-hidden />
-                自定义计价未启用或规则未完整。
-              </p>
-            ) : null}
-            <div className={planGrid}>{plans.map(card)}</div>
-            {customEnabled ? (
-              <label className='flex cursor-pointer items-start gap-3 rounded-xl border bg-card p-4 text-sm shadow-xs transition-colors hover:border-primary/50 has-checked:border-primary has-checked:bg-primary/5 has-checked:ring-2 has-checked:ring-primary/20'>
+          </div>
+
+          {empty ? (
+            <p className='rounded-xl border border-dashed px-4 py-6 text-center text-sm text-muted-foreground'>
+              {copy('empty_plans_text')}
+            </p>
+          ) : null}
+          {commerce ? (
+            <CommerceRulesSummary rules={commerce} />
+          ) : edit ? (
+            <p className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+              <Info className='size-3.5 shrink-0' aria-hidden />
+              自定义计价未启用或规则未完整。
+            </p>
+          ) : null}
+
+          <div className={planGrid}>{plans.map(card)}</div>
+
+          {customEnabled ? (
+            <fieldset className='space-y-3 rounded-xl border bg-card px-4 py-3.5 shadow-xs'>
+              <legend className='px-1 text-sm font-medium'>
+                {copy('custom_title')}
+              </legend>
+              <label className='flex cursor-pointer items-start gap-3 text-sm'>
                 <input
                   type='radio'
                   name='preview-plan'
                   aria-label='选择自定义套餐'
                   checked={selected === 'custom'}
                   onChange={() => onPick('custom')}
-                  className='mt-1 size-4 accent-primary'
+                  className='mt-0.5 size-4 accent-primary'
                 />
-                <span className='grid gap-1'>
-                  <span className='text-[15px] font-semibold'>
-                    {copy('custom_title')}
-                  </span>
-                  <span className='text-[13px] text-muted-foreground'>
+                <span className='grid gap-0.5'>
+                  <span className='font-medium'>选择自定义套餐</span>
+                  <span className='text-xs text-muted-foreground'>
                     {commerce.min_slots ?? 1}–{commerce.max_slots} 槽位 ·{' '}
                     {commerce.min_months ?? 1}–{commerce.max_months} 个月
                   </span>
                 </span>
               </label>
-            ) : null}
-            {edit && hiddenPlan ? (
-              <section
-                aria-label='下架套餐编辑区'
-                className='space-y-3 rounded-xl border border-dashed bg-muted/40 p-3'
+              <div className='grid max-w-xl gap-3 sm:grid-cols-2'>
+                <div className='grid gap-1 text-xs text-muted-foreground'>
+                  <span>{unitLabel}数</span>
+                  <div className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground tabular-nums'>
+                    {commerce.min_slots ?? 1}
+                  </div>
+                </div>
+                <div className='grid gap-1 text-xs text-muted-foreground'>
+                  <span>月数</span>
+                  <div className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground tabular-nums'>
+                    {commerce.min_months ?? 1}
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+          ) : null}
+
+          {!isGemini ? (
+            <details className='rounded-md border px-3 text-sm'>
+              <summary className='cursor-pointer py-2 font-medium'>
+                自动激活（新订单）
+                <span className='ms-2 font-normal text-muted-foreground'>
+                  未启用，仅领取兑换码
+                </span>
+              </summary>
+              <p className='pb-3 text-xs text-muted-foreground'>
+                交付后可自动兑换并绑定到指定 VM 槽位，不更改 VM 的内核选择。
+              </p>
+            </details>
+          ) : null}
+
+          {!empty ? (
+            <div className='flex flex-wrap items-center justify-between gap-3 border-t pt-4'>
+              <div
+                role='group'
+                aria-label='付款方式'
+                className='flex flex-wrap gap-2'
               >
-                <h3 className='flex items-center gap-1.5 text-xs font-medium text-muted-foreground'>
-                  <EyeOff className='size-3.5' aria-hidden />
-                  已下架 · 仅编辑展示，不出现在买家页
-                </h3>
-                {card(hiddenPlan)}
-              </section>
-            ) : null}
-          </section>
-          <section className='min-w-0 space-y-4 rounded-2xl border bg-card p-4 text-card-foreground shadow-sm sm:p-5'>
-            <h2 className='text-base font-semibold'>{copy('orders_title')}</h2>
+                <span className='inline-flex h-10 min-w-24 items-center justify-center rounded-md bg-primary/85 px-4 text-sm font-medium text-primary-foreground opacity-80'>
+                  微信支付
+                </span>
+                <span className='inline-flex h-10 min-w-24 items-center justify-center rounded-md border bg-background px-4 text-sm font-medium text-foreground opacity-80'>
+                  支付宝
+                </span>
+              </div>
+              <span className='text-xs text-muted-foreground'>
+                {commerce
+                  ? '支持优惠码实时报价 · 点击后弹窗确认再跳转收银台'
+                  : '付款后自动直充到当前宿主机并记录云端订单'}
+              </span>
+            </div>
+          ) : null}
+
+          {edit && hiddenPlan ? (
+            <section
+              aria-label='下架套餐编辑区'
+              className='space-y-3 rounded-xl border border-dashed bg-muted/40 p-3'
+            >
+              <h3 className='flex items-center gap-1.5 text-xs font-medium text-muted-foreground'>
+                <EyeOff className='size-3.5' aria-hidden />
+                已下架 · 仅编辑展示，不出现在买家页
+              </h3>
+              {card(hiddenPlan)}
+            </section>
+          ) : null}
+        </section>
+
+        <div
+          className={`grid min-w-0 items-start gap-5 ${ordersSide ? ordersSideClass : ''}`}
+        >
+          <section className='min-w-0 space-y-4 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'>
+            <div className='flex items-center justify-between gap-2'>
+              <h2 className='text-base font-semibold'>
+                {copy('orders_title')}
+              </h2>
+              <span className={previewChip}>刷新订单</span>
+            </div>
             <div className='flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-7 text-center'>
               <ReceiptText
                 className='size-6 text-muted-foreground/70'
@@ -460,79 +688,104 @@ export function PreviewCanvas({
               {edit && !customEnabled ? <p>{copy('custom_title')}</p> : null}
             </section>
           </section>
-        </div>
-        <section
-          aria-label='兑换码预览'
-          className='mt-5 min-w-0 space-y-4 rounded-2xl border bg-card p-4 text-card-foreground shadow-sm sm:p-5'
-        >
-          <div className='flex flex-wrap items-center justify-between gap-2'>
-            <div className='flex items-center gap-2'>
-              <KeyRound className='size-4 text-primary' aria-hidden />
-              <h2 className='text-base font-semibold'>
-                兑换码兑换（CRAG / CRAGGemini）
-              </h2>
-            </div>
-            <span className='rounded-full bg-violet-500/10 px-2.5 py-0.5 text-xs font-medium text-violet-700 ring-1 ring-violet-500/20 ring-inset dark:text-violet-300'>
-              支持多码叠加
-            </span>
-          </div>
-          {!plans.some((plan) => plan.product === 'craggemini') ? (
-            <div
-              data-sku={CRAG_GEMINI_DEFAULT_PLAN.sku}
-              className='flex flex-wrap items-start justify-between gap-3 rounded-xl border border-sky-500/25 bg-sky-500/5 p-4 text-sm'
+
+          <div className='min-w-0 space-y-4'>
+            <section
+              aria-label='宿主机身份与云端历史订单预览'
+              className='space-y-3 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'
             >
-              <div className='min-w-0 space-y-1'>
-                <div className='flex flex-wrap items-center gap-1.5'>
-                  <span className='font-semibold'>
-                    {CRAG_GEMINI_DEFAULT_PLAN.name}
-                  </span>
-                  <span className='inline-flex items-center rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] leading-4 font-medium text-sky-700 ring-1 ring-sky-500/20 ring-inset dark:text-sky-300'>
-                    CRAGGemini
-                  </span>
-                  <span className='inline-flex items-center rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] leading-4 font-medium text-violet-700 ring-1 ring-violet-500/20 ring-inset dark:text-violet-300'>
-                    可叠加
-                  </span>
-                  <span className='inline-flex items-center rounded-full bg-background px-2 py-0.5 text-[11px] leading-4 font-medium text-muted-foreground tabular-nums ring-1 ring-border ring-inset'>
-                    {yuan(CRAG_GEMINI_UNIT_PRICE_MINOR)} / 槽
-                  </span>
+              <div className='flex flex-wrap items-start justify-between gap-2'>
+                <div>
+                  <h2 className='text-base font-semibold'>
+                    {isGemini
+                      ? 'CRAGGemini 宿主机身份与云端历史订单'
+                      : '宿主机身份与云端历史订单'}
+                  </h2>
+                  <p className='mt-0.5 text-xs leading-5 text-muted-foreground'>
+                    以宿主机 ID
+                    为唯一认证身份；购买付款后自动追加额度，历史订单永久云端留痕并支持一键原价续费。
+                  </p>
                 </div>
-                <p className='text-xs leading-5 text-muted-foreground'>
-                  {CRAG_GEMINI_DEFAULT_PLAN.description}
-                </p>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span className={previewChip}>
+                    <ArrowRightLeft className='size-3' aria-hidden />
+                    迁移宿主机 ID
+                  </span>
+                  <span className={previewChip}>刷新云端记录</span>
+                </div>
               </div>
-              <div className='text-end tabular-nums'>
-                <span className='block text-lg font-bold tracking-tight'>
-                  {yuan(CRAG_GEMINI_DEFAULT_PLAN.amount_minor)}
+              <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs'>
+                <span className='font-medium text-muted-foreground'>
+                  当前宿主机 ID
                 </span>
-                <span className='block text-xs text-muted-foreground'>
-                  1 个月 · 10 槽位
-                </span>
+                <code className='font-mono text-foreground'>
+                  00000000…（预览示例）
+                </code>
               </div>
-            </div>
-          ) : null}
-          <div className='grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]'>
-            <input
-              type='text'
-              readOnly
-              value=''
-              placeholder='输入 CRAGR1.… 宿主机兑换码（支持 1个月/10槽可叠加码与 7天/10槽测试码）'
-              aria-label='兑换码预览输入'
-              className='h-9 w-full rounded-md border bg-muted/40 px-3 text-sm text-foreground placeholder:text-muted-foreground'
-            />
-            <button
-              type='button'
-              aria-disabled='true'
-              className='inline-flex h-9 items-center justify-center rounded-md border bg-primary/10 px-4 text-sm font-medium text-primary'
+              <p className='text-xs leading-5 text-muted-foreground'>
+                购买付款完成后自动记录实付金额、{unitLabel}
+                与有效期；旧机换新可点右上角「迁移宿主机 ID」一键无冷却迁入。
+              </p>
+            </section>
+
+            <section
+              aria-label={
+                isGemini ? '本机 CRAGGemini 订阅预览' : '本机订阅预览'
+              }
+              className='space-y-3 rounded-xl border bg-card p-4 text-card-foreground shadow-xs sm:p-5'
             >
-              兑换 CRAGGemini
-            </button>
+              <div className='flex items-center justify-between gap-2'>
+                <h2 className='text-base font-semibold'>
+                  {isGemini ? '本机 CRAGGemini 订阅' : '本机订阅'}
+                </h2>
+                <span className={previewChip}>
+                  {isGemini ? '刷新并同步订阅' : '刷新本机订阅'}
+                </span>
+              </div>
+              <div className='grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]'>
+                <input
+                  type='text'
+                  readOnly
+                  value=''
+                  placeholder={
+                    isGemini
+                      ? '输入 CRAGR1.… CRAGGemini 宿主机兑换码（支持多码叠加）'
+                      : '输入 CRAGR1.… 订阅使用券（自动识别 Claude / CRAGGemini）'
+                  }
+                  aria-label='兑换码预览输入'
+                  className='h-9 w-full rounded-md border bg-muted/40 px-3 text-sm text-foreground placeholder:text-muted-foreground'
+                />
+                <span className='inline-flex h-9 items-center justify-center rounded-md border bg-primary/10 px-4 text-sm font-medium text-primary'>
+                  {isGemini ? '兑换 CRAGGemini' : '兑换到本机'}
+                </span>
+              </div>
+              {isGemini ? (
+                <div className='grid gap-2 border-t pt-3 sm:grid-cols-[minmax(0,1fr)_auto]'>
+                  <input
+                    type='text'
+                    readOnly
+                    value=''
+                    placeholder='换机凭订单号取回订阅（输入原购买订单号 UUID）'
+                    aria-label='按订单号取回预览输入'
+                    className='h-9 w-full rounded-md border bg-muted/40 px-3 text-sm text-foreground placeholder:text-muted-foreground'
+                  />
+                  <span className={previewChip}>按订单号取回订阅</span>
+                </div>
+              ) : (
+                <div className='rounded-md border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs leading-5 text-muted-foreground'>
+                  <strong className='font-medium text-foreground'>
+                    CRAGGemini 兑换码说明：
+                  </strong>
+                  1 个月 / 10
+                  槽兑换码（¥100，¥10/槽，支持多码叠加）；首批测试支持 7 天 / 10
+                  槽测试兑换码（单码可用 100 次，不同宿主机各 1
+                  次、同机幂等）。可直接在此输入兑换，或点右上角「兑换
+                  CRAGGemini」完成兑换。
+                </div>
+              )}
+            </section>
           </div>
-          <p className='text-xs leading-5 text-muted-foreground'>
-            首批测试支持 7 天 / 10 槽测试兑换码（单码可用 100
-            次，同宿主机重复兑换幂等不额外扣次，可与 1 个月 / 10
-            槽兑换码叠加）。 仅画布预览，不发起真实兑换。
-          </p>
-        </section>
+        </div>
       </div>
     </main>
   )
