@@ -821,6 +821,11 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// Keep namespace and name separate: a dotted name is not a namespace alias.
+function responsesToolIdentity(name, namespace) {
+  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
+}
+
 // Native wire names are already final. Validate only this turn's declarations;
 // history and normalized IR aliases must not authorize additional native calls.
 function nativeToolContract(body, protocol) {
@@ -917,8 +922,7 @@ function nativeToolContract(body, protocol) {
                 : tool.name) || '',
             ).trim()
       if (!rawName) return
-      declared.add(rawName)
-      if (ns && ns !== 'functions') declared.add(`${ns}.${rawName}`)
+      declared.add(responsesToolIdentity(rawName, ns))
     }
     for (const tool of tools) addResponsesTool(tool)
     const tc = body?.tool_choice
@@ -946,8 +950,7 @@ function nativeToolContract(body, protocol) {
                 : ''
             const nm = item?.name || item?.function?.name || item?.custom?.name || ''
             if (nm) {
-              allowed.add(nm)
-              if (ns) allowed.add(`${ns}.${nm}`)
+              allowed.add(responsesToolIdentity(nm, ns))
             }
           }
         }
@@ -967,8 +970,7 @@ function nativeToolContract(body, protocol) {
       const ns = typeof tc.namespace === 'string' && tc.namespace && tc.namespace !== 'functions' ? tc.namespace : ''
       const nm = tc.name || tc.function?.name || tc.custom?.name || ''
       if (nm) {
-        const allowed = new Set([nm])
-        if (ns) allowed.add(`${ns}.${nm}`)
+        const allowed = new Set([responsesToolIdentity(nm, ns)])
         return { declared, allowed, disabled: false, required: declared.size > 0 }
       }
       if (tc.type === 'none' || tc.type === 'required') {
@@ -1432,7 +1434,13 @@ async function consumePassthroughStreamResponse(
         } else {
           return false
         }
-        if (toolName) validateToolCall(toolName)
+        if (toolName) {
+          validateToolCall(
+            type === 'function_call' || type === 'custom_tool_call'
+              ? responsesToolIdentity(toolName, item.namespace)
+              : toolName,
+          )
+        }
         const dedupeKey =
           (typeof item.call_id === 'string' && item.call_id) ||
           (typeof item.id === 'string' && item.id) ||
@@ -1457,6 +1465,7 @@ async function consumePassthroughStreamResponse(
             id: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
             signedId: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
             name: toolName,
+            ...(item.namespace ? { namespace: item.namespace } : {}),
             args: parsedArgs,
           })
         }
