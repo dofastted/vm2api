@@ -2,6 +2,7 @@ import {
   memo,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
 } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -31,6 +32,7 @@ import {
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
+import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
 import { meQueryOptions } from '@/features/auth/queries'
@@ -602,11 +604,15 @@ export const VmBlade = memo(function VmBlade({
   accounts,
   size,
   now,
+  selected = false,
+  onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   size: Exclude<RackSize, 's'>
   now: number
+  selected?: boolean
+  onToggleSelect?: (shiftKey: boolean) => void
 }) {
   const open = useOpenOnKey(vm)
   const actions = useVmActions()
@@ -616,11 +622,30 @@ export const VmBlade = memo(function VmBlade({
   const state = bladeState(vm)
   const large = size === 'l'
   const restricted = zoneOf(vm) === 'restricted'
+  const cardInteract = onToggleSelect
+    ? {
+        onClick: (e: MouseEvent<HTMLElement>) => {
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key !== 'Enter' && e.key !== ' ') return
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+      }
+    : open
   return (
     <article
       role='button'
       tabIndex={0}
-      aria-label={`查看 ${vm.id} 详情`}
+      aria-label={
+        onToggleSelect
+          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
+          : `查看 ${vm.id} 详情`
+      }
+      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
         'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] transition-[background-color,box-shadow] duration-150 ease-out hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
@@ -629,14 +654,37 @@ export const VmBlade = memo(function VmBlade({
           ? 'gap-2.5 px-3 ps-3.5 pt-3 pb-2'
           : 'gap-2 px-2.5 ps-3 pt-2.5 pb-1.5',
         BLADE_STATE_CLASS[state],
-        zoneOf(vm) === 'off' && 'opacity-80'
+        zoneOf(vm) === 'off' && 'opacity-80',
+        selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...open}
+      {...cardInteract}
     >
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
-        <div className='col-span-2 min-w-0'>
+        <div
+          className={cn(
+            'min-w-0',
+            onToggleSelect ? 'col-span-1' : 'col-span-2'
+          )}
+        >
           <VmAccountIdentity vm={vm} />
         </div>
+        {onToggleSelect ? (
+          <span
+            className='shrink-0 self-start pt-0.5'
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <Checkbox
+              checked={selected}
+              tabIndex={-1}
+              aria-label={`选择 ${vm.name || vm.id}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect(e.shiftKey)
+              }}
+            />
+          </span>
+        ) : null}
         <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
           <GeminiMockBadge vm={vm} />
           <SupplierBadge

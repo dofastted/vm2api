@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, type KeyboardEvent, type MouseEvent } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { resetCountdown } from '@/lib/fable-status'
@@ -6,6 +6,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import { cn } from '@/lib/utils'
 import { vmCostLedger } from '@/lib/vm-usage'
+import { Checkbox } from '@/components/ui/checkbox'
 import { RISK_SOLID, riskFg, riskLevel } from '@/features/vm/usage-meter'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
 import {
@@ -72,10 +73,14 @@ export const VmUnit = memo(function VmUnit({
   vm,
   accounts,
   now,
+  selected = false,
+  onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
+  selected?: boolean
+  onToggleSelect?: (shiftKey: boolean) => void
 }) {
   const open = useOpenOnKey(vm)
   const state = bladeState(vm)
@@ -92,23 +97,62 @@ export const VmUnit = memo(function VmUnit({
         ? geminiStatus?.authorization.text || '未授权'
         : NOTE[state]
     : NOTE[state]
+  const cardInteract = onToggleSelect
+    ? {
+        onClick: (e: MouseEvent<HTMLElement>) => {
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key !== 'Enter' && e.key !== ' ') return
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+      }
+    : open
   return (
     <article
       role='button'
       tabIndex={0}
-      aria-label={`查看 ${vm.id} 详情`}
+      aria-label={
+        onToggleSelect
+          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
+          : `查看 ${vm.id} 详情`
+      }
+      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
         'relative grid min-h-[136px] min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto] gap-x-2 gap-y-1 rounded-[9px] px-2.5 ps-3 pt-2 pb-1.5 shadow-[inset_0_0_0_1px_var(--hairline)] transition-colors duration-150 ease-out hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
         "before:absolute before:top-2.5 before:left-0 before:h-3.5 before:w-0.5 before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
         BLADE_STATE_CLASS[state],
-        zoneOf(vm) === 'off' && 'opacity-80'
+        zoneOf(vm) === 'off' && 'opacity-80',
+        selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...open}
+      {...cardInteract}
     >
-      <div className='col-span-2 min-w-0'>
+      <div
+        className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
+      >
         <VmAccountIdentity vm={vm} />
       </div>
+      {onToggleSelect ? (
+        <span
+          className='shrink-0 self-start pt-0.5'
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
+          <Checkbox
+            checked={selected}
+            tabIndex={-1}
+            aria-label={`选择 ${vm.name || vm.id}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleSelect(e.shiftKey)
+            }}
+          />
+        </span>
+      ) : null}
       {vm.gemini ? (
         <div className='col-span-2 min-w-0'>
           <GeminiSlotStatus vm={vm} inline />
