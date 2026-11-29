@@ -224,16 +224,16 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   try {
     const boot = hotReload
       ? await (async () => {
-        const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, prior), {
-          allowMissingCredential: true,
-        })
-        return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
-      })()
+          const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, prior), {
+            allowMissingCredential: true,
+          })
+          return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
+        })()
       : await (ops.startSlotReady || startSlotReady)(prior, projectRoot, {
-        routing,
-        allowMissingCredential: true,
-        useInstalledCrag: true,
-      })
+          routing,
+          allowMissingCredential: true,
+          useInstalledCrag: true,
+        })
     if (
       healthy(boot) &&
       boot.rust?.ok === true &&
@@ -508,7 +508,7 @@ export async function installKernelTargets({
               if (slotArch !== 'amd64') {
                 try {
                   hasAmd64 = Boolean(cragV2PackageRoot(projectRoot, 'amd64'))
-                } catch { }
+                } catch {}
               }
               return failure(
                 target,
@@ -759,9 +759,9 @@ export async function installKernelTargets({
             const laid = baked
               ? await (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel)
               : await (ops.materializeResolvedKernel || materializeResolvedKernel)(projectRoot, candidate, {
-                ...owner,
-                routing,
-              })
+                  ...owner,
+                  routing,
+                })
             if (!laid?.ok) {
               interrupted = baked && INTERRUPTED_COMMAND.test(laid?.code || '')
               return failure(target, laid?.code || phase, laid?.error || '内核文件安装失败', stopped)
@@ -832,19 +832,19 @@ export async function installKernelTargets({
             bootAttempted = true
             const boot = hotReload
               ? await (async () => {
-                const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, saved), {
-                  allowMissingCredential: true,
-                })
-                return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
-              })()
+                  const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, saved), {
+                    allowMissingCredential: true,
+                  })
+                  return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
+                })()
               : await (ops.startSlotReady || startSlotReady)(saved, projectRoot, {
-                routing,
-                ...(containerImageOutdated ? { recreate: true } : {}),
-                ...(target.kernel === 'crag' && {
-                  allowMissingCredential: true,
-                  ...(!baked && { useInstalledCrag: true }),
-                }),
-              })
+                  routing,
+                  ...(containerImageOutdated ? { recreate: true } : {}),
+                  ...(target.kernel === 'crag' && {
+                    allowMissingCredential: true,
+                    ...(!baked && { useInstalledCrag: true }),
+                  }),
+                })
             if (cancelled()) return cancelled()
             if (!healthy(boot) || (target.kernel === 'crag' && boot.rust?.skipped === true)) {
               interrupted = baked && INTERRUPTED_COMMAND.test(boot?.code || '')
@@ -924,11 +924,11 @@ export async function installKernelTargets({
           return result.id === target.id
             ? result
             : failure(
-              target,
-              result.code || 'crag_runtime_admission_failed',
-              ADMISSION_ERRORS.get(result.code) || result.error || 'CRAG 运行准入失败',
-              stopped,
-            )
+                target,
+                result.code || 'crag_runtime_admission_failed',
+                ADMISSION_ERRORS.get(result.code) || result.error || 'CRAG 运行准入失败',
+                stopped,
+              )
         } catch (error) {
           interrupted = clusterVm && INTERRUPTED_COMMAND.test(error?.code || '')
           return failure(
