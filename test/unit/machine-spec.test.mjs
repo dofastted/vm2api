@@ -188,3 +188,68 @@ test('1536m is a standard slot memory step between 1g and 2g', () => {
   assert.equal(slotMemory({ machine: { memory: '1536m' } }, {}), '1536m')
   assert.equal(validateVmConfigPatch({ machine: { memory: '1536m' } }).ok, true)
 })
+
+test('slot creation defaults normalize, enforce cross-field invariants, and validate strictly', () => {
+  const defaults = normalizeVmConfig({})
+  assert.equal(defaults.default_platform, 'anthropic')
+  assert.equal(defaults.default_dataplane, 'wrap')
+  assert.equal(defaults.default_kernel, 'ubuntu-24.04')
+  assert.equal(defaults.default_region, 'auto')
+  assert.equal(defaults.default_locale, 'en_US.UTF-8')
+
+  const custom = normalizeVmConfig({
+    default_platform: 'anthropic',
+    default_dataplane: 'crag',
+    default_kernel: 'debian-12',
+    default_region: 'us-west',
+    default_locale: 'zh_CN.UTF-8',
+  })
+  assert.equal(custom.default_platform, 'anthropic')
+  assert.equal(custom.default_dataplane, 'crag')
+  assert.equal(custom.default_kernel, 'debian-12')
+  assert.equal(custom.default_region, 'us-west')
+  assert.equal(custom.default_locale, 'zh_CN.UTF-8')
+
+  // CRAG Debian 13 forces CRAG dataplane on Claude and normalizes debian-13 alias.
+  const cragOs = normalizeVmConfig({
+    default_platform: 'anthropic',
+    default_dataplane: 'wrap',
+    default_kernel: 'debian-13',
+  })
+  assert.equal(cragOs.default_kernel, 'crag-debian13')
+  assert.equal(cragOs.default_dataplane, 'crag')
+
+  // OpenAI drops CRAG dataplane and CRAG Debian 13 OS back to safe defaults.
+  const gpt = normalizeVmConfig({
+    default_platform: 'openai',
+    default_dataplane: 'crag',
+    default_kernel: 'crag-debian13',
+  })
+  assert.equal(gpt.default_platform, 'openai')
+  assert.equal(gpt.default_dataplane, 'wrap')
+  assert.equal(gpt.default_kernel, 'ubuntu-24.04')
+
+  assert.equal(
+    validateVmConfigPatch({
+      default_platform: 'anthropic',
+      default_dataplane: 'crag',
+      default_kernel: 'fedora-41',
+      default_region: 'ap-east',
+      default_locale: 'ja_JP.UTF-8',
+    }).ok,
+    true,
+  )
+  assert.equal(validateVmConfigPatch({ default_platform: 'gemini' }).ok, false)
+  assert.equal(validateVmConfigPatch({ default_dataplane: 'cc' }).ok, false)
+  assert.equal(validateVmConfigPatch({ default_kernel: 'alpine' }).ok, false)
+  assert.equal(validateVmConfigPatch({ default_region: 'mars' }).ok, false)
+  assert.equal(validateVmConfigPatch({ default_locale: 'fr_FR.UTF-8' }).ok, false)
+  assert.equal(
+    validateVmConfigPatch({ default_platform: 'openai', default_dataplane: 'crag' }).ok,
+    false,
+  )
+  assert.equal(
+    validateVmConfigPatch({ default_platform: 'openai', default_kernel: 'crag-debian13' }).ok,
+    false,
+  )
+})

@@ -375,8 +375,16 @@ export type VmRoutingSmbios = {
   family: string
 }
 
+export type VmDefaultPlatform = 'anthropic' | 'openai'
+export type VmDefaultDataplane = 'wrap' | 'crag'
+
 export type VmRoutingConfig = {
+  default_platform: VmDefaultPlatform
+  default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_kernel: string
+  default_region: string
+  default_locale: string
   memory: string
   vcpus: number
   disk_gb: number
