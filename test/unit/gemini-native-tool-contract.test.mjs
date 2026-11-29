@@ -1,3 +1,4 @@
+import { createGeminiInferenceEvidence } from '../../src/lib/gemini/inference-evidence.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
@@ -35,12 +36,15 @@ function fixture({
   attemptsRepo,
   getRoutingConfig,
   native = false,
+  inferenceEvidence,
+  onDispatch,
 } = {}) {
   let calls = 0
   const logs = []
   const directCalls = []
   const openStream = () => {
     calls++
+    onDispatch?.(scheduler.inflightOf(envIds[0]))
     return Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
   }
   const scheduler = createGeminiScheduler({
@@ -62,12 +66,14 @@ function fixture({
         }
       : undefined,
     slotPrefs,
+    inferenceEvidence,
     poolScheduler,
     attemptsRepo,
     getRoutingConfig,
     callHost: async (op, args) => {
       const env = {
         id: args?.id || envIds[0],
+        inference_binding: 'a'.repeat(64),
         proxy_id: 'px',
         auth_method: 'oauth',
         auth_state: 'authorized',
@@ -81,6 +87,7 @@ function fixture({
     },
     callHostStream: async () => {
       calls++
+      onDispatch?.(scheduler.inflightOf(envIds[0]))
       return Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
     },
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
@@ -1064,3 +1071,59 @@ for (const stream of [false, true]) {
     }
   })
 }
+
+for (const native of [false, true]) {
+  test(`business completion evidence and in-flight count cover native=${native}`, async () => {
+    const inferenceEvidence = createGeminiInferenceEvidence()
+    const observed = []
+    const f = fixture({
+      native,
+      inferenceEvidence,
+      onDispatch: (n) => observed.push(n),
+      frames: [
+        frame(
+          native
+            ? { choices: [{ delta: { content: 'Hello' }, finish_reason: 'stop' }] }
+            : { candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] },
+        ),
+      ],
+    })
+    const res = await f.call(
+      { model, messages: [{ role: 'user', content: 'hello' }], stream: false },
+      { path: '/v1/chat/completions' },
+    )
+    assert.equal(res.status, 200)
+    assert.deepEqual(observed, [1])
+    assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+    const evidence = f.scheduler.completionEvidence(
+      { id: 'env-validation', inference_binding: 'a'.repeat(64) },
+      'socks5h://192.0.2.1:1080',
+    )
+    assert.equal(evidence?.valid, true)
+    assert.equal(evidence.model, model)
+  })
+}
+
+test('a late native error cannot become completion evidence or leak in-flight count', async () => {
+  const f = fixture({
+    native: true,
+    frames: [
+      frame({ choices: [{ delta: { content: 'partial' }, finish_reason: null }] }),
+      frame({ error: { code: 400, message: 'bad request' } }),
+    ],
+  })
+  const response = await f.call(
+    { model, messages: [{ role: 'user', content: 'hello' }], stream: false },
+    { path: '/v1/chat/completions' },
+  )
+  assert.ok(response.status >= 400)
+  assert.equal(f.calls, 1)
+  assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+  assert.equal(
+    f.scheduler.completionEvidence(
+      { id: 'env-validation', inference_binding: 'a'.repeat(64) },
+      'socks5h://192.0.2.1:1080',
+    ),
+    null,
+  )
+})

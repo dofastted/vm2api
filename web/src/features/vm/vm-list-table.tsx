@@ -29,6 +29,11 @@ import { credentialRegistrationOf } from '@/lib/cred-type'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
+  geminiQuotaLabel,
+  geminiEvidenceDetail,
+  geminiBusinessEvidenceValid,
+} from '@/lib/gemini-account-status'
+import {
   geminiAccountStatus,
   geminiEligibilityNotice,
   geminiInferenceErrorAction,
@@ -136,16 +141,25 @@ function geminiSchedSummary(vm: Vm): {
     lastInference?.state === 'failed'
       ? geminiInferenceErrorAction(lastInference.error_code)
       : null
-  const at = lastInference?.finished_at ?? lastInference?.started_at
-  const age = at ? fmtAgo(at) || at : ''
-  const run = lastInference
-    ? [lastInference.model, age].filter(Boolean).join(' · ')
+  const business = geminiBusinessEvidenceValid(environment)
+    ? environment.last_business_success
     : null
+  const at =
+    business?.finished_at ??
+    lastInference?.finished_at ??
+    lastInference?.started_at
+  const age = at ? fmtAgo(at) || at : ''
+  const run = business
+    ? ['业务', business.model, age].filter(Boolean).join(' · ')
+    : lastInference
+      ? [lastInference.model, age].filter(Boolean).join(' · ')
+      : null
   const warnText = notice?.label ?? failed
   const aside = blocker ? authorization.text : modelsLabel
   const title = [
     status.tone.text,
     authorization.text,
+    status.accountCheck,
     modelsLabel,
     blocker ??
       (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
@@ -156,13 +170,24 @@ function geminiSchedSummary(vm: Vm): {
     notice ? `${notice.label}：${notice.action}` : null,
     [inference.text, run, failed].filter(Boolean).join(' · '),
     failureAction,
-    '仅显示最近一次宿主推理，不代表公共 API 端到端验证',
+    geminiEvidenceDetail(environment),
+    geminiQuotaLabel(environment),
+    environment.quota_status?.exhausted_models.join('、'),
+    environment.quota_status?.checked_at
+      ? `额度更新时间：${environment.quota_status.checked_at}`
+      : null,
+    environment.quota_status?.reset_at
+      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
+      : null,
+    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
+    '5H/7D 百分比是最紧张窗口的已用比例，不代表整个账号额度',
   ]
     .filter(Boolean)
     .join('\n')
   const text =
     vm.restriction_text ||
     blocker ||
+    geminiQuotaLabel(environment) ||
     (environment.auth_state === 'disabled'
       ? '已停用'
       : environment.schedulable === false
@@ -391,10 +416,10 @@ type RowData = {
   hReq: number
   win: Partial<Record<WindowKey, WindowReadout>>
   today: number
-  seatsUsed: number
+  seatsUsed: number | null
   seatsMax: number | null
-  queue: number
-  inflight: number
+  queue: number | null
+  inflight: number | null
   spend: number
   tokens: number
   perReq: number | null
@@ -414,10 +439,12 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
     hReq: h.req,
     win,
     today: vmTodayStats(vm, accounts).req,
-    seatsUsed: Number(vm.seats_used) || 0,
+    seatsUsed:
+      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
     seatsMax: vm.seats_max == null ? null : Number(vm.seats_max),
-    queue: Number(vm.queue_depth) || 0,
-    inflight: vmRequestingCount(vm),
+    queue:
+      vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
+    inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
     spend: d7.cost,
     tokens: d7.tokens,
     perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
@@ -445,7 +472,8 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
   '7d': (r) => r.win['7d']?.pct ?? null,
   fable: (r) => r.win.fable?.pct ?? null,
   today: (r) => r.today,
-  seats: (r) => (r.seatsMax ? r.seatsUsed / r.seatsMax : null),
+  seats: (r) =>
+    r.seatsMax && r.seatsUsed != null ? r.seatsUsed / r.seatsMax : null,
   queue: (r) => r.queue,
   inflight: (r) => r.inflight,
   spend: (r) => r.spend,
@@ -497,7 +525,7 @@ const COLS: Col[] = [
     cell: (r) => (r.today ? fmtNum(r.today) : <span className={TERT}>0</span>),
   },
   {
-    label: '执行位',
+    label: '执行位/在途',
     sort: 'seats',
     num: true,
     cell: (r) =>
@@ -506,13 +534,14 @@ const COLS: Col[] = [
       ) : (
         <span
           className={cn(
-            r.seatsUsed >= r.seatsMax &&
+            r.seatsUsed != null &&
+              r.seatsUsed >= r.seatsMax &&
               r.seatsMax > 0 &&
               'font-semibold text-[color:var(--status-warn)]'
           )}
           title={seatTitle(r.vm)}
         >
-          {r.seatsUsed}/{r.seatsMax}
+          {r.seatsUsed ?? '—'}/{r.seatsMax}
         </span>
       ),
   },
@@ -521,7 +550,11 @@ const COLS: Col[] = [
     sort: 'queue',
     num: true,
     cell: (r) =>
-      r.queue ? (
+      r.queue == null ? (
+        <span className={TERT} title='未上报排队数'>
+          —
+        </span>
+      ) : r.queue ? (
         <b className='text-[color:var(--status-warn)]'>{r.queue}</b>
       ) : (
         <span className={TERT}>0</span>
@@ -531,7 +564,14 @@ const COLS: Col[] = [
     label: '请求中',
     sort: 'inflight',
     num: true,
-    cell: (r) => (r.inflight ? r.inflight : <span className={TERT}>0</span>),
+    cell: (r) =>
+      r.inflight == null ? (
+        <span className={TERT}>—</span>
+      ) : r.inflight ? (
+        r.inflight
+      ) : (
+        <span className={TERT}>0</span>
+      ),
   },
   {
     label: '7 天窗口花费',
@@ -680,6 +720,8 @@ type Agg = {
   used: number
   cap: number
   queue: number
+  unknownQueue: number
+  unknownSeats: number
   queued: number
   by: Record<VmZone, number>
   top: RowData | null
@@ -696,6 +738,8 @@ function aggregate(rows: RowData[]): Agg {
     used: 0,
     cap: 0,
     queue: 0,
+    unknownQueue: 0,
+    unknownSeats: 0,
     queued: 0,
     by: emptyZoneCounts(),
     top: null,
@@ -706,9 +750,11 @@ function aggregate(rows: RowData[]): Agg {
     a.req += r.hReq
     a.today += r.today
     a.spend += r.spend
-    a.used += r.seatsUsed
+    a.used += r.seatsUsed ?? 0
     a.cap += r.seatsMax ?? 0
-    a.queue += r.queue
+    a.queue += r.queue ?? 0
+    if (r.queue == null) a.unknownQueue++
+    if (r.seatsUsed == null) a.unknownSeats++
     if (r.queue) a.queued++
     a.by[zoneOf(r.vm)]++
     if (r.spend && (!a.top || r.spend > a.top.spend)) a.top = r
@@ -808,16 +854,28 @@ function SummaryBar({ a }: { a: Agg }) {
         k='执行位占用'
         v={
           <>
-            {a.used}
+            {a.unknownSeats ? '—' : a.used}
             <span className='text-muted-foreground'>/{a.cap}</span>
           </>
         }
-        x={a.cap ? `${Math.round((a.used / a.cap) * 100)}%` : ''}
+        x={
+          a.unknownSeats
+            ? `${a.unknownSeats} 台未上报`
+            : a.cap
+              ? `${Math.round((a.used / a.cap) * 100)}%`
+              : ''
+        }
       />
       <Kpi
         k='排队'
-        v={a.queue}
-        x={a.queued ? `${a.queued} 台有排队` : '无排队'}
+        v={a.unknownQueue ? '—' : a.queue}
+        x={
+          a.unknownQueue
+            ? `${a.unknownQueue} 台未上报`
+            : a.queued
+              ? `${a.queued} 台有排队`
+              : '无排队'
+        }
         tone={a.queue ? 'text-[color:var(--status-warn)]' : undefined}
       />
       {geminiZones.length > 0 ? (

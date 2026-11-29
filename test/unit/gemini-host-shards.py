@@ -879,3 +879,38 @@ with tempfile.TemporaryDirectory(prefix="gemini-shard-fallback-") as fb_tmp:
         assert fb_host._is_shard_isolated("shard-0") is False
 
 print("OK")
+
+# New worker health fields, old compatibility, explicit zero and unknowns.
+for pool, active, idle in [
+    ({"total_active_slots": 4, "total_idle_slots": 3}, 4, 3),
+    ({"active_slots": 2, "idle_slots": 1}, 2, 1),
+    ({"total_active_slots": 0, "active_slots": 8, "total_idle_slots": 0, "idle_slots": 9}, 0, 0),
+    ({}, None, None),
+    ({"total_active_slots": "4", "active_slots": 8, "total_idle_slots": -1}, None, None),
+    ({"total_active_slots": True, "total_idle_slots": 1.5}, None, None),
+]:
+    shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+    shard.shard_id = "fixture"
+    shard.policy = {"accounts_per_daemon": 50}
+    shard.members = {"env-a": {}}
+    shard.process = SimpleNamespace(pid=123)
+    shard.started_at = "2026-11-29T00:00:00Z"
+    shard.is_alive = lambda: True
+    shard.health = lambda **kwargs: {"ready": True, "pool": {**pool, "policy": {"strategy": "fill"}}}
+    result = shard.status_view()
+    assert result["active_slots"] == active, result
+    assert result["idle_slots"] == idle, result
+    host = impl.Host.__new__(impl.Host)
+    host.daemon_shards = {"fixture": shard}
+    host._shard_faults = {}
+    host.native_sessions = {"env-b": SimpleNamespace(
+        is_alive=lambda: True,
+        health=lambda **kwargs: {"pool": {**pool, "policy": {"strategy": "fill"}}},
+        native_tui=SimpleNamespace(pid=124),
+    )}
+    host.environments = {}
+    host.runtime_policy = impl.normalize_runtime_policy({})
+    host._use_sharded_daemon = lambda: True
+    result = host.daemon_status()
+    assert result["total_active_slots"] == (2 * active if active is not None else None), result
+    assert result["total_idle_slots"] == (2 * idle if idle is not None else None), result

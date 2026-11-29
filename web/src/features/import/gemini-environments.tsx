@@ -6,6 +6,7 @@ import { Check, Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import type { GeminiPanelEvidence } from '@/lib/gemini-account-status'
 import {
   type GeminiModelCatalogEntry,
   geminiAccountErrorText,
@@ -136,7 +137,7 @@ export type GeminiEnvironmentUnschedulable = {
   error_code?: string
 }
 
-export type GeminiEnvironment = {
+export type GeminiEnvironment = GeminiPanelEvidence & {
   id: string
   name: string
   proxy_id: string

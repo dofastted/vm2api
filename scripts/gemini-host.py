@@ -51,6 +51,17 @@ from gemini_host_apparmor import (
     resolve_bwrap_argv0,
 )
 
+
+def pool_slot_count(pool, name):
+    """0.5.7 aggregate fields take precedence, including a real zero."""
+    value = pool.get("total_" + name) if "total_" + name in pool else pool.get(name)
+    return value if type(value) is int and 0 <= value <= 9007199254740991 else None
+
+
+def add_slot_counts(total, value):
+    return total + value if total is not None and value is not None else None
+
+
 ROOT = Path(__file__).resolve().parents[1]
 MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
@@ -3706,9 +3717,9 @@ class CragDaemonShard:
             "capacity": self.policy["accounts_per_daemon"],
             "account_count": len(self.members),
             "account_ids": sorted(self.members.keys()),
-            "active_slots": int(pool.get("active_slots") or 0),
-            "idle_slots": int(pool.get("idle_slots") or 0),
-            "total_slots": int(pool.get("total_slots") or 0),
+            "active_slots": pool_slot_count(pool, "active_slots"),
+            "idle_slots": pool_slot_count(pool, "idle_slots"),
+            "total_slots": pool_slot_count(pool, "slots"),
             "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
@@ -4594,8 +4605,8 @@ class Host:
             view = shard.status_view(fault_meta=fault_view)
             shards.append(view)
             total_accounts += view["account_count"]
-            total_active += view["active_slots"]
-            total_idle += view["idle_slots"]
+            total_active = add_slot_counts(total_active, view["active_slots"])
+            total_idle = add_slot_counts(total_idle, view["idle_slots"])
             _merge_shm(view.get("shm_ring_stats"))
 
         for env_id, session in sorted(self.native_sessions.items()):
@@ -4607,9 +4618,9 @@ class Host:
             )
             shm_stats = pool.get("shm_ring_stats") or None
             _merge_shm(shm_stats)
-            active_slots = int(pool.get("active_slots") or 0)
-            idle_slots = int(pool.get("idle_slots") or 0)
-            total_slots = int(pool.get("total_slots") or 0)
+            active_slots = pool_slot_count(pool, "active_slots")
+            idle_slots = pool_slot_count(pool, "idle_slots")
+            total_slots = pool_slot_count(pool, "slots")
             shards.append(
                 {
                     "shard_id": f"acct-{env_id[-8:]}",
@@ -4638,8 +4649,8 @@ class Host:
                 }
             )
             total_accounts += 1
-            total_active += active_slots
-            total_idle += idle_slots
+            total_active = add_slot_counts(total_active, active_slots)
+            total_idle = add_slot_counts(total_idle, idle_slots)
 
         oauth_envs = sum(
             1
@@ -7612,6 +7623,12 @@ class Host:
             **({"crag_license": crag_license} if crag_license is not None else {}),
             "created_at": env.get("created_at"),
             "updated_at": env.get("updated_at"),
+            # Internal evidence binding only; the panel projection never exposes this digest.
+            "inference_binding": hashlib.sha256(
+                json.dumps(
+                    (env["id"], self.inference_binding(env)), separators=(",", ":")
+                ).encode()
+            ).hexdigest(),
             **self.last_inference_view(env),
         }
 

@@ -61,7 +61,10 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
-  if (environment.auth_method !== 'oauth') {
+  if (
+    environment.auth_method !== 'oauth' ||
+    environment.quota_status?.snapshot_state === 'stale'
+  ) {
     return {
       fiveHour: { utilization: null, resetAt: null },
       weekly: { utilization: null, resetAt: null },
@@ -116,7 +119,7 @@ export function geminiSlot(
           Boolean(persistedUnsched) ||
           Boolean(status.blocker)
         ? 'unschedulable'
-        : status.group === 'restricted'
+        : status.group === 'restricted' || status.group === 'quota_exhausted'
           ? 'restricted'
           : 'on'
   const unschedulableReason =
@@ -145,12 +148,14 @@ export function geminiSlot(
       : null
   const activeSlots =
     typeof environment.inflight === 'number' &&
-    Number.isFinite(environment.inflight)
+    Number.isSafeInteger(environment.inflight) &&
+    environment.inflight >= 0
       ? environment.inflight
       : typeof environment.active_slots === 'number' &&
-          Number.isFinite(environment.active_slots)
+          Number.isSafeInteger(environment.active_slots) &&
+          environment.active_slots >= 0
         ? environment.active_slots
-        : 0
+        : null
   return {
     id: environment.id,
     name: environment.name,
@@ -208,7 +213,7 @@ export function geminiSlot(
           max_concurrency: seatsMax,
         }
       : {}),
-    inflight: activeSlots,
+    ...(activeSlots != null ? { inflight: activeSlots } : {}),
     ...(usage
       ? {
           today_cost: usage.today_cost,

@@ -1,3 +1,8 @@
+import {
+  createGeminiInferenceEvidence,
+  inferenceEvidenceBinding,
+  completedInferenceEvidence,
+} from './inference-evidence.mjs'
 import { apiKeyGateDetails } from '../admin/api-keys.mjs'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -2472,6 +2477,7 @@ export function createGeminiScheduler({
   geminiOwnersRepo = null,
   getEnvOwner = null,
   slotPrefs = null,
+  inferenceEvidence = createGeminiInferenceEvidence(),
   cragSubscription = null,
   getRoutingConfig = null,
   attemptsRepo = null,
@@ -2505,6 +2511,8 @@ export function createGeminiScheduler({
         ? createDirectCragClient({ callHost, now })
         : null
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
+  // Observability only: dispatched control-plane requests, not worker slots or admission limits.
+  const activeRequests = new Map()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
@@ -2936,6 +2944,9 @@ export function createGeminiScheduler({
     },
 
     invalidateCatalogCache,
+    inflightOf: (id) => activeRequests.get(id) || 0,
+    completionEvidence: (environment, proxyUrl) =>
+      inferenceEvidence.view(environment.id, inferenceEvidenceBinding(environment, proxyUrl)),
 
     async catalog({ ownerScope = PLATFORM_SCOPE, allowedEnvIds = null, forceRefresh = false } = {}) {
       if (cragSubscription?.hasSyncPending?.()) {
@@ -3031,6 +3042,8 @@ export function createGeminiScheduler({
               currentPolicy().pool.max_concurrency_per_account,
             ),
             capabilities: accountCapabilities(environment),
+            inference_binding: environment.inference_binding,
+            owner_user_id: envOwner,
             models,
             catalogIndex,
             eligibility: environment.account?.eligibility || null,
@@ -3500,6 +3513,7 @@ export function createGeminiScheduler({
             })
           } catch {}
 
+          activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
             const envOwner = envOwnerOf(id)
             if (
@@ -4136,6 +4150,14 @@ export function createGeminiScheduler({
               action: 'ok',
               latency_ms: attemptLatencyMs,
             })
+            if (
+              completedInferenceEvidence(collected, { localToolDrain: isLocalToolDrain, cancelled: signal?.aborted })
+            ) {
+              inferenceEvidence.record(id, inferenceEvidenceBinding(account, proxyUrl), {
+                model: resolved.publicId,
+                finishedAt,
+              })
+            }
             return {
               ...collected,
               account_id: id,
@@ -4564,6 +4586,10 @@ export function createGeminiScheduler({
               }
             }
             continue
+          } finally {
+            const remaining = (activeRequests.get(id) || 1) - 1
+            if (remaining > 0) activeRequests.set(id, remaining)
+            else activeRequests.delete(id)
           }
         }
 

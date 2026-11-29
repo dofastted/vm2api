@@ -16,7 +16,67 @@ type LastInference = {
   error_code: string | null
 }
 
-type InferenceEvidence = { last_inference?: LastInference | null }
+export type GeminiPanelEvidence = {
+  last_business_success?: {
+    model: string
+    source: 'business'
+    finished_at: string
+    expires_at: string
+    valid: boolean
+  } | null
+  quota_status?: {
+    state: 'available' | 'partial' | 'exhausted' | 'unknown'
+    model_count: number
+    exhausted_models: string[]
+    unknown_count: number
+    reset_at: string | null
+    checked_at: string | null
+    snapshot_state?: 'fresh' | 'stale' | 'unknown'
+  }
+}
+type InferenceEvidence = GeminiPanelEvidence & {
+  last_inference?: LastInference | null
+}
+
+export function geminiBusinessEvidenceValid(
+  environment: GeminiPanelEvidence
+): boolean {
+  const evidence = environment.last_business_success
+  return (
+    evidence?.valid === true && Date.parse(evidence.expires_at) > Date.now()
+  )
+}
+
+export function geminiQuotaLabel(
+  environment: GeminiPanelEvidence
+): string | null {
+  const quota = environment.quota_status
+  if (!quota) return null
+  if (quota.state === 'exhausted')
+    return quota.snapshot_state === 'stale'
+      ? '额度仍受限，快照已过期待刷新'
+      : '额度耗尽，等待恢复'
+  if (quota.state === 'partial')
+    return `部分模型受限（${quota.exhausted_models.length}/${quota.model_count}）`
+  if (quota.state === 'unknown')
+    return quota.snapshot_state === 'stale'
+      ? '额度快照已过期，待刷新'
+      : '额度状态未知'
+  return null
+}
+
+export function geminiEvidenceDetail(
+  environment: InferenceEvidence
+): string | null {
+  const evidence = environment.last_business_success
+  return evidence
+    ? `最近业务推理完成：${evidence.model} · ${evidence.finished_at}${
+        geminiBusinessEvidenceValid(environment)
+          ? ''
+          : '（证据已过期或绑定已变更）'
+      }；仅表示协议完成，不保证任务正确性`
+    : null
+}
 
 type CragLicense = {
   product?: string
@@ -580,6 +640,7 @@ type GeminiGroup =
   | 'none'
   | 'bad'
   | 'restricted'
+  | 'quota_exhausted'
   | 'unschedulable'
   | 'pending'
   | 'host_failed'
@@ -604,63 +665,72 @@ export function geminiAccountStatus(
         ? `已发现 ${environment.models.length} 个模型`
         : '未发现可调用模型'
   const blocker = candidateBlocker(environment, hostBlocker)
-  const inference = inferenceTone(environment)
+  const inference = geminiBusinessEvidenceValid(environment)
+    ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
+    : inferenceTone(environment)
   let group: GeminiGroup
   let tone = authorization
-  switch (auth) {
-    case 'disabled':
-      group = 'off'
-      break
-    case 'reauth_required':
-      group = 'bad'
-      break
-    case 'authorizing':
-      group = 'pending'
-      break
-    case 'authorized':
-      if (blocker) {
-        group = 'unschedulable'
-        tone = { key: group, cls: 'bad', text: blocker }
-      } else if (environment.schedulable === false) {
+  if (environment.schedulable === false) {
+    group = 'off'
+    tone = { key: 'off', cls: 'off', text: '调度关' }
+  } else
+    switch (auth) {
+      case 'disabled':
         group = 'off'
-        tone = { key: 'off', cls: 'off', text: '调度关' }
-      } else if (
-        environment.circuit &&
-        environment.circuit.state !== 'closed'
-      ) {
-        group = 'restricted'
-        tone =
-          environment.circuit.state === 'open'
-            ? { key: 'circuit', cls: 'bad', text: '熔断中' }
-            : { key: 'circuit', cls: 'caution', text: '熔断探测' }
-      } else if (
-        environment.restriction &&
-        (!environment.restriction.until ||
-          environment.restriction.until > Date.now())
-      ) {
-        group = 'restricted'
-        tone = {
-          key: 'cool',
-          cls: 'caution',
-          text: environment.restriction.text || '冷却中',
-        }
-      } else if (inference.key === 'completed') {
-        group = 'host_verified'
-        tone = inference
-      } else if (inference.key === 'failed') {
-        group = 'host_failed'
-        tone = inference
-      } else {
+        break
+      case 'reauth_required':
+        group = 'bad'
+        break
+      case 'authorizing':
         group = 'pending'
-        tone = inference.key === 'running' ? inference : PENDING_TONE
-      }
-      break
-    default:
-      group = 'none'
-  }
+        break
+      case 'authorized':
+        if (blocker) {
+          group = 'unschedulable'
+          tone = { key: group, cls: 'bad', text: blocker }
+        } else if (environment.quota_status?.state === 'exhausted') {
+          group = 'quota_exhausted'
+          tone = { key: group, cls: 'caution', text: '额度耗尽，等待恢复' }
+        } else if (
+          environment.circuit &&
+          environment.circuit.state !== 'closed'
+        ) {
+          group = 'restricted'
+          tone =
+            environment.circuit.state === 'open'
+              ? { key: 'circuit', cls: 'bad', text: '熔断中' }
+              : { key: 'circuit', cls: 'caution', text: '熔断探测' }
+        } else if (
+          environment.restriction &&
+          (!environment.restriction.until ||
+            environment.restriction.until > Date.now())
+        ) {
+          group = 'restricted'
+          tone = {
+            key: 'cool',
+            cls: 'caution',
+            text: environment.restriction.text || '冷却中',
+          }
+        } else if (inference.key === 'completed') {
+          group = 'host_verified'
+          tone = inference
+        } else if (inference.key === 'failed') {
+          group = 'host_failed'
+          tone = inference
+        } else {
+          group = 'pending'
+          tone = inference.key === 'running' ? inference : PENDING_TONE
+        }
+        break
+      default:
+        group = 'none'
+    }
   return {
     authorization,
     modelsLabel,
+    accountCheck: environment.account?.checked_at
+      ? `账号检查：${environment.account.state === 'ok' ? '正常' : environment.account.state === 'partial' ? '部分信息' : environment.account.state === 'reauth_required' ? '需重新授权' : '失败'} · ${environment.account.checked_at}`
+      : '尚无账号检查记录',
     blocker,
     inference,
     lastInference: environment.last_inference,

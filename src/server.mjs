@@ -1,3 +1,4 @@
+import { createGeminiInferenceEvidence } from './lib/gemini/inference-evidence.mjs'
 /**
  * vm2api — Node control plane.
  * Inference data plane: one long-lived Go slot worker per VM
@@ -1749,6 +1750,12 @@ const geminiScheduler = createGeminiScheduler({
   groupsRepo: { rateMultiplier: (id) => groupsRepo.rateMultiplier(id) },
   geminiOwnersRepo: geminiOwnersProxy,
   slotPrefs: geminiSlotPrefs,
+  inferenceEvidence: createGeminiInferenceEvidence({
+    settingsRepo: {
+      get: (key, fallback) => new SettingsRepo().get(key, fallback),
+      set: (key, value) => new SettingsRepo().set(key, value),
+    },
+  }),
   cragSubscription: geminiCragSubscription,
   getRoutingConfig: () => routingConfig,
   getAttemptsRepo: () => attemptsRepo,
