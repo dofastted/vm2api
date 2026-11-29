@@ -632,6 +632,10 @@ export function extractCragErrorFields(payload) {
 
   return {
     code: rawCode,
+    workerCode:
+      (typeof obj.worker_code === 'string' && obj.worker_code.trim()) ||
+      (typeof nested?.worker_code === 'string' && nested.worker_code.trim()) ||
+      null,
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
@@ -802,7 +806,7 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.status = status
     err.code = errCode
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
-    if (code) err.workerCode = code
+    if (extracted.workerCode || code) err.workerCode = extracted.workerCode || code
     if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
