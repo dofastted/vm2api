@@ -1,4 +1,11 @@
-import { parseAntigravityModelSpec, quotaGroupForModel, stripAntigravityPrefix } from './model-catalog.mjs'
+import {
+  classifyAntigravityModel,
+  indexAccountModelCatalog,
+  resolveUpstreamModel,
+  parseAntigravityModelSpec,
+  quotaGroupForModel,
+  stripAntigravityPrefix,
+} from './model-catalog.mjs'
 
 const list = (value) => (Array.isArray(value) ? value : [])
 const modelSpec = (id) =>
@@ -15,7 +22,7 @@ function matchesModel(quotaModel, resolved) {
 }
 
 /** Authoritative quota admission only: never mutate account switches or model cooldowns. */
-export function evaluateGeminiQuota(account, resolved, now = Date.now()) {
+function applicableQuotaWindows(account, resolved) {
   const group =
     resolved.quotaGroup || quotaGroupForModel(resolved.upstreamModel || resolved.publicId, resolved.provider)
   const applicableGroups = new Set([group])
@@ -28,6 +35,11 @@ export function evaluateGeminiQuota(account, resolved, now = Date.now()) {
       if (match && applicableGroups.has(match[1])) windows.push(window)
     }
   }
+  return windows
+}
+
+export function evaluateGeminiQuota(account, resolved, now = Date.now()) {
+  const windows = applicableQuotaWindows(account, resolved)
   const exhausted = windows.filter((window) => {
     // Missing/null/strings/invalid fractions are unknown, not evidence of exhaustion.
     if (window.remaining_fraction !== 0) return false
@@ -64,5 +76,69 @@ export function projectGeminiQuotaAccount(account) {
           .map(({ id, period, remaining_fraction, reset_at }) => ({ id, period, remaining_fraction, reset_at })),
       })),
     model_catalog: catalog.filter(Boolean).map(({ id, provider, quota_group }) => ({ id, provider, quota_group })),
+  }
+}
+
+/** Account-wide panel view of the same model admission decision; input models are policy-filtered. */
+export function summarizeGeminiQuota(account, enabledModels, now = Date.now()) {
+  const catalogIndex = indexAccountModelCatalog(account)
+  const models = [...new Set(list(enabledModels).filter((model) => typeof model === 'string'))]
+  const at =
+    typeof (account?.data_at || account?.checked_at) === 'string'
+      ? Date.parse(account.data_at || account.checked_at)
+      : NaN
+  // One hour is the maximum configured account-check interval. A stale snapshot is not fresh capacity evidence.
+  // Existing zero-limit admission remains authoritative until reset/refresh; expose that separately from freshness.
+  const snapshotState =
+    !Number.isFinite(at) || at > now
+      ? 'unknown'
+      : now - at > 3600000 || ['error', 'reauth_required'].includes(account?.state)
+        ? 'stale'
+        : 'fresh'
+  const states = []
+  for (const raw of models) {
+    const hint = catalogIndex.get(raw)
+    const classified = classifyAntigravityModel(raw, hint?.provider, hint?.quota_group)
+    const resolved = resolveUpstreamModel(classified.public_id, models, { catalogIndex })
+    if (!resolved) continue
+    const state = evaluateGeminiQuota(account, resolved, now)
+    const windows = applicableQuotaWindows(account, resolved)
+    // Admission can remain open while quota data is incomplete. Every supplied
+    // applicable window must be current and known before the panel claims availability.
+    const known =
+      windows.length > 0 &&
+      windows.every((window) => {
+        const fraction = window.remaining_fraction
+        const reset = Date.parse(window.reset_at || '')
+        return (
+          typeof fraction === 'number' &&
+          Number.isFinite(fraction) &&
+          fraction >= 0 &&
+          fraction <= 1 &&
+          (!Number.isFinite(reset) || reset > now)
+        )
+      })
+    states.push({ model: resolved.publicId, ...state, known })
+  }
+  const exhausted = states.filter((state) => state.exhausted)
+  const unknown = states.filter((state) => !state.exhausted && !state.known)
+  const resets = exhausted.map((s) => s.resetAt).filter((t) => Number.isFinite(t) && t > now)
+  return {
+    state: !states.length
+      ? 'unknown'
+      : exhausted.length === states.length
+        ? 'exhausted'
+        : exhausted.length
+          ? 'partial'
+          : unknown.length || snapshotState !== 'fresh'
+            ? 'unknown'
+            : 'available',
+    model_count: states.length,
+    exhausted_models: exhausted.map((s) => s.model),
+    unknown_count: unknown.length,
+    // Earliest known opportunity for any candidate; other models may recover later.
+    reset_at: resets.length ? new Date(Math.min(...resets)).toISOString() : null,
+    checked_at: Number.isFinite(at) ? new Date(at).toISOString() : null,
+    snapshot_state: snapshotState,
   }
 }

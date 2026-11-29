@@ -1,0 +1,224 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { geminiQuotaWindows } from './gemini-slot'
+
+const now = '2026-11-29T12:00:00Z'
+const future = '2026-11-30T12:00:00Z'
+const past = '2026-11-29T11:59:00Z'
+
+function environment(): GeminiEnvironment {
+  return {
+    id: 'gemini-quota',
+    name: 'Gemini',
+    proxy_id: 'proxy-01',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: false,
+    billing_ready: false,
+    proxy_ready: true,
+    kernel_version: '0.3.0',
+    created_at: null,
+    updated_at: null,
+    models_discovered: true,
+    models: ['gemini-4-neon-high'],
+    account: {
+      state: 'ok',
+      checked_at: now,
+      email: null,
+      project_id: null,
+      region: null,
+      plan: null,
+      expires_at: null,
+      quotas: [],
+      quota_groups: [],
+      credits: [],
+    },
+    quota_status: {
+      state: 'unknown',
+      model_count: 1,
+      exhausted_models: [],
+      unknown_count: 1,
+      checked_at: now,
+      reset_at: null,
+      snapshot_state: 'fresh',
+    },
+  }
+}
+
+describe('Gemini quota window freshness', () => {
+  beforeEach(() => vi.useFakeTimers({ now: new Date(now) }))
+  afterEach(() => vi.useRealTimers())
+
+  it.each([past, now])(
+    'discards reset windows at or before now: %s',
+    (resetAt) => {
+      const env = environment()
+      env.account!.quota_groups = [
+        {
+          name: 'Gemini',
+          windows: [
+            {
+              id: 'gemini-5h',
+              period: '5h',
+              remaining_fraction: 0,
+              reset_at: resetAt,
+            },
+            {
+              id: 'gemini-weekly',
+              period: 'weekly',
+              remaining_fraction: 0,
+              reset_at: resetAt,
+            },
+          ],
+        },
+      ]
+      env.account!.quotas = [
+        { model: env.models[0], remaining_fraction: 0, reset_at: resetAt },
+      ]
+      expect(geminiQuotaWindows(env)).toEqual({
+        fiveHour: { utilization: null, resetAt: null },
+        weekly: { utilization: null, resetAt: null },
+      })
+    }
+  )
+
+  it('retains known windows when other models make the aggregate unknown', () => {
+    const env = environment()
+    env.models.push('claude-sonnet-4-6')
+    env.quota_status!.model_count = 2
+    env.account!.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-5h',
+            period: '5h',
+            remaining_fraction: 0,
+            reset_at: past,
+          },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0,
+            reset_at: past,
+          },
+        ],
+      },
+      {
+        name: 'Claude / 3P',
+        windows: [
+          {
+            id: '3p-5h',
+            period: '5h',
+            remaining_fraction: 0.25,
+            reset_at: future,
+          },
+          {
+            id: '3p-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.5,
+            reset_at: future,
+          },
+        ],
+      },
+    ]
+    expect(geminiQuotaWindows(env)).toEqual({
+      fiveHour: { utilization: 0.75, resetAt: future },
+      weekly: { utilization: 0.5, resetAt: future },
+    })
+  })
+
+  it.each([
+    { remaining_fraction: 0, reset_at: past },
+    { remaining_fraction: null, reset_at: future },
+  ])(
+    'uses a current model fallback when a group reading is unavailable: %j',
+    (reading) => {
+      const env = environment()
+      env.account!.quota_groups = [
+        {
+          name: 'Gemini',
+          windows: [
+            {
+              id: 'gemini-5h',
+              period: '5h',
+              ...reading,
+            },
+          ],
+        },
+      ]
+      env.account!.quotas = [
+        { model: env.models[0], remaining_fraction: 0.5, reset_at: future },
+      ]
+      expect(geminiQuotaWindows(env).fiveHour).toEqual({
+        utilization: 0.5,
+        resetAt: future,
+      })
+    }
+  )
+
+  it.each(['stale', 'unknown'] as const)(
+    'hides numeric readings for an explicitly %s snapshot',
+    (snapshotState) => {
+      const env = environment()
+      env.quota_status!.snapshot_state = snapshotState
+      env.account!.quotas = [
+        { model: env.models[0], remaining_fraction: 0, reset_at: future },
+      ]
+      env.account!.quota_groups = [
+        {
+          name: 'Gemini',
+          windows: [
+            {
+              id: 'gemini-weekly',
+              period: 'weekly',
+              remaining_fraction: 0,
+              reset_at: future,
+            },
+          ],
+        },
+      ]
+      expect(geminiQuotaWindows(env)).toEqual({
+        fiveHour: { utilization: null, resetAt: null },
+        weekly: { utilization: null, resetAt: null },
+      })
+    }
+  )
+
+  it.each([true, false])(
+    'preserves old-host readings without snapshot freshness (projection: %s)',
+    (hasProjection) => {
+      const env = environment()
+      if (hasProjection) delete env.quota_status!.snapshot_state
+      else delete env.quota_status
+      env.account!.quotas = [
+        { model: env.models[0], remaining_fraction: 0.25, reset_at: null },
+      ]
+      expect(geminiQuotaWindows(env).fiveHour).toEqual({
+        utilization: 0.75,
+        resetAt: null,
+      })
+    }
+  )
+
+  it('does not retain a past reset label when the reading itself is unknown', () => {
+    const env = environment()
+    env.account!.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: null,
+            reset_at: past,
+          },
+        ],
+      },
+    ]
+    expect(geminiQuotaWindows(env).weekly).toEqual({
+      utilization: null,
+      resetAt: null,
+    })
+  })
+})

@@ -131,7 +131,7 @@ afterEach(() => {
 describe('preview parent channel', () => {
   it('acknowledges only after rendering and the commit effect, then restores theme', () => {
     expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith(
-      { type: 'crag-preview:ready', caps: ['layout-1'] },
+      { type: 'crag-preview:ready', caps: ['layout-1', 'product-1'] },
       '*'
     )
     receive()
@@ -283,10 +283,19 @@ describe('preview parent channel', () => {
     expect(parent.postMessage).not.toHaveBeenCalled()
   })
 
-  it('declares the layout-1 capability so the parent keeps sending layout', () => {
+  it('declares layout-1 and product-1 capabilities and relays product switch messages', () => {
     const [[message]] = parent.postMessage.mock.calls
     expect(message.type).toBe('crag-preview:ready')
     expect(message.caps).toContain('layout-1')
+    expect(message.caps).toContain('product-1')
+    receive({ ...draft, product: 'craggemini' })
+    const canvas = render()
+    expect(canvas.props.product).toBe('craggemini')
+    canvas.props.onSwitchProduct?.('crag-v2')
+    expect(parent.postMessage).toHaveBeenLastCalledWith(
+      { type: 'crag-preview:product', product: 'crag-v2' },
+      origin
+    )
   })
 
   it('applies an incoming layout draft instead of dropping the whole message', () => {

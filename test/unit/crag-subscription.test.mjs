@@ -3668,3 +3668,31 @@ test('cloud orders and whole-host migration work via host_id or device UUID and 
   assert.equal(migratedRes.body.data.status.slot_limit, 6)
   assert.equal(fs.existsSync(path.join(publicDir, 'entitlement.code')), true)
 })
+
+test('startup recovery with nothing pending takes no lock and republishes no guest', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-recover-idle-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = path.join(root, 'machine-id')
+  fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
+  fs.mkdirSync(path.dirname(path.dirname(cragSubscriptionPublicDirectory(root))), { recursive: true })
+  seedEncryptedPackage(root)
+  let listed = 0
+  let fetched = 0
+  const service = createCragSubscription({
+    projectRoot: root,
+    machineIdFile: source,
+    listTargets: () => {
+      listed += 1
+      return [{ id: 'vm-1', runtime: { kind: 'kvm' }, status: 'running' }]
+    },
+    assertReady: () => true,
+    fetchImpl: async () => {
+      fetched += 1
+      return new Response(null, { status: 503 })
+    },
+  })
+  // Concurrent calls: a held exclusive lock would reject the second with crag_subscription_busy.
+  await Promise.all([service.recover(), service.recover()])
+  assert.equal(listed, 0, 'no slot inventory / guest republish on an idle restart')
+  assert.equal(fetched, 0, 'no Authority call on an idle restart')
+})

@@ -45,11 +45,28 @@ function isSlotCragUpToDate(vm, cragEntry, targetPin) {
 
 function classifySlotCragAction(
   vm,
-  { routing, cragEntry, targetPin, pendingPullMismatch, recreateOutdatedImages, inspectFn, imageMismatchFn },
+  {
+    routing,
+    cragEntry,
+    targetPin,
+    targetMismatch,
+    pendingPullMismatch,
+    recreateOutdatedImages,
+    inspectFn,
+    imageMismatchFn,
+  },
 ) {
   if (isCodexVm(vm)) return { action: 'skip', reason: 'codex_slot' }
   if (resolveKernelDataplane(vm, routing) !== 'crag') {
     return { action: 'skip', reason: 'not_crag_dataplane' }
+  }
+  // A requested pin is not proof that the cached package has that identity.
+  // Validate before both the up-to-date shortcut and image-driven recreation.
+  if (targetMismatch && !pendingPullMismatch) {
+    return {
+      action: 'blocked',
+      reason: targetPin?.expected_tag ? 'kernel_release_changed' : 'crag_payload_changed',
+    }
   }
   const isLocalRunning = !vm.node_id && vm.status === 'running'
   const runningContainer = isLocalRunning ? inspectFn(containerName(vm.id)) : null
@@ -79,7 +96,7 @@ function classifySlotCragAction(
   }
 }
 
-function summarizePlan(items) {
+function summarizePlan(items, { dryRun = false } = {}) {
   const counts = {
     total: items.length,
     skip: 0,
@@ -95,7 +112,9 @@ function summarizePlan(items) {
   for (const item of items) {
     if (Object.hasOwn(counts, item.action)) counts[item.action] += 1
     if (item.deferred) counts.deferred += 1
-    if (item.ok === true && ['hot_reload', 'update_stopped', 'recreate'].includes(item.action)) counts.updated += 1
+    if (!dryRun && item.ok === true && ['hot_reload', 'update_stopped', 'recreate'].includes(item.action)) {
+      counts.updated += 1
+    }
     if (item.ok === false) counts.failed += 1
   }
   return counts
@@ -184,10 +203,11 @@ export async function reconcileFleet(
 
   const cragEntry = wantCrag ? readCatalogFn(projectRoot).find((item) => item.id === 'crag') || null : null
   const targetPin = wantCrag ? resolveTargetPin(cragEntry, normalizedTag) : null
-  const pendingPullMismatch =
-    Boolean(dryRun && pullCrag) &&
-    (!cragEntry?.ready ||
-      (normalizedTag && normalizedTag !== cragEntry.payload_tag && normalizedTag !== cragEntry.release_tag))
+  const targetMismatch = Boolean(
+    (targetPin?.expected_tag && cragEntry?.release_tag !== targetPin.expected_tag) ||
+      (targetPin?.payload_tag && cragEntry?.payload_tag !== targetPin.payload_tag),
+  )
+  const pendingPullMismatch = Boolean(dryRun && pullCrag) && (!cragEntry?.ready || targetMismatch)
 
   const slots = selectFleetTargets(projectRoot, ids)
   const items = slots.map((vm) => {
@@ -196,6 +216,7 @@ export async function reconcileFleet(
           routing,
           cragEntry,
           targetPin,
+          targetMismatch,
           pendingPullMismatch,
           recreateOutdatedImages,
           inspectFn,
@@ -303,7 +324,7 @@ export async function reconcileFleet(
     }
   }
 
-  const summary = summarizePlan(items)
+  const summary = summarizePlan(items, { dryRun })
   const telemetryFailed = Number(telemetryReport?.failed_count || 0)
   summary.failed += telemetryFailed
   const ok = summary.failed === 0
@@ -317,8 +338,9 @@ export async function reconcileFleet(
       ? {
           crag_target: {
             version: cragEntry?.version || null,
-            payload_tag: targetPin?.payload_tag || cragEntry?.payload_tag || null,
-            release_tag: targetPin?.expected_tag || cragEntry?.release_tag || null,
+            payload_tag: cragEntry?.payload_tag || null,
+            release_tag: cragEntry?.release_tag || null,
+            ...(normalizedTag ? { requested_tag: normalizedTag } : {}),
             ready: cragEntry?.ready === true,
             pulled: !!pulledRelease,
             ...(dryRun && pullCrag ? { would_pull: pendingPullMismatch } : {}),

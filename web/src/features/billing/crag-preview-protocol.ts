@@ -1,6 +1,7 @@
 import {
   copyDefaults,
   type CommerceRules,
+  type CragProduct,
   type DraftPlan,
   type CopyKey,
   type Presentation,
@@ -15,6 +16,7 @@ export type PreviewDraft = {
 export type DraftMessage = {
   type: 'crag-preview:draft'
   draft: PreviewDraft
+  product?: CragProduct
   selected?: string | null
   theme: 'light' | 'dark'
   edit: boolean
@@ -129,6 +131,9 @@ export function parseDraftMessage(data: unknown): DraftMessage | null {
     (draft.commerce != null && !validCommerce(draft.commerce)) ||
     (draft.presentation != null && !validPresentation(draft.presentation)) ||
     (data.theme !== 'light' && data.theme !== 'dark') ||
+    (data.product !== undefined &&
+      data.product !== 'crag-v2' &&
+      data.product !== 'craggemini') ||
     typeof data.edit !== 'boolean' ||
     (data.seq !== undefined && !integer(data.seq)) ||
     (data.selected != null && !text(data.selected, 128))

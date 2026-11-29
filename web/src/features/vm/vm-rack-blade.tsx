@@ -4,10 +4,16 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
+import {
+  geminiQuotaLabel,
+  geminiEvidenceDetail,
+  geminiBusinessEvidenceValid,
+} from '@/lib/gemini-account-status'
 import {
   geminiAccountStatus,
   geminiEligibilityNotice,
@@ -26,6 +32,8 @@ import {
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
   SchedulableSwitch,
@@ -158,11 +166,19 @@ export function GeminiSlotStatus({
     lastInference?.state === 'failed'
       ? geminiInferenceErrorAction(lastInference.error_code)
       : null
-  const at = lastInference?.finished_at ?? lastInference?.started_at
-  const age = at ? fmtAgo(at) || at : ''
-  const run = lastInference
-    ? [lastInference.model, age].filter(Boolean).join(' · ')
+  const business = geminiBusinessEvidenceValid(environment)
+    ? environment.last_business_success
     : null
+  const at =
+    business?.finished_at ??
+    lastInference?.finished_at ??
+    lastInference?.started_at
+  const age = at ? fmtAgo(at) || at : ''
+  const run = business
+    ? ['业务', business.model, age].filter(Boolean).join(' · ')
+    : lastInference
+      ? [lastInference.model, age].filter(Boolean).join(' · ')
+      : null
   // 只露出一条警示：阻断型资格提示优先，其次最近一次失败原因；参考性核验链接不覆盖正常状态。
   const blockingNotice = notice && !notice.advisory ? notice : null
   const warn = blockingNotice?.label ?? failed
@@ -170,6 +186,7 @@ export function GeminiSlotStatus({
   const title = [
     status.tone.text,
     authorization.text,
+    status.accountCheck,
     modelsLabel,
     blocker ??
       (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
@@ -180,7 +197,17 @@ export function GeminiSlotStatus({
     notice ? `${notice.label}：${notice.action}` : null,
     [inference.text, run, failed].filter(Boolean).join(' · '),
     failureAction,
-    '仅显示最近一次宿主推理，不代表公共 API 端到端验证',
+    geminiEvidenceDetail(environment),
+    geminiQuotaLabel(environment),
+    environment.quota_status?.exhausted_models.join('、'),
+    environment.quota_status?.checked_at
+      ? `额度更新时间：${environment.quota_status.checked_at}`
+      : null,
+    environment.quota_status?.reset_at
+      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
+      : null,
+    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
+    '5H/7D 百分比是最紧张窗口的已用比例，不代表整个账号额度',
   ]
     .filter(Boolean)
     .join('\n')
@@ -202,7 +229,7 @@ export function GeminiSlotStatus({
         title={title}
       >
         <StatusMark tone={status.tone} className='font-semibold' />
-        {note(warn ?? run ?? aside)}
+        {note(warn ?? geminiQuotaLabel(environment) ?? run ?? aside)}
       </span>
     )
   }
@@ -216,7 +243,7 @@ export function GeminiSlotStatus({
         <StatusMark variant='pill' tone={status.tone} />
         {note(aside, 'shrink-0')}
       </span>
-      {note(warn ?? run ?? inference.text)}
+      {note(warn ?? geminiQuotaLabel(environment) ?? run ?? inference.text)}
     </span>
   )
 }
@@ -234,6 +261,8 @@ export function VmSeats({
   compact?: boolean
 }) {
   if (vm.seats_max == null) return null
+  if (vm.gemini && vm.seats_used == null)
+    return <span title='控制面在途请求数未知'>在途 —/{vm.seats_max}</span>
   const used = Number(vm.seats_used) || 0
   const max = Number(vm.seats_max) || 0
   const grace = Math.min(used, Number(vm.seats_grace) || 0)
@@ -245,7 +274,7 @@ export function VmSeats({
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
       title={seatTitle(vm)}
     >
-      {compact ? null : <span>执行位</span>}
+      {compact ? null : <span>{vm.gemini ? '在途' : '执行位'}</span>}
       <span
         aria-hidden='true'
         className={cn(
@@ -580,6 +609,10 @@ export const VmBlade = memo(function VmBlade({
   now: number
 }) {
   const open = useOpenOnKey(vm)
+  const actions = useVmActions()
+  const me = useQuery(meQueryOptions())
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const state = bladeState(vm)
   const large = size === 'l'
   const restricted = zoneOf(vm) === 'restricted'
@@ -603,6 +636,18 @@ export const VmBlade = memo(function VmBlade({
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div className='col-span-2 min-w-0'>
           <VmAccountIdentity vm={vm} />
+        </div>
+        <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <GeminiMockBadge vm={vm} />
+          <SupplierBadge
+            vm={vm}
+            showUntagged={isAfoMode}
+            onClick={
+              actions.openSupplierTag
+                ? () => actions.openSupplierTag?.(vm)
+                : undefined
+            }
+          />
         </div>
         {vm.gemini ? (
           <div className='col-span-2 min-w-0'>

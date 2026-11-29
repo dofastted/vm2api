@@ -51,6 +51,17 @@ from gemini_host_apparmor import (
     resolve_bwrap_argv0,
 )
 
+
+def pool_slot_count(pool, name):
+    """0.5.7 aggregate fields take precedence, including a real zero."""
+    value = pool.get("total_" + name) if "total_" + name in pool else pool.get(name)
+    return value if type(value) is int and 0 <= value <= 9007199254740991 else None
+
+
+def add_slot_counts(total, value):
+    return total + value if total is not None and value is not None else None
+
+
 ROOT = Path(__file__).resolve().parents[1]
 MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
@@ -3706,9 +3717,9 @@ class CragDaemonShard:
             "capacity": self.policy["accounts_per_daemon"],
             "account_count": len(self.members),
             "account_ids": sorted(self.members.keys()),
-            "active_slots": int(pool.get("active_slots") or 0),
-            "idle_slots": int(pool.get("idle_slots") or 0),
-            "total_slots": int(pool.get("total_slots") or 0),
+            "active_slots": pool_slot_count(pool, "active_slots"),
+            "idle_slots": pool_slot_count(pool, "idle_slots"),
+            "total_slots": pool_slot_count(pool, "slots"),
             "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
@@ -4255,9 +4266,14 @@ class Host:
             ):
                 raise RuntimeError("invalid Gemini environment slot or profile")
             slots.add(slot)
+            generation = env.get("business_evidence_generation")
+            if not isinstance(generation, str) or not ATTEMPT.fullmatch(generation):
+                # Migrate once; the persisted epoch survives process restarts.
+                env["business_evidence_generation"] = secrets.token_hex(16)
+                changed = True
             if env["auth_state"] == "authorizing":
                 env["auth_state"] = "reauth_required"
-                env["updated_at"] = now()
+                self.touch_environment(env)
                 changed = True
             env_dir = self.directory / identifier
             if env_dir.exists():
@@ -4594,8 +4610,8 @@ class Host:
             view = shard.status_view(fault_meta=fault_view)
             shards.append(view)
             total_accounts += view["account_count"]
-            total_active += view["active_slots"]
-            total_idle += view["idle_slots"]
+            total_active = add_slot_counts(total_active, view["active_slots"])
+            total_idle = add_slot_counts(total_idle, view["idle_slots"])
             _merge_shm(view.get("shm_ring_stats"))
 
         for env_id, session in sorted(self.native_sessions.items()):
@@ -4607,9 +4623,9 @@ class Host:
             )
             shm_stats = pool.get("shm_ring_stats") or None
             _merge_shm(shm_stats)
-            active_slots = int(pool.get("active_slots") or 0)
-            idle_slots = int(pool.get("idle_slots") or 0)
-            total_slots = int(pool.get("total_slots") or 0)
+            active_slots = pool_slot_count(pool, "active_slots")
+            idle_slots = pool_slot_count(pool, "idle_slots")
+            total_slots = pool_slot_count(pool, "slots")
             shards.append(
                 {
                     "shard_id": f"acct-{env_id[-8:]}",
@@ -4638,8 +4654,8 @@ class Host:
                 }
             )
             total_accounts += 1
-            total_active += active_slots
-            total_idle += idle_slots
+            total_active = add_slot_counts(total_active, active_slots)
+            total_idle = add_slot_counts(total_idle, idle_slots)
 
         oauth_envs = sum(
             1
@@ -5670,15 +5686,33 @@ class Host:
     def _remember_runtime_proxy(self, env, proxy_url, egress_options=None):
         if not env or not isinstance(proxy_url, str) or not proxy_url:
             return
+        current = self.environments.get(env["id"])
+        if (
+            current is None
+            or self.business_evidence_identity(current)
+            != self.business_evidence_identity(env)
+            or current.get("business_evidence_generation")
+            != env.get("business_evidence_generation")
+        ):
+            return
+        opts = normalize_egress_options(egress_options)
+        fingerprint = egress_fingerprint(proxy_url, opts)
+        previous = current.get("business_evidence_egress_sha256")
+        if previous != fingerprint.hex():
+            # Legacy state learns its first baseline without invalidating the first
+            # successful request. Subsequent changes survive runtime-cache resets.
+            if previous is not None:
+                self.touch_environment(current)
+            current["business_evidence_egress_sha256"] = fingerprint.hex()
+            self.save()
         proxies = getattr(self, "_runtime_proxies", None)
         if proxies is None:
             proxies = {}
             self._runtime_proxies = proxies
-        opts = normalize_egress_options(egress_options)
         proxies[env["id"]] = (
             env["proxy_id"],
             proxy_url,
-            egress_fingerprint(proxy_url, opts),
+            fingerprint,
             opts,
         )
 
@@ -6284,6 +6318,27 @@ class Host:
             self.payload_version,
         )
 
+    @staticmethod
+    def business_evidence_identity(env):
+        return (
+            env["proxy_id"],
+            env.get("profile"),
+            env.get("auth_method", "oauth"),
+            env.get("oauth_imported", False),
+            env["auth_state"],
+        )
+
+    def business_inference_binding(self, env):
+        # Metadata refreshes update updated_at, but do not change authorization.
+        # A persisted random epoch prevents same-second changes from resurrecting
+        # an older proof when the visible identity fields return to prior values.
+        return (
+            env["id"],
+            env.get("business_evidence_generation"),
+            self.business_evidence_identity(env),
+            self.payload_version,
+        )
+
     def last_inference_view(self, env):
         entry = self.last_inference.get(env["id"])
         if entry and entry[0] == self.inference_binding(env):
@@ -6307,9 +6362,11 @@ class Host:
             ),
         )
 
-    def touch_environment(self, env):
-        # Explicit invalidation also handles multiple mutations in one second.
+    def touch_environment(self, env, *, invalidate_business=True):
+        # Keep host-test lifecycle unchanged; business proofs use a separate epoch.
         self.last_inference.pop(env["id"], None)
+        if invalidate_business:
+            env["business_evidence_generation"] = secrets.token_hex(16)
         env["updated_at"] = now()
 
     def _session_lock(self, identifier):
@@ -6824,6 +6881,10 @@ class Host:
         }
 
     def save_environment(self, env, updated):
+        if self.business_evidence_identity(env) != self.business_evidence_identity(
+            updated
+        ):
+            updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
         private_json(self.state_file, {**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
         env.clear()
@@ -7612,6 +7673,12 @@ class Host:
             **({"crag_license": crag_license} if crag_license is not None else {}),
             "created_at": env.get("created_at"),
             "updated_at": env.get("updated_at"),
+            # Internal evidence binding only; the panel projection never exposes this digest.
+            "inference_binding": hashlib.sha256(
+                json.dumps(
+                    self.business_inference_binding(env), separators=(",", ":")
+                ).encode()
+            ).hexdigest(),
             **self.last_inference_view(env),
         }
 
@@ -7822,6 +7889,7 @@ class Host:
                         previous.pop(err_key, None)
             else:
                 env["account"] = account
+            previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
                 self.stop_run(env["id"])
                 self.stop_native_session(env["id"])
@@ -7831,7 +7899,9 @@ class Host:
                 env["auth_state"] = "reauth_required"
             elif account.get("state") in ("ok", "partial"):
                 env["auth_state"] = "authorized"
-            self.touch_environment(env)
+            self.touch_environment(
+                env, invalidate_business=env["auth_state"] != previous_auth_state
+            )
             self.save()
             new_eligibility = (env.get("account") or {}).get("eligibility")
             existing_session = self.native_sessions.get(env["id"])
@@ -8315,6 +8385,10 @@ class Host:
                 "account": account,
                 "created_at": timestamp,
                 "updated_at": timestamp,
+                "business_evidence_generation": secrets.token_hex(16),
+                "business_evidence_egress_sha256": egress_fingerprint(
+                    proxy_url, body.get("egress_options")
+                ).hex(),
             }
             try:
                 if method == "api_key":

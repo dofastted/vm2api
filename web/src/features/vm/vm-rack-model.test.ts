@@ -79,6 +79,7 @@ describe('zones', () => {
       none: 0,
       dead: 2,
       host_verified: 0,
+      quota_exhausted: 0,
       pending: 0,
       host_failed: 0,
     })

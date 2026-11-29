@@ -78,7 +78,7 @@ export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
 
 /** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
-  if (vm.seats_max == null) return vm
+  if (vm.gemini || vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
   // 缺席的 VM 只清零计数；上限不在帧里，保留列表接口给的值。
   const next = {

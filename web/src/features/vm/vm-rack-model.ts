@@ -14,6 +14,7 @@ import { fableRow } from '@/features/vm/usage-meter'
  */
 export type VmZone =
   | 'pool'
+  | 'quota_exhausted'
   | 'host_verified'
   | 'pending'
   | 'host_failed'
@@ -34,16 +35,23 @@ export type ZoneDef = {
 
 export const GEMINI_EVIDENCE_ZONES = [
   {
+    key: 'quota_exhausted',
+    label: '额度耗尽',
+    hint: '当前启用模型均被额度准入阻挡，等待额度恢复；不改变人工调度开关',
+    tone: 'warn',
+    color: 'var(--status-warn-solid)',
+  },
+  {
     key: 'host_verified',
-    label: '宿主推理成功',
-    hint: '最近一次宿主推理成功，不代表公共 API 端到端验证',
+    label: '近期推理完成',
+    hint: '已有业务完成或宿主测试证据，不代表全模型或任务质量保证',
     tone: 'ok',
     color: 'var(--status-ok-solid)',
   },
   {
     key: 'pending',
     label: '待验证',
-    hint: '授权中，或候选条件已满足但未观察到宿主推理成功',
+    hint: '授权中，或候选条件已满足但没有有效推理完成证据',
     tone: 'none',
     color: 'var(--status-none)',
   },
@@ -113,6 +121,7 @@ export function emptyZoneCounts(): Record<VmZone, number> {
     none: 0,
     dead: 0,
     host_verified: 0,
+    quota_exhausted: 0,
     pending: 0,
     host_failed: 0,
   }
@@ -305,6 +314,7 @@ export type RackTotals = {
   groups: Record<FleetGroup, number>
   seatsUsed: number
   seatsMax: number
+  seatsUnknown: number
   /** 5H / 7D / 总计，逐行与单台 `vmCostLedger` 同口径相加。 */
   ledger: VmLedgerRow[]
 }
@@ -323,17 +333,20 @@ export function rackTotals(
       revoke: 0,
       unschedulable: 0,
       host_verified: 0,
+      quota_exhausted: 0,
       pending: 0,
       host_failed: 0,
     },
     seatsUsed: 0,
     seatsMax: 0,
+    seatsUnknown: 0,
     ledger: [],
   }
   const seenAccounts = new Set<string>()
   for (const vm of vms) {
     t.groups[fleetGroup(vm)] += 1
     if (vm.seats_max != null) {
+      if (vm.gemini && vm.seats_used == null) t.seatsUnknown++
       t.seatsUsed += Number(vm.seats_used) || 0
       t.seatsMax += Number(vm.seats_max) || 0
     }

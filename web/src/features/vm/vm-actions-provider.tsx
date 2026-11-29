@@ -17,6 +17,7 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PlatformChip } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { SupplierTagDialog } from '@/features/afo/supplier-tag-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiEnvironments,
@@ -87,6 +88,7 @@ export function VmActionsProvider({
   const [reauthId, setReauthId] = useState<string | null>(null)
   const [recoveryId, setRecoveryId] = useState<string | null>(null)
   const [assignId, setAssignId] = useState<string | null>(null)
+  const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
   const items = list.data?.items
   const byId = (id: string | null) =>
@@ -262,6 +264,7 @@ export function VmActionsProvider({
         ? {
             openAssignOwner: (vm: Vm) => setAssignId(vm.id),
             reclaimOwner: (vm: Vm) => setReclaimTarget(vm),
+            openSupplierTag: (vm: Vm) => setSupplierTagId(vm.id),
             ownerBusyId,
           }
         : {}),
@@ -379,6 +382,11 @@ export function VmActionsProvider({
               const vm = byId(assignId)
               if (vm) setOwner({ vm, user_id: userId })
             }}
+          />
+          <SupplierTagDialog
+            vm={byId(supplierTagId)}
+            open={supplierTagId != null}
+            onOpenChange={(open) => !open && setSupplierTagId(null)}
           />
           <ConfirmDialog
             open={reclaimTarget != null}

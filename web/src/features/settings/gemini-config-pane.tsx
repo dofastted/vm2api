@@ -286,8 +286,8 @@ function DaemonLivePanel({
                 agy 槽位 (活跃/空闲)
               </div>
               <div className='mt-0.5 text-sm font-semibold tabular-nums'>
-                {status?.total_active_slots ?? 0} /{' '}
-                {status?.total_idle_slots ?? 0}
+                {status?.total_active_slots ?? '—'} /{' '}
+                {status?.total_idle_slots ?? '—'}
               </div>
             </div>
             <div className='rounded-md border bg-muted/25 px-3 py-2'>
@@ -341,7 +341,8 @@ function DaemonLivePanel({
                     </Badge>
                     <span className='text-muted-foreground tabular-nums'>
                       账号 {shard.account_count}/{shard.capacity} · 槽位{' '}
-                      {shard.active_slots} 忙 / {shard.idle_slots} 闲
+                      {shard.active_slots ?? '—'} 忙 / {shard.idle_slots ?? '—'}{' '}
+                      闲
                       {shard.circuit_open_accounts > 0
                         ? ` · 熔断 ${shard.circuit_open_accounts}`
                         : ''}

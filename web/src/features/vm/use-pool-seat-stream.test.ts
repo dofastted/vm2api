@@ -207,3 +207,21 @@ describe('global queue merge', () => {
     })
   })
 })
+
+it('does not clear Gemini request counts using an unrelated worker seat stream', () => {
+  const gemini = {
+    id: 'gemini-1',
+    gemini: { id: 'gemini-1' },
+    seats_max: 10,
+    seats_used: 4,
+    inflight: 4,
+  } as Vm
+  const result = mergeSeatSnapshot([gemini], {
+    seats: {},
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 1,
+  })
+  expect(result[0]).toBe(gemini)
+  expect(result[0].inflight).toBe(4)
+})

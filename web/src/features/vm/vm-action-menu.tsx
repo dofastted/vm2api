@@ -14,6 +14,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Star,
+  Tag,
   Trash2,
   Undo2,
   UserRoundPlus,
@@ -133,6 +134,12 @@ export function VmActionMenu({
               分配给租户
             </DropdownMenuItem>
           ) : null}
+          {admin && actions.openSupplierTag ? (
+            <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
+              <Tag />
+              标记供应商
+            </DropdownMenuItem>
+          ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
             <DropdownMenuItem
               disabled={actions.ownerBusyId === vm.id}
@@ -236,6 +243,12 @@ export function VmActionMenu({
             >
               <UserRoundPlus />
               分配给租户
+            </DropdownMenuItem>
+          ) : null}
+          {admin && actions.openSupplierTag ? (
+            <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
+              <Tag />
+              标记供应商
             </DropdownMenuItem>
           ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
