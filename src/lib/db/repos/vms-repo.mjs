@@ -11,8 +11,72 @@ import { SettingsRepo } from './settings-repo.mjs'
 import { maybeEncrypt, maybeDecrypt, encryptionEnabled } from '../secure.mjs'
 import { hasAccessPresence, hasRefreshPresence, stripCredentialSecrets } from '../../oauth/oauth-credentials.mjs'
 import { normalizeOwnerId, vmOriginOf } from '../../admin/resource-owner.mjs'
+import { isCodexVm } from '../../vm/vm-kind.mjs'
 
 const ACTIVE_VM_KEY = 'active_vm'
+
+function stripCodexSecrets(codex) {
+  if (!codex || typeof codex !== 'object') return codex
+  const hasAccess = Boolean(codex.has_access || codex.access_token)
+  const hasRefresh = Boolean(codex.has_refresh || codex.refresh_token)
+  const next = { ...codex, has_access: hasAccess, has_refresh: hasRefresh }
+  delete next.access_token
+  delete next.refresh_token
+  delete next.id_token
+  return next
+}
+
+/**
+ * SSOT safe column/blob builder for `vms` table mirror (used by both `VmsRepo`
+ * and async `vm-db-sync.mjs`). Never persists raw OAuth tokens into DB columns.
+ */
+export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOString()) {
+  const c = vm.claude || {}
+  const safeClaude = stripCredentialSecrets({
+    ...c,
+    has_access: hasAccessPresence(c),
+    has_refresh: hasRefreshPresence(c),
+  })
+  const codex = isCodexVm(vm)
+  const safeCodex = vm.codex && typeof vm.codex === 'object' ? stripCodexSecrets(vm.codex) : vm.codex
+  const safeVm = {
+    ...vm,
+    claude: safeClaude,
+    ...(safeCodex !== undefined ? { codex: safeCodex } : {}),
+  }
+  const enc = encryptionEnabled()
+  const email = codex ? safeCodex?.email || vm.email || null : (safeClaude.email ?? null)
+  const accountUuid = codex ? null : (safeClaude.account_uuid ?? null)
+  const orgUuid = codex ? safeCodex?.chatgpt_account_id || null : (safeClaude.org_uuid ?? null)
+  const expiresRaw = codex ? (safeCodex?.expires_at ?? vm.expires_at) : c.expires_at
+  const oauthSource = codex ? 'codex-credentials' : (safeClaude.source ?? null)
+  return {
+    id: String(vm.id),
+    name: vm.name ?? null,
+    status: vm.status ?? null,
+    schedulable: vm.schedulable === false ? 0 : 1,
+    email,
+    account_uuid: accountUuid,
+    org_uuid: orgUuid,
+    access_token: null,
+    refresh_token: null,
+    session_key: null,
+    oauth_expires_at: expiresRaw != null && expiresRaw !== '' ? String(expiresRaw) : null,
+    oauth_source: oauthSource,
+    proxy_id: vm.proxy?.id ?? null,
+    claude_code_version: vm.claude_code_version ?? null,
+    timezone: vm.timezone ?? null,
+    locale: vm.locale ?? null,
+    owner_user_id: normalizeOwnerId(vm.owner_user_id),
+    origin: vmOriginOf(vm),
+    vm_json: enc ? maybeEncrypt(JSON.stringify(safeVm)) : JSON.stringify(safeVm),
+    encrypted: enc ? 1 : 0,
+    file_mtime_ms: mtimeMs != null ? Math.floor(mtimeMs) : null,
+    synced_at: now,
+    created_at: vm.created_at ?? now,
+    updated_at: now,
+  }
+}
 
 export class VmsRepo {
   constructor(db = getDb()) {
@@ -46,40 +110,32 @@ export class VmsRepo {
   /** Mirror a parsed vm.json object into the table. */
   upsertFromVmJson(vm, { mtimeMs = null } = {}) {
     if (!vm?.id) return null
-    const now = new Date().toISOString()
-    const c = vm.claude || {}
-    const safeClaude = stripCredentialSecrets({
-      ...c,
-      has_access: hasAccessPresence(c),
-      has_refresh: hasRefreshPresence(c),
-    })
-    const safeVm = { ...vm, claude: safeClaude }
-    const enc = encryptionEnabled()
+    const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
     this._upsert.run(
-      vm.id,
-      vm.name ?? null,
-      vm.status ?? null,
-      vm.schedulable === false ? 0 : 1,
-      safeClaude.email ?? null,
-      safeClaude.account_uuid ?? null,
-      safeClaude.org_uuid ?? null,
-      null,
-      null,
-      null,
-      c.expires_at != null ? String(c.expires_at) : null,
-      safeClaude.source ?? null,
-      vm.proxy?.id ?? null,
-      vm.claude_code_version ?? null,
-      vm.timezone ?? null,
-      vm.locale ?? null,
-      normalizeOwnerId(vm.owner_user_id),
-      vmOriginOf(vm),
-      enc ? maybeEncrypt(JSON.stringify(safeVm)) : JSON.stringify(safeVm),
-      enc ? 1 : 0,
-      mtimeMs != null ? Math.floor(mtimeMs) : null,
-      now,
-      vm.created_at ?? now,
-      now,
+      p.id,
+      p.name,
+      p.status,
+      p.schedulable,
+      p.email,
+      p.account_uuid,
+      p.org_uuid,
+      p.access_token,
+      p.refresh_token,
+      p.session_key,
+      p.oauth_expires_at,
+      p.oauth_source,
+      p.proxy_id,
+      p.claude_code_version,
+      p.timezone,
+      p.locale,
+      p.owner_user_id,
+      p.origin,
+      p.vm_json,
+      p.encrypted,
+      p.file_mtime_ms,
+      p.synced_at,
+      p.created_at,
+      p.updated_at,
     )
     return this.get(vm.id)
   }

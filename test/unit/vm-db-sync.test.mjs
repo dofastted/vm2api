@@ -276,3 +276,39 @@ test('file newer than DB wins on reconcile (mtime compare)', async () => {
   assert.equal(row.vm.claude.has_access, true)
   assert.equal(row.vm.claude.access_token, undefined)
 })
+
+test('Codex VM mirror populates email/org_uuid/oauth_expires_at/oauth_source and strips stray codex tokens', () => {
+  const dir = path.join(project, 'vms')
+  fs.mkdirSync(dir, { recursive: true })
+  const vm = {
+    id: 'vm-codex-sync',
+    name: 'codex-01',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: {
+      email: 'codex-user@example.com',
+      chatgpt_account_id: 'acct-oai-99',
+      expires_at: 1893456999,
+      access_token: 'secret-at',
+      refresh_token: 'secret-rt',
+      id_token: 'secret-id',
+      has_access: true,
+      has_refresh: true,
+    },
+  }
+  fs.writeFileSync(path.join(dir, 'vm-codex-sync.json'), JSON.stringify(vm, null, 2))
+  initVmDbSync(project, { watch: false })
+  const row = new VmsRepo(getDb()).get('vm-codex-sync')
+  assert.equal(row.email, 'codex-user@example.com')
+  assert.equal(row.org_uuid, 'acct-oai-99')
+  assert.equal(row.oauth_expires_at, '1893456999')
+  assert.equal(row.oauth_source, 'codex-credentials')
+  assert.equal(row.access_token, null)
+  assert.equal(row.refresh_token, null)
+  assert.equal(row.vm.codex.access_token, undefined)
+  assert.equal(row.vm.codex.refresh_token, undefined)
+  assert.equal(row.vm.codex.id_token, undefined)
+  assert.equal(row.vm.codex.has_access, true)
+  assert.equal(row.vm.codex.has_refresh, true)
+})

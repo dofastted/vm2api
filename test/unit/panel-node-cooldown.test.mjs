@@ -8,6 +8,7 @@ import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { buildVmDetail, buildVmList } from '../../src/lib/admin/panel-api.mjs'
 import { runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { needsStaleCodexCreditsRefresh } from '../../src/lib/oauth/openai-quota.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -221,4 +222,105 @@ test('test-chat reports node_cooldown instead of a generic pinned-node-busy over
   assert.equal(plain.ok, false)
   assert.notEqual(plain.error.code, 'node_cooldown')
   assert.match(plain.error.message, /pinned node claude_vm:vm-06 is busy/)
+})
+
+test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and panel surfaces them', async (t) => {
+  const { runtime, repo } = makeRuntime(t)
+  const now = Date.now()
+  const until = now + 180_000
+  penalty(repo, { node_type: 'claude_vm', node_id: 'vm-c1', cooldown_until_ms: until })
+  penalty(repo, { node_type: 'codex_vm', node_id: 'vm-codex-01', reason: 'http_503', cooldown_until_ms: until })
+  penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1', cooldown_until_ms: until })
+
+  const found = runtime.activeNodePenalties(now)
+  assert.deepEqual([...found.keys()].sort(), ['vm-c1', 'vm-codex-01'])
+  assert.equal(found.get('vm-codex-01').node_type, 'codex_vm')
+  assert.equal(found.get('vm-codex-01').reason, 'http_503')
+
+  // Async PG mode: zero sync DB access on activeNodePenalties(); refreshActiveNodePenaltiesAsync populates L1.
+  let pgQueries = 0
+  const pgPool = {
+    async query(sql, params) {
+      pgQueries += 1
+      if (/^DELETE FROM scheduler_node_penalties/i.test(sql.trim())) {
+        assert.deepEqual(params, ['codex_vm', 'vm-codex-01'])
+        return { rowCount: 1, rows: [] }
+      }
+      return {
+        rows: [
+          {
+            node_type: 'codex_vm',
+            node_id: 'vm-codex-01',
+            model_scope: '*',
+            reason: 'http_503',
+            cooldown_until_ms: until,
+            ladder_step: 2,
+          },
+        ],
+      }
+    },
+  }
+  const pgRuntime = new SchedulerRuntime({
+    cfg: {},
+    pgPool,
+    getDb: () => ({
+      engine: 'postgres',
+      prepare() {
+        throw new Error('sync db.prepare must not run in async PG penalty mode')
+      },
+    }),
+    client: {
+      isStandby: false,
+      stopped: false,
+      async unrestNode() {
+        return { ok: true }
+      },
+    },
+    telemetryIntervalMs: 0,
+  })
+  await pgRuntime.refreshActiveNodePenaltiesAsync(now)
+  assert.equal(pgQueries, 1)
+  const pgFound = pgRuntime.activeNodePenalties(now)
+  assert.equal(pgFound.get('vm-codex-01')?.reason, 'http_503')
+  assert.equal(pgFound.get('vm-codex-01')?.node_type, 'codex_vm')
+
+  const cleared = await pgRuntime.unrestNode('codex_vm:vm-codex-01')
+  assert.equal(cleared.db_cleared, 1)
+
+  // Panel VM list & detail surface codex_vm node_cooldown and stale credits refresh respects it.
+  const project = tmpDir()
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, {
+    id: 'vm-codex-01',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: { has_access: true, has_refresh: true },
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const poolScheduler = {
+    snapshot: () => ({}),
+    nodePenalties: () => pgFound,
+  }
+  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {}, poolScheduler })
+  const codexItem = listed.data.items.find((item) => item.id === 'vm-codex-01')
+  assert.equal(codexItem.node_cooldown?.reason, 'http_503')
+  assert.equal(codexItem.availability.key, 'cool')
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        id: 'vm-codex-01',
+        platform: 'openai',
+        status: 'running',
+        has_token: true,
+        node_cooldown: codexItem.node_cooldown,
+        codex_credits: { has_credits: true, unlimited: false, fetched_at: new Date(now - 3600_000).toISOString() },
+        codex_limited_until: new Date(now + 60_000).toISOString(),
+      },
+      null,
+      now,
+    ),
+    false,
+  )
 })

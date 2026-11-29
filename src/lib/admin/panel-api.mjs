@@ -116,6 +116,7 @@ import { MESSAGES_BREAKPOINT_MODES } from '../protocol/cache-ttl.mjs'
 import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
+import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import {
@@ -2145,9 +2146,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   )
   const fablePool = fablePoolFields(acc, runtime, extras.pool || {}, extras.routingConfig || {}, v)
   const isCodex = isCodexVm(v)
-  // Rust kin-scheduler's own node_cooldown (e.g. content-filter refusals) never reaches
-  // `runtime`, yet it keeps the slot out of dispatch: read it as a cooldown here too.
-  const nodePenalty = isCodex ? null : extras.nodePenalties?.get(String(v.id)) || null
+  // Rust kin-scheduler's own node_cooldown (e.g. content-filter refusals or Codex 503/429)
+  // never reaches `runtime`, yet keeps the slot out of dispatch: read it as a cooldown here too.
+  const rawNodePenalty = extras.nodePenalties?.get(String(v.id)) || null
+  const nodePenalty =
+    rawNodePenalty && (!rawNodePenalty.node_type || rawNodePenalty.node_type === (isCodex ? 'codex_vm' : 'claude_vm'))
+      ? rawNodePenalty
+      : null
   const scheduleLevel = isCodex
     ? codexScheduleLevel(v)
     : resolveCredentialScheduleLevel({ manualLevel: v.schedule_level_manual, unified: acc?.unified || {} })
@@ -2512,7 +2517,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
     queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
     conc_waiting: isCodex ? null : Number(seatRow?.conc_waiting) || 0,
-    inflight: isCodex ? openAIRuntimeSignals(v.id).inFlight : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
+    inflight: isCodex
+      ? Math.max(getCodexKernelInFlight(v.id), openAIRuntimeSignals(v.id).inFlight)
+      : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,
     tokens_in: acc?.tokens_in ?? 0,
     tokens_out: acc?.tokens_out ?? 0,

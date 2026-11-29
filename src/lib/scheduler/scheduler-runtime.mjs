@@ -1094,6 +1094,8 @@ export class SchedulerRuntime {
   #syncPending = false
   #penaltyRepo = null
   #penaltyRepoDb = null
+  #activePenaltiesCache = null
+  #activePenaltiesInflight = null
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -1212,6 +1214,10 @@ export class SchedulerRuntime {
     }
     if (!set || set.has('gemini_envs') || set.has('gemini_environment_owners')) {
       this.#geminiEnvsCache = null
+    }
+    if (!set || set.has('scheduler_node_penalties')) {
+      this.#activePenaltiesCache = null
+      this.#activePenaltiesInflight = null
     }
     if (broadcast) {
       try {
@@ -2486,10 +2492,17 @@ export class SchedulerRuntime {
 
   async #persistDrainBatch(batch) {
     if (this.isStandby) return
+    const touchedPenalties =
+      (Array.isArray(batch?.penalty_upserts) && batch.penalty_upserts.length > 0) ||
+      (Array.isArray(batch?.penalty_deletes) && batch.penalty_deletes.length > 0)
     const db = this.#resolveDb()
     const pgPool = this.#resolvePgPool(db)
     if (pgPool && typeof pgPool.query === 'function') {
       await persistDrainBatchToPg(pgPool, batch, PERMANENT_PENALTY_THRESHOLD_MS)
+      if (touchedPenalties) {
+        this.#activePenaltiesCache = null
+        void this.refreshActiveNodePenaltiesAsync().catch(() => {})
+      }
       return
     }
     if (!db) return
@@ -2666,6 +2679,7 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all([
           this.#ensureSchedulingSnapshotAsync().catch(() => null),
           this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+          this.refreshActiveNodePenaltiesAsync().catch(() => null),
         ])
       }
       batch = this.buildTelemetryBatch({ snapshot })
@@ -3203,31 +3217,85 @@ export class SchedulerRuntime {
     return this.explainDispatch(params, opts)
   }
 
+  async refreshActiveNodePenaltiesAsync(nowMs = Date.now(), { forceRefresh = false } = {}) {
+    const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (!pgPool || typeof pgPool.query !== 'function') return null
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()
+    const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+    if (!forceRefresh && this.#activePenaltiesCache && now - this.#activePenaltiesCache.loadedAt < ttlMs) {
+      return this.#activePenaltiesCache.rows
+    }
+    if (this.#activePenaltiesInflight) return this.#activePenaltiesInflight
+    let promise
+    promise = (async () => {
+      try {
+        const res = await pgPool.query(
+          `SELECT node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
+           FROM scheduler_node_penalties
+           WHERE cooldown_until_ms > $1`,
+          [now],
+        )
+        const rows = Array.isArray(res?.rows) ? res.rows : []
+        this.#activePenaltiesCache = { rows, loadedAt: Date.now() }
+        return rows
+      } catch (err) {
+        this.#onError?.(err, { phase: 'active_node_penalties_pg' })
+        return this.#activePenaltiesCache?.rows || []
+      } finally {
+        if (this.#activePenaltiesInflight === promise) this.#activePenaltiesInflight = null
+      }
+    })()
+    this.#activePenaltiesInflight = promise
+    return promise
+  }
+
   /**
-   * Active node-level cooldowns (`node_cooldown`) of Claude slots, keyed by vm id.
+   * Active node-level cooldowns (`node_cooldown`) of VM slots (`claude_vm` and `codex_vm`),
+   * keyed by vm id.
    *
    * Rust owns the cooldown and persists it to `scheduler_node_penalties`; the panel
    * reads that table instead of asking the daemon, so a slot the scheduler excludes
-   * stops showing as available. Model-scoped and permanent penalties are skipped:
-   * the former are per-model gates, the latter are not a timed cooldown. Read-only.
+   * stops showing as available. In PostgreSQL mode this serves from a short-TTL L1
+   * cache refreshed asynchronously via `pgPool` (zero main-thread `Atomics.wait`).
+   * Model-scoped and permanent penalties are skipped. Read-only.
    */
-  activeNodePenalties(nowMs = Date.now()) {
+  activeNodePenalties(nowMs = Date.now(), { nodeTypes = ['claude_vm', 'codex_vm'] } = {}) {
     const out = new Map()
+    const allowed = new Set(Array.isArray(nodeTypes) && nodeTypes.length ? nodeTypes : ['claude_vm', 'codex_vm'])
+    const collectRows = (rows) => {
+      for (const row of rows || []) {
+        if (!allowed.has(row.node_type) || (row.model_scope || '*') !== '*') continue
+        const until = Number(row.cooldown_until_ms) || 0
+        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
+        const id = String(row.node_id)
+        if (out.get(id)?.until >= until) continue
+        out.set(id, {
+          until,
+          reason: row.reason || 'cooldown',
+          ladder_step: Number(row.ladder_step) || 0,
+          node_type: row.node_type,
+        })
+      }
+    }
     const db = this.#resolveDb()
+    const pgPool = this.#resolvePgPool(db)
+    if (pgPool && typeof pgPool.query === 'function') {
+      const ttlMs = this.#auxCacheTtlMs > 0 ? this.#auxCacheTtlMs : 2_000
+      const cache = this.#activePenaltiesCache
+      if (cache) collectRows(cache.rows)
+      if (!cache || Date.now() - cache.loadedAt >= ttlMs) {
+        void this.refreshActiveNodePenaltiesAsync(nowMs).catch(() => {})
+      }
+      return out
+    }
     if (!db) return out
     try {
       if (this.#penaltyRepoDb !== db) {
         this.#penaltyRepo = new SchedulerPoolsRepo(db)
         this.#penaltyRepoDb = db
       }
-      for (const row of this.#penaltyRepo.listActiveNodePenalties(nowMs)) {
-        if (row.node_type !== 'claude_vm' || (row.model_scope || '*') !== '*') continue
-        const until = Number(row.cooldown_until_ms) || 0
-        if (until <= nowMs || until >= PERMANENT_PENALTY_THRESHOLD_MS) continue
-        const id = String(row.node_id)
-        if (out.get(id)?.until >= until) continue
-        out.set(id, { until, reason: row.reason || 'cooldown', ladder_step: Number(row.ladder_step) || 0 })
-      }
+      collectRows(this.#penaltyRepo.listActiveNodePenalties(nowMs))
     } catch (err) {
       this.#onError?.(err, { phase: 'active_node_penalties' })
     }
@@ -3243,7 +3311,25 @@ export class SchedulerRuntime {
     if (opts.clearDbPenalties !== false && !this.isStandby) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
-      if (parsed && db) {
+      const pgPool = this.#resolvePgPool(db)
+      if (parsed && pgPool && typeof pgPool.query === 'function') {
+        try {
+          const res = modelScope
+            ? await pgPool.query(
+                'DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2 AND model_scope = $3',
+                [parsed.node_type, parsed.node_id, String(modelScope)],
+              )
+            : await pgPool.query('DELETE FROM scheduler_node_penalties WHERE node_type = $1 AND node_id = $2', [
+                parsed.node_type,
+                parsed.node_id,
+              ])
+          dbCleared = Number(res?.rowCount) || 0
+          this.#activePenaltiesCache = null
+          void this.refreshActiveNodePenaltiesAsync(Date.now(), { forceRefresh: true }).catch(() => {})
+        } catch (err) {
+          this.#onError?.(err, { phase: 'unrest_db_clear', nodeKey: key })
+        }
+      } else if (parsed && db) {
         try {
           const repo = new SchedulerPoolsRepo(db)
           if (modelScope) {
