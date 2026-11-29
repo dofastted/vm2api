@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.301 — 2026-11-30 · 修复 `dev` 上一直静默变红的 Gemini 维护守护进程导入测试（仅测试，运行时零改动）
+
+- **测试夹具补上 `gemini_agy_patch.py`（#2256）**：`test/unit/gemini-maintenance-daemon-import.py` 的 2 个用例在 `dev` 上已经失败了好几天，却一直没人发现。
+  - **根因**：夹具只往临时目录复制 `gemini_host_apparmor.py`，而 `gemini-maintenance.py` 第 34 行自 `6158144d2`（11-27，CRAGGemini 0.5.2）起还会导入同目录的 `gemini_agy_patch`。两个用例都先撞上 `ModuleNotFoundError: gemini_agy_patch`；第二个用例（缺 apparmor 时必须在导入阶段失败）还因为报错里没有 `gemini_host_apparmor` 而误判。该测试由 `gemini-sandbox-apparmor.test.mjs` 间接启动，不在 `test:ci`，所以没有被 CI 拦住。
+  - **修复**：夹具始终复制 `gemini_agy_patch.py`，`include_apparmor` 只控制 apparmor 这一个同目录模块，共 +4 行，只改这一个测试文件。真实安装的 `RUNTIME_FILES` 本来就包含 `scripts/gemini_agy_patch.py`，所以这是夹具过时，不是产品缺陷。
+- **验证与已知边界**：
+  - 合并前：该测试基线 2 例失败，修复后 2/2 通过；`npm run test:ci` 224/224；相关包装测试（`gemini-sandbox-apparmor`、`gemini-maintenance`、`gemini-maintenance-egress`、`gemini-maintenance-install-contract`）13 例，12 通过、1 跳过、0 失败，先前红的 “Gemini maintenance runtime files, daemon -I import, and apparmor helper unit tests” 现在通过。
+  - 手破（在 `/tmp` 副本上）：让“缺 apparmor”场景也暂存 apparmor，第二个用例变红；去掉本次新增的暂存，2 例都变红，等同基线。
+  - **没有验证的**：没有逐个排查其他 `.py` 夹具有没有同样的复制清单缺口；这个测试仍不在 `test:ci`（配额 13/13），以后同类问题仍可能不被 CI 发现。
+- 部署说明：运行时行为与 v1.4.300 完全一致，镜像内容只多了测试文件的 4 行；零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；无需任何升级动作。
+
 ## 1.4.300 — 2026-11-30 · 数据库短暂故障恢复后，Codex 运行态会自动补写，不再一直留在内存里（外部贡献）
 
 - **Codex 运行态写入 PG 失败后会自动重试（#2253，外部贡献 `DNAlec`）**：此前 `CodexRuntimeStore.flush()` 写入失败时，只把这批 ID 放回待写集合就结束，之后没有任何地方再安排下一次写入。闲置账号的额度、停放、刷新健康状态因此只留在内存里，要等下一次 `put()` 才会再试；按作者说明，PG 模式已不再把这些字段写进 `vm.json`，所以 PG 恢复后这些变化仍不会落库，控制面重启就会丢。
