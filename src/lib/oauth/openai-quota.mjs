@@ -314,6 +314,14 @@ async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
     const live = readCodexAccounts(projectRoot, vmId)[0] || {}
     const liveRefresh = String(live.refresh_token || slot.refresh || '').trim()
     if (!liveRefresh) return { ok: false, error: 'missing_refresh_token' }
+    if (live.access_token && slot.access && live.access_token !== slot.access) {
+      return {
+        ok: true,
+        rotatedBy: 'concurrent',
+        access_token: live.access_token,
+        refresh_token: liveRefresh,
+      }
+    }
     const result = await refreshCodexAccessToken({
       refreshToken: liveRefresh,
       proxyUrl: slot.proxyUrl,

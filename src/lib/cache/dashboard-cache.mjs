@@ -25,20 +25,6 @@ const NAMESPACE_ALIASES = {
   metrics: ['metrics'],
 }
 
-const RELEASE_LOCK_LUA = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-return 0
-`
-
-const RENEW_LOCK_LUA = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
-end
-return 0
-`
-
 function stableHash(params) {
   const raw = typeof params === 'string' ? params : stableStringify(params ?? {})
   return crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)
@@ -155,7 +141,8 @@ export class DashboardCache {
 
   /**
    * Acquire a distributed leader lock (`SET NX PX`).
-   * Without Redis (or on Redis failure), falls back cleanly to single-node acquisition.
+   * Delegates to `MultiTierCacheClient.acquireDistributedLock` (SSOT) when attached,
+   * degrading cleanly to single-node acquisition without Redis.
    * @returns {Promise<{ acquired: boolean, token: string | null }>}
    */
   async acquireLeaderLock(name, ttlMs = 300_000) {
@@ -163,20 +150,12 @@ export class DashboardCache {
     if (!cleanName) return { acquired: false, token: null }
     const ttl = Math.max(1_000, Number(ttlMs) || 300_000)
 
-    if (this.cache?.hasRedis) {
-      const token = `${this.cache.instanceId}:${crypto.randomBytes(8).toString('hex')}`
-      try {
-        const rKey = this.cache.redisKey(`${LOCK_PREFIX}${cleanName}`)
-        const res = await this.cache.redis.set(rKey, token, 'PX', ttl, 'NX')
-        if (res === 'OK') {
-          this._localLocks.set(cleanName, { token, expiresAt: Date.now() + ttl })
-          return { acquired: true, token }
-        }
-        return { acquired: false, token: null }
-      } catch {
-        this.cache.l2Errors += 1
-        // Fail-Open: fall back to single-node lock when Redis errors
+    if (typeof this.cache?.acquireDistributedLock === 'function') {
+      const res = await this.cache.acquireDistributedLock(cleanName, { ttlMs: ttl, keyPrefix: LOCK_PREFIX })
+      if (res.acquired && res.token) {
+        this._localLocks.set(cleanName, { token: res.token, expiresAt: Date.now() + ttl })
       }
+      return { acquired: Boolean(res.acquired), token: res.token ?? null }
     }
 
     return this._acquireLocalLock(cleanName, ttl)
@@ -198,9 +177,8 @@ export class DashboardCache {
       localReleased = true
     }
 
-    if (this.cache?.hasRedis) {
-      const res = await this.cache.evalLua(RELEASE_LOCK_LUA, [`${LOCK_PREFIX}${cleanName}`], [String(token)])
-      if (res != null) return Number(res) === 1
+    if (typeof this.cache?.releaseDistributedLock === 'function') {
+      return await this.cache.releaseDistributedLock(cleanName, token, { keyPrefix: LOCK_PREFIX })
     }
 
     return localReleased
@@ -213,13 +191,10 @@ export class DashboardCache {
     if (!cleanName || !token) return false
     const ttl = Math.max(1_000, Number(ttlMs) || 300_000)
 
-    if (this.cache?.hasRedis) {
-      const res = await this.cache.evalLua(RENEW_LOCK_LUA, [`${LOCK_PREFIX}${cleanName}`], [String(token), String(ttl)])
-      if (res != null) {
-        const ok = Number(res) === 1
-        if (ok) this._localLocks.set(cleanName, { token, expiresAt: Date.now() + ttl })
-        return ok
-      }
+    if (typeof this.cache?.renewDistributedLock === 'function') {
+      const ok = await this.cache.renewDistributedLock(cleanName, token, ttl, { keyPrefix: LOCK_PREFIX })
+      if (ok) this._localLocks.set(cleanName, { token, expiresAt: Date.now() + ttl })
+      return ok
     }
 
     const local = this._localLocks.get(cleanName)

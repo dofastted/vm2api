@@ -22,30 +22,70 @@ import {
 } from './credential-mode.mjs'
 import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 
 const credentialRefreshTail = new Map()
+const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
+const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 15_000
+const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
 
 /**
- * Process-local per-key refresh serialization (SSOT shared across Claude & Codex).
- * Prevents concurrent panel refreshes, imports, and pre-probe refreshes from
- * racing on the same refresh token or read-modify-write credential file.
+ * Per-key refresh serialization (SSOT shared across Claude & Codex).
+ * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
+ * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
+ * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
+ * Strictly fail-open when Redis is unavailable or lock wait expires.
  */
-export function withCredentialRefreshLock(key, fn) {
-  const prev = credentialRefreshTail.get(key) || Promise.resolve()
+export function withCredentialRefreshLock(key, fn, opts = {}) {
+  const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
+  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : key
+  const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
   let release
   const gate = new Promise((resolve) => {
     release = resolve
   })
   const tail = prev.catch(() => {}).then(() => gate)
-  credentialRefreshTail.set(key, tail)
+  credentialRefreshTail.set(localKey, tail)
+  const useDistributed =
+    opts?.distributed === true || (opts?.distributed !== false && String(key || '').startsWith('codex:'))
+  const ttlMs = Math.max(1_000, Number(opts?.ttlMs) || OAUTH_DISTRIBUTED_LOCK_TTL_MS)
+  const waitMs = Math.max(0, Number(opts?.waitMs ?? OAUTH_DISTRIBUTED_LOCK_WAIT_MS))
+  const retryDelayMs = Math.max(10, Number(opts?.retryDelayMs) || OAUTH_DISTRIBUTED_LOCK_RETRY_MS)
+
   return prev
     .catch(() => {})
     .then(async () => {
+      let distributedLock = null
+      let renewTimer = null
+      const lockName = `oauth_refresh:${key}`
       try {
+        if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+          try {
+            const res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
+            if (res?.acquired && res.token && res.backend === 'redis') {
+              distributedLock = res
+              if (ttlMs >= 2_000 && typeof cacheClient.renewDistributedLock === 'function') {
+                renewTimer = setInterval(
+                  () => {
+                    cacheClient.renewDistributedLock(lockName, distributedLock, ttlMs).catch(() => {})
+                  },
+                  Math.floor(ttlMs / 2),
+                )
+                renewTimer.unref?.()
+              }
+            }
+          } catch {}
+        }
         return await fn()
       } finally {
+        if (renewTimer) clearInterval(renewTimer)
+        if (distributedLock && typeof cacheClient?.releaseDistributedLock === 'function') {
+          try {
+            await cacheClient.releaseDistributedLock(lockName, distributedLock)
+          } catch {}
+        }
         release()
-        if (credentialRefreshTail.get(key) === tail) credentialRefreshTail.delete(key)
+        if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
       }
     })
 }
