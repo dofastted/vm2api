@@ -1630,7 +1630,10 @@ test('Codex follow-ups keep their VM and outbound session after another VM gains
   })
   assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-a'])
   assert.ok(first.envelopes[0].session.session_id)
-  assert.ok(second.envelopes[0].session.session_id)
+  assert.notEqual(first.envelopes[0].session.session_id, inbound)
+  assert.equal(second.envelopes[0].session.session_id, first.envelopes[0].session.session_id)
+  assert.equal(second.envelopes[0].headers['session-id'], first.envelopes[0].headers['session-id'])
+  assert.equal(second.envelopes[0].body.prompt_cache_key, first.envelopes[0].body.prompt_cache_key)
 })
 
 test('M3 D4: handleCodexProtocol fails closed 503 scheduler_unavailable when runtime is absent', async () => {
@@ -1726,9 +1729,84 @@ test('codex rebuild remints session after failover to another slot', async () =>
   assert.notEqual(envelopes[0].session.session_id, inbound)
   assert.notEqual(envelopes[1].session.session_id, inbound)
   assert.notEqual(envelopes[0].session.session_id, envelopes[1].session.session_id)
+  const followup = await hopCodex({
+    root,
+    stickyRouter: sticky,
+    headers: { 'x-session-id': inbound },
+    body: { model: 'gpt-5.4', input: 'hi after failover', stream: false },
+  })
+  assert.equal(followup.envelopes[0].session.session_id, envelopes[1].session.session_id)
+  assert.equal(followup.envelopes[0].body.prompt_cache_key, envelopes[1].session.session_id)
   rt.resetOpenAIAccountRuntime()
   sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('codex rebuild stand-in hop does not overwrite home outbound session', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-'))
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  const inbound = 'sess-standin'
+  let leaseSeq = 0
+  let nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: nextPick.vmId, node_key: `codex_vm:${nextPick.vmId}` },
+      stood_in: nextPick.stoodIn,
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runTurn = async (text) => {
+    const envelopes = []
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: text, stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      stickyRouter: sticky,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          envelopes.push(envelope)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    return envelopes[0]
+  }
+  const home1 = await runTurn('turn 1 home')
+  nextPick = { vmId: 'vm-gpt-b', stoodIn: true }
+  const borrow1 = await runTurn('turn 2 borrow')
+  const borrow2 = await runTurn('turn 3 borrow again')
+  nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const home2 = await runTurn('turn 4 back home')
+  assert.notEqual(borrow1.session.session_id, home1.session.session_id)
+  assert.equal(borrow2.session.session_id, borrow1.session.session_id)
+  assert.equal(home2.session.session_id, home1.session.session_id)
+  assert.equal(home2.headers['session-id'], home1.headers['session-id'])
+  assert.equal(home2.body.prompt_cache_key, home1.body.prompt_cache_key)
 })
 
 test('codex passthrough keeps the inbound session and cache key', async () => {

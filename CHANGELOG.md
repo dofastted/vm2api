@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.289 — 2026-11-29 · 恢复 Codex 出站会话粘性账本，修复上游 WebSocket 长连接每轮重握手与缓存 Miss
+
+- **修复 `handleCodexProtocol` 在默认 `outbound_session = rebuild` 模式下每轮重铸随机 `outbound_session_id` 的回归**：切 Rust `kin-scheduler` 时 `src/lib/protocol/handle-codex.mjs` 将 `boundSessionId` / `boundVmId` 写死为空字符串，导致同一会话连续回合的出站 `session-id` 与 `prompt_cache_key` 每轮都变成新 UUID。结果一方面 `kin-codex-kernel` 按 `session-id` 索引的空闲上游 WSS 池永远无法命中（每轮 `ws_reused: false`、`ws_handshakes: 1`，多花 ~1.3s 握手），另一方面 OpenAI 提示词缓存 `prompt_cache_key` 每轮失效。
+  - `src/lib/protocol/handle-codex.mjs`：重新接入 `handle-protocol.mjs` 已传入的 `stickyRouter` 仅作出站 `session_id` 账本（入站路由与席位仍由 Rust `kin-scheduler` 单一权威裁决），对齐 Claude `failover-runner.mjs` 语义：入场异步 `prewarmKeys`（适配 PG + Redis L2 零阻塞）、同 VM 续轮复用原 `outbound_session_id`、故障转移换槽时自动重铸并 `replaceSession: true` 更新账本、借槽（`acquired.stood_in === true`）使用确定性借槽 epoch 且不覆写主槽绑定。
+  - 测试 `test/unit/handle-codex.test.mjs`（0 新增测试文件）：补强同 VM 续轮断言（`session.session_id`、`headers['session-id']`、`body.prompt_cache_key` 严格一致）、换槽故障转移后续轮保持新会话断言，以及 `stood_in: true` 借槽不覆写主槽会话用例；临时将 `boundSessionId` 改回空串做手破验证，3 条断言精准失败，恢复后全绿。
+- 部署说明：仅 `src/lib/protocol/handle-codex.mjs` 控制面改动，零数据库迁移、零前端改动、零 Rust 变更、零 `deploy/payload.json` 变更；升级控制面镜像并重启（或蓝绿切换）`vm2api` 即可生效。
+
 ## 1.4.288 — 2026-11-29 · 升级 `kin-codex-kernel` 至 v0.4.10、出站 UA 默认跟随内核内置版本，并支持内核二进制升级空闲回收
 
 - **载荷钉选升级至 `kin-codex-kernel v0.4.10`（prerelease `payload-2026.11.29-codex-kernel-0.4.10`）**：此前 `deploy/payload.json` 仍钉选 2026-11-17 的旧版 `0.1.2` 二进制（SHA-256 `95727081…`），不声明 `uds_packed_v1` 与 `responses_ws_replay`，导致网关端自 v1.4.251 起合入的网关到内核 UDS gzip 滚动增量压缩与内核侧 `ws_replay` / `/interrupt` 未生效。
