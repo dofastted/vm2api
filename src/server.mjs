@@ -81,6 +81,7 @@ import {
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
 import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
+import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
@@ -2636,6 +2637,12 @@ function runExclusivePass() {
     const synced = await runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })
     const wrapChanged = /WRAP_CHANGED=1/.test(synced.stdout || '')
     if (synced.status !== 0) console.error(`[handover] shared sync failed: ${(synced.stderr || '').trim().slice(-300)}`)
+    const codexRecycled = await recycleStaleCodexKernels().catch((e) => ({
+      recycled: [],
+      deferred: [],
+      failed: [],
+      error: e?.message || String(e),
+    }))
     refreshGuestBin()
     const done = await markExclusive()
     // Gates whose recreate was deferred were just ensured by markExclusive; re-check only the others.
@@ -2667,7 +2674,14 @@ function runExclusivePass() {
       )
     }
     console.log(
-      JSON.stringify({ event: 'handover-exclusive', synced: synced.status === 0, wrapChanged, deferred: keys, done }),
+      JSON.stringify({
+        event: 'handover-exclusive',
+        synced: synced.status === 0,
+        wrapChanged,
+        codexRecycled,
+        deferred: keys,
+        done,
+      }),
     )
   })()
   return exclusivePass

@@ -27,6 +27,12 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const socketCapabilities = new Map()
 const slotBasePools = new Map()
 
+export function clearCodexKernelSocketCache(socketPath) {
+  if (!socketPath) return
+  socketCapabilities.delete(socketPath)
+  slotBasePools.delete(socketPath)
+}
+
 export function resetCodexKernelClientCachesForTests() {
   socketCapabilities.clear()
   slotBasePools.clear()

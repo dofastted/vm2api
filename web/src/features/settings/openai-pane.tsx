@@ -354,7 +354,9 @@ export function OpenaiPane({
             <div className='space-y-0.5'>
               <Label htmlFor='codex-user-agent'>上游 User-Agent</Label>
               <p className='text-xs text-muted-foreground'>
-                缺省为 {DEFAULT_USER_AGENT}。失焦或保存时若为空会自动恢复缺省。
+                手动填写优先覆盖；留空或填 {DEFAULT_USER_AGENT}{' '}
+                使用内核内置版本。失焦或保存时若为空会自动恢复{' '}
+                {DEFAULT_USER_AGENT}。
               </p>
             </div>
             <Input
@@ -371,11 +373,15 @@ export function OpenaiPane({
               autoComplete='off'
               aria-label='上游 User-Agent'
               onChange={(e) => update({ user_agent: e.target.value })}
-              onBlur={(e) =>
+              onBlur={(e) => {
+                const trimmed = e.target.value.trim()
                 update({
-                  user_agent: e.target.value.trim() || DEFAULT_USER_AGENT,
+                  user_agent:
+                    !trimmed || trimmed.toLowerCase() === 'auto'
+                      ? DEFAULT_USER_AGENT
+                      : trimmed,
                 })
-              }
+              }}
             />
           </div>
         </div>
