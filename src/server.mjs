@@ -2663,7 +2663,7 @@ function runExclusivePass() {
     const synced = await runCapture('/usr/local/bin/vm2api-entrypoint', ['sync'], { timeoutMs: 120_000 })
     const wrapChanged = /WRAP_CHANGED=1/.test(synced.stdout || '')
     if (synced.status !== 0) console.error(`[handover] shared sync failed: ${(synced.stderr || '').trim().slice(-300)}`)
-    const codexRecycled = await recycleStaleCodexKernels().catch((e) => ({
+    const codexRecycled = await recycleStaleCodexKernels({ projectRoot: cfg.paths.project }).catch((e) => ({
       recycled: [],
       deferred: [],
       failed: [],
