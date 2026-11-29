@@ -295,14 +295,28 @@ function assertToolNameClosureInvariant(body, reverse = {}, label = '') {
   }
 }
 
-/** Invariant 3: relocated third-party text moves into the first user turn and leaves every role=system turn. */
-function assertThirdPartySystemTextIsolation(messages, expectedMovedTexts, label = '') {
+/**
+ * Invariant 3: relocated third-party text leaves every role=system turn. Text from a leading system turn
+ * (or one with no earlier user turn) leads the first user turn; text from a mid-conversation system turn
+ * (`inHistory`) joins the user turn before it, so a later reminder never rewrites earlier turns (#2204).
+ */
+function assertThirdPartySystemTextIsolation(messages, expectedMovedTexts, label = '', inHistory = []) {
   const firstUser = messages.find((m) => m?.role === 'user')
   assert.ok(firstUser, `${label}: expected a user turn`)
   const firstUserSerialized = JSON.stringify(firstUser.content)
+  const userSerialized = JSON.stringify(messages.filter((m) => m?.role === 'user'))
   const systemSerialized = JSON.stringify(messages.filter((m) => m?.role === 'system' || m?.role === 'developer'))
   for (const text of expectedMovedTexts) {
     assert.ok(firstUserSerialized.includes(text), `${label}: expected "${text}" in first user turn`)
+    assert.equal(systemSerialized.includes(text), false, `${label}: "${text}" must not stay in role=system`)
+  }
+  for (const text of inHistory) {
+    assert.ok(userSerialized.includes(text), `${label}: expected "${text}" in a user turn`)
+    assert.equal(
+      firstUserSerialized.includes(text),
+      false,
+      `${label}: "${text}" must not be folded into the first user turn`,
+    )
     assert.equal(systemSerialized.includes(text), false, `${label}: "${text}" must not stay in role=system`)
   }
 }
@@ -462,11 +476,9 @@ test('live production repro: Go-http-client/2.0 relayed CC on opus-5-5 keeps mid
 
   assertToolChangeRoleInvariant(leadHop.messages, 'leading-repro')
   assertToolNameClosureInvariant(leadHop, leadReverse, 'leading-repro')
-  assertThirdPartySystemTextIsolation(
-    leadHop.messages,
-    ['Leading relay persona prompt.', 'Mid relay cleanup note.'],
-    'leading-repro',
-  )
+  assertThirdPartySystemTextIsolation(leadHop.messages, ['Leading relay persona prompt.'], 'leading-repro', [
+    'Mid relay cleanup note.',
+  ])
   // Leading system control turn must stay at index 0 with NO fake `{ role: 'user', content: '.' }` prepended.
   assert.equal(leadHop.messages[0].role, 'system')
   assert.equal(leadHop.messages[0].clear_at, 2)
@@ -488,11 +500,9 @@ test('live production repro: Go-http-client/2.0 relayed CC on opus-5-5 keeps mid
   // Also verify cli-hop path (prepareCliHopBody with officialTraffic=false) satisfies invariants.
   const cliHopOut = prepareCliHopBody(structuredClone(leadingBody), { officialTraffic: false })
   assertToolChangeRoleInvariant(cliHopOut.messages, 'cli-hop-repro')
-  assertThirdPartySystemTextIsolation(
-    cliHopOut.messages,
-    ['Leading relay persona prompt.', 'Mid relay cleanup note.'],
-    'cli-hop-repro',
-  )
+  assertThirdPartySystemTextIsolation(cliHopOut.messages, ['Leading relay persona prompt.'], 'cli-hop-repro', [
+    'Mid relay cleanup note.',
+  ])
   assert.equal(cliHopOut.messages[0].role, 'system')
   assert.equal(cliHopOut.messages[0].clear_at, 2)
   assert.deepEqual(cliHopOut.messages[0].output_config, { effort: 'high' })

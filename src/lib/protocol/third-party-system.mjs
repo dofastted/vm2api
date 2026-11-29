@@ -100,8 +100,14 @@ function isSystemMessageRole(role) {
  */
 export function extractThirdPartySystemMessages(messages) {
   const moved = []
+  // movedAt[i] = how many kept messages precede the system turn that block moved[i] came from.
+  const movedAt = []
   const kept = []
   let changed = false
+  const pushMoved = (block) => {
+    moved.push(block)
+    movedAt.push(kept.length)
+  }
   for (const msg of messages) {
     if (!msg || !isSystemMessageRole(msg.role)) {
       kept.push(msg)
@@ -111,7 +117,7 @@ export function extractThirdPartySystemMessages(messages) {
     const roleChanged = msg.role !== 'system'
     if (typeof msg.content === 'string') {
       if (msg.content.trim()) {
-        moved.push({ type: 'text', text: msg.content })
+        pushMoved({ type: 'text', text: msg.content })
         changed = true
         if (hasTurnControl) kept.push({ ...msg, role: 'system', content: [] })
       } else if (hasTurnControl) {
@@ -129,14 +135,14 @@ export function extractThirdPartySystemMessages(messages) {
       for (const block of msg.content) {
         if (typeof block === 'string') {
           if (block.trim()) {
-            moved.push({ type: 'text', text: block })
+            pushMoved({ type: 'text', text: block })
             extractedAny = true
           } else {
             droppedBlank = true
           }
         } else if (block && block.type === 'text' && typeof block.text === 'string') {
           if (block.text.trim()) {
-            moved.push(
+            pushMoved(
               block.cache_control == null
                 ? { type: 'text', text: block.text }
                 : { type: 'text', text: block.text, cache_control: block.cache_control },
@@ -166,7 +172,53 @@ export function extractThirdPartySystemMessages(messages) {
       changed = true
     }
   }
-  return { moved, messages: kept, changed }
+  return { moved, movedAt, messages: kept, changed }
+}
+
+/**
+ * Put text lifted out of mid-conversation `role: "system"` turns back where it came from:
+ * at the end of the user turn that precedes it. Folding every such turn into the first user
+ * turn rewrote `messages[0]` whenever the client added another reminder, which invalidated the
+ * whole cached conversation each time. Here a later reminder only touches a later turn, so the
+ * prefix keeps growing. The placement is a pure function of the history, so it is identical on
+ * every request that carries the same earlier turns (a trailing reminder stays put once it
+ * becomes history). Text that has no user turn before it leads the first user turn instead.
+ *
+ * @param {object[]} messages kept messages (system text already extracted)
+ * @param {object[]} blocks moved text blocks
+ * @param {number[]} origins origins[i] = number of kept messages preceding blocks[i]'s system turn
+ * @returns {{ messages: object[], lead: object[] }} `lead` goes in front of the first user turn
+ */
+export function placeSystemTextInHistory(messages, blocks, origins) {
+  const out = messages.slice()
+  const lead = []
+  const tails = new Map()
+  for (let i = 0; i < blocks.length; i++) {
+    let at = -1
+    for (let j = Math.min(origins[i], out.length) - 1; j >= 0; j--) {
+      if (out[j]?.role === 'user') {
+        at = j
+        break
+      }
+    }
+    if (at < 0) {
+      lead.push(blocks[i])
+      continue
+    }
+    if (!tails.has(at)) tails.set(at, [])
+    tails.get(at).push(blocks[i])
+  }
+  for (const [at, extra] of tails) {
+    const user = out[at]
+    const content =
+      typeof user.content === 'string'
+        ? [{ type: 'text', text: user.content }, ...extra]
+        : Array.isArray(user.content)
+          ? [...user.content, ...extra]
+          : extra
+    out[at] = { ...user, content }
+  }
+  return { messages: out, lead }
 }
 
 function firstUserIndex(messages) {
@@ -189,20 +241,27 @@ export function relocateThirdPartySystem(body, { onlyForeign = false } = {}) {
     : extractThirdPartySystemMessages(body.messages)
   const moved = [...movedFromSystem, ...fromMessages.moved]
   if (!moved.length) return none
-  const messages = fromMessages.messages.slice()
-  const at = firstUserIndex(messages)
-  const first = at >= 0 ? messages[at] : null
-  if (first) {
-    const content =
-      typeof first.content === 'string'
-        ? [...moved, { type: 'text', text: first.content }]
-        : Array.isArray(first.content)
-          ? [...moved, ...first.content]
-          : moved
-    messages[at] = { ...first, content }
-  } else {
-    // No user turn to attach to; an alternation-safe one goes first.
-    messages.unshift({ role: 'user', content: moved })
+  const placed = onlyForeign
+    ? { messages: fromMessages.messages.slice(), lead: [] }
+    : placeSystemTextInHistory(fromMessages.messages, fromMessages.moved, fromMessages.movedAt)
+  const messages = placed.messages
+  // Caller `system` text and system turns with no earlier user turn lead the first user turn.
+  const leading = [...movedFromSystem, ...placed.lead]
+  if (leading.length) {
+    const at = firstUserIndex(messages)
+    const first = at >= 0 ? messages[at] : null
+    if (first) {
+      const content =
+        typeof first.content === 'string'
+          ? [...leading, { type: 'text', text: first.content }]
+          : Array.isArray(first.content)
+            ? [...leading, ...first.content]
+            : leading
+      messages[at] = { ...first, content }
+    } else {
+      // No user turn to attach to; an alternation-safe one goes first.
+      messages.unshift({ role: 'user', content: leading })
+    }
   }
   const nextBody = {
     ...body,

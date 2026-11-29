@@ -6,6 +6,7 @@ import {
   thirdPartyRelocateEnabled,
 } from '../../src/lib/protocol/third-party-system.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { foldThirdPartyRoleSystemMessages } from '../../src/lib/protocol/outbound-attempt.mjs'
 
 const AGENT = 'You are OpenCode, the best coding agent on the planet.\n\nFollow the rules.'
 const OPENCLAW =
@@ -205,4 +206,59 @@ test('the gate stays shut for official traffic, including a drifted official pro
   // Block-count asymmetry must not change the answer: the same drifted text
   // alone has to classify the same way it does beside the identity block.
   assert.equal(hasForeignSystemBlock(blocks([drifted])), false)
+})
+
+// A conversation where the client keeps adding a `role: "system"` reminder every few turns.
+const reminderTurns = (count) => {
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'task' }] }]
+  for (let i = 1; i <= count; i++) {
+    messages.push({ role: 'assistant', content: [{ type: 'text', text: `reply ${i}` }] })
+    messages.push({ role: 'system', content: [{ type: 'text', text: `reminder ${i}` }] })
+    messages.push({ role: 'user', content: [{ type: 'text', text: `follow-up ${i}` }] })
+  }
+  return messages
+}
+const texts = (message) => (Array.isArray(message.content) ? message.content.map((b) => b.text) : [message.content])
+
+for (const [label, relocate] of [
+  ['relocateThirdPartySystem', (messages) => relocateThirdPartySystem({ model: 'm', messages }).body.messages],
+  [
+    'foldThirdPartyRoleSystemMessages',
+    (messages) => foldThirdPartyRoleSystemMessages({ model: 'm', messages }).messages,
+  ],
+]) {
+  test(`${label}: a role=system turn added later never rewrites earlier turns (#2204)`, () => {
+    const before = relocate(reminderTurns(2))
+    const after = relocate(reminderTurns(3))
+    // Turn 0 and every turn but the last user of the previous request are byte-identical.
+    assert.deepEqual(after[0], before[0], 'messages[0] must not change when a later reminder arrives')
+    for (let i = 0; i < before.length - 1; i++) assert.deepEqual(after[i], before[i], `messages[${i}] changed`)
+    // The new reminder lands after the user turn that precedes it, never in front of the conversation.
+    assert.deepEqual(texts(after[0]), ['task', 'reminder 1'])
+    assert.ok(texts(after.at(-3)).includes('reminder 3'), 'latest reminder joins the user turn before it')
+    assert.equal(
+      after.some((m) => m.role === 'system'),
+      false,
+      'no role=system turn may survive',
+    )
+  })
+}
+
+test('role=system text before the first user turn still leads the first user turn', () => {
+  const body = {
+    model: 'm',
+    messages: [
+      { role: 'system', content: 'lead instruction' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'system', content: 'later reminder' },
+      { role: 'user', content: 'more' },
+    ],
+  }
+  const out = relocateThirdPartySystem(body).body.messages
+  assert.deepEqual(texts(out[0]), ['lead instruction', 'hi', 'later reminder'])
+  assert.equal(
+    out.some((m) => m.role === 'system'),
+    false,
+  )
 })
