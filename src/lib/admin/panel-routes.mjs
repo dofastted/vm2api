@@ -7975,28 +7975,39 @@ export function createPanelHandler(ctx) {
           }
           // 共锁（key=codex:<vmId>）且锁内重读凭证：等待期间并发方轮换出的新票
           // 直接采用，不用锁外捕获的旧 RT 重放、也不用旧票元数据落盘。
-          const tok = await withCredentialRefreshLock(`codex:${id}`, async () => {
-            const current = readCodexAccounts(cfg.paths.project, id)[0] || {}
-            const liveRefreshToken = String(current.refresh_token || '').trim()
-            if (!liveRefreshToken) return { ok: false, error: 'credential_mode_unsupported' }
-            const result = await refreshCodexAccessToken({
-              refreshToken: liveRefreshToken,
-              proxyUrl: hostProxyUrlForVm(vm),
+          let tok
+          try {
+            tok = await withCredentialRefreshLock(`codex:${id}`, async () => {
+              const current = readCodexAccounts(cfg.paths.project, id)[0] || {}
+              const liveRefreshToken = String(current.refresh_token || '').trim()
+              if (!liveRefreshToken) return { ok: false, error: 'credential_mode_unsupported' }
+              const result = await refreshCodexAccessToken({
+                refreshToken: liveRefreshToken,
+                proxyUrl: hostProxyUrlForVm(vm),
+              })
+              if (!result?.ok) return result
+              const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
+              if (latest.refresh_token && latest.refresh_token !== liveRefreshToken) {
+                // 并发方已轮换：直接采用其新票，本方轮换结果作废。
+                return { ok: true, adopted: true }
+              }
+              upsertCodexAccount(cfg.paths.project, id, {
+                access_token: result.access_token,
+                refresh_token: result.refresh_token,
+                id_token: result.id_token || latest.id_token,
+                expires_at: result.expires_at || latest.expires_at,
+              })
+              return result
             })
-            if (!result?.ok) return result
-            const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
-            if (latest.refresh_token && latest.refresh_token !== liveRefreshToken) {
-              // 并发方已轮换：直接采用其新票，本方轮换结果作废。
-              return { ok: true, adopted: true }
+          } catch (err) {
+            if (err?.code === 'oauth_refresh_lock_busy') {
+              return json(res, 409, {
+                ok: false,
+                error: { code: 'refresh_in_progress', message: 'GPT OAuth 凭证正在由其他实例刷新，请稍后重试' },
+              })
             }
-            upsertCodexAccount(cfg.paths.project, id, {
-              access_token: result.access_token,
-              refresh_token: result.refresh_token,
-              id_token: result.id_token || latest.id_token,
-              expires_at: result.expires_at || latest.expires_at,
-            })
-            return result
-          })
+            throw err
+          }
           if (tok?.error === 'credential_mode_unsupported') {
             return json(res, 400, {
               ok: false,
