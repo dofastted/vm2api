@@ -1,0 +1,410 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Readable } from 'node:stream'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { buildApiKeyScope, createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+
+function environment() {
+  return {
+    id: 'one',
+    proxy_id: 'px',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    models_discovered: true,
+    models: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'claude-sonnet-4-6-high'],
+    max_concurrency: 1,
+    capabilities: [...FULL_GEMINI_CAPABILITIES],
+    account: {
+      email: 'not-for-scheduler@example.invalid',
+      quotas: [],
+      quota_groups: [
+        {
+          name: 'Gemini Models',
+          windows: [
+            { id: 'gemini-5h', remaining_fraction: 0.5, reset_at: new Date(Date.now() + 60_000).toISOString() },
+          ],
+        },
+      ],
+      model_catalog: [{ id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' }],
+    },
+  }
+}
+
+async function setup(t, onInfer = null) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-real-quota-'))
+  const env = environment()
+  const envs = [env]
+  let calls = 0
+  const scheduler = createGeminiScheduler({
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return env
+      throw new Error(`unexpected host operation: ${op}`)
+    },
+    getRoutingConfig: onInfer ? () => ({ gemini: { failover: { max_account_switches: 1 } } }) : undefined,
+    sameAccountRetryDelayMs: 0,
+    callHostStream: async () => {
+      calls++
+      const response = await onInfer?.({ env, scheduler, refresh, calls })
+      if (response) return response
+      return Object.assign(
+        Readable.from([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+        ]),
+        {
+          statusCode: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      )
+    },
+    resolveProxy: () => 'socks5h://192.0.2.1:1080',
+  })
+  const refresh = async () => {
+    scheduler.invalidateCatalogCache()
+    await scheduler.catalog()
+  }
+  await refresh()
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: scheduler,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: process.env.KIN_SCHEDULER_BIN,
+      dataDir: dir,
+      socketPath: path.join(dir, 'scheduler.sock'),
+      tokenPath: path.join(dir, 'token'),
+      capFile: path.join(dir, 'cap.json'),
+    },
+  })
+  scheduler.setSchedulerRuntime(runtime)
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  await runtime.start({ waitMs: 5000, startLoops: false })
+  await runtime.pushTelemetryNow()
+  const params = (extra = {}) => ({
+    originPoolId: '__virtual_gemini__',
+    apiKeyKind: 'master',
+    nodeTypes: ['gemini_env'],
+    model: 'gemini-4-hydrogen',
+    sessionId: crypto.randomUUID(),
+    ...extra,
+  })
+  return { env, envs, scheduler, runtime, params, refresh, calls: () => calls }
+}
+
+test('real scheduler projection supplies only quota/catalog metadata and M3 observes refreshes', async (t) => {
+  const { env, scheduler, runtime, params, refresh } = await setup(t)
+  env.account.quota_groups[0].windows[0].remaining_fraction = 0
+  await refresh()
+  const projected = scheduler.listEnvironments()[0].account
+  assert.equal(projected?.quota_groups[0].windows[0].remaining_fraction, 0)
+  assert.equal(projected.email, undefined)
+  assert.deepEqual(projected.model_catalog, env.account.model_catalog)
+  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+  const claude = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+  await runtime.releaseLease(claude.lease_id, 'ok')
+  env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
+  await refresh()
+  const gemini = await runtime.acquireNode(params({ noQueue: true }))
+  await runtime.releaseLease(gemini.lease_id, 'ok')
+})
+
+test('explicit effort reaches M3 compatibility admission on an account with only a nondefault tier', async (t) => {
+  const { env, runtime, params, refresh } = await setup(t)
+  env.models = ['gemini-4-hydrogen-high']
+  await refresh()
+  await runtime.syncConfigNow('test-model-change')
+  const lease = await runtime.acquireNode(params({ requestedEffort: 'high', noQueue: true }))
+  assert.equal(lease.selected_node.node_id, 'one')
+  await runtime.releaseLease(lease.lease_id, 'ok')
+  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+})
+
+for (const operation of ['acquire', 'switch', 'stream']) {
+  test(`queued ${operation} rechecks refreshed quota and releases the rejected lease`, async (t) => {
+    const { env, envs, scheduler, runtime, params, refresh, calls } = await setup(t)
+    if (operation === 'switch') {
+      envs.push({ ...environment(), id: 'source' })
+      await refresh()
+      await runtime.syncConfigNow('test-source-node')
+      await runtime.pushTelemetryNow()
+    }
+    const queuedParams = params({ requestId: crypto.randomUUID(), allowedNodeKeys: ['gemini_env:one'] })
+    const targetParams = () => params({ allowedNodeKeys: ['gemini_env:one'] })
+    const held = await runtime.acquireNode(targetParams())
+    let source = null
+    if (operation === 'switch') {
+      source = await runtime.acquireNode(params({ allowedNodeKeys: ['gemini_env:source'] }))
+    }
+    let settled = false
+    const pending = (
+      operation === 'acquire'
+        ? runtime.acquireNode(queuedParams, { queueWaitMs: 4000 })
+        : operation === 'stream'
+          ? scheduler.stream({
+              model: 'gemini-4-hydrogen',
+              apiKeyKind: 'master',
+              geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+            })
+          : runtime.switchNode(
+              { releaseLeaseId: source.lease_id, failure: { http_status: 400 }, nextAttempt: queuedParams },
+              { queueWaitMs: 4000 },
+            )
+    ).then(
+      (lease) => {
+        settled = true
+        return { lease }
+      },
+      (error) => {
+        settled = true
+        return { error }
+      },
+    )
+    await sleep(100)
+    assert.equal(settled, false, 'request must actually queue before the quota update')
+    env.account.quota_groups[0].windows[0].remaining_fraction = 0
+    await refresh()
+    await runtime.pushTelemetryNow()
+    await runtime.releaseLease(held.lease_id, 'ok')
+    const result = await pending
+    assert.equal(result.error?.code, 'gemini_quota_exhausted')
+    assert.ok((result.error.retryAfterSec ?? result.error.retryAfter) > 0)
+    assert.equal(calls(), 0)
+    if (operation === 'stream') assert.equal(result.error.attemptCount, 0)
+    // No node-wide cooldown or leaked capacity: a different bucket can acquire immediately.
+    const available = await runtime.acquireNode(
+      params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
+    )
+    await runtime.releaseLease(available.lease_id, 'ok')
+    if (operation !== 'stream') {
+      env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
+      await refresh()
+      const replay =
+        operation === 'acquire'
+          ? runtime.acquireNode(queuedParams)
+          : runtime.switchNode({
+              releaseLeaseId: source.lease_id,
+              failure: { http_status: 400 },
+              nextAttempt: queuedParams,
+            })
+      await assert.rejects(
+        replay,
+        { code: 'lease_not_found' },
+        'a rejected attempt must never replay an already released lease',
+      )
+      const fresh = await runtime.acquireNode(targetParams())
+      assert.equal((await runtime.commitLease(fresh.lease_id)).lease_found, true)
+      await runtime.releaseLease(fresh.lease_id, 'ok')
+    }
+  })
+}
+
+test('catalogSnapshot bootstrap also retains quota and model mapping for M3', async () => {
+  const account = {
+    id: 'cached',
+    proxy_id: 'px',
+    auth_method: 'oauth',
+    models: ['gemini-4-hydrogen-high'],
+    capabilities: new Set(FULL_GEMINI_CAPABILITIES),
+    quotas: [{ model: 'other-model', remaining_fraction: 0 }],
+    quota_groups: [{ windows: [{ id: '3p-weekly', remaining_fraction: 0 }] }],
+    catalogIndex: new Map([['gemini-4-hydrogen-high', { provider: 'google', quota_group: 'gemini' }]]),
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async () => {
+      throw new Error('host discovery must not be used for supplied catalog')
+    },
+    callHostStream: async () =>
+      Object.assign(
+        Readable.from([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+        ]),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      ),
+    resolveProxy: () => 'socks5h://192.0.2.1:1080',
+  })
+  await scheduler.stream({
+    model: 'gemini-4-hydrogen-high',
+    catalogSnapshot: { accounts: [account] },
+    apiKeyKind: 'master',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+  })
+  const projected = scheduler.listEnvironments()[0].account
+  assert.deepEqual(projected.quotas, [{ model: 'other-model', remaining_fraction: 0, reset_at: undefined }])
+  assert.equal(projected.quota_groups[0].windows[0].remaining_fraction, 0)
+  assert.deepEqual(projected.model_catalog, [
+    { id: 'gemini-4-hydrogen-high', provider: 'google', quota_group: 'gemini' },
+  ])
+})
+
+for (const status of [502, 409]) {
+  test(`held-lease retry rechecks zero quota after ${status} and releases capacity without health penalty`, async (t) => {
+    const { env, scheduler, runtime, params, refresh, calls } = await setup(t, async ({ env, refresh, calls }) => {
+      if (calls !== 1) return null
+      env.account.quota_groups[0].windows[0].remaining_fraction = 0
+      await refresh()
+      return Object.assign(
+        Readable.from([
+          `event: error\ndata: ${JSON.stringify({ error: { code: status, status: status === 409 ? 'gemini_session_conflict' : 'BAD_GATEWAY', message: 'temporary failure' } })}\n\n`,
+        ]),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    await assert.rejects(
+      scheduler.stream({
+        model: 'gemini-4-hydrogen',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      }),
+      (error) => {
+        assert.equal(error.code, 'gemini_quota_exhausted')
+        assert.equal(error.attemptCount, 1)
+        assert.ok(error.retryAfter > 0)
+        return true
+      },
+    )
+    assert.equal(calls(), 1)
+    const other = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+    await runtime.releaseLease(other.lease_id, 'ok')
+    env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
+    await refresh()
+    await scheduler.stream({
+      model: 'gemini-4-hydrogen',
+      apiKeyKind: 'master',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'recovered' }] }] },
+    })
+    assert.equal(calls(), 2, 'quota recovery allows the next request immediately')
+  })
+}
+
+for (const state of ['positive', 'expired', 'unknown']) {
+  test(`held-lease retry remains available with ${state} quota`, async (t) => {
+    const { scheduler, calls } = await setup(t, async ({ env, refresh, calls }) => {
+      if (calls !== 1) return null
+      const window = env.account.quota_groups[0].windows[0]
+      window.remaining_fraction = state === 'positive' ? 0.25 : state === 'expired' ? 0 : null
+      if (state === 'expired') window.reset_at = new Date(Date.now() - 1000).toISOString()
+      await refresh()
+      return Object.assign(
+        Readable.from(['event: error\ndata: {"error":{"code":502,"message":"temporary failure"}}\n\n']),
+        { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    })
+    await scheduler.stream({
+      model: 'gemini-4-hydrogen',
+      apiKeyKind: 'master',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    })
+    assert.equal(calls(), 2)
+  })
+}
+
+test('real M3 enforces current group quota for acquire, supplied scope and switch without suspending 3p', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-admission-'))
+  const bucket = () => ({
+    id: 'gemini-5h',
+    remaining_fraction: 0,
+    reset_at: new Date(Date.now() + 3600_000).toISOString(),
+  })
+  let envs = ['empty', 'ready'].map((id) => ({
+    id,
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    models: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'claude-sonnet-4-6-high'],
+    account: { quota_groups: [{ windows: [{ ...bucket(), remaining_fraction: id === 'empty' ? 0 : 0.5 }] }] },
+  }))
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: { listEnvironments: () => envs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: process.env.KIN_SCHEDULER_BIN,
+      dataDir: dir,
+      socketPath: path.join(dir, 'scheduler.sock'),
+      tokenPath: path.join(dir, 'token'),
+      capFile: path.join(dir, 'cap.json'),
+    },
+  })
+  const params = {
+    originPoolId: '__virtual_gemini__',
+    apiKeyKind: 'master',
+    ownerScope: { type: 'platform' },
+    nodeTypes: ['gemini_env'],
+    model: 'gemini-4-hydrogen-medium',
+    modelFamily: 'gemini',
+    protocol: 'google.gemini',
+    noQueue: true,
+  }
+  const acquire = (extra = {}) => runtime.acquireNode({ ...params, ...extra, sessionId: crypto.randomUUID() })
+  const reject = (extra = {}) => assert.rejects(acquire(extra), (error) => error.code === 'pool_exhausted')
+  const expectNode = async (extra, expected) => {
+    const lease = await acquire(extra).catch((error) => {
+      error.message += `; expected ${expected}, request ${JSON.stringify(extra)}`
+      throw error
+    })
+    assert.equal(lease.selected_node.node_id, expected)
+    await runtime.releaseLease(lease.lease_id, 'ok')
+  }
+  try {
+    await runtime.start({ waitMs: 5000, startLoops: false })
+    await runtime.pushTelemetryNow()
+    await expectNode({}, 'ready')
+    await reject({ allowedNodeKeys: ['gemini_env:empty'] })
+    const supplied = buildApiKeyScope({
+      apiKeyKind: 'master',
+      originPoolId: params.originPoolId,
+      allowedNodeKeys: ['gemini_env:empty'],
+    })
+    await reject({ apiKeyScope: supplied })
+    assert.deepEqual(supplied.allowed_node_keys, ['gemini_env:empty'])
+    await expectNode({ model: 'ag-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
+    // Replace snapshots without rebuilding config: both regular and prebuilt scopes must see new quota.
+    envs = envs.map((env) => ({ ...env, account: { quota_groups: [{ windows: [bucket()] }] } }))
+    await reject()
+    await reject({ apiKeyScope: { ...supplied, allowed_node_keys: [] } })
+    envs[0].account.quota_groups[0].windows[0].reset_at = new Date(Date.now() - 1000).toISOString()
+    await expectNode({}, 'empty')
+    envs[0].account.quota_groups[0].windows[0] = { ...bucket(), remaining_fraction: 0.2 }
+    await expectNode({}, 'empty')
+    await reject({ allowedNodeKeys: ['gemini_env:ready'] })
+    await reject({ ownerScope: { type: 'user', userId: 'different-tenant' } })
+    envs[0].schedulable = false
+    await runtime.pushTelemetryNow()
+    await reject()
+    envs[0].schedulable = true
+    await runtime.pushTelemetryNow()
+    // Effort-specific per-model quota must follow the actual resolved upstream model.
+    envs[0].account.quotas = [{ model: 'gemini-4-hydrogen-medium', remaining_fraction: 0 }]
+    await reject({ requestedEffort: 'medium' })
+    await expectNode({ model: 'gemini-4-hydrogen-high', requestedEffort: 'high' }, 'empty')
+    const active = await acquire({ model: 'gemini-4-hydrogen-high', requestedEffort: 'high' })
+    envs[0].account.quota_groups[0].windows[0] = bucket()
+    await assert.rejects(
+      runtime.switchNode({
+        releaseLeaseId: active.lease_id,
+        failure: { http_status: 503 },
+        nextAttempt: { ...params, sessionId: crypto.randomUUID(), apiKeyScope: { ...supplied, allowed_node_keys: [] } },
+      }),
+      (error) => error.code === 'pool_exhausted',
+    )
+  } finally {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
