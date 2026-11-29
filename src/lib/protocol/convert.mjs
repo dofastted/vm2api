@@ -423,6 +423,7 @@ export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_
     }
     const out = sanitizeAnthropicBody(normalized, {
       preserveContentShape: opts.preserve_content_shape === true,
+      preserveConsecutiveUser: opts.preserve_consecutive_user === true,
       onSystemBlock: opts.onSystemBlock,
     })
     if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
