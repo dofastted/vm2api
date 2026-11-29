@@ -336,6 +336,7 @@ test('reconcileFleet plans skip/hot_reload/needs_recreate conservatively and exe
   assert.equal(dry.summary.hot_reload, 1)
   assert.equal(dry.summary.needs_recreate, 1)
   assert.equal(dry.summary.deferred, 1)
+  assert.equal(dry.summary.updated, 0)
   assert.equal(installedCalls.length, 0)
   assert.equal(telemetryCalls.length, 0)
 
@@ -455,6 +456,7 @@ test('reconcileFleet verifies requested tags against the cache before skipping o
     assert.equal(preview.ok, true)
     assert.equal(preview.crag_target.would_pull, true)
     assert.equal(preview.items[0].action, 'hot_reload')
+    assert.equal(preview.summary.updated, 0)
     assert.equal(pulls, 0)
     assert.deepEqual(installs, [])
 
