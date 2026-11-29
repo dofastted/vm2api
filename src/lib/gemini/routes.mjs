@@ -113,6 +113,11 @@ const RUN_ERRORS = {
     403,
     'Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）。若上游原因为 TOS_VIOLATION，请在 Google 侧申诉或更换账号；资格查询不一定反映停用状态，请以实际对话为准',
   ],
+  gemini_account_suspended: [
+    403,
+    'Google 已停用或封禁该账号的 Antigravity 服务（403），请在 Google 侧申诉或更换其他健康账号',
+  ],
+  gemini_auth_failed: [403, 'Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号'],
   gemini_proxy_error: [
     502,
     '无法通过绑定代理连接 Google 上游，请在「代理」页探活检查代理节点连通性与出口质量，或更换代理后重试',
@@ -1988,7 +1993,9 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'gemini_quota_exhausted',
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
   'api_key_disabled',
   'api_key_expired',
   'api_key_quota_exhausted',
@@ -2008,7 +2015,9 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'gemini_content_rejected',
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
   'api_key_disabled',
   'api_key_expired',
   'api_key_model_not_allowed',
@@ -2017,7 +2026,9 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
 const PUBLIC_FIXED_MESSAGE_CODES = new Set([
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
 ])
 
 const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
@@ -2035,7 +2046,9 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_quota_exhausted: [429, 'Upstream quota or rate limit exceeded; please retry later.'],
   gemini_location_unsupported: [403, 'The selected upstream account is not eligible in this region.'],
   gemini_account_ineligible: [403, 'The selected upstream account is not eligible for this service.'],
+  gemini_account_suspended: [403, 'The selected upstream account is suspended for this service.'],
   gemini_account_verification_required: [403, 'The selected upstream account requires verification.'],
+  gemini_auth_failed: [403, 'Upstream account authentication failed.'],
 })
 
 function publicError(error) {
