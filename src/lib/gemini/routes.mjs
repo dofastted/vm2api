@@ -208,6 +208,14 @@ const OAUTH_ISSUES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
 ])
+// A slow or restarting host should not blank an inventory the panel already shows.
+// Only these blips qualify; a denied socket or incompatible host is a fault to show at once.
+const TRANSIENT_HOST_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+const STALE_INVENTORY_TTL_MS = 60_000
 const HOST_ERRORS = {
   ...RUN_ERRORS,
   gemini_operation_busy: [409, '此 Gemini 环境正在执行其他操作，请稍后重试'],
@@ -1328,8 +1336,19 @@ export function createGeminiPanelHandler({
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
+  now = Date.now,
 }) {
   const maintenance = createGeminiMaintenanceHandler({ json, readBody })
+  // Last good inventory per owner filter, so one tenant's view never answers another's.
+  const lastGoodInventory = new Map()
+  const inventoryKeyOf = (req) => {
+    try {
+      const raw = new URL(req?.url || PANEL_PATH, 'http://127.0.0.1').searchParams.get('owner_user_id')
+      return raw != null && raw !== '' ? String(normalizeOwnerId(raw)) : ''
+    } catch {
+      return ''
+    }
+  }
   const slotPrefs = geminiSlotPrefs || createGeminiSlotPrefs()
   const envOwnerOf = (envId) => geminiOwnersRepo?.getOwner?.(envId) ?? null
   const resolvePoolScheduler = () => (typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler)
@@ -1507,7 +1526,7 @@ export function createGeminiPanelHandler({
           ? view.environments.filter((env) => envOwnerOf(env.id) === filterOwner)
           : view.environments
         const billingByEnvId = indexGeminiBillingAccounts(requestLog)
-        return ok({
+        const inventory = {
           available: true,
           payload_state: PAYLOAD_STATES.has(view.payload_state) ? view.payload_state : 'unknown',
           ...(view.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
@@ -1521,7 +1540,9 @@ export function createGeminiPanelHandler({
               usage: geminiUsageView(billingByEnvId.get(value?.id)),
             }),
           ),
-        })
+        }
+        lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
+        return ok(inventory)
       }
       // All Gemini panel routes pass through the existing admin-only panel ACL.
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/payload/redeem`) {
@@ -1934,6 +1955,16 @@ export function createGeminiPanelHandler({
     } catch (error) {
       if (req.method === 'GET' && pathname === PANEL_PATH) {
         const code = Object.hasOwn(HOST_ERRORS, error?.code) ? error.code : FAILURE
+        const remembered = lastGoodInventory.get(inventoryKeyOf(req))
+        if (remembered && TRANSIENT_HOST_ERRORS.has(code) && now() - remembered.at < STALE_INVENTORY_TTL_MS) {
+          return ok({
+            ...remembered.inventory,
+            stale: true,
+            stale_age_ms: Math.max(0, now() - remembered.at),
+            host_error: code,
+            host_message: HOST_ERRORS[code]?.[1] || '',
+          })
+        }
         return ok({
           available: false,
           host_error: code,
