@@ -25,11 +25,20 @@ import { Switch } from '@/components/ui/switch'
 import { ChoiceTiles, Segmented } from '@/components/choice-tiles'
 import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
+import { PlatformChip } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { SettingRow } from '@/components/setting-row'
 import { StatusMark } from '@/components/status-mark'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
+import {
+  CRAG_DEBIAN13_SLOT_NOTICE,
+  KERNELS,
+  VM_LOCALES,
+  VM_REGIONS,
+  isCragDebian13Kernel,
+  kernelProfile,
+} from '@/features/vm/create-options'
 import {
   TCG_WARNING,
   VM_CPU_MODEL_LABELS,
@@ -62,6 +71,20 @@ const SMBIOS_FIELDS = [
   ['version', '版本', 'Version'],
   ['family', '系列', 'Family'],
 ] as const
+
+const DATAPLANE_LABEL = {
+  wrap: 'cli-node（标准，默认）',
+  crag: 'CRAG（需授权）',
+} as const
+
+function regionLabel(id: string): string {
+  return VM_REGIONS.find(([v]) => v === id)?.[1] || id
+}
+
+function localeLabel(id: string): string {
+  const row = VM_LOCALES.find(([v]) => v === id)
+  return row ? `${row[1]} (${row[0].replace('.UTF-8', '')})` : id
+}
 
 function Group({
   title,
@@ -125,6 +148,35 @@ function hostTone(
     return { key: 'kvm', text: 'KVM 可用', cls: 'ok' }
   if (kvm.ok) return { key: 'kvm', text: '仅软件模拟', cls: 'caution' }
   return { key: 'kvm', text: '不可用', cls: 'bad' }
+}
+
+/** 新建与导入页打开时默认预选的槽位项预览。 */
+function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
+  const rows: [string, string][] = [
+    ['平台', cfg.default_platform === 'openai' ? 'GPT (Codex)' : 'Claude'],
+    ...(cfg.default_platform === 'anthropic'
+      ? [
+          [
+            '推理内核',
+            cfg.default_dataplane === 'crag' ? 'CRAG' : 'cli-node',
+          ] as [string, string],
+        ]
+      : []),
+    ['形态', cfg.default_runtime === 'kvm' ? '虚拟机 (KVM)' : '容器 (Docker)'],
+    ['系统', kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel],
+    ['区域', regionLabel(cfg.default_region)],
+    ['语言', localeLabel(cfg.default_locale)],
+  ]
+  return (
+    <dl className='grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-xs leading-5'>
+      {rows.map(([k, v]) => (
+        <div key={k} className='contents'>
+          <dt className='text-muted-foreground'>{k}</dt>
+          <dd className='min-w-0 font-medium break-words'>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  )
 }
 
 /** 客户机里 dmidecode / ip link 会读到的值。每槽随机的部分如实标出。 */
@@ -235,12 +287,19 @@ export function SpecsPage() {
   })
 
   const kvm = options.data?.kvm
+  const cragSupported = options.data?.crag_supported
   const tone = hostTone(kvm)
+  const cragOs = isCragDebian13Kernel(cfg.default_kernel)
+  const platformSummary =
+    cfg.default_platform === 'openai'
+      ? 'GPT'
+      : `Claude · ${cfg.default_dataplane === 'crag' ? 'CRAG' : 'cli-node'}`
+  const systemEnvSummary = `${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel} · ${regionLabel(cfg.default_region)} · ${cfg.default_locale.replace('.UTF-8', '')}`
 
   return (
     <PageHeader
       title={VIEW_TITLES.specs}
-      description='新建槽位的默认形态与硬件。创建时可逐槽改内存、vCPU 与磁盘；已建的槽不受影响。'
+      description='新建与导入槽位的默认平台、形态、系统、环境与硬件。创建时可逐槽覆盖；已建的槽不受影响。'
     >
       <QueryGate
         loading={routing.isLoading}
@@ -274,6 +333,173 @@ export function SpecsPage() {
                   },
                 ]}
               />
+            </Group>
+
+            <Group
+              title='默认平台与内核'
+              summary={platformSummary}
+              forceOpen={
+                !!(errors.default_platform || errors.default_dataplane)
+              }
+              desc='新建与导入页打开时默认预选。若目标机器不支持 CRAG，创建时仍会自动回落到 cli-node。'
+            >
+              <div className='space-y-4'>
+                <div className='space-y-2'>
+                  <Label>平台</Label>
+                  <ChoiceTiles
+                    label='默认平台'
+                    value={cfg.default_platform}
+                    onChange={(next) => {
+                      if (next === 'openai') {
+                        set({
+                          default_platform: 'openai',
+                          default_dataplane: 'wrap',
+                          ...(cragOs ? { default_kernel: KERNELS[0].id } : {}),
+                        })
+                      } else {
+                        set({ default_platform: 'anthropic' })
+                      }
+                    }}
+                    choices={[
+                      {
+                        value: 'anthropic',
+                        title: <PlatformChip kind='claude' />,
+                        detail:
+                          'OAuth、Setup Token 或 Console Key，可跑官方初装。',
+                      },
+                      {
+                        value: 'openai',
+                        title: <PlatformChip kind='codex' />,
+                        detail: 'Codex OAuth 或 auth.json。只能放在本机。',
+                      },
+                    ]}
+                  />
+                  <FieldError text={errors.default_platform} />
+                </div>
+                {cfg.default_platform === 'anthropic' ? (
+                  <div className='space-y-2'>
+                    <Label>推理内核</Label>
+                    <ChoiceTiles
+                      label='默认推理内核'
+                      value={cragOs ? 'crag' : cfg.default_dataplane}
+                      onChange={(next) => set({ default_dataplane: next })}
+                      choices={[
+                        {
+                          value: 'wrap',
+                          title: DATAPLANE_LABEL.wrap,
+                          disabled: cragOs,
+                          detail: cragOs
+                            ? '已选 CRAG Debian 13，锁定 CRAG 推理内核'
+                            : '两套内核均预装，默认使用标准 cli-node。',
+                        },
+                        {
+                          value: 'crag',
+                          title: DATAPLANE_LABEL.crag,
+                          detail:
+                            cragSupported === false
+                              ? '本机暂不支持 CRAG；保存后仅在支持 CRAG 的 Linux amd64 节点生效，本机创建时自动回落 cli-node。'
+                              : '新建与导入 Claude 槽时默认选中 CRAG 推理内核。',
+                        },
+                      ]}
+                    />
+                    <FieldError text={errors.default_dataplane} />
+                  </div>
+                ) : null}
+              </div>
+            </Group>
+
+            <Group
+              title='默认系统与环境'
+              summary={systemEnvSummary}
+              forceOpen={
+                !!(
+                  errors.default_kernel ||
+                  errors.default_region ||
+                  errors.default_locale
+                )
+              }
+              desc='新建与导入页默认预选的客体系统、区域标签与系统语言（LANG）；时区仍由出口地理探测自动写入。'
+            >
+              <div className='space-y-4'>
+                <div className='space-y-2'>
+                  <Label>客体系统</Label>
+                  <ChoiceTiles
+                    label='默认客体系统'
+                    value={cfg.default_kernel}
+                    onChange={(next) =>
+                      set({
+                        default_kernel: next,
+                        ...(isCragDebian13Kernel(next)
+                          ? { default_dataplane: 'crag' }
+                          : {}),
+                      })
+                    }
+                    className='grid-cols-2 lg:grid-cols-3'
+                    choices={KERNELS.map((k) => {
+                      const isCragKernel = isCragDebian13Kernel(k.id)
+                      const disabled =
+                        isCragKernel && cfg.default_platform === 'openai'
+                      return {
+                        value: k.id,
+                        title: k.name,
+                        disabled,
+                        detail: disabled
+                          ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+                          : k.feats.slice(0, 2).join(' · '),
+                      }
+                    })}
+                  />
+                  {cragOs ? (
+                    <p
+                      role='note'
+                      className='text-xs text-[color:var(--status-caution)]'
+                    >
+                      {CRAG_DEBIAN13_SLOT_NOTICE}
+                    </p>
+                  ) : null}
+                  <FieldError text={errors.default_kernel} />
+                </div>
+                <div className='divide-y border-t pt-1'>
+                  <SettingRow
+                    label='区域'
+                    desc='写进槽位的地区标签，不影响出口选择。'
+                  >
+                    <div className='space-y-1'>
+                      <Segmented
+                        label='默认区域'
+                        value={cfg.default_region}
+                        onChange={(next) => set({ default_region: next })}
+                        options={VM_REGIONS.map(([id, label]) => ({
+                          value: id,
+                          label,
+                        }))}
+                      />
+                      <FieldError text={errors.default_region} />
+                    </div>
+                  </SettingRow>
+                  <SettingRow label='语言' desc='槽内系统语言（LANG）。'>
+                    <div className='space-y-1'>
+                      <Segmented
+                        label='默认语言'
+                        value={cfg.default_locale}
+                        onChange={(next) => set({ default_locale: next })}
+                        options={VM_LOCALES.map(([id, label]) => ({
+                          value: id,
+                          label: (
+                            <span className='inline-flex items-baseline gap-1.5'>
+                              {label}
+                              <span className='font-mono text-[11px] opacity-70'>
+                                {id.replace('.UTF-8', '')}
+                              </span>
+                            </span>
+                          ),
+                        }))}
+                      />
+                      <FieldError text={errors.default_locale} />
+                    </div>
+                  </SettingRow>
+                </div>
+              </div>
             </Group>
 
             <Group
@@ -472,6 +698,17 @@ export function SpecsPage() {
                 </p>
               </div>
               <GuestReadout cfg={{ ...cfg, mac_oui: macValue }} />
+            </section>
+            <section className='space-y-3 border-t pt-5'>
+              <div className='space-y-0.5'>
+                <h4 className='text-xs font-medium text-muted-foreground'>
+                  新建 / 导入默认预选
+                </h4>
+                <p className='text-xs text-muted-foreground'>
+                  打开新建弹窗或导入流程时自动填入。
+                </p>
+              </div>
+              <SlotDefaultsReadout cfg={cfg} />
             </section>
           </aside>
         </div>
