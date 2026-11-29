@@ -801,6 +801,139 @@ with tempfile.TemporaryDirectory(prefix="gemini-native-reader-inject-") as inj_t
     assert not shard.native_dir.exists()
     assert not shard.directory.exists()
 
+# Step 2: 1:1 CRAGGemini error extraction & mapping alignment with src/lib/gemini/direct-client.mjs
+ext_top = native.extractCragErrorFields(
+    {
+        "code": "prompt_part_too_long",
+        "error": "text part exceeds 192000 UTF-8 bytes",
+        "retryable": False,
+        "failoverable": False,
+    }
+)
+assert ext_top["code"] == "prompt_part_too_long"
+assert ext_top["retryable"] is False
+assert ext_top["failoverable"] is False
+
+ext_nested = native.extractCragErrorFields(
+    {
+        "error": {
+            "code": "acp_models_uninitialized",
+            "message": "availableModels empty",
+            "details": {"retryable": True, "failoverable": True},
+        },
+        "retryable": "not-a-bool",
+    }
+)
+assert ext_nested["code"] == "acp_models_uninitialized"
+assert ext_nested["retryable"] is True
+assert ext_nested["failoverable"] is True
+
+for bad_req_code in (
+    "unsupported_field",
+    "invalid_messages",
+    "invalid_media",
+    "unsupported_media_type",
+    "prompt_part_too_long",
+    "invalid_system_prompt",
+    "invalid_rules_config",
+    "invalid_model",
+    "model_not_compatible",
+):
+    mapped_400 = native.mapCragWorkerError(400, {"code": bad_req_code, "error": f"bad: {bad_req_code}"})
+    assert (mapped_400.status, mapped_400.code) == (400, "gemini_invalid_request"), (
+        bad_req_code,
+        mapped_400.status,
+        mapped_400.code,
+    )
+    assert mapped_400.worker_code == bad_req_code
+    assert mapped_400.retryable is False
+    assert mapped_400.failoverable is False
+
+mapped_413 = native.mapCragWorkerError(413, {"code": "request_size", "error": "payload too large"})
+assert (mapped_413.status, mapped_413.code, mapped_413.retryable, mapped_413.failoverable) == (
+    413,
+    "gemini_invalid_request",
+    False,
+    False,
+)
+
+# Blast door: any unregistered HTTP 400 / 413 / 422 code maps to non-retryable gemini_invalid_request
+# (never 502/400 gemini_inference_failed).
+for st, payload_in, exp_st in (
+    (400, {"code": "future_unregistered_400", "error": "bad input"}, 400),
+    (422, {"code": "unprocessable_payload", "error": "schema mismatch"}, 400),
+    (413, {"code": "future_oversized_input", "error": "too big"}, 413),
+    (502, {"code": "upstream_http", "upstream_status": 400, "error": "invalid argument"}, 400),
+):
+    mapped_catchall = native.mapCragWorkerError(st, payload_in)
+    assert (mapped_catchall.status, mapped_catchall.code) == (exp_st, "gemini_invalid_request"), (
+        st,
+        mapped_catchall.status,
+        mapped_catchall.code,
+    )
+    assert mapped_catchall.retryable is False
+    assert mapped_catchall.failoverable is False
+
+# Explicit boolean flags on invalid_thinking_signature (400) are preserved for cross-account fallback.
+mapped_sig = native.mapCragWorkerError(
+    400,
+    {"code": "invalid_thinking_signature", "error": "signature mismatch", "retryable": True, "failoverable": True},
+)
+assert (mapped_sig.status, mapped_sig.code, mapped_sig.retryable, mapped_sig.failoverable) == (
+    400,
+    "gemini_invalid_request",
+    True,
+    True,
+)
+
+# partial_output_nonretryable is NOT a session conflict; maps to non-retryable 502 invalid_output.
+assert "partial_output_nonretryable" not in native._SESSION_CONFLICT_WORKER_CODES
+mapped_partial = native.mapCragWorkerError(
+    409,
+    {"code": "partial_output_nonretryable", "error": "stream died mid-turn", "retryable": True, "failoverable": True},
+)
+assert (
+    mapped_partial.status,
+    mapped_partial.code,
+    mapped_partial.worker_code,
+    mapped_partial.retryable,
+    mapped_partial.failoverable,
+) == (502, "gemini_inference_invalid_output", "partial_output_nonretryable", False, False)
+
+# acp_models_uninitialized -> 502 retryable=True, failoverable=True
+mapped_uninit = native.mapCragWorkerError(
+    502, {"code": "acp_models_uninitialized", "error": "availableModels empty"}
+)
+assert (
+    mapped_uninit.status,
+    mapped_uninit.code,
+    mapped_uninit.worker_code,
+    mapped_uninit.retryable,
+    mapped_uninit.failoverable,
+) == (502, "gemini_inference_invalid_output", "acp_models_uninitialized", True, True)
+
+# acp_builtin_tool_denied -> 502 retryable=True, failoverable=False
+mapped_denied = native.mapCragWorkerError(
+    502, {"code": "acp_builtin_tool_denied", "error": "built-in tool blocked"}
+)
+assert (
+    mapped_denied.status,
+    mapped_denied.code,
+    mapped_denied.worker_code,
+    mapped_denied.retryable,
+    mapped_denied.failoverable,
+) == (502, "gemini_inference_invalid_output", "acp_builtin_tool_denied", True, False)
+
+# conversation_not_found / resume_not_found / mcp_slot_not_found -> 404 gemini_invalid_request non-retryable
+for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_found"):
+    mapped_nf = native.mapCragWorkerError(404, {"code": nf_code, "error": nf_code})
+    assert (mapped_nf.status, mapped_nf.code, mapped_nf.retryable, mapped_nf.failoverable) == (
+        404,
+        "gemini_invalid_request",
+        False,
+        False,
+    )
+
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"
 )

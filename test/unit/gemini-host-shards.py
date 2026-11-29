@@ -878,6 +878,252 @@ with tempfile.TemporaryDirectory(prefix="gemini-shard-fallback-") as fb_tmp:
         assert fb_host._shard_faults["shard-0"]["failures"] == 0
         assert fb_host._is_shard_isolated("shard-0") is False
 
+# 9. Step 2: 1800s default TTL alignment + 4-path capability gating against 0.5.7
+# #[serde(deny_unknown_fields)] schemas and V2 capabilities (account_rules_v1, acp_process_per_session_v1).
+assert impl.NATIVE_SESSION_TTL == 1800
+assert impl.DEFAULT_RUNTIME_POLICY["session_idle_ttl_secs"] == 1800
+assert impl.DEFAULT_RUNTIME_POLICY["sticky_ttl_secs"] == 1800
+assert impl.normalize_runtime_policy()["session_idle_ttl_secs"] == 1800
+assert impl.normalize_runtime_policy()["sticky_ttl_secs"] == 1800
+
+with tempfile.TemporaryDirectory(prefix="gemini-cap-gate-4paths-") as cap_tmp:
+    cap_root = Path(cap_tmp)
+    payload_dir = cap_root / "payload"
+    payload_dir.mkdir(parents=True)
+    for fname in ("agy", "craggemini", "libagy_bridge.so"):
+        (payload_dir / fname).write_text("bin", encoding="utf-8")
+    manifest_file = payload_dir / "manifest.json"
+    manifest_file.write_text(
+        json.dumps({"version": "0.5.7", "capabilities": ["account_pool_v1", "live_control_v1"]}),
+        encoding="utf-8",
+    )
+
+    cap_env_id, cap_env = make_env(30)
+    cap_env["rules_mode"] = "official"
+    cap_env["rules_text"] = "Always answer concisely in Markdown."
+
+    cap_policy = impl.normalize_runtime_policy(
+        {
+            "pool": {
+                "max_sessions_per_account": 20,
+                "max_live_acp_sessions_per_account": 12,
+                "rules_mode": "official",
+                "rules_text": "Default policy rules text.",
+            }
+        }
+    )
+    assert cap_policy["max_live_acp_sessions_per_account"] == 12
+    assert cap_policy["rules_mode"] == "official"
+    assert cap_policy["rules_text"] == "Default policy rules text."
+
+    # Zero mode omits rules_text; >24000 UTF-8 bytes or control chars are rejected/omitted.
+    zero_pol = impl.normalize_runtime_policy(
+        {"pool": {"rules_mode": "zero", "rules_text": "ignored"}}
+    )
+    assert zero_pol["rules_mode"] == "zero" and "rules_text" not in zero_pol
+    assert impl.extract_account_rules_fields({"rules_mode": "official", "rules_text": "x" * 24001}) == {
+        "rules_mode": "official"
+    }
+    assert impl.extract_account_rules_fields({"rules_mode": "official", "rules_text": "bad\x07ctrl"}) == {
+        "rules_mode": "official"
+    }
+
+    with (
+        patch.object(impl, "check_root_owned"),
+        patch.object(impl, "read_root_file", side_effect=lambda p, limit: Path(p).read_bytes()),
+        patch.object(impl.os, "chown"),
+        patch.object(impl, "resolve_bwrap_argv0", return_value="/usr/bin/bwrap"),
+    ):
+        cap_host = impl.Host.__new__(impl.Host)
+        cap_host.directory = cap_root
+        cap_host.payload = payload_dir
+        cap_host.payload_version = "0.5.7"
+        cap_host.payload_mode = "signed_manifest"
+        cap_host.crag_host_dir = None
+        cap_host.socket_path = None
+        cap_host.gateway_gid = None
+        cap_host.runtime_policy = dict(cap_policy)
+        cap_host.installed_agy_sha256 = lambda: "f" * 64
+        cap_host._initial_session_model = lambda _env: "gemini-3.8-flash-medium"
+        cap_host.ensure_env_license_dir = lambda env: (
+            (cap_root / env["id"] / "crag-license").mkdir(parents=True, exist_ok=True)
+            or (cap_root / env["id"] / "crag-license")
+        )
+        cap_host.spawn = lambda _fn: SimpleNamespace(pid=43210, poll=lambda: None)
+        assert cap_host.payload_capabilities() == frozenset({"account_pool_v1", "live_control_v1"})
+
+        class _StubDiag:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def close(self):
+                pass
+
+        fake_http_calls = []
+
+        def _cap_worker_json_request(_sock, _tok, method, path, payload=None, timeout=5.0):
+            fake_http_calls.append((method, path, json.loads(json.dumps(payload))))
+            return 200, {"ok": True}
+
+        fake_native_mod = SimpleNamespace(
+            ELIGIBILITY_LOG_FILE="eligibility.log",
+            EligibilityDiagnostic=_StubDiag,
+            read_launcher_exit_detail=lambda *_a: None,
+            worker_json_request=_cap_worker_json_request,
+        )
+
+        with patch.object(impl, "native_module", return_value=fake_native_mod):
+            # Path 1: NativeAgy.launch_cli (0.5.7 without capabilities -> strips new keys).
+            na_057 = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_057.host = cap_host
+            na_057.environment = dict(cap_env)
+            na_057.proxy_url = PROXY
+            na_057.model = "gemini-3.8-flash-medium"
+            na_057.max_concurrency = 4
+            na_057.pool_mode = True
+            na_057.uid = os.getuid()
+            na_057.slot = 0
+            na_057.attempt = "attempt057aa"
+            na_057.directory = cap_root / "na-057"
+            na_057.directory.mkdir(parents=True)
+            na_057.launch_cli([], None)
+            cfg_057 = json.loads((na_057.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert set(cfg_057.keys()) <= impl.KERNEL_BASE_CONFIG_FIELDS, set(cfg_057.keys()) - impl.KERNEL_BASE_CONFIG_FIELDS
+            assert "max_live_acp_sessions_per_account" not in cfg_057
+            assert set(cfg_057["accounts"][0].keys()) <= impl.ACCOUNT_BINDING_BASE_FIELDS
+            assert "rules_mode" not in cfg_057["accounts"][0]
+            assert "rules_text" not in cfg_057["accounts"][0]
+            assert cfg_057["accounts"][0]["session_idle_ttl_secs"] == 1800
+            assert cfg_057["sticky_ttl_secs"] == 1800
+
+            # Path 2: CragDaemonShard._start (0.5.7 without capabilities -> strips new keys).
+            sh_057 = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+            sh_057._lock = _th.RLock()
+            sh_057.host = cap_host
+            sh_057.shard_id = "shard-057"
+            sh_057.uid = os.getuid()
+            sh_057.attempt = "shard057aaaa"
+            sh_057.native_token = "t" * 64
+            sh_057.policy = dict(cap_policy)
+            sh_057.directory = cap_root / "_shards" / "shard-057"
+            sh_057.accounts_root = sh_057.directory / "accounts"
+            sh_057.members = {}
+            sh_057._stage_account_files = lambda *_a, **_kw: None
+            sh_057._start([(dict(cap_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
+            sh_cfg_057 = json.loads((sh_057.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert set(sh_cfg_057.keys()) <= impl.KERNEL_BASE_CONFIG_FIELDS
+            assert "max_live_acp_sessions_per_account" not in sh_cfg_057
+            assert set(sh_cfg_057["accounts"][0].keys()) <= impl.ACCOUNT_BINDING_BASE_FIELDS
+            assert "rules_mode" not in sh_cfg_057["accounts"][0]
+            assert "rules_text" not in sh_cfg_057["accounts"][0]
+
+            # Path 3 & 4 under 0.5.7: apply_policy PUT /internal/v1/policy + sync_account POST /internal/v1/accounts.
+            fake_http_calls.clear()
+            assert sh_057.apply_policy(cap_policy) is True
+            put_057 = [b for m, p, b in fake_http_calls if m == "PUT" and p == "/internal/v1/policy"][0]
+            assert set(put_057.keys()) == impl.KERNEL_BASE_POLICY_PATCH_FIELDS
+
+            ns_057 = impl.NativeSession.__new__(impl.NativeSession)
+            ns_057.host = cap_host
+            ns_057.environment = dict(cap_env)
+            ns_057.max_concurrency = 4
+            ns_057.pool_mode = True
+            ns_057.native_dir = cap_root / "ns-057"
+            ns_057.native_token = "tok"
+            ns_057.is_alive = lambda: True
+            fake_http_calls.clear()
+            assert ns_057.apply_policy(cap_policy) is True
+            ns_put_057 = [b for m, p, b in fake_http_calls if m == "PUT" and p == "/internal/v1/policy"][0]
+            assert set(ns_put_057.keys()) == impl.KERNEL_BASE_POLICY_PATCH_FIELDS
+
+            _, sync_env = make_env(31)
+            sync_env["rules_mode"] = "official"
+            sync_env["rules_text"] = "Per-account rules for hot upsert."
+            fake_http_calls.clear()
+            sh_057.sync_account(sync_env, PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")
+            post_acc_057 = [b for m, p, b in fake_http_calls if m == "POST" and p == "/internal/v1/accounts"][0]
+            assert post_acc_057["auto_calibrate"] is False
+            assert set(post_acc_057.keys()) <= (impl.ACCOUNT_BINDING_BASE_FIELDS | {"auto_calibrate"})
+            assert "rules_mode" not in post_acc_057
+            assert "rules_text" not in post_acc_057
+
+            # Upgrade manifest.json to declare V2 capabilities -> stat cache invalidates automatically
+            # and all 4 paths emit capability-gated fields cleanly!
+            manifest_file.write_text(
+                json.dumps(
+                    {
+                        "version": "0.6.0",
+                        "capabilities": [
+                            "account_pool_v1",
+                            "live_control_v1",
+                            "account_rules_v1",
+                            "acp_process_per_session_v1",
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cap_host.set_payload_version("0.6.0")
+            assert "account_rules_v1" in cap_host.payload_capabilities()
+            assert "acp_process_per_session_v1" in cap_host.payload_capabilities()
+
+            # Path 1 (V2): NativeAgy.launch_cli preserves max_live_acp_sessions_per_account + rules_mode/rules_text.
+            na_v2 = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_v2.host = cap_host
+            na_v2.environment = dict(cap_env)
+            na_v2.proxy_url = PROXY
+            na_v2.model = "gemini-3.8-flash-medium"
+            na_v2.max_concurrency = 4
+            na_v2.pool_mode = True
+            na_v2.uid = os.getuid()
+            na_v2.slot = 1
+            na_v2.attempt = "attemptv2aaa"
+            na_v2.directory = cap_root / "na-v2"
+            na_v2.directory.mkdir(parents=True)
+            na_v2.launch_cli([], None)
+            cfg_v2 = json.loads((na_v2.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert cfg_v2["max_live_acp_sessions_per_account"] == 12
+            assert cfg_v2["accounts"][0]["rules_mode"] == "official"
+            assert cfg_v2["accounts"][0]["rules_text"] == "Always answer concisely in Markdown."
+
+            # Path 2 (V2): CragDaemonShard._start preserves top-level & account capability keys.
+            sh_v2 = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+            sh_v2._lock = _th.RLock()
+            sh_v2.host = cap_host
+            sh_v2.shard_id = "shard-v2"
+            sh_v2.uid = os.getuid()
+            sh_v2.attempt = "shardv2aaaaa"
+            sh_v2.native_token = "t" * 64
+            sh_v2.policy = dict(cap_policy)
+            sh_v2.directory = cap_root / "_shards" / "shard-v2"
+            sh_v2.accounts_root = sh_v2.directory / "accounts"
+            sh_v2.members = {}
+            sh_v2._stage_account_files = lambda *_a, **_kw: None
+            sh_v2._start([(dict(cap_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
+            sh_cfg_v2 = json.loads((sh_v2.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert sh_cfg_v2["max_live_acp_sessions_per_account"] == 12
+            assert sh_cfg_v2["accounts"][0]["rules_mode"] == "official"
+            assert sh_cfg_v2["accounts"][0]["rules_text"] == "Always answer concisely in Markdown."
+
+            # Path 3 & 4 (V2): live worker _last_health capabilities control PUT /internal/v1/policy & POST /internal/v1/accounts.
+            sh_v2._last_health = {
+                "ready": True,
+                "capabilities": ["account_rules_v1", "acp_process_per_session_v1"],
+            }
+            fake_http_calls.clear()
+            assert sh_v2.apply_policy(cap_policy) is True
+            put_v2 = [b for m, p, b in fake_http_calls if m == "PUT" and p == "/internal/v1/policy"][0]
+            assert put_v2["max_live_acp_sessions_per_account"] == 12
+            assert put_v2["session_idle_ttl_secs"] == 1800
+            assert "rules_mode" not in put_v2 and "rules_text" not in put_v2
+
+            fake_http_calls.clear()
+            sh_v2.sync_account(sync_env, PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")
+            post_acc_v2 = [b for m, p, b in fake_http_calls if m == "POST" and p == "/internal/v1/accounts"][0]
+            assert post_acc_v2["auto_calibrate"] is False
+            assert post_acc_v2["rules_mode"] == "official"
+            assert post_acc_v2["rules_text"] == "Per-account rules for hot upsert."
+
 print("OK")
 
 # New worker health fields, old compatibility, explicit zero and unknowns.

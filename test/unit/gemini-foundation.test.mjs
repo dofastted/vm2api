@@ -946,7 +946,7 @@ test('Google account verification ineligibility returns 403 and counts toward ci
   assert.equal(tracker.calls.probe.length, 0)
 })
 
-test('Gemini upstream 400 counts toward circuit breaker without failover while local unsupported turn and license 403 do not', async () => {
+test('Gemini 400 invalid_request, local unsupported turn, and license 403 never trip circuit breaker or failover', async () => {
   const tracker = makeCircuitTracker()
   let mode = 'http400'
   let inferCalls = 0
@@ -1004,7 +1004,7 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
   })
   const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async () => ({}), scheduler })
 
-  // 1. Upstream 400 returns 400 without failover and records circuit failure.
+  // 1. Upstream 400 returns 400 without failover and never records circuit failure.
   const res400 = makeRes()
   await handler(
     makeReq({
@@ -1016,7 +1016,8 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
   assert.equal(res400.statusCode, 400)
   assert.equal(res400.jsonBody().error.code, 'gemini_invalid_request')
   assert.equal(inferCalls, 1)
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.equal(tracker.calls.probe.length, 1)
 
   // 2. Local unsupported turn 400 does NOT record circuit failure.
   mode = 'unsupported'
@@ -1029,8 +1030,8 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
     resUnsupported,
   )
   assert.equal(resUnsupported.statusCode, 400)
-  assert.equal(tracker.calls.failure.length, 1)
-  assert.equal(tracker.calls.probe.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.equal(tracker.calls.probe.length, 2)
 
   // 3. Local license 403 does NOT record circuit failure.
   mode = 'license'
@@ -1043,8 +1044,8 @@ test('Gemini upstream 400 counts toward circuit breaker without failover while l
     resLicense,
   )
   assert.equal(resLicense.statusCode, 403)
-  assert.equal(tracker.calls.failure.length, 1)
-  assert.equal(tracker.calls.probe.length, 2)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.equal(tracker.calls.probe.length, 3)
 })
 
 test('Gemini public ports support /v1 native generateContent, single-model GET, /v1/models ?key= auth, and CORS headers', async () => {

@@ -29,7 +29,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     max_concurrency_per_account: 20,
     max_sessions_per_account: 20,
     min_warm_slots: 1,
-    session_idle_ttl_secs: 600,
+    session_idle_ttl_secs: 1800,
     max_queue: 32,
     queue_timeout_ms: 10_000,
     timeout_ms: 300_000,
@@ -42,7 +42,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   }),
   sticky: Object.freeze({
     enabled: true,
-    ttl_seconds: 3600,
+    ttl_seconds: 1800,
   }),
   failover: Object.freeze({
     max_account_switches: 3,
