@@ -15,6 +15,8 @@
  */
 
 import { hasIntegrationScope, INTEGRATION_SCOPES } from './integration-tokens.mjs'
+import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
+import { AFO_VM_CREATE_EXTRA_FIELDS, matchAfoIntegrationRoute } from '../afo/integration-ext.mjs'
 import {
   normalizeGroupType,
   normalizeKeyCategory,
@@ -36,50 +38,56 @@ function errBody(code, message, extra = null) {
   return { ok: false, error }
 }
 
-function projectOverview(raw) {
+function projectOverview(raw, backendModeView = null) {
   if (!raw || typeof raw !== 'object') return raw
   const vms = Array.isArray(raw.vms)
     ? raw.vms.map((v) => ({
-      id: v.id,
-      name: v.name,
-      owner_user_id: v.owner_user_id ?? null,
-      platform: v.platform || null,
-      family: v.family || null,
-      status: v.status || 'unknown',
-      schedulable: v.schedulable !== false,
-      schedule_state: v.schedule_state || null,
-      schedule_disabled_reason: v.schedule_disabled_reason || null,
-      has_token: Boolean(v.has_token),
-      has_refresh: Boolean(v.has_refresh),
-      inflight: Number(v.inflight) || 0,
-      active_requests: Number(v.active_requests) || 0,
-      fable_inflight: Number(v.fable_inflight) || 0,
-      queue_depth: Number(v.queue_depth) || 0,
-      proxy_configured: Boolean(v.proxy_configured),
-      proxy: v.proxy
-        ? {
-          id: v.proxy.id || null,
-          host: v.proxy.host || null,
-          port: v.proxy.port ?? null,
-          status: v.proxy.status || null,
-        }
-        : null,
-    }))
+        id: v.id,
+        name: v.name,
+        owner_user_id: v.owner_user_id ?? null,
+        supplier: v.supplier ?? null,
+        supplier_id: v.supplier_id ?? v.supplier?.supplier_id ?? null,
+        supplier_name: v.supplier_name ?? v.supplier?.supplier_name ?? null,
+        platform: v.platform || null,
+        family: v.family || null,
+        kernel: v.kernel || null,
+        runtime_type: v.runtime_type || null,
+        status: v.status || 'unknown',
+        schedulable: v.schedulable !== false,
+        schedule_state: v.schedule_state || null,
+        schedule_disabled_reason: v.schedule_disabled_reason || null,
+        has_token: Boolean(v.has_token),
+        has_refresh: Boolean(v.has_refresh),
+        inflight: Number(v.inflight) || 0,
+        active_requests: Number(v.active_requests) || 0,
+        fable_inflight: Number(v.fable_inflight) || 0,
+        queue_depth: Number(v.queue_depth) || 0,
+        proxy_configured: Boolean(v.proxy_configured),
+        proxy: v.proxy
+          ? {
+              id: v.proxy.id || null,
+              host: v.proxy.host || null,
+              port: v.proxy.port ?? null,
+              status: v.proxy.status || null,
+            }
+          : null,
+      }))
     : []
 
   const billing = raw.billing
     ? {
-      today: raw.billing.today || null,
-      total: raw.billing.total || null,
-    }
+        today: raw.billing.today || null,
+        total: raw.billing.total || null,
+      }
     : null
 
   return {
+    ...(backendModeView || {}),
     health: raw.health
       ? {
-        status: raw.health.status || 'ok',
-        service: raw.health.service || 'vm2api',
-      }
+          status: raw.health.status || 'ok',
+          service: raw.health.service || 'vm2api',
+        }
       : { status: 'ok', service: 'vm2api' },
     summary: raw.summary || {},
     proxy_pool: raw.proxy_pool || null,
@@ -123,6 +131,7 @@ function sanitizeVmCreateBody(body = {}) {
     'max_rpm',
     'max_sessions',
     'dataplane',
+    ...AFO_VM_CREATE_EXTRA_FIELDS,
   ]
   const out = {}
   for (const key of allowed) {
@@ -543,13 +552,14 @@ export function matchIntegrationRoute(method, pathname) {
     }
   }
 
-  return null
+  return matchAfoIntegrationRoute(m, sub)
 }
 
 /**
  * Handler for `/api/integration/v1/*`.
  */
-export function createIntegrationHandler({ tokenStore, handlePanel, json, readBody }) {
+export function createIntegrationHandler({ tokenStore, backendModeStore = null, handlePanel, json, readBody }) {
+  const modeStore = backendModeStore || new AfoBackendModeStore({ env: tokenStore?.env })
   return async function handleIntegration(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/api/integration')) return false
@@ -587,6 +597,7 @@ export function createIntegrationHandler({ tokenStore, handlePanel, json, readBo
         data: {
           service: 'vm2api',
           api_version: 'v1',
+          ...modeStore.getView(),
           token: {
             id: auth.token.id,
             name: auth.token.name,
@@ -636,8 +647,10 @@ export function createIntegrationHandler({ tokenStore, handlePanel, json, readBo
       req._integrationReadBody = async () => sanitizedBody
     }
     res._integrationJson = (targetRes, status, payload) => {
+      const projectFn =
+        route.project === projectOverview ? (d) => projectOverview(d, modeStore.getView()) : route.project
       const normalized = normalizeEnvelope(status, payload, {
-        project: route.project,
+        project: projectFn,
         unwrapItem: route.unwrapItem,
       })
       return json(targetRes, normalized.status, normalized.body)

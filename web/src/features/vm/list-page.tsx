@@ -29,6 +29,11 @@ import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
+import { SupplierFilterSelect } from '@/features/afo/supplier-filter'
+import {
+  matchesSupplierFilter,
+  type SupplierFilterValue,
+} from '@/features/afo/types'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiStartupStatus,
@@ -149,6 +154,8 @@ export function VmListPage() {
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<VmZoneFilter>('all')
   const [kind, setKind] = useState<VmKindFilter>('all')
+  const [supplierFilter, setSupplierFilter] =
+    useState<SupplierFilterValue>('all')
   const [view, setViewState] = useState(() =>
     readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
   )
@@ -272,8 +279,18 @@ export function VmListPage() {
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
   const perms = vmPermsFor(me.data?.role)
-  const scoped = filterVms(slots, '', 'all', kind)
-  const list = sortVms(filterVms(slots, q, filter, kind), sort, dir, accounts)
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const supplierScoped = slots.filter((vm) =>
+    matchesSupplierFilter(vm, supplierFilter)
+  )
+  const scoped = filterVms(supplierScoped, '', 'all', kind)
+  const list = sortVms(
+    filterVms(supplierScoped, q, filter, kind),
+    sort,
+    dir,
+    accounts
+  )
   const deletePlan = deleteTarget
     ? planDeleteActiveVm(deleteTarget, vms)
     : { kind: 'normal' as const }
@@ -358,9 +375,15 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
-            placeholder='搜索名称 / 邮箱 / 代理'
+            placeholder='搜索名称 / 邮箱 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
+          />
+          <SupplierFilterSelect
+            slots={slots}
+            value={supplierFilter}
+            onChange={setSupplierFilter}
+            forceShow={isAfoMode}
           />
           <div className='ms-auto flex flex-wrap items-center gap-2'>
             <span className='text-xs text-muted-foreground'>排序</span>

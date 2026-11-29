@@ -42,6 +42,8 @@ import {
   isBlockedUpstreamGeminiModel,
 } from './model-catalog.mjs'
 import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
+import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
+import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed } from './routing-config.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
@@ -768,6 +770,7 @@ function environmentView(
     slotPref = null,
     restriction = null,
     circuit = null,
+    supplierTag = undefined,
   } = {},
 ) {
   if (
@@ -824,6 +827,7 @@ function environmentView(
     id: value.id,
     proxy_id: value.proxy_id,
     ...(normalizedOwner ? { owner_user_id: normalizedOwner } : {}),
+    ...(supplierTag !== undefined ? attachSupplierFields({}, supplierTag) : {}),
     ...(withProxyReady && proxyPool && { proxy_ready: Boolean(proxyUrl) }),
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
@@ -1345,18 +1349,43 @@ export function createGeminiPanelHandler({
   panelUsers = null,
   requestLog = null,
   getRoutingConfig = null,
+  afoBackendModeStore = null,
+  supplierTagStore = null,
+  geminiMockStore = null,
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
   now = Date.now,
 }) {
   const maintenance = createGeminiMaintenanceHandler({ json, readBody })
+  const resolvedMockStore = geminiMockStore || new GeminiMockStore()
+  const geminiMockPanel = createGeminiMockPanelHandler({
+    mockStore: resolvedMockStore,
+    backendModeStore: afoBackendModeStore,
+    supplierTagStore,
+    geminiOwnersRepo,
+    proxyPool,
+    panelUsers,
+    json,
+    readBody,
+  })
+  const afoConfig = () =>
+    afoBackendModeStore?.getConfig?.() || {
+      enabled: false,
+      allow_platform_proxy_fallback: false,
+      allow_external_owner_ids: false,
+      gemini_mock: false,
+    }
   // Last good inventory per owner filter, so one tenant's view never answers another's.
   const lastGoodInventory = new Map()
   const inventoryKeyOf = (req) => {
     try {
-      const raw = new URL(req?.url || PANEL_PATH, 'http://127.0.0.1').searchParams.get('owner_user_id')
-      return raw != null && raw !== '' ? String(normalizeOwnerId(raw)) : ''
+      const sp = new URL(req?.url || PANEL_PATH, 'http://127.0.0.1').searchParams
+      const rawOwner = sp.get('owner_user_id')
+      const rawSupplier = sp.get('supplier_id')
+      const ownerPart = rawOwner != null && rawOwner !== '' ? String(normalizeOwnerId(rawOwner)) : ''
+      const supplierPart = rawSupplier != null && rawSupplier !== '' ? String(rawSupplier).trim() : ''
+      return supplierPart ? `${ownerPart}|s:${supplierPart}` : ownerPart
     } catch {
       return ''
     }
@@ -1386,6 +1415,12 @@ export function createGeminiPanelHandler({
   }
   const toEnvView = (value, opts = {}) => {
     const runtimeState = restrictionFor(value?.id)
+    const supplierTag =
+      supplierTagStore != null
+        ? Object.hasOwn(opts, 'supplierTag')
+          ? opts.supplierTag
+          : (supplierTagStore.get('gemini', value?.id) ?? null)
+        : undefined
     return environmentView(value, {
       proxyPool,
       billingReady,
@@ -1394,6 +1429,7 @@ export function createGeminiPanelHandler({
       slotPref: slotPrefs.resolved(value?.id),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
+      ...(supplierTag !== undefined ? { supplierTag } : {}),
       ...opts,
     })
   }
@@ -1404,6 +1440,12 @@ export function createGeminiPanelHandler({
     res.setHeader('Cache-Control', 'no-store')
     if (pathname === `${PANEL_PATH}/maintenance` || pathname.startsWith(`${PANEL_PATH}/maintenance/`)) {
       return maintenance(req, res, pathname)
+    }
+    if (
+      afoConfig().gemini_mock === true &&
+      (pathname === PANEL_PATH || pathname.startsWith(`${PANEL_PATH}/environments`))
+    ) {
+      return geminiMockPanel(req, res, pathname)
     }
     try {
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/tool-description-rules/preview`) {
@@ -1560,9 +1602,17 @@ export function createGeminiPanelHandler({
         const reqUrl = new URL(req.url || PANEL_PATH, 'http://127.0.0.1')
         const filterOwnerRaw = reqUrl.searchParams.get('owner_user_id')
         const filterOwner = filterOwnerRaw != null && filterOwnerRaw !== '' ? normalizeOwnerId(filterOwnerRaw) : null
-        const visibleEnvs = filterOwner
+        const filterSupplierRaw = reqUrl.searchParams.get('supplier_id')
+        const filterSupplier =
+          filterSupplierRaw != null && filterSupplierRaw !== '' ? String(filterSupplierRaw).trim() : null
+        let visibleEnvs = filterOwner
           ? view.environments.filter((env) => envOwnerOf(env.id) === filterOwner)
           : view.environments
+        if (filterSupplier) {
+          visibleEnvs = visibleEnvs.filter(
+            (env) => supplierTagStore?.get?.('gemini', env.id)?.supplier_id === filterSupplier,
+          )
+        }
         const billingByEnvId = indexGeminiBillingAccounts(requestLog)
         const inventory = {
           available: true,
@@ -1601,7 +1651,17 @@ export function createGeminiPanelHandler({
         const body = await readBody(req, 64 * 1024)
         const name = typeof body?.name === 'string' ? body.name.trim() : ''
         const method = body?.auth_method ?? 'oauth'
-        if (!name || name.length > 80 || !validId(body?.proxy_id) || !['oauth', 'api_key'].includes(method)) {
+        const ownerUserId = normalizeOwnerId(body?.owner_user_id)
+        const afoCfg = afoConfig()
+        let proxyId = typeof body?.proxy_id === 'string' ? body.proxy_id.trim() : ''
+        if (!proxyId && (body?.auto_allocate_proxy === true || afoCfg.allow_platform_proxy_fallback)) {
+          proxyId =
+            pickAutoGeminiProxyId(proxyPool, {
+              ownerUserId,
+              allowPlatformFallback: afoCfg.allow_platform_proxy_fallback || body?.auto_allocate_proxy === true,
+            }) || ''
+        }
+        if (!name || name.length > 80 || !validId(proxyId) || !['oauth', 'api_key'].includes(method)) {
           return fail(400, 'gemini_invalid_environment')
         }
         const apiKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
@@ -1619,13 +1679,22 @@ export function createGeminiPanelHandler({
         if (imported != null && (method !== 'oauth' || !normalizedImport)) {
           return fail(400, 'gemini_oauth_import_invalid', HOST_ERRORS.gemini_oauth_import_invalid[1])
         }
-        const ownerUserId = normalizeOwnerId(body?.owner_user_id)
+        if (supplierTagStore) {
+          try {
+            parseSupplierTagInput(body, {
+              fallbackOwnerId: ownerUserId,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch (err) {
+            return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+          }
+        }
         const pool = proxyPool()
-        const proxyUrl = proxyFor(pool, body.proxy_id, { ownerUserId, forBinding: true })
-        const egressOptions = proxyEgressOptionsFor(pool, body.proxy_id, { ownerUserId })
+        const proxyUrl = proxyFor(pool, proxyId, { ownerUserId, forBinding: true })
+        const egressOptions = proxyEgressOptionsFor(pool, proxyId, { ownerUserId })
         let created = await callHost('create', {
           name,
-          proxy_id: body.proxy_id,
+          proxy_id: proxyId,
           proxy_url: proxyUrl,
           ...(egressOptions ? { egress_options: egressOptions } : {}),
           ...(maxConcurrency != null ? { max_concurrency: maxConcurrency } : {}),
@@ -1648,6 +1717,16 @@ export function createGeminiPanelHandler({
         if (ownerUserId && geminiOwnersRepo?.setOwner) {
           geminiOwnersRepo.setOwner(created.id, ownerUserId)
         }
+        let savedSupplier = null
+        if (supplierTagStore?.applyFromBody) {
+          try {
+            savedSupplier = supplierTagStore.applyFromBody('gemini', created.id, body, {
+              fallbackOwnerId: ownerUserId,
+              afoMode: afoCfg.enabled,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch {}
+        }
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(created.id, { env: created })
@@ -1657,14 +1736,241 @@ export function createGeminiPanelHandler({
           }
         }
         geminiScheduler?.invalidateCatalogCache?.()
-        return ok(toEnvView(created, { ownerUserId }))
+        return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
-        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|terminal-ticket|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
+        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
           pathname,
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
       const [, id, action, runId] = match
+      if (!action && runId === undefined && req.method === 'GET') {
+        const hostEnv = await callHost('get', { id })
+        const billingByEnvId = indexGeminiBillingAccounts(requestLog)
+        return ok(
+          toEnvView(hostEnv, {
+            id,
+            withProxyReady: true,
+            usage: geminiUsageView(billingByEnvId.get(id)),
+          }),
+        )
+      }
+      if (!action && runId === undefined && req.method === 'PATCH') {
+        const body = await readBody(req, 16 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(400, 'invalid_request', '无效的配置请求')
+        }
+        const prefPatch = {}
+        if (Object.hasOwn(body, 'name')) {
+          const parsedName = parseGeminiDisplayName(body.name)
+          if (!parsedName.ok) return fail(400, 'gemini_invalid_name', '环境名称长度不能超过 80 个字符')
+          prefPatch.display_name = parsedName.value
+        }
+        if (Object.hasOwn(body, 'schedule_level')) {
+          const parsedLevel = parseGeminiScheduleLevel(body.schedule_level)
+          if (!parsedLevel.ok) {
+            return fail(400, 'gemini_invalid_schedule_level', '调度优先级必须为 1–10 的整数或自动')
+          }
+          prefPatch.schedule_level = parsedLevel.value
+        }
+        if (Object.hasOwn(body, 'schedulable')) {
+          if (typeof body.schedulable !== 'boolean') {
+            return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
+          }
+          prefPatch.schedulable = body.schedulable
+        }
+        let maxConcurrency = null
+        if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
+          maxConcurrency = parseConcurrency(body.max_concurrency)
+          if (maxConcurrency == null) {
+            return fail(400, 'gemini_invalid_concurrency', HOST_ERRORS.gemini_invalid_concurrency[1])
+          }
+        }
+        let nextOwner = envOwnerOf(id)
+        const afoCfg = afoConfig()
+        if (Object.hasOwn(body, 'user_id') || Object.hasOwn(body, 'owner_user_id')) {
+          const rawOwner = Object.hasOwn(body, 'user_id') ? body.user_id : body.owner_user_id
+          nextOwner = rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
+          if (rawOwner != null && rawOwner !== '' && !nextOwner) {
+            return fail(400, 'invalid_request', '无效的租户用户 ID')
+          }
+          if (nextOwner && !afoCfg.allow_external_owner_ids && panelUsers?.getById && !panelUsers.getById(nextOwner)) {
+            return fail(404, 'user_not_found', 'user not found')
+          }
+          if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
+          else geminiOwnersRepo?.remove?.(id)
+        }
+        let hostEnv = null
+        if (Object.hasOwn(body, 'proxy_id') && body.proxy_id != null && body.proxy_id !== '') {
+          const nextProxyId = String(body.proxy_id).trim()
+          if (!validId(nextProxyId)) return fail(400, 'gemini_invalid_proxy_id')
+          const currentEnv = await readEnvironment(callHost, id)
+          if (currentEnv.proxy_id !== nextProxyId) {
+            const pool = proxyPool()
+            const proxyUrl = proxyFor(pool, nextProxyId, { ownerUserId: nextOwner, forBinding: true })
+            const egressOptions = proxyEgressOptionsFor(pool, nextProxyId, { ownerUserId: nextOwner })
+            hostEnv = await callHost('proxy-bind', {
+              id,
+              previous_proxy_id: currentEnv.proxy_id,
+              proxy_id: nextProxyId,
+              proxy_url: proxyUrl,
+              ...(egressOptions ? { egress_options: egressOptions } : {}),
+            })
+            slotPrefs.clearUnschedulable(id)
+            geminiScheduler?.invalidateCatalogCache?.()
+          }
+        }
+        if (maxConcurrency != null) {
+          hostEnv = await callHost('concurrency-set', { id, max_concurrency: maxConcurrency })
+        }
+        if (Object.keys(prefPatch).length > 0) {
+          slotPrefs.patch(id, prefPatch)
+        }
+        if (supplierTagStore?.applyFromBody) {
+          try {
+            supplierTagStore.applyFromBody('gemini', id, body, {
+              fallbackOwnerId: nextOwner,
+              afoMode: false,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch (err) {
+            return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+          }
+        }
+        if (!hostEnv) hostEnv = await callHost('get', { id })
+        return ok(toEnvView(hostEnv, { id, ownerUserId: nextOwner }))
+      }
+      if (action === 'supplier') {
+        if (runId !== undefined || !['PATCH', 'PUT'].includes(req.method)) return fail(404, 'not_found')
+        const body = await readBody(req, 16 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(400, 'invalid_json', 'Request body must be a JSON object')
+        }
+        const existingEnv = await readEnvironment(callHost, id)
+        const afoCfg = afoConfig()
+        let nextOwner = envOwnerOf(id)
+        if (Object.hasOwn(body, 'user_id') || Object.hasOwn(body, 'owner_user_id')) {
+          const rawOwner = Object.hasOwn(body, 'user_id') ? body.user_id : body.owner_user_id
+          nextOwner = rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
+          if (nextOwner && !afoCfg.allow_external_owner_ids && panelUsers?.getById && !panelUsers.getById(nextOwner)) {
+            return fail(404, 'user_not_found', 'user not found')
+          }
+          if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
+          else geminiOwnersRepo?.remove?.(id)
+        }
+        let savedTag = null
+        if (supplierTagStore?.applyFromBody) {
+          try {
+            savedTag = supplierTagStore.applyFromBody('gemini', id, body, {
+              fallbackOwnerId: nextOwner,
+              afoMode: false,
+              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+            })
+          } catch (err) {
+            return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+          }
+        }
+        const view = toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
+        return ok({
+          id,
+          ...attachSupplierFields({}, savedTag),
+          owner_user_id: nextOwner,
+          environment: view,
+        })
+      }
+      if (action === 'import') {
+        if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
+        const body = await readBody(req, 64 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(400, 'invalid_json', 'Request body must be a JSON object')
+        }
+        const method = body.auth_method ?? (body.api_key ? 'api_key' : 'oauth')
+        if (!['oauth', 'api_key'].includes(method)) {
+          return fail(400, 'gemini_invalid_environment')
+        }
+        const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : ''
+        if ((method === 'api_key' && !API_KEY.test(apiKey)) || (method === 'oauth' && body.api_key != null)) {
+          return fail(400, 'gemini_invalid_api_key', '请提供有效格式的 Gemini API Key')
+        }
+        const imported = body.oauth_account ?? (method === 'oauth' ? body : null)
+        const accountIndex = body.oauth_account_index !== undefined ? body.oauth_account_index : 0
+        const normalizedImport = method === 'oauth' ? normalizeGeminiOAuthImport(imported, { accountIndex }) : null
+        if (method === 'oauth' && !normalizedImport) {
+          return fail(400, 'gemini_oauth_import_invalid', HOST_ERRORS.gemini_oauth_import_invalid[1])
+        }
+        const existingEnv = await readEnvironment(callHost, id)
+        const prevOwner = envOwnerOf(id)
+        const prevPref = slotPrefs.get(id)
+        const prevTag = supplierTagStore?.get?.('gemini', id) || null
+        const targetProxyId =
+          typeof body.proxy_id === 'string' && validId(body.proxy_id.trim())
+            ? body.proxy_id.trim()
+            : existingEnv.proxy_id
+        const pool = proxyPool()
+        const proxyUrl = proxyFor(pool, targetProxyId, { ownerUserId: prevOwner, forBinding: true })
+        const egressOptions = proxyEgressOptionsFor(pool, targetProxyId, { ownerUserId: prevOwner })
+        // Create replacement environment first so the existing environment stays intact if validation fails.
+        let created = await callHost('create', {
+          name:
+            (typeof body.name === 'string' && body.name.trim().slice(0, 80)) ||
+            existingEnv.name ||
+            prevPref?.display_name ||
+            id,
+          proxy_id: targetProxyId,
+          proxy_url: proxyUrl,
+          ...(egressOptions ? { egress_options: egressOptions } : {}),
+          ...(parseConcurrency(existingEnv.max_concurrency) != null
+            ? { max_concurrency: existingEnv.max_concurrency }
+            : {}),
+          ...(method === 'api_key' ? { auth_method: 'api_key', api_key: apiKey } : {}),
+          ...(normalizedImport != null && {
+            oauth_account: {
+              ...(normalizedImport.refresh_token ? { refresh_token: normalizedImport.refresh_token } : {}),
+              ...(normalizedImport.access_token ? { access_token: normalizedImport.access_token } : {}),
+              ...(normalizedImport.expiry_timestamp != null
+                ? { expiry_timestamp: normalizedImport.expiry_timestamp }
+                : {}),
+              ...(normalizedImport.auth_method ? { auth_method: normalizedImport.auth_method } : {}),
+              ...(normalizedImport.wif_provider ? { wif_provider: normalizedImport.wif_provider } : {}),
+              ...(normalizedImport.oauth_client_key ? { oauth_client_key: normalizedImport.oauth_client_key } : {}),
+              ...(typeof normalizedImport.is_gcp_tos === 'boolean' ? { is_gcp_tos: normalizedImport.is_gcp_tos } : {}),
+              ...(normalizedImport.project_id ? { project_id: normalizedImport.project_id } : {}),
+            },
+          }),
+        })
+        if (prevOwner && geminiOwnersRepo?.setOwner) geminiOwnersRepo.setOwner(created.id, prevOwner)
+        if (prevPref) {
+          const carry = {}
+          if (prevPref.schedulable === false) carry.schedulable = false
+          if (prevPref.schedule_level != null) carry.schedule_level = prevPref.schedule_level
+          if (prevPref.display_name) carry.display_name = prevPref.display_name
+          if (Object.keys(carry).length) slotPrefs.patch(created.id, carry)
+        }
+        if (prevTag && supplierTagStore?.set) supplierTagStore.set('gemini', created.id, prevTag)
+        if (created.id !== id) {
+          if (cragSubscription) {
+            await cragSubscription.releaseEnvironment(id, { ignoreMissing: true }).catch(() => null)
+          }
+          await callHost('delete', { id }).catch(() => null)
+          geminiOwnersRepo?.remove?.(id)
+          slotPrefs.remove(id)
+          supplierTagStore?.remove?.('gemini', id)
+          geminiScheduler?.clearRestriction?.(id)
+        }
+        if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
+          const seat = await cragSubscription
+            .ensureEnvironmentSeat(created.id, { env: created })
+            .catch(() => ({ bound: false }))
+          if (seat.bound) {
+            created = await callHost('get', { id: created.id })
+          }
+        }
+        geminiScheduler?.invalidateCatalogCache?.()
+        return ok({
+          ...toEnvView(created, { ownerUserId: prevOwner }),
+          replaced_id: id,
+        })
+      }
       if (action === 'schedulable') {
         if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
         const body = await readBody(req, 1024)
@@ -1733,7 +2039,12 @@ export function createGeminiPanelHandler({
         if (raw != null && raw !== '' && !nextOwner) {
           return fail(400, 'invalid_request', '无效的租户用户 ID')
         }
-        if (nextOwner && panelUsers?.getById && !panelUsers.getById(nextOwner)) {
+        if (
+          nextOwner &&
+          !afoConfig().allow_external_owner_ids &&
+          panelUsers?.getById &&
+          !panelUsers.getById(nextOwner)
+        ) {
           return fail(404, 'user_not_found', 'user not found')
         }
         if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
@@ -1899,6 +2210,7 @@ export function createGeminiPanelHandler({
         await callHost('delete', { id })
         geminiOwnersRepo?.remove?.(id)
         slotPrefs.remove(id)
+        supplierTagStore?.remove?.('gemini', id)
         geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
         return ok({ deleted: true, ...(seatRelease ? { seat_released: seatRelease.released === true } : {}) })

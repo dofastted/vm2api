@@ -156,6 +156,11 @@ export function geminiSlot(
     name: environment.name,
     gemini: environment,
     owner_user_id: environment.owner_user_id ?? null,
+    supplier: environment.supplier ?? null,
+    supplier_id:
+      environment.supplier_id ?? environment.supplier?.supplier_id ?? null,
+    supplier_name:
+      environment.supplier_name ?? environment.supplier?.supplier_name ?? null,
     origin: environment.owner_user_id ? 'admin_assigned' : 'platform',
     schedulable,
     schedule_state: scheduleState,

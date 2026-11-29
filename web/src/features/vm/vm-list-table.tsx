@@ -8,6 +8,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -56,6 +57,8 @@ import { vmCostLedger, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
@@ -561,6 +564,10 @@ const COLS: Col[] = [
 ]
 
 function ProdCell({ vm }: { vm: Vm }) {
+  const me = useQuery(meQueryOptions())
+  const actions = useVmActions()
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const tier = claudeTier(vm)
   const plan = vm.gemini ? vm.gemini.account?.plan || 'Gemini' : tier.label
   const crag =
@@ -619,6 +626,17 @@ function ProdCell({ vm }: { vm: Vm }) {
         maxVisible={1}
         compact
         className='shrink-0'
+      />
+      <GeminiMockBadge vm={vm} compact />
+      <SupplierBadge
+        vm={vm}
+        compact
+        showUntagged={isAfoMode}
+        onClick={
+          actions.openSupplierTag
+            ? () => actions.openSupplierTag?.(vm)
+            : undefined
+        }
       />
       <span
         className={cn(

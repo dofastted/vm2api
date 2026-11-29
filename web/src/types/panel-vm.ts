@@ -1,3 +1,4 @@
+import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import type { PoolBriefRef } from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
@@ -326,6 +327,9 @@ export type Vm = {
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
+  supplier?: SupplierTag | null
+  supplier_id?: string | null
+  supplier_name?: string | null
   /** 所在集群节点；null / 缺省 = 本机。 */
   node_id?: string | null
   /** linux Docker 节点可切 CRAG；darwin 是 macOS 原生槽，不能切。 */

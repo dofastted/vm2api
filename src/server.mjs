@@ -214,6 +214,8 @@ import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mj
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
 import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
+import { AfoBackendModeStore } from './lib/afo/backend-mode.mjs'
+import { SupplierTagStore } from './lib/afo/supplier-tags.mjs'
 import {
   createCragShopHandler,
   createGeminiCragShopHandler,
@@ -1798,6 +1800,8 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
+const afoBackendModeStore = new AfoBackendModeStore()
+const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
@@ -1805,6 +1809,8 @@ const handlePanel = createPanelHandler({
     return schedulerRuntime
   },
   integrationTokenStore,
+  afoBackendModeStore,
+  supplierTagStore,
   cragSubscription,
   geminiCragSubscription,
   geminiOwnersRepo: geminiOwnersProxy,
@@ -1891,6 +1897,7 @@ const handlePanel = createPanelHandler({
 })
 const handleIntegration = createIntegrationHandler({
   tokenStore: integrationTokenStore,
+  backendModeStore: afoBackendModeStore,
   handlePanel,
   json,
   readBody,

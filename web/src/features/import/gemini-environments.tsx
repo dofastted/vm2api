@@ -25,6 +25,7 @@ import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
+import type { SupplierTag } from '@/features/afo/types'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
   buildNodePoolsIndex,
@@ -140,6 +141,11 @@ export type GeminiEnvironment = {
   name: string
   proxy_id: string
   owner_user_id?: string | null
+  supplier?: SupplierTag | null
+  supplier_id?: string | null
+  supplier_name?: string | null
+  mock?: boolean
+  experimental?: boolean
   schedulable?: boolean
   schedule_level?: number
   schedule_level_mode?: 'auto' | 'manual'
@@ -198,6 +204,8 @@ export type GeminiEnvironment = {
 
 export type GeminiInventory = {
   available: boolean
+  mock?: boolean
+  experimental?: boolean
   host_message?: string
   payload_state?:
     | 'installed'
@@ -206,7 +214,7 @@ export type GeminiInventory = {
     | 'not_configured'
     | 'invalid'
     | 'unknown'
-  payload_mode?: 'legacy_release' | 'crag_subscription'
+  payload_mode?: 'legacy_release' | 'crag_subscription' | 'experimental_mock'
   payload_issue?: keyof typeof PAYLOAD_ISSUES | null
   release_activated?: boolean | null
   oauth_runtime_issue?: keyof typeof OAUTH_ISSUES | null
