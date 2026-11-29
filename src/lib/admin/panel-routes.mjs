@@ -881,6 +881,7 @@ export function createPanelHandler(ctx) {
     geminiScheduler: ctx.geminiScheduler || null,
     panelUsers: ctx.panelUsers || null,
     requestLog: ctx.requestLog || null,
+    getRoutingConfig: () => ctx.routingConfig || {},
     billingReady: Boolean(ctx.requestLog),
     publicBaseUrl: ctx.cfg?.base_url || null,
   })
@@ -2492,7 +2493,8 @@ export function createPanelHandler(ctx) {
       }
       if (isGeminiPanelPath(p)) {
         const out = await geminiPanel(req, res, p)
-        if (req.method !== 'GET' && req.method !== 'HEAD' && (res.statusCode || 200) < 400) {
+        const isReadOnlyPreview = p === '/api/panel/gemini/tool-description-rules/preview'
+        if (!isReadOnlyPreview && req.method !== 'GET' && req.method !== 'HEAD' && (res.statusCode || 200) < 400) {
           notifySchedulerConfigChanged(`gemini:${req.method}:${p}`)
         }
         return out
