@@ -905,6 +905,102 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
   assert.equal(f.calls, 1, 'no retry after protocol data is committed')
 })
 
+const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+for (const stream of [false, true]) {
+  test(`native Responses enforces complete namespace identity (stream=${stream})`, async () => {
+    for (const kind of ['function', 'custom']) {
+      const tool = (name) => ({
+        type: kind,
+        name,
+        ...(kind === 'function' ? { parameters: { type: 'object' } } : { format: { type: 'text' } }),
+      })
+      const tools = ['safe', 'unsafe'].map((name) => ({ type: 'namespace', name, tools: [tool('run')] }))
+      // Flat dotted names must not alias a namespace; legacy "functions" denotes the global namespace.
+      tools.push(tool('safe.run'), tool('global'))
+      for (const allowedList of [false, true]) {
+        const choice = { type: kind, namespace: 'safe', name: 'run' }
+        for (const [name, namespace, valid] of [
+          ['run', 'safe', true],
+          ['run', 'unsafe', false],
+          ['run', undefined, false],
+          ['safe.run', undefined, false],
+        ]) {
+          const item = {
+            type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+            id: 'fc_1',
+            call_id: 'call_1',
+            name,
+            ...(namespace ? { namespace } : {}),
+            ...(kind === 'function' ? { arguments: '{}' } : { input: 'echo test' }),
+          }
+          const releases = []
+          const frames = [
+            responsesEvent('response.output_item.added', { item, output_index: 0 }),
+            responsesEvent('response.completed', {
+              response: {
+                id: 'resp_1',
+                status: 'completed',
+                output: [item],
+                usage: { input_tokens: 10, output_tokens: 5 },
+              },
+            }),
+          ]
+          const f = fixture({
+            native: true,
+            frames,
+            runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+          })
+          const res = await f.call({
+            model,
+            input: 'check',
+            stream,
+            tools,
+            tool_choice: allowedList ? { type: 'allowed_tools', mode: 'required', tools: [choice] } : choice,
+          })
+          assert.equal(f.directCalls[0].wireProtocol, 'openai-responses')
+          assert.equal(res.status, valid ? 200 : 502, res.text)
+          if (valid) {
+            if (stream) assert.equal(res.text, frames.join(''))
+            else assert.deepEqual(JSON.parse(res.text).output, [item])
+          } else {
+            assert.match(res.text, /upstream_empty_stream/)
+            assert.doesNotMatch(res.text, /response.completed|"call_id":"call_1"/)
+            assert.equal(releases[0].error_class, 'request_protocol')
+            assert.equal(releases[0].http_status, 200)
+          }
+        }
+      }
+      for (const namespace of [undefined, 'functions']) {
+        const item = {
+          type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+          name: 'global',
+          ...(namespace ? { namespace } : {}),
+          id: 'fc_global',
+          call_id: 'call_global',
+          arguments: '{}',
+          input: 'text',
+        }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.completed', {
+              response: { id: 'resp_global', status: 'completed', output: [item] },
+            }),
+          ],
+        })
+        const res = await f.call({
+          model,
+          input: 'check',
+          stream,
+          tools,
+          tool_choice: { type: kind, namespace: 'functions', name: 'global' },
+        })
+        assert.equal(res.status, 200, res.text)
+      }
+    }
+  })
+}
+
 for (const stream of [false, true]) {
   test(`native Chat preserves legacy function_call and validates names (stream=${stream})`, async () => {
     const body = {
