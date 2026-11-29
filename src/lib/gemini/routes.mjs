@@ -47,6 +47,10 @@ import { isGeminiProtocolAllowed } from './routing-config.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import { createGeminiSlotPrefs, parseGeminiDisplayName, parseGeminiScheduleLevel } from './slot-prefs.mjs'
 import { resolveCragGeminiPromptPolicy } from './system-prompt.mjs'
+import {
+  previewGeminiToolDescriptionRules,
+  validateGeminiToolDescriptionRulesPatch,
+} from './tool-description-rules.mjs'
 import { configuredDnsUpstream, proxyDnsEmptyTypes } from '../vm/egress.mjs'
 import { compileWithProtoFront, protoFrontMode } from '../transport/proto-front-client.mjs'
 import {
@@ -1333,6 +1337,7 @@ export function createGeminiPanelHandler({
   geminiScheduler = null,
   panelUsers = null,
   requestLog = null,
+  getRoutingConfig = null,
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
@@ -1394,6 +1399,32 @@ export function createGeminiPanelHandler({
       return maintenance(req, res, pathname)
     }
     try {
+      if (req.method === 'POST' && pathname === `${PANEL_PATH}/tool-description-rules/preview`) {
+        const body = await readBody(req, 512 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(400, 'invalid_request', '请求体必须是 JSON 对象')
+        }
+        if (body.platform !== undefined && String(body.platform).trim().toLowerCase() !== 'gemini') {
+          return fail(400, 'invalid_gemini_tool_description_rules', '工具描述替换规则仅适用于 Gemini 环境')
+        }
+        try {
+          let effectiveConfig
+          if (Object.hasOwn(body, 'config') && body.config !== undefined) {
+            validateGeminiToolDescriptionRulesPatch(body.config, 'config')
+            effectiveConfig = body.config
+          } else {
+            const routing = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+            effectiveConfig = routing?.gemini?.tool_description_rules
+          }
+          const preview = previewGeminiToolDescriptionRules(body.tools, effectiveConfig, {
+            platform: 'gemini',
+            environmentId: typeof body.environment_id === 'string' ? body.environment_id : null,
+          })
+          return ok(preview)
+        } catch (err) {
+          return fail(400, err?.code || 'invalid_gemini_tool_description_rules', err?.message || '预览参数无效')
+        }
+      }
       if (req.method === 'GET' && pathname === `${PANEL_PATH}/daemon-status`) {
         try {
           const data = await callHost('daemon-status', {})
