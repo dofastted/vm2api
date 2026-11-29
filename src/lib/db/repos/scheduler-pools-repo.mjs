@@ -901,6 +901,94 @@ export class SchedulerPoolsRepo {
   }
 }
 
+/**
+ * Async PostgreSQL loader for all scheduler pools and their members (`0 Atomics.wait`).
+ */
+export async function listSchedulerPoolsPgAsync(pgPool) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const [poolsRes, membersRes] = await Promise.all([
+    pgPool.query('SELECT * FROM scheduler_pools ORDER BY sort_order, created_at, id'),
+    pgPool.query('SELECT * FROM scheduler_pool_members ORDER BY member_order, node_type, node_id'),
+  ])
+  const membersByPool = new Map()
+  for (const row of membersRes?.rows || []) {
+    const member = rowToMember(row)
+    if (!member) continue
+    let list = membersByPool.get(member.pool_id)
+    if (!list) {
+      list = []
+      membersByPool.set(member.pool_id, list)
+    }
+    list.push(member)
+  }
+  return (poolsRes?.rows || []).map((row) => rowToPool(row, membersByPool.get(row.id) || [])).filter(Boolean)
+}
+
+/**
+ * Async PostgreSQL loader for live sticky bindings (`0 Atomics.wait`).
+ */
+export async function listLiveStickyBindingsPgAsync(pgPool, nowMs = Date.now()) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const res = await pgPool.query('SELECT * FROM scheduler_sticky_bindings WHERE expires_at_ms > $1', [Number(nowMs)])
+  return (res?.rows || []).map(rowToSticky).filter(Boolean)
+}
+
+/**
+ * Async PostgreSQL loader for active node penalties (`0 Atomics.wait`).
+ */
+export async function listActiveNodePenaltiesPgAsync(pgPool, nowMs = Date.now()) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const res = await pgPool.query('SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > $1', [Number(nowMs)])
+  return (res?.rows || []).map(rowToPenalty).filter(Boolean)
+}
+
+/**
+ * Async PostgreSQL filter-based deletion for `scheduler_sticky_bindings` (`0 Atomics.wait`).
+ */
+export async function deleteStickyBindingsPgAsync(
+  pgPool,
+  {
+    pool_id = null,
+    scope_kind = null,
+    model_family = null,
+    identity_id = null,
+    machine_id = null,
+    session_id = null,
+    node_type = null,
+    node_id = null,
+    allowAll = false,
+  } = {},
+) {
+  if (!pgPool || typeof pgPool.query !== 'function') return 0
+  const clauses = []
+  const params = []
+  const add = (val) => {
+    params.push(String(val))
+    return `$${params.length}`
+  }
+  if (pool_id) clauses.push(`pool_id = ${add(pool_id)}`)
+  if (scope_kind) clauses.push(`scope_kind = ${add(scope_kind)}`)
+  if (model_family) clauses.push(`model_family = ${add(model_family)}`)
+  if (identity_id) clauses.push(`identity_id = ${add(identity_id)}`)
+  if (machine_id) {
+    const p1 = add(machine_id)
+    const p2 = add(machine_id)
+    clauses.push(`((scope_kind = 'machine' AND identity_id = ${p1}) OR machine_id = ${p2})`)
+  }
+  if (session_id) clauses.push(`(scope_kind = 'session' AND identity_id = ${add(session_id)})`)
+  if (node_type) clauses.push(`node_type = ${add(node_type)}`)
+  if (node_id) clauses.push(`node_id = ${add(node_id)}`)
+  if (!clauses.length && !allowAll) {
+    throw Object.assign(new Error('删除粘性绑定至少需要一个过滤条件'), {
+      code: 'sticky_filter_required',
+      status: 400,
+    })
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+  const res = await pgPool.query(`DELETE FROM scheduler_sticky_bindings ${where}`, params)
+  return Number(res?.rowCount || 0)
+}
+
 function allocateUniqueLower(base, existingLowerSet, disambiguator) {
   let candidate = base
   if (!existingLowerSet.has(candidate.toLowerCase())) {

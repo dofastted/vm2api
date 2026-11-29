@@ -7,6 +7,7 @@ import path from 'node:path'
 import { isDbOpen, getDb } from '../db/database.mjs'
 import { atomicWriteJson, invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
 import { removeVmFromDb } from './vm-db-sync.mjs'
+import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 const ID_MAX = 64
 
@@ -64,6 +65,7 @@ export function retargetVmId(fromId, toId) {
     }
     move('accounts')
     move('account_runtime')
+    move('codex_slot_runtime')
     move('sticky_sessions')
     if (tables.has('proxies') && columnNames(db, 'proxies').has('bound_vm_id')) {
       db.prepare('UPDATE proxies SET bound_vm_id = ? WHERE bound_vm_id = ?').run(toId, fromId)
@@ -88,6 +90,7 @@ export function retargetVmId(fromId, toId) {
     }
   })
   tx()
+  getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
 
 /**
