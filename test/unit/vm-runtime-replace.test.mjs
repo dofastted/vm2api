@@ -424,6 +424,11 @@ test('a GPT slot container is live without kernel.sock, and an old kin-kernel on
   assert.equal(slotWorkerNeedsRecreate(current, codex, paths), false, 'reload must not docker rm a healthy GPT slot')
   // Created before the role label: PID 1 is kin-kernel and restarts every few minutes.
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null, role: null }, codex, paths), true)
+  // A KVM runner has no role label: its PID 1 boots the guest. Recreating it reboots the VM on every reload.
+  const kvmCodex = { ...codex, runtime: { type: 'kvm' } }
+  const kvmRunner = { running: true, networkMode: null, runtime: 'kvm', role: null }
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, kvmCodex, paths), false)
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, codex, paths), false, 'container label alone marks a KVM runner')
   // A Claude slot is unaffected by the label.
   fs.writeFileSync(paths.kernelSocket, '')
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null }, { id: 'vm-03' }, paths), false)
