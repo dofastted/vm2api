@@ -98,16 +98,20 @@ function RackHeader({
       <dl className='m-0 flex gap-5 md:col-span-2 xl:col-span-1'>
         {t.seatsMax > 0 ? (
           <div className='grid min-w-16 gap-0.5'>
-            <dt className='text-[11.5px] text-muted-foreground'>执行位</dt>
+            <dt className='text-[11.5px] text-muted-foreground'>
+              {rack.vms.every((vm) => vm.gemini) ? '在途请求' : '执行位/在途'}
+            </dt>
             <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
-              {t.seatsUsed}/{t.seatsMax}
+              {t.seatsUnknown ? '—' : t.seatsUsed}/{t.seatsMax}
             </dd>
-            <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
-              <i
-                className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
-                style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
-              />
-            </dd>
+            {t.seatsUnknown ? null : (
+              <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
+                <i
+                  className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
+                  style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
+                />
+              </dd>
+            )}
           </div>
         ) : null}
         {t.ledger.map((r) => (

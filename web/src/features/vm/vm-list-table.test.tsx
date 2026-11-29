@@ -75,7 +75,11 @@ describe('VM scheduling priority', () => {
       )
       expect(list).not.toMatch(/等级|权重/)
 
-      const detail = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><VmSchedulingBlock vm={vm} /></QueryClientProvider>)
+      const detail = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingBlock vm={vm} />
+        </QueryClientProvider>
+      )
       expect(detail).toContain('>调度优先级</span>')
       expect(detail).toContain('>8 · 手动</span>')
 
@@ -95,6 +99,59 @@ describe('VM scheduling priority', () => {
 })
 
 describe('VM row interaction and health', () => {
+  it.each(['m', 'l'] as const)(
+    'shows quota notices in the visible %s card body',
+    (size) => {
+      const cases = [
+        {
+          state: 'partial',
+          snapshot_state: 'fresh',
+          label: '部分模型受限（1/2）',
+        },
+        { state: 'unknown', snapshot_state: 'fresh', label: '额度状态未知' },
+        {
+          state: 'unknown',
+          snapshot_state: 'stale',
+          label: '额度快照已过期，待刷新',
+        },
+      ] as const
+      for (const { state, snapshot_state, label } of cases) {
+        const vm = geminiSlot({
+          id: 'quota-gemini',
+          name: 'Gemini',
+          proxy_id: 'proxy-01',
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          runtime_ready: false,
+          billing_ready: false,
+          proxy_ready: true,
+          kernel_version: '0.3.0',
+          created_at: null,
+          updated_at: null,
+          models_discovered: true,
+          models: ['gemini-4-neon-high', 'gemini-4-flash'],
+          account: null,
+          quota_status: {
+            state,
+            snapshot_state,
+            model_count: 2,
+            exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+            unknown_count: state === 'unknown' ? 1 : 0,
+            reset_at: null,
+            checked_at: null,
+          },
+        })
+        const markup = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmRack vms={[vm]} size={size} filter='all' />
+          </QueryClientProvider>
+        )
+        // Attribute-only title text is not visible or accessible on touch cards.
+        expect(markup.replace(/<[^>]*>/g, '')).toContain(label)
+      }
+    }
+  )
+
   it('shows family limits and the waiting children on a Claude root seat', () => {
     const vm: Vm = {
       id: 'vm-01',
@@ -116,12 +173,20 @@ describe('VM row interaction and health', () => {
         },
       ],
     }
-    const block = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><VmSchedulingBlock vm={vm} /></QueryClientProvider>)
+    const block = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={vm} />
+      </QueryClientProvider>
+    )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
     expect(block).toContain('本槽钉住；全局 关闭')
     expect(
-      renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}><VmSchedulingBlock vm={{ id: 'legacy' }} /></QueryClientProvider>)
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingBlock vm={{ id: 'legacy' }} />
+        </QueryClientProvider>
+      )
     ).toContain('关闭(子代理各占一个执行位)')
     const editor = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
@@ -382,7 +447,7 @@ describe('VM account column kernel label', () => {
     )
     expect(pulse).toContain('待验证')
     expect(pulse).toContain('宿主推理失败')
-    expect(pulse).toContain('宿主推理成功')
+    expect(pulse).toContain('近期推理完成')
     expect(pulse).not.toContain('在池')
   })
 

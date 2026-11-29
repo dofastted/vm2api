@@ -212,9 +212,9 @@ export type GeminiDaemonShardView = {
   capacity: number
   account_count: number
   account_ids: string[]
-  active_slots: number
-  idle_slots: number
-  total_slots: number
+  active_slots: number | null
+  idle_slots: number | null
+  total_slots: number | null
   circuit_open_accounts: number
   shm_enabled: boolean
   shm_ring_stats: GeminiShmRingStats | null
@@ -232,8 +232,8 @@ export type GeminiDaemonStatus = {
   planned_shards?: number
   authorized_oauth_accounts?: number
   total_accounts?: number
-  total_active_slots?: number
-  total_idle_slots?: number
+  total_active_slots?: number | null
+  total_idle_slots?: number | null
   shm_ring_stats?: GeminiShmRingStats | null
   shards: GeminiDaemonShardView[]
 }

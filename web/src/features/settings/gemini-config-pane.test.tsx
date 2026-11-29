@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { GeminiConfigPane } from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
+const slotFixture = vi.hoisted(() => ({ unknown: false }))
+
 type ReactQuery = {
   useQueryClient: typeof useQueryClient
   useMutation: typeof useMutation
@@ -43,8 +45,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
       planned_shards: 2,
       authorized_oauth_accounts: 55,
       total_accounts: 55,
-      total_active_slots: 6,
-      total_idle_slots: 12,
+      total_active_slots: slotFixture.unknown ? null : 6,
+      total_idle_slots: slotFixture.unknown ? null : 12,
       shm_ring_stats: {
         requests_total: 120,
         responses_total: 480,
@@ -63,7 +65,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
           capacity: 50,
           account_count: 50,
           account_ids: [],
-          active_slots: 5,
+          active_slots: slotFixture.unknown ? null : 5,
           idle_slots: 10,
           total_slots: 15,
           circuit_open_accounts: 0,
@@ -175,4 +177,17 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).toContain('>不保留<')
     expect(html).toContain('data-hash="gemini-maintenance"')
   })
+})
+
+it('renders missing daemon busy and idle counts as unknown', () => {
+  slotFixture.unknown = true
+  try {
+    const html = renderToStaticMarkup(
+      <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+    )
+    expect(html).toContain('— / —')
+    expect(html).not.toContain('>0 / 0<')
+  } finally {
+    slotFixture.unknown = false
+  }
 })

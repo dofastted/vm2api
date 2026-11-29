@@ -3,7 +3,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm, VmQuotaOverride, VmQuotaView } from '@/types/panel-vm'
 import { SlidersHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
-import { graduateVmWarmup, patchVm, startVmWarmup, type VmPatch } from '@/lib/api'
+import {
+  graduateVmWarmup,
+  patchVm,
+  startVmWarmup,
+  type VmPatch,
+} from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { seatTitle } from '@/lib/vm-status'
@@ -365,7 +370,11 @@ export function VmSchedulingBlock({
     mutationFn: (kind: 'start' | 'graduate') =>
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
-      toast.success(kind === 'start' ? '已进入预热（rpm 坡道已钉）' : '已提前转正（预热段已清除）')
+      toast.success(
+        kind === 'start'
+          ? '已进入预热（rpm 坡道已钉）'
+          : '已提前转正（预热段已清除）'
+      )
       await qc.invalidateQueries()
     },
     onError: (error) => toast.error(String((error as Error)?.message || error)),
@@ -423,9 +432,11 @@ export function VmSchedulingBlock({
       {codex ? null : (
         <div className='space-y-1' title={seatTitle(vm)}>
           <div className='flex items-baseline justify-between gap-2 text-xs'>
-            <span className='text-muted-foreground'>执行位</span>
+            <span className='text-muted-foreground'>
+              {vm.gemini ? '在途请求' : '执行位'}
+            </span>
             <span className='tabular-nums'>
-              {seatsUsed}/{seatsMax}
+              {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
               {vm.seats_grace ? ` · 交接 ${vm.seats_grace}` : ''}
               {queued ? (
                 <span className='text-[color:var(--status-warn)]'>
@@ -436,12 +447,14 @@ export function VmSchedulingBlock({
               ) : null}
             </span>
           </div>
-          <SeatCells
-            used={seatsUsed}
-            grace={Number(vm.seats_grace) || 0}
-            max={seatsMax}
-            size='sm'
-          />
+          {vm.gemini && vm.seats_used == null ? null : (
+            <SeatCells
+              used={seatsUsed}
+              grace={Number(vm.seats_grace) || 0}
+              max={seatsMax}
+              size='sm'
+            />
+          )}
           <SeatSessionList sessions={vm.seat_sessions} />
         </div>
       )}
@@ -499,7 +512,9 @@ export function VmSchedulingBlock({
           <div className='col-span-2'>
             <Tile
               label='每会话子代理上限'
-              value={vm.max_subagents_per_session ?? '关闭(子代理各占一个执行位)'}
+              value={
+                vm.max_subagents_per_session ?? '关闭(子代理各占一个执行位)'
+              }
               own={vm.max_subagents_per_session_override}
               title={
                 vm.max_subagents_per_session_override

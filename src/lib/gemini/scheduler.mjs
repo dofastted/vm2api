@@ -1,3 +1,8 @@
+import {
+  createGeminiInferenceEvidence,
+  inferenceEvidenceBinding,
+  completedInferenceEvidence,
+} from './inference-evidence.mjs'
 import { apiKeyGateDetails } from '../admin/api-keys.mjs'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -1050,6 +1055,10 @@ function nativeToolContract(body, protocol) {
   }
 }
 
+// Native protocol completion is stricter than response normalization. Keep this
+// evidence-only state private so it cannot leak through returned result spreads.
+const nativeProtocolCompletion = new WeakMap()
+
 async function consumePassthroughStreamResponse(
   response,
   {
@@ -1092,6 +1101,10 @@ async function consumePassthroughStreamResponse(
   let stopReason = 'stop'
   let finishReason = ''
   let sawFinish = false
+  let protocolComplete = false
+  let protocolIncomplete = false
+  let anthropicStopReason = ''
+  let anthropicMessageStop = false
   let sawChunk = false
   let committed = false
   let firstThinkingAt = 0
@@ -1346,6 +1359,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'message_delta') {
         const sr = payload?.delta?.stop_reason
         if (typeof sr === 'string' && sr) {
+          anthropicStopReason = sr
           sawFinish = true
           stopReason =
             sr === 'tool_use'
@@ -1378,6 +1392,7 @@ async function consumePassthroughStreamResponse(
         return
       }
       if (evType === 'message_stop') {
+        anthropicMessageStop = true
         sawFinish = true
         pushDownstreamFrame(wireFrame, { isTerminal: true })
         return
@@ -1568,6 +1583,8 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.completed' || evType === 'response.incomplete') {
         sawFinish = true
         const resp = payload?.response
+        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
+        protocolIncomplete ||= !protocolComplete
         if (resp && typeof resp === 'object') {
           responsesObject = resp
           if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
@@ -1776,6 +1793,8 @@ async function consumePassthroughStreamResponse(
           chunkHasFinish = true
           finishReason = choice.finish_reason
           const fr = choice.finish_reason.toLowerCase()
+          protocolComplete = ['stop', 'tool_calls', 'function_call'].includes(fr)
+          protocolIncomplete ||= !protocolComplete
           stopReason =
             fr === 'tool_calls' || fr === 'function_call'
               ? 'tool'
@@ -1887,6 +1906,8 @@ async function consumePassthroughStreamResponse(
         chunkHasFinish = true
         finishReason = cand.finishReason
         const fr = cand.finishReason.toUpperCase()
+        protocolComplete = fr === 'STOP'
+        protocolIncomplete ||= !protocolComplete
         stopReason =
           fr === 'MAX_TOKENS'
             ? 'length'
@@ -2201,7 +2222,7 @@ async function consumePassthroughStreamResponse(
   }
 
   const finalResponsesId = providerResponseId || responsesId
-  return {
+  const result = {
     id:
       wireProtocol === 'anthropic'
         ? anthropicMessageId
@@ -2235,6 +2256,13 @@ async function consumePassthroughStreamResponse(
     },
     timing: timing.snapshot(),
   }
+  nativeProtocolCompletion.set(
+    result,
+    wireProtocol === 'anthropic'
+      ? anthropicMessageStop && ['end_turn', 'tool_use', 'stop_sequence'].includes(anthropicStopReason)
+      : protocolComplete && !protocolIncomplete,
+  )
+  return result
 }
 
 async function consumeStreamResponse(
@@ -2472,6 +2500,7 @@ export function createGeminiScheduler({
   geminiOwnersRepo = null,
   getEnvOwner = null,
   slotPrefs = null,
+  inferenceEvidence = createGeminiInferenceEvidence(),
   cragSubscription = null,
   getRoutingConfig = null,
   attemptsRepo = null,
@@ -2505,6 +2534,8 @@ export function createGeminiScheduler({
         ? createDirectCragClient({ callHost, now })
         : null
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
+  // Observability only: dispatched control-plane requests, not worker slots or admission limits.
+  const activeRequests = new Map()
   let hostListCache = null
   let hostListInFlight = null
   let lastEnvironments = Array.isArray(initialEnvironments) ? [...initialEnvironments] : []
@@ -2936,6 +2967,9 @@ export function createGeminiScheduler({
     },
 
     invalidateCatalogCache,
+    inflightOf: (id) => activeRequests.get(id) || 0,
+    completionEvidence: (environment, proxyUrl) =>
+      inferenceEvidence.view(environment.id, inferenceEvidenceBinding(environment, proxyUrl)),
 
     async catalog({ ownerScope = PLATFORM_SCOPE, allowedEnvIds = null, forceRefresh = false } = {}) {
       if (cragSubscription?.hasSyncPending?.()) {
@@ -3031,6 +3065,8 @@ export function createGeminiScheduler({
               currentPolicy().pool.max_concurrency_per_account,
             ),
             capabilities: accountCapabilities(environment),
+            inference_binding: environment.inference_binding,
+            owner_user_id: envOwner,
             models,
             catalogIndex,
             eligibility: environment.account?.eligibility || null,
@@ -3500,6 +3536,7 @@ export function createGeminiScheduler({
             })
           } catch {}
 
+          activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
             const envOwner = envOwnerOf(id)
             if (
@@ -4136,6 +4173,18 @@ export function createGeminiScheduler({
               action: 'ok',
               latency_ms: attemptLatencyMs,
             })
+            if (
+              completedInferenceEvidence(collected, {
+                localToolDrain: isLocalToolDrain,
+                cancelled: signal?.aborted,
+                protocolComplete: nativeProtocolCompletion.get(collected) ?? true,
+              })
+            ) {
+              inferenceEvidence.record(id, inferenceEvidenceBinding(account, proxyUrl), {
+                model: resolved.publicId,
+                finishedAt,
+              })
+            }
             return {
               ...collected,
               account_id: id,
@@ -4564,6 +4613,10 @@ export function createGeminiScheduler({
               }
             }
             continue
+          } finally {
+            const remaining = (activeRequests.get(id) || 1) - 1
+            if (remaining > 0) activeRequests.set(id, remaining)
+            else activeRequests.delete(id)
           }
         }
 

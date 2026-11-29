@@ -1,3 +1,4 @@
+import { summarizeGeminiQuota } from './quota-admission.mjs'
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { isIP } from 'node:net'
@@ -767,6 +768,8 @@ function environmentView(
     ownerUserId = null,
     usage = null,
     inflight = null,
+    completionEvidence = null,
+    nowMs = Date.now(),
     slotPref = null,
     restriction = null,
     circuit = null,
@@ -784,7 +787,7 @@ function environmentView(
   }
   const normalizedOwner = normalizeOwnerId(ownerUserId)
   let proxyUrl
-  if (proxyPool && (withProxyReady || value.last_inference != null)) {
+  if (proxyPool && (withProxyReady || value.last_inference != null || completionEvidence)) {
     try {
       proxyUrl = proxyFor(proxyPool(), value.proxy_id, { ownerUserId: normalizedOwner })
     } catch (error) {
@@ -872,6 +875,8 @@ function environmentView(
         }
       : {}),
     account: accountView(value.account),
+    quota_status: summarizeGeminiQuota(value.account, visibleModels, nowMs),
+    last_business_success: completionEvidence?.({ ...value, owner_user_id: normalizedOwner }, proxyUrl) || null,
     ...(Object.hasOwn(value, 'last_inference') && {
       last_inference: matchesProxy ? lastInferenceView(value.last_inference) : null,
     }),
@@ -1394,6 +1399,7 @@ export function createGeminiPanelHandler({
   const envOwnerOf = (envId) => geminiOwnersRepo?.getOwner?.(envId) ?? null
   const resolvePoolScheduler = () => (typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler)
   const liveInflightOf = (envId) => {
+    if (geminiScheduler?.inflightOf) return geminiScheduler.inflightOf(envId)
     const n = resolvePoolScheduler()?.inflight?.get?.(`gemini:${envId}`)
     return Number.isSafeInteger(n) && n >= 0 ? n : null
   }
@@ -1426,6 +1432,8 @@ export function createGeminiPanelHandler({
       billingReady,
       ownerUserId: Object.hasOwn(opts, 'ownerUserId') ? opts.ownerUserId : envOwnerOf(value?.id),
       inflight: Object.hasOwn(opts, 'inflight') ? opts.inflight : liveInflightOf(value?.id),
+      completionEvidence: geminiScheduler?.completionEvidence,
+      nowMs: now(),
       slotPref: slotPrefs.resolved(value?.id),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,

@@ -425,6 +425,16 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     updated_at: null,
     runtime_ready: false,
     models: [],
+    last_business_success: null,
+    quota_status: {
+      state: 'unknown',
+      model_count: 0,
+      exhausted_models: [],
+      unknown_count: 0,
+      reset_at: null,
+      checked_at: null,
+      snapshot_state: 'unknown',
+    },
     billing_ready: false,
   })
   for (const proxy of [
