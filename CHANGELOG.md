@@ -1,14 +1,22 @@
 # Changelog
 
-## 1.4.294 — 2026-11-30 · Gemini 会话冲突被内核明确标记为不可重试时，不再在同账号上重放一次（外部贡献）
+## 1.4.294 — 2026-11-30 · Codex Phase C：Redis 分布式 OAuth 刷新锁与集群级并发观测；Gemini 不可重试的会话冲突不再同账号重放（含外部贡献）
 
+> 本版合并发布 2 个改动（#2228、#2230）。#2228 在本版发版 PR 等 CI 期间合入 `dev`，已无法拆开；`main` 只接受 `dev -> main` 的普通合并，所以合成一版。
+
+- **Codex OAuth 刷新加 Redis 分布式锁，并把 Codex 并发与 RPM 汇入集群级观测（#2228，Codex PG 18 + Redis 8 优化 Phase C，零 DDL）**：
+  - `MultiTierCacheClient` 新增 `acquireDistributedLock`（`SET NX PX`，带抖动的等待重试）、`releaseDistributedLock`、`renewDistributedLock`（释放与续期都用 Lua 按持有者校验）；`DashboardCache` 删掉重复的 Lua 锁脚本，领导者锁改为委托给它。
+  - `withCredentialRefreshLock` 对 Codex 刷新（key 以 `codex:` 开头）先本地串行，再获取 Redis 锁 `lock:oauth_refresh:codex:{vmId}`：最长等 25 秒、TTL 30 秒、每半个 TTL 续期；令牌仍只留在本机 `codex-credentials.json`。**Redis 不可用时放行**（与此前一致，不做跨实例串行）；**Redis 健康且确认被对端持有、或在观察到争用之后 Redis 才报错时，一律拒绝并抛 `oauth_refresh_lock_busy`**，不退回本地锁，避免并发刷新烧掉一次性使用的 refresh token。`handle-codex.mjs`、`openai-quota.mjs`、`panel-routes.mjs` 三个调用方都处理了这个错误码（例如搜索刷新改读磁盘上对端刚写好的新令牌）。`go-worker-client.mjs`、`slot-oauth.mjs` 的锁 key 不以 `codex:` 开头，行为不变。
+  - `handleCodexProtocol`、`handleCodexSearch`、`handleCodexImages` 把非阻塞的 Codex 跳点在途数与分钟级 RPM 镜像进 `ConcurrencyCache`（释放串在获取之后，避免快速跳点漏槽；准入仍只由 Rust `kin-scheduler` 裁决）；面板在 `buildDashboard`、`buildVmList`、`buildVmDetail` 等处并行预取集群级在途与 RPM 并展示。
+  - `scheduler-client.mjs`：直接的权威 `pushTelemetry()` 现在会取代同一 `node_key` 下排队中的过期遥测，并等待正在进行的 `flushTelemetry()`，避免旧遥测覆盖新状态。
+  - **验证与已知边界**：作者在真实 Docker PostgreSQL 18.7 + Redis 8.12.0 上跑通 12/12（含两个实例争同一把刷新锁、争用 fail-closed、争用后 Redis 报错仍 fail-closed、Redis 断开且无争用时放行），`npm run test:ci` 13/13、17 个 Codex / 缓存 / OAuth / 面板套件 254/254；手破（绕过分布式锁守卫）使“跨实例严格串行（maxActive=1）”用例转红。争用超过等待时间时，刷新请求会失败（搜索刷新则改读对端刚写好的新令牌，没有就返回空），这是有意的取舍。我没有在合并后的 `dev` 上独立重跑这些测试（`dev -> main` 的 CI 在包含它的 head 上通过）；未部署 `ph24`。
 - **`retryable:false` 的会话冲突不再触发同账号重放（#2230，外部贡献 `DNAlec`）**：Gemini 调度器遇到 `gemini_session_conflict` 时，会在同一账号上把请求重放一次（`sessionConflictRetried`）。此前这条恢复路径只排除了 `partial_output_nonretryable`，没有看内核给出的 `retryable` 字段，所以内核明确标记为不可重试的冲突（例如 `409 tool_continuation_aborted`，`retryable:false`、`failoverable:false`）也会被原样重放，可能重复一次已经出错的续接轮。
   - `src/lib/gemini/scheduler.mjs`：`canSessionConflictRetry` 增加 `failure?.retryable !== false`。`retryable` 缺省（`undefined`）时 `!== false` 为真，**旧行为不变**；只有内核显式给出 `retryable:false` 才跳过重放。`partial_output_nonretryable` 的原有排除、损坏会话绑定的清理（`invalidateConversationBinding`）不变。
   - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：桩 host 返回 `409 tool_continuation_aborted`（`retryable:false`、`failoverable:false`），断言只发 1 次推理请求，错误码仍为 `gemini_session_conflict` 且 `retryable === false`。
 - **验证与已知边界**：
   - 发布前把 PR 合进最新 `dev`（含 v1.4.293）后重跑：该测试文件 11/11、Gemini 关联 19 个文件 304 例、`npm run test:ci` 13 个文件 224 例通过；手破（删掉新增的 `retryable !== false` 条件）使新用例转红（10 过 1 败），还原后通过。
   - **用例用的是桩 host，不是真实内核输出**。v1.4.291 的说明里提到，内核侧输出 `retryable` / `failoverable` 的部分尚未落地，所以现役 0.5.7 内核未必会在 409 上带 `retryable:false`，本修复要等内核带上该字段后才会在线上起作用；在此之前行为与 v1.4.293 相同。未接真实 Gemini 账号，未在 `ph24` 灰度。
-- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本改动；更新镜像并重启 `vm2api` 生效。#2228 在启用 Redis 的部署里会新增 `lock:oauth_refresh:codex:{vmId}` 键，面板的 Codex 在途与 RPM 来自集群级汇总；未启用 Redis 时全部放行，行为与此前一致。回退：整体 revert 对应提交即可，无 schema 变更。
 
 ## 1.4.293 — 2026-11-30 · Codex PG 18 + Redis 8 优化 Phase B：新增 `codex_slot_runtime` 运行态表与 Redis 镜像，PG 模式下热路径不再写 `vms/<id>.json`
 
