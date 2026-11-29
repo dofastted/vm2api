@@ -29,15 +29,13 @@ import { credentialRegistrationOf } from '@/lib/cred-type'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
-  geminiQuotaLabel,
-  geminiEvidenceDetail,
-  geminiBusinessEvidenceValid,
-} from '@/lib/gemini-account-status'
-import {
   geminiAccountStatus,
+  geminiBusinessEvidenceValid,
   geminiEligibilityNotice,
+  geminiEvidenceDetail,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
+  geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
