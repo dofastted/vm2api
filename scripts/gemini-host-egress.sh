@@ -2,15 +2,19 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-[[ $# == 5 && $2 =~ ^[0-7]$ && $3 =~ ^[0-9]+$ && $5 =~ ^[0-9]+$ ]]
+[[ $# == 5 && $2 =~ ^(0|[1-9][0-9]{0,2})$ && $3 =~ ^[0-9]+$ && $5 =~ ^[0-9]+$ ]]
+(( $2 < 256 ))
 if [[ $1 == start ]]; then
     [[ $4 =~ ^[0-9]+(\.[0-9]+){3}$ ]]
 fi
 prefix=vm2agy$2
-base=$((4 * $2))
-gateway=198.18.252.$((base + 1))
-guest=198.18.252.$((base + 2))
-rule_pref=$((50 + $2))
+third=$((252 + $2 / 64))
+base=$((4 * ($2 % 64)))
+gateway=198.18.$third.$((base + 1))
+guest=198.18.$third.$((base + 2))
+# Priorities may be shared: each rule matches this slot's unique guest /32.
+# Preserve the old priority band so higher slots still precede VPN rules.
+rule_pref=$((50 + $2 % 8))
 namespace=$prefix
 host_link=${prefix}h
 peer_link=${prefix}p

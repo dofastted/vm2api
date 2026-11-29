@@ -1269,6 +1269,59 @@ PY
   return 1
 )
 
+stop_gemini_before_runtime_replace() {
+  local host_dir="$1" unit="$2" existing_exec_start="$3"
+  [ -f "$unit" ] || return 0
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  local state uid lock file
+  [[ "$existing_exec_start" =~ $state_pattern ]] || { err "无法确认 Gemini 状态目录；已保留原宿主脚本"; return 1; }
+  state="${BASH_REMATCH[3]}"
+  [[ "$existing_exec_start" =~ $uid_pattern ]] || { err "无法确认 Gemini UID；已保留原宿主脚本"; return 1; }
+  uid="${BASH_REMATCH[3]}"
+  python3 - "$state" "$host_dir" <<'PY' || return 1
+import stat, sys
+from pathlib import Path
+for target in map(Path, sys.argv[1:]):
+    for path in (target, *target.parents):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise SystemExit('Gemini recovery paths must be trusted root-owned directories')
+PY
+  lock="$state/maintenance.lock"
+  if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then (umask 077; set -C; : > "$lock") || return 1; fi
+  [ ! -L "$lock" ] && [ -f "$lock" ] && [ "$(stat -c '%u:%a:%h' "$lock")" = 0:600:1 ] || return 1
+  # Held by prepare_gemini_host's subshell through replacement and restart.
+  exec 8<>"$lock" || return 1
+  flock -n 8 || { err "Gemini 正在维护或处理请求，请稍后重试"; return 1; }
+  if [ -e "$state/maintenance.pending" ] || [ -L "$state/maintenance.pending" ]; then
+    err "Gemini 上次维护未完成；请先通过维护服务恢复"
+    return 1
+  fi
+  systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
+  if [ -f "$host_dir/scripts/gemini-host.py" ] &&
+    grep -Fq -- '--recover-networks-only' "$host_dir/scripts/gemini-host.py"; then
+    # Use the installed version before overwriting it, even when the target
+    # release has an older helper that cannot remove high-numbered networks.
+    for file in gemini-host.py gemini-host-egress.sh gemini_host_apparmor.py gemini_agy_patch.py; do
+      python3 - "$host_dir/scripts/$file" <<'PY' || return 1
+import stat, sys
+from pathlib import Path
+target = Path(sys.argv[1])
+for path in (target, *target.parents):
+    info = path.lstat()
+    kind = stat.S_ISREG if path == target else stat.S_ISDIR
+    if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise SystemExit('Gemini recovery code must be trusted root-owned files')
+PY
+    done
+    if ! python3 -I "$host_dir/scripts/gemini-host.py" --recover-networks-only --state "$state" --uid-base "$uid"; then
+      err "Gemini 残留网络清理失败，已保留原宿主脚本和网络租约，请检查活跃持有者或资源归属"
+      return 1
+    fi
+  fi
+}
+
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -1502,6 +1555,7 @@ PY
 
   getent group vm2api >/dev/null || groupadd --system vm2api || return 1
   install -d -m 755 "${INSTALL_DIR}/share/gemini" || return 1
+  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" || return 1
   for file in "${files[@]:1}"; do
     install -D -m 644 "${staging}/${file}" "${host_dir}/${file}" || return 1
   done
@@ -1649,6 +1703,8 @@ PY
   if [ -n "$swapped_old" ] && [ -d "$swapped_old" ]; then
     rm -rf -- "$swapped_old"
   fi
+  # Runtime replacement is complete. /install-payload takes shared admission.
+  exec 8>&-
 
   if [ -n "$source" ] || [ "$installed" = 1 ]; then
     local result version activation

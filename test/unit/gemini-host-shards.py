@@ -93,10 +93,11 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         host = FixtureHost(args)
         assert host.runtime_policy["accounts_per_daemon"] == 50
         assert host._use_sharded_daemon() is True
-        # UID mapping stays strictly inside [uid_base, uid_base + MAX_NETNS_SLOTS).
+        # UID ownership stays compatible with existing profiles, independently
+        # of the per-environment network slot.
         for env in host.environments.values():
             uid = host.env_uid(env)
-            assert 1000 <= uid < 1000 + impl.MAX_NETNS_SLOTS
+            assert uid == 1000 + env["slot"] % impl.ENV_UID_SLOTS
 
         # 55 accounts deterministically shard into shard-0 (50) and shard-1 (5).
         ids = sorted(records.keys())
