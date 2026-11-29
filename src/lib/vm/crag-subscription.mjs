@@ -2715,6 +2715,19 @@ export function createCragSubscription({
       )
     },
     recover({ useCurrentPackage = false } = {}) {
+      // Nothing to recover (the normal restart): do not take the exclusive lock.
+      // Holding it makes every local KVM CRAG admission wait (up to 15 s) and then
+      // answer 403 license_crag_host_usage_unverified while restoreKvmBindings()
+      // republishes every guest one by one -- about a minute after each restart.
+      // Admission publishes each slot's binding on demand, so skipping is safe.
+      if (
+        !fs.existsSync(intentFile) &&
+        !fs.existsSync(rosterIntentFile) &&
+        !fs.existsSync(marker) &&
+        !fs.existsSync(deferredReleaseFile)
+      ) {
+        return Promise.resolve()
+      }
       return exclusive(async () => {
         if (!fs.existsSync(intentFile) && !fs.existsSync(rosterIntentFile)) {
           if (fs.existsSync(marker)) remove(marker)
