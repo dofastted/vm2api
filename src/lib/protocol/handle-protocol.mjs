@@ -2552,6 +2552,7 @@ export function createHandleProtocol(deps) {
                 rewrite: rewriteEnabled,
                 model_map: false,
                 preserve_content_shape: officialPassthrough,
+                preserve_consecutive_user: requestContext?.purpose === 'auto_mode_classifier',
                 strict_passthrough: strictPassthroughAtIngress,
                 onSystemBlock:
                   inferenceBackend !== 'api' && !officialPassthrough
@@ -3397,7 +3398,7 @@ export function createHandleProtocol(deps) {
       return sendPublicJson(output, result?.headers)
     }
 
-    const canonicalBody = strictPassthroughAtIngress ? ctx.body : officialMessagesBody(ctx.body)
+    const canonicalBody = strictPassthroughAtIngress || requestContext ? ctx.body : officialMessagesBody(ctx.body)
     const streamKeepaliveMs = Number(
       getRouting()?.failover?.stream_keepalive_ms ?? cfg.limits.stream_keepalive_ms ?? 15_000,
     )
