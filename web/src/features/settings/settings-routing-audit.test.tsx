@@ -273,8 +273,15 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
     expect((body.codex as Record<string, unknown>).catalog_client_version).toBe(
       'auto'
     )
-    expect((body.codex as Record<string, unknown>).user_agent).toBe(
-      DEFAULT_USER_AGENT
+    expect(DEFAULT_USER_AGENT).toBe('auto')
+    expect((body.codex as Record<string, unknown>).user_agent).toBe('auto')
+
+    const { body: manualBody } = buildRoutingSavePayload(
+      { codex: { user_agent: '  codex_cli_rs/0.170.0 (linux x86_64)  ' } },
+      { codex: { user_agent: 'auto' } }
+    )
+    expect((manualBody.codex as Record<string, unknown>).user_agent).toBe(
+      'codex_cli_rs/0.170.0 (linux x86_64)'
     )
   })
 

@@ -187,7 +187,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
       const bodyBuf = encoding === 'zstd' ? zlib.zstdDecompressSync(raw) : raw
       const parsed = JSON.parse(bodyBuf.toString('utf8'))
       const idx = httpSeen.length + 1
-      httpSeen.push({ encoding, parsed })
+      httpSeen.push({ encoding, parsed, userAgent: String(req.headers['user-agent'] || '') })
 
       const sse = [
         `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: `resp_http_${idx}`, output: [] } })}\n\n`,
@@ -385,7 +385,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   await sharedSched.pushTelemetryNow()
   await sharedSched.unrestNode(formatNodeKey('codex_vm', 'gpt-loop')).catch(() => {})
 
-  const runHttpTurn = async (input) => {
+  const runHttpTurn = async (input, codexOverrides = {}) => {
     const logBag = {}
     const headerMap = {}
     const chunks = []
@@ -426,6 +426,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
           upstream_transport: 'http',
           clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
           protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
+          ...codexOverrides,
         },
       },
       schedulerRuntime: sharedSched,
@@ -452,6 +453,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   assert.equal(h1.res.statusCode, 200)
   assert.equal(h1.res.body?.id, 'resp_http_1')
   assert.equal(httpSeen[0].encoding, 'zstd')
+  assert.match(httpSeen[0].userAgent, /^codex-tui\//, 'default auto UA must use kernel built-in identity')
   assert.equal(
     h1.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]?.uds_packed?.endpoint,
     '/internal/v1/codex/responses/packed',
@@ -464,9 +466,10 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
     ...baseMessages,
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'turn-2-delta' }] },
   ]
-  const h2 = await runHttpTurn(h2Messages)
+  const h2 = await runHttpTurn(h2Messages, { user_agent: 'custom-codex/0.160.0 (linux x86_64)' })
   assert.equal(h2.res.statusCode, 200)
   assert.equal(h2.res.body?.id, 'resp_http_2')
+  assert.equal(httpSeen[1].userAgent, 'custom-codex/0.160.0 (linux x86_64)', 'manual UA must override built-in')
   assert.equal(h2.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]?.uds_packed?.delta, true)
 
   // Kill and restart real kernel ELF so UDS base cache in kernel is wiped, while Node still remembers base!
@@ -483,6 +486,7 @@ test('real bin/kin-codex-kernel loopback: HTTP zstd, UDS packed + restart 409 mi
   ])
   assert.equal(h3.res.statusCode, 200)
   assert.equal(h3.res.body?.id, 'resp_http_3')
+  assert.match(httpSeen[2].userAgent, /^codex-tui\//, 'returning to auto UA must restore kernel built-in identity')
   assert.equal(h3.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]?.uds_packed?.cacheMissRetried, true)
   assert.equal(httpSeen.length, 3, '409 UDS miss retry must happen locally without double-sending to upstream')
   await kernelHttp.stop()
