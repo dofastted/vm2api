@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.285 — 2026-11-29 · 本机 KVM Codex 槽不再在每次启动或重载时被判成旧版 GPT 容器而重建
+
+- **本机 KVM Codex 槽不再因缺少 `kin.vm.role` 标签而被反复重建（#2184）**：此前 `codexContainerStale()` 只看容器的 `kin.vm.role=codex` 标签，而 KVM runner 的 `docker run` 从不打这个标签（它的 PID 1 是启动来宾），所以本机 KVM Codex 槽在每次 start / reload（`startVmRuntimeAdmitted` 的 replace、`slotWorkerNeedsRecreate`）都被判为旧版 GPT 容器，`docker rm -f` 重建整台 VM；重建失败就走 `runtime_start_failed`，导入 Codex 凭证后的槽位被打成「不可调度」。
+  - `src/lib/vm/vm-runtime.mjs`：`codexContainerStale()` 在 vm 或容器任一侧为 KVM 时不再判定为 stale，与远程路径的 `codexRoleMatches` 同一规则；**docker 的 GPT 容器缺标签仍会重建一次**，原有的保护保留。
+  - 测试 `test/unit/vm-runtime-replace.test.mjs`：KVM runner 不再被判需要重建；还原为旧实现时该用例失败。
+  - 作者另附 ph24 只读探针结果：vm-39 / vm-40（KVM Codex，role 为空）线上 `slotWorkerNeedsRecreate` 原为 true，修复后为 false；docker 槽 vm-codex-01 两侧均为 false。
+  - 发布前在最新 `dev` 上验证：475 个相关测试 449 通过、26 个 skipped、0 失败；`test:ci` 通过。
+  - **已知边界**：**没有在生产槽位上真实执行 start / reload / 凭证导入**，需发版后观察；本修复只去掉误判重建，不处理此前已被打成「不可调度」的槽位；这些槽位发版后是否自动恢复**未验证**，请发版后逐个确认。
+- 部署说明：仅 `src/lib/vm/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
 ## 1.4.284 — 2026-11-29 · 带 `SubagentHandback` 的子代理进度摘要不再排队超时（外部贡献）
 
 - **子代理的进度摘要请求使用独立会话，不再在父请求后面排队约 60 秒后超时（#2185，外部贡献 `Gitforxuyang`）**：Claude Code 子代理工作期间会复制当前对话和工具列表，发起一条只生成进度文字的 `agent_summary`。在 2.1.326 的一次请求中，继承的工具列表含有 `SubagentHandback`，该请求因客户端校验未通过而错过 #791 引入的临时会话，排在父请求后面约 60 秒后以 `session_queue_timeout` 结束，上游尝试次数为 0。
