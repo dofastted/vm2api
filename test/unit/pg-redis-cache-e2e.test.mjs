@@ -17,12 +17,14 @@ import {
   ApiKeyCache,
   BillingCache,
   ConcurrencyCache,
+  DashboardCache,
   MultiTierCacheClient,
   SchedulerCache,
 } from '../../src/lib/cache/index.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { withCredentialRefreshLock } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { CodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 
 const REDIS_URL = process.env.VM2API_TEST_REDIS_URL || ''
@@ -258,5 +260,171 @@ test('CodexRuntimeStore propagates critical park from Instance A to Instance B v
     await pool.end()
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
     await adminPool.end()
+  }
+})
+
+test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-wide ConcurrencyCache Codex inflight/rpm across Instance A & B', {
+  skip: !REDIS_URL,
+}, async () => {
+  const prefix = `vm2api_phase_c_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const redisCfg = {
+    url: REDIS_URL,
+    keyPrefix: prefix,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    maxRetriesPerRequest: 1,
+  }
+  const clientA = new MultiTierCacheClient({ redisConfig: redisCfg })
+  const clientB = new MultiTierCacheClient({ redisConfig: redisCfg })
+
+  try {
+    await clientA.connect()
+    await clientB.connect()
+    assert.equal(clientA.hasRedis, true)
+    assert.equal(clientB.hasRedis, true)
+
+    // 1. Multi-instance Codex OAuth refresh serialization via Redis SET NX PX + Lua release
+    let active = 0
+    let maxActive = 0
+    const completed = []
+    await Promise.all(
+      [
+        ['A-1', clientA],
+        ['B-1', clientB],
+        ['A-2', clientA],
+        ['B-2', clientB],
+      ].map(([label, client]) =>
+        withCredentialRefreshLock(
+          'codex:vm-lock-e2e',
+          async () => {
+            active += 1
+            if (active > maxActive) maxActive = active
+            await sleep(75)
+            completed.push(label)
+            active -= 1
+            return label
+          },
+          { cacheClient: client, ttlMs: 5_000, waitMs: 4_000, retryDelayMs: 20 },
+        ),
+      ),
+    )
+    assert.equal(maxActive, 1, `expected strict cross-instance serialization (maxActive=1), got ${maxActive}`)
+    assert.equal(completed.length, 4)
+
+    // 2. Owner-checked Lua release & renew prevent wrong-owner unlock
+    const lockA = await clientA.acquireDistributedLock('oauth_refresh:codex:vm-owner-test', { ttlMs: 5_000 })
+    assert.equal(lockA.acquired, true)
+    assert.equal(lockA.backend, 'redis')
+    const lockBContended = await clientB.acquireDistributedLock('oauth_refresh:codex:vm-owner-test', {
+      ttlMs: 5_000,
+      waitMs: 0,
+    })
+    assert.equal(lockBContended.acquired, false)
+    assert.equal(
+      await clientB.releaseDistributedLock('oauth_refresh:codex:vm-owner-test', 'forged:token'),
+      false,
+      'non-owner must not release another instance lock',
+    )
+    assert.equal(await clientA.renewDistributedLock('oauth_refresh:codex:vm-owner-test', lockA, 8_000), true)
+    assert.equal(await clientA.releaseDistributedLock('oauth_refresh:codex:vm-owner-test', lockA), true)
+    const lockBAfter = await clientB.acquireDistributedLock('oauth_refresh:codex:vm-owner-test', { ttlMs: 5_000 })
+    assert.equal(lockBAfter.acquired, true)
+    assert.equal(await clientB.releaseDistributedLock('oauth_refresh:codex:vm-owner-test', lockBAfter), true)
+
+    // 2b. Fail-closed on Redis-confirmed active lock contention (never double-spend single-use RT)
+    const heldLock = await clientA.acquireDistributedLock('oauth_refresh:codex:vm-contended', { ttlMs: 5_000 })
+    assert.equal(heldLock.acquired, true)
+    let contendedFnRan = 0
+    await assert.rejects(
+      () =>
+        withCredentialRefreshLock(
+          'codex:vm-contended',
+          async () => {
+            contendedFnRan += 1
+            return 'must-not-run'
+          },
+          { cacheClient: clientB, ttlMs: 5_000, waitMs: 120, retryDelayMs: 25 },
+        ),
+      (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+    )
+    assert.equal(contendedFnRan, 0, 'contended waiter must NOT execute refresh fn while peer holds Redis lock')
+
+    // 2c. Transient Redis error AFTER observing contention must remain fail-closed (never fail-open mid-wait)
+    const origSet = clientB.redis.set.bind(clientB.redis)
+    let setCalls = 0
+    clientB.redis.set = async (...args) => {
+      setCalls += 1
+      if (setCalls === 1) return origSet(...args) // returns null (contended)
+      throw new Error('Command timed out')
+    }
+    try {
+      await assert.rejects(
+        () =>
+          withCredentialRefreshLock(
+            'codex:vm-contended',
+            async () => {
+              contendedFnRan += 1
+              return 'must-not-run'
+            },
+            { cacheClient: clientB, ttlMs: 5_000, waitMs: 500, retryDelayMs: 15 },
+          ),
+        (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+      )
+      assert.equal(contendedFnRan, 0, 'mid-wait Redis error after contention must NOT fail-open')
+    } finally {
+      clientB.redis.set = origSet
+    }
+    assert.equal(await clientA.releaseDistributedLock('oauth_refresh:codex:vm-contended', heldLock), true)
+
+    // 3. DashboardCache leader lock delegation shares the same SSOT primitive
+    const dashA = new DashboardCache(clientA)
+    const dashB = new DashboardCache(clientB)
+    const leaderA = await dashA.acquireLeaderLock('codex-rollup', 10_000)
+    assert.equal(leaderA.acquired, true)
+    const leaderB = await dashB.acquireLeaderLock('codex-rollup', 10_000)
+    assert.equal(leaderB.acquired, false)
+    assert.equal(await dashA.renewLeaderLock('codex-rollup', leaderA.token, 15_000), true)
+    assert.equal(await dashA.releaseLeaderLock('codex-rollup', leaderA.token), true)
+    const leaderBAfter = await dashB.acquireLeaderLock('codex-rollup', 10_000)
+    assert.equal(leaderBAfter.acquired, true)
+    assert.equal(await dashB.releaseLeaderLock('codex-rollup', leaderBAfter.token), true)
+
+    // 4. Cluster-wide ConcurrencyCache Codex inflight + RPM aggregation across Instance A & B
+    const concA = new ConcurrencyCache(clientA, { slotTtlSec: 60 })
+    const concB = new ConcurrencyCache(clientB, { slotTtlSec: 60 })
+    assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a1', 10_000, 60), true)
+    assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a2', 10_000, 60), true)
+    assert.equal(await concB.acquire('codex:vm-obs-1', 'hop-b1', 10_000, 60), true)
+    await concA.recordRpmObservation('codex', 'vm-obs-1')
+    await concA.recordRpmObservation('codex', 'vm-obs-1')
+    await concB.recordRpmObservation('codex', 'vm-obs-1')
+
+    const inflightMap = await concB.getBatchConcurrency('codex', ['vm-obs-1', 'vm-obs-idle'], { fresh: true })
+    assert.equal(inflightMap.get('vm-obs-1'), 3)
+    assert.equal(inflightMap.get('vm-obs-idle'), 0)
+    const rpmMap = await concA.getBatchRpmCounts('codex', ['vm-obs-1', 'vm-obs-idle'])
+    assert.equal(rpmMap.get('vm-obs-1'), 3)
+    assert.equal(rpmMap.get('vm-obs-idle'), 0)
+
+    await concA.release('codex:vm-obs-1', 'hop-a1')
+    await concA.release('codex:vm-obs-1', 'hop-a2')
+    await concB.release('codex:vm-obs-1', 'hop-b1')
+    const afterRelease = await concA.getBatchConcurrency('codex', ['vm-obs-1'], { fresh: true })
+    assert.equal(afterRelease.get('vm-obs-1'), 0)
+    const rpmAfterRelease = await concB.getBatchRpmCounts('codex', ['vm-obs-1'])
+    assert.equal(rpmAfterRelease.get('vm-obs-1'), 3)
+
+    // 5. Fail-open when Redis disconnects mid-flight
+    clientA.redis.disconnect()
+    clientA.redisReady = false
+    const failOpenResult = await withCredentialRefreshLock('codex:vm-failopen', async () => 'ok-failopen', {
+      cacheClient: clientA,
+      ttlMs: 2_000,
+      waitMs: 500,
+    })
+    assert.equal(failOpenResult, 'ok-failopen')
+  } finally {
+    await clientA.close()
+    await clientB.close()
   }
 })

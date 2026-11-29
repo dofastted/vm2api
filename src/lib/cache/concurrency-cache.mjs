@@ -485,6 +485,104 @@ export class ConcurrencyCache {
     return entry && entry.expiresAtMs > nowMs ? entry.count : 0
   }
 
+  /**
+   * Unconditionally record one RPM observation in the current time bucket (observability only,
+   * never enforces a cap). Always mirrors into localRpm for synchronous fallback reads.
+   */
+  async recordRpmObservation(scope, id, windowSec = 60) {
+    if (!id) return 0
+    const win = Math.max(1, Math.floor(Number(windowSec) || 60))
+    const cleanScope = String(scope || 'codex')
+    const cleanId = String(id)
+
+    const nowMs = Date.now()
+    const localNowSec = Math.floor(nowMs / 1000)
+    const localBucket = Math.floor(localNowSec / win)
+    const localResetSec = (localBucket + 1) * win
+    const localKey = `${cleanScope}:${cleanId}:${localBucket}`
+    this._pruneLocalRpm(nowMs)
+    const existing = this.localRpm.get(localKey)
+    const localNext = (existing && existing.expiresAtMs > nowMs ? existing.count : 0) + 1
+    this.localRpm.set(localKey, { count: localNext, expiresAtMs: (localResetSec + win) * 1000 })
+
+    if (this.cache?.hasRedis) {
+      try {
+        const nowSec = await this._redisNowSec()
+        const bucket = Math.floor(nowSec / win)
+        const rKey = this.cache.redisKey(`${RPM_PREFIX}${cleanScope}:${cleanId}:${bucket}`)
+        const tx = this.cache.redis.multi()
+        tx.incr(rKey)
+        tx.expire(rKey, win * 2)
+        const results = await tx.exec()
+        const [incrErr, rawCount] = results?.[0] || []
+        if (!incrErr && rawCount != null) return Math.max(0, Number(rawCount) || 0)
+      } catch {
+        this.cache.l2Errors += 1
+      }
+    }
+    return localNext
+  }
+
+  /**
+   * Pipeline-batched current-bucket RPM counts for multiple IDs under `scope`.
+   * Single Redis pipeline RTT when Redis is connected; local bucket map fallback otherwise.
+   * @returns {Promise<Map<string, number>>}
+   */
+  async getBatchRpmCounts(scope, ids, windowSec = 60) {
+    const out = new Map()
+    if (!Array.isArray(ids) || !ids.length) return out
+    const uniqueIds = [...new Set(ids.filter((id) => id != null && id !== '').map(String))]
+    if (!uniqueIds.length) return out
+    const win = Math.max(1, Math.floor(Number(windowSec) || 60))
+    const cleanScope = String(scope || 'codex')
+
+    if (this.cache?.hasRedis) {
+      try {
+        const nowSec = await this._redisNowSec()
+        const bucket = Math.floor(nowSec / win)
+        const pipe = this.cache.redis.pipeline()
+        for (const id of uniqueIds) {
+          pipe.get(this.cache.redisKey(`${RPM_PREFIX}${cleanScope}:${id}:${bucket}`))
+        }
+        const results = await pipe.exec()
+        if (Array.isArray(results)) {
+          for (let i = 0; i < uniqueIds.length; i += 1) {
+            const [err, raw] = results[i] || []
+            out.set(uniqueIds[i], !err ? Math.max(0, Number.parseInt(String(raw ?? '0'), 10) || 0) : 0)
+          }
+          return out
+        }
+      } catch {
+        this.cache.l2Errors += 1
+      }
+    }
+
+    const nowMs = Date.now()
+    const bucket = Math.floor(Math.floor(nowMs / 1000) / win)
+    for (const id of uniqueIds) {
+      const entry = this.localRpm.get(`${cleanScope}:${id}:${bucket}`)
+      out.set(id, entry && entry.expiresAtMs > nowMs ? entry.count : 0)
+    }
+    return out
+  }
+
+  /** Synchronous O(1) peek of in-process observed RPM count for `scope:id`. */
+  peekLocalRpm(scope, id, windowSec = 60) {
+    if (!id) return 0
+    const win = Math.max(1, Math.floor(Number(windowSec) || 60))
+    const nowMs = Date.now()
+    const bucket = Math.floor(Math.floor(nowMs / 1000) / win)
+    const entry = this.localRpm.get(`${String(scope || 'codex')}:${String(id)}:${bucket}`)
+    return entry && entry.expiresAtMs > nowMs ? entry.count : 0
+  }
+
+  /** Synchronous O(1) peek of in-process active concurrency count for `scope`. */
+  peekLocalConcurrency(scope) {
+    if (!scope) return 0
+    const map = this._pruneLocal(String(scope))
+    return map ? map.size : 0
+  }
+
   // ---- Sticky Session Redis Helpers (1h TTL + Hit Renewal + Instant Delete on Fault) ----
 
   /**

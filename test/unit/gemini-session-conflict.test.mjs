@@ -409,6 +409,26 @@ test('gemini_session_conflict clears sticky when max_account_switches is 0 (no r
   assert.notEqual(inferCalls[2].convId, boundConv, 'sticky clear must drop bound conversation after session conflict')
 })
 
+test('an explicit non-retryable session conflict is not replayed on the same account', async () => {
+  const inferCalls = []
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      inferCalls.push(payload)
+      return jsonInferError(409, {
+        code: 'tool_continuation_aborted',
+        message: 'do not replay this turn',
+        retryable: false,
+        failoverable: false,
+      })
+    }),
+  })
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'no-conflict-replay' }),
+    (err) => err.code === 'gemini_session_conflict' && err.retryable === false,
+  )
+  assert.equal(inferCalls.length, 1, 'retryable:false must also disable the special conflict recovery')
+})
+
 test('gemini_session_conflict is only retried once (no infinite retry)', async () => {
   const inferCalls = []
 

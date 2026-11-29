@@ -19,6 +19,21 @@ import { resolveCacheConfig, resolveRedisConfig } from '../db/pg/config.mjs'
 const NOTIFY_CHANNEL = 'vm2api_cache_invalidate'
 const MAX_AUTO_PREFIX_DEPTH = 3
 const EPOCH_SYNC_TTL_MS = 30_000
+const DISTRIBUTED_LOCK_PREFIX = 'lock:'
+
+const RELEASE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+
+const RENEW_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`
 
 /** Deterministic JSON serialization with recursively sorted object keys. */
 export function stableStringify(value) {
@@ -294,6 +309,7 @@ export class MultiTierCacheClient {
     this.invalidationListeners = new Set()
     this._epochs = new Map() // prefix -> { epoch: number, syncedAt: number }
     this._epochSyncTtlMs = EPOCH_SYNC_TTL_MS
+    this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
     this._closed = false
   }
 
@@ -997,6 +1013,118 @@ export class MultiTierCacheClient {
       this.l2Errors += 1
       return null
     }
+  }
+
+  _acquireLocalDistributedLock(fullKey, ttlMs) {
+    const now = Date.now()
+    const existing = this._localLocks.get(fullKey)
+    if (existing && existing.expiresAt > now) {
+      return { acquired: false, token: null, key: fullKey, backend: 'local' }
+    }
+    const token = `${this.instanceId}:${crypto.randomBytes(8).toString('hex')}`
+    this._localLocks.set(fullKey, { token, expiresAt: now + ttlMs })
+    return { acquired: true, token, key: fullKey, backend: 'local' }
+  }
+
+  /**
+   * Acquire a distributed owner-token lock (`SET NX PX` on Redis, process-local fallback without Redis).
+   * When `waitMs > 0` and Redis reports contention, polls with jittered backoff until acquired or timed out.
+   * Fail-open on Redis errors so an unavailable Redis never stalls callers.
+   *
+   * @returns {Promise<{ acquired: boolean, token: string | null, key: string, backend: 'redis'|'local'|'failopen' }>}
+   */
+  async acquireDistributedLock(
+    name,
+    { ttlMs = 30_000, waitMs = 0, retryDelayMs = 50, keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {},
+  ) {
+    const cleanName = String(name || '').trim()
+    if (!cleanName) return { acquired: false, token: null, key: '', backend: 'local' }
+    const fullKey = `${keyPrefix}${cleanName}`
+    const ttl = Math.max(1_000, Number(ttlMs) || 30_000)
+    const maxWait = Math.max(0, Number(waitMs) || 0)
+    const stepMs = Math.max(10, Math.min(500, Number(retryDelayMs) || 50))
+
+    if (this.hasRedis) {
+      const deadline = Date.now() + maxWait
+      let sawContention = false
+      for (;;) {
+        const token = `${this.instanceId}:${crypto.randomBytes(8).toString('hex')}`
+        try {
+          const rKey = this._redisKey(fullKey)
+          const res = await this.redis.set(rKey, token, 'PX', ttl, 'NX')
+          if (res === 'OK') {
+            this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+            return { acquired: true, token, key: fullKey, backend: 'redis' }
+          }
+          sawContention = true
+          if (maxWait <= 0 || Date.now() >= deadline) {
+            return { acquired: false, token: null, key: fullKey, backend: 'redis' }
+          }
+          const jitter = Math.floor(Math.random() * Math.min(25, stepMs))
+          const sleepMs = Math.min(stepMs + jitter, Math.max(5, deadline - Date.now()))
+          await new Promise((resolve) => setTimeout(resolve, sleepMs))
+        } catch {
+          this.l2Errors += 1
+          if (sawContention) {
+            // A peer was already observed holding this Redis lock; stay fail-closed instead
+            // of falling back to a local lock mid-wait (prevents single-use token replay).
+            return { acquired: false, token: null, key: fullKey, backend: 'redis' }
+          }
+          return { ...this._acquireLocalDistributedLock(fullKey, ttl), backend: 'failopen' }
+        }
+      }
+    }
+
+    return this._acquireLocalDistributedLock(fullKey, ttl)
+  }
+
+  /** Release a distributed lock only if still owned by `token` (atomic Lua check). */
+  async releaseDistributedLock(name, tokenOrLock, { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {}) {
+    const cleanName = String(name || '').trim()
+    const token = typeof tokenOrLock === 'string' ? tokenOrLock : tokenOrLock?.token
+    const fullKey =
+      (typeof tokenOrLock === 'object' && tokenOrLock?.key) || (cleanName ? `${keyPrefix}${cleanName}` : '')
+    if (!fullKey || !token) return false
+
+    const local = this._localLocks.get(fullKey)
+    let localReleased = false
+    if (local && local.token === token) {
+      this._localLocks.delete(fullKey)
+      localReleased = true
+    }
+
+    if (this.hasRedis) {
+      const res = await this.evalLua(RELEASE_LOCK_LUA, [fullKey], [String(token)])
+      if (res != null) return Number(res) === 1
+    }
+
+    return localReleased
+  }
+
+  /** Renew TTL of a distributed lock only if still owned by `token` (atomic Lua check). */
+  async renewDistributedLock(name, tokenOrLock, ttlMs = 30_000, { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {}) {
+    const cleanName = String(name || '').trim()
+    const token = typeof tokenOrLock === 'string' ? tokenOrLock : tokenOrLock?.token
+    const fullKey =
+      (typeof tokenOrLock === 'object' && tokenOrLock?.key) || (cleanName ? `${keyPrefix}${cleanName}` : '')
+    if (!fullKey || !token) return false
+    const ttl = Math.max(1_000, Number(ttlMs) || 30_000)
+
+    if (this.hasRedis) {
+      const res = await this.evalLua(RENEW_LOCK_LUA, [fullKey], [String(token), String(ttl)])
+      if (res != null) {
+        const ok = Number(res) === 1
+        if (ok) this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+        return ok
+      }
+    }
+
+    const local = this._localLocks.get(fullKey)
+    if (local && local.token === token && local.expiresAt > Date.now()) {
+      local.expiresAt = Date.now() + ttl
+      return true
+    }
+    return false
   }
 
   async pingRedis(clock = () => performance.now()) {
