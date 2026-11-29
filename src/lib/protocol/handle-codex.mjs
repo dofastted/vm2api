@@ -142,7 +142,7 @@ function beginCodexHopObservability(vmId, { trackKernelInFlight = false } = {}) 
       }
     } catch {}
   }
-  return () => {
+  const release = () => {
     if (released) return
     released = true
     releaseKernel?.()
@@ -159,6 +159,10 @@ function beginCodexHopObservability(vmId, { trackKernelInFlight = false } = {}) 
         .catch(() => {})
     }
   }
+  // `ensureCodexKernel` recognises only the handle `acquireCodexKernelInFlight` registered, not
+  // this wrapper (`ownsCodexKernelInFlight`), so expose it for the caller to pass as `requestLease`.
+  release.kernelLease = releaseKernel
+  return release
 }
 
 function headerString(headers, name) {
@@ -1115,7 +1119,7 @@ export async function handleCodexProtocol({
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight })
+      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight.kernelLease })
       if (!ready?.ok) {
         last = {
           ok: false,
