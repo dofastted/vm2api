@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { claudeCodeAgentId } from '../identity/identity-rewrite.mjs'
+import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 
 // Claude Code's agent_summary fork copies the live transcript and tools, then
 // appends this one-shot instruction. Model, max_tokens and tool count therefore
@@ -23,8 +25,13 @@ function isSummaryInstruction(text) {
 }
 
 /** Recognize only the current instruction, never quoted history or tool output. */
-export function agentSummarySession(body, { officialTraffic = false } = {}) {
-  if (!officialTraffic || !Array.isArray(body?.messages)) return null
+export function agentSummarySession(body, { officialTraffic = false, failReasons = [], headers, rawBodyBytes } = {}) {
+  if (!Array.isArray(body?.messages)) return null
+  if (
+    !officialTraffic &&
+    (failReasons.length !== 1 || failReasons[0] !== 'non_official_tool:SubagentHandback' || !claudeCodeAgentId(headers))
+  )
+    return null
   // Harness token-budget reminders may follow the actual user instruction.
   let index = body.messages.length - 1
   while (body.messages[index]?.role === 'system') {
@@ -46,6 +53,15 @@ export function agentSummarySession(body, { officialTraffic = false } = {}) {
   const tail = Array.isArray(content) ? content.at(-1) : content
   const text = typeof tail === 'string' ? tail : tail?.type === 'text' ? tail.text : null
   if (typeof text !== 'string' || !isSummaryInstruction(text)) return null
+  if (!officialTraffic) {
+    // Handback is inherited from the parent transcript. Check the direct CLI
+    // contract without that tool for summary routing only; keep the original
+    // request and its verifier verdict for every downstream policy.
+    if (!Array.isArray(body.tools)) return null
+    const tools = body.tools.filter((tool) => tool?.name !== 'SubagentHandback')
+    if (tools.length === body.tools.length) return null
+    if (!verifyOfficialClaudeCode(headers, { ...body, tools }, { rawBodyBytes }).direct) return null
+  }
   // Ephemeral identity: no parent sticky aliases, no reused CLI conversation.
   // A real seat is still reserved, so normal VM concurrency/quota limits apply.
   return randomUUID()
