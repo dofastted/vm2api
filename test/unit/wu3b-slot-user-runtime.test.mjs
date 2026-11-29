@@ -297,6 +297,34 @@ test('vm-runtime Docker user mounts, label-gated /etc overrides, slotContainerCo
   assert.ok(kvmLegacyArgs.includes('KIN_SLOT_UID=999'))
   assert.ok(kvmLegacyArgs.includes('KIN_SLOT_GID=987'))
 
+  // Normal-kernel KVM forced to custom-erofs per call boots as its recorded random user.
+  const forcedVm = {
+    id: 'vm-32',
+    kernel: 'debian-12',
+    runtime_type: 'kvm',
+    fingerprint: { hostname: 'thinkpad-5566', username: 'mchen' },
+  }
+  const forcedArgs = buildKvmRunArgs({
+    vm: forcedVm,
+    name: 'kin-vm-32',
+    image: 'kin-kvm-debian:13',
+    hostName: 'thinkpad-5566',
+    network: 'kin-eg-1',
+    memory: '1536m',
+    accel: 'kvm',
+    uid: 10032,
+    gid: 987,
+    home: path.join(root, 'vms', 'vm-32', 'cli-home'),
+    runDir: path.join(root, 'vms', 'vm-32', 'run'),
+    kvmDir,
+    projectRoot: root,
+    vhostVsockAvailable: false,
+    kvmMode: 'custom-erofs',
+  })
+  assert.ok(forcedArgs.includes('KIN_SLOT_USER=mchen'))
+  assert.ok(forcedArgs.includes('KIN_SLOT_UID=1000'))
+  assert.ok(forcedArgs.includes('KIN_SLOT_GID=1000'))
+
   // Custom kernel track passes vmlinuz-custom / initrd.img-custom without silent official override
   const osAssetsDir = path.join(root, 'os-assets')
   fs.mkdirSync(osAssetsDir, { recursive: true })
@@ -603,6 +631,29 @@ test('cluster remote-slot, slot-computer-files, and node-edit handle custom user
   assert.ok(remoteKvmBody.Env.includes('KIN_SLOT_UID=1000'))
   assert.ok(remoteKvmBody.Env.includes('KIN_SLOT_GID=1000'))
   assert.ok(remoteKvmBody.Env.includes('KIN_KVM_KERNEL_TRACK=official'))
+
+  const forcedRemoteBody = slotContainerBody(
+    {
+      ...vm,
+      id: 'vm-53',
+      kernel: 'debian-12',
+      runtime: { type: 'kvm' },
+      runtime_type: 'kvm',
+      fingerprint: { hostname: 'dell-ab12', username: 'mchen' },
+    },
+    {
+      image: 'kin-kvm-debian:13',
+      network: 'kin-eg-1',
+      remoteDir: '/home/vpsuser/.vm2api/vms/vm-53',
+      user: '1000:1000',
+      routing: {},
+      accel: 'kvm',
+      kvmMode: 'custom-erofs',
+    },
+  )
+  assert.ok(forcedRemoteBody.Env.includes('KIN_SLOT_USER=mchen'))
+  assert.ok(forcedRemoteBody.Env.includes('KIN_SLOT_UID=1000'))
+  assert.ok(forcedRemoteBody.Env.includes('KIN_SLOT_GID=1000'))
 })
 
 test('pushClusterComputer renders runtime-etc/{passwd,group} with remote node UID:GID and node-edit matches slotHome', async (t) => {

@@ -55,18 +55,19 @@ export function HealthDonut({
       />
       <text
         x={36}
-        y={36}
+        y={29}
         textAnchor='middle'
         dominantBaseline='central'
-        className='fill-foreground text-[19px] font-semibold'
-        style={{ letterSpacing: '-0.04em' }}
+        className='fill-foreground font-semibold tabular-nums'
+        style={{ fontSize: 18, letterSpacing: '-0.04em' }}
       >
         {p}
       </text>
       <text
         x={36}
-        y={49}
+        y={47}
         textAnchor='middle'
+        dominantBaseline='central'
         className='fill-muted-foreground'
         style={{ fontSize: 8.5 }}
       >
