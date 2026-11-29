@@ -1028,6 +1028,7 @@ function hostStreamRequest(socketPath, operation, payload, { signal, timeoutMs =
   const deadline = AbortSignal.timeout(timeoutMs)
   const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
   return new Promise((resolve, reject) => {
+    let settled = false
     const request = http.request(
       {
         socketPath,
@@ -1036,9 +1037,15 @@ function hostStreamRequest(socketPath, operation, payload, { signal, timeoutMs =
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
         signal: reqSignal,
       },
-      resolve,
+      (res) => {
+        if (settled) return
+        settled = true
+        resolve(res)
+      },
     )
-    request.once('error', (error) => {
+    request.on('error', (error) => {
+      if (settled) return
+      settled = true
       if (signal?.aborted) return reject(error)
       if (deadline.aborted) return reject(hostError('gemini_inference_timeout', 504))
       reject(hostError(SOCKET_ERRORS.get(error.code) || FAILURE))

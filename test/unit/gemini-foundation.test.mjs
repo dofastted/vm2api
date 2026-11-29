@@ -3436,6 +3436,116 @@ test('directClient openDirectStream emits frozen X-Craggemini-* headers over Uni
   }
 })
 
+test('directClient openDirectStream returns 499 on pre-aborted signal without TDZ throw, dialing, or uncaughtException', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-direct-preabort-'))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  let dialCount = 0
+  const server = http.createServer((_req, res) => {
+    dialCount += 1
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+    res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const uncaught = []
+  const onUncaught = (err) => uncaught.push(err)
+  process.prependListener('uncaughtException', onUncaught)
+  try {
+    const client = createDirectCragClient({ callHost: async () => null })
+    const target = {
+      socketPath: sockPath,
+      token: 'a'.repeat(32),
+      messagePath: '/internal/v1/messages',
+      cancelPath: '/internal/v1/cancel',
+      accountId: null,
+      epoch: '',
+      capabilities: [],
+      protocolCapabilities: { internal_wire_protocols: ['raw'], provider_result_v2: false },
+      ttlMs: 30_000,
+    }
+    const ac = new AbortController()
+    ac.abort()
+    const outcome = await client.openDirectStream(target, {
+      model: 'gemini-4-hydrogen-high',
+      requestId: 'req-direct-preabort-1',
+      bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      signal: ac.signal,
+      timeoutMs: 5_000,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.fallback, false)
+    assert.equal(outcome.error?.status, 499)
+    assert.equal(outcome.error?.code, 'gemini_inference_cancelled')
+    assert.equal(dialCount, 0)
+    assert.equal(uncaught.length, 0, `unexpected uncaughtException: ${uncaught.map((e) => e?.message).join('; ')}`)
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('directClient openDirectStream mid-flight abort resolves 499 without uncaughtException', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-direct-midabort-'))
+  const sockPath = path.join(tmpDir, 'worker.sock')
+  const sockets = new Set()
+  let requestArrived
+  const arrivedPromise = new Promise((resolve) => {
+    requestArrived = resolve
+  })
+  const server = http.createServer((req, res) => {
+    req.resume()
+    requestArrived()
+    req.once('close', () => {
+      if (!res.writableEnded) res.destroy()
+    })
+  })
+  server.on('connection', (sock) => {
+    sockets.add(sock)
+    sock.once('close', () => sockets.delete(sock))
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const uncaught = []
+  const onUncaught = (err) => uncaught.push(err)
+  process.prependListener('uncaughtException', onUncaught)
+  try {
+    const client = createDirectCragClient({ callHost: async () => null })
+    const target = {
+      socketPath: sockPath,
+      token: 'b'.repeat(32),
+      messagePath: '/internal/v1/messages',
+      cancelPath: '/internal/v1/cancel',
+      accountId: null,
+      epoch: '',
+      capabilities: [],
+      protocolCapabilities: { internal_wire_protocols: ['raw'], provider_result_v2: false },
+      ttlMs: 30_000,
+    }
+    const ac = new AbortController()
+    const pending = client.openDirectStream(target, {
+      model: 'gemini-4-hydrogen-high',
+      requestId: 'req-direct-midabort-1',
+      bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      signal: ac.signal,
+      timeoutMs: 5_000,
+    })
+    await arrivedPromise
+    ac.abort()
+    const outcome = await pending
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.fallback, false)
+    assert.equal(outcome.error?.status, 499)
+    assert.equal(outcome.error?.code, 'gemini_inference_cancelled')
+    assert.equal(uncaught.length, 0, `unexpected uncaughtException: ${uncaught.map((e) => e?.message).join('; ')}`)
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    for (const sock of sockets) sock.destroy()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
 test('Anthropic native passthrough skips IR conversion, strips kin_provider_result, and handles streaming & non-streaming', async () => {
   const envs = [ccMakeEnv('env-anth')]
   const directCalls = []
