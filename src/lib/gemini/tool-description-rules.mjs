@@ -10,6 +10,7 @@
  * - Enforces strict static ReDoS validation plus runtime step/output/time budgets
  *   so untrusted or pathological patterns cannot stall the event loop.
  */
+import vm from 'node:vm'
 
 export const GEMINI_TOOL_DESCRIPTION_RULE_MODES = Object.freeze(['literal', 'regex'])
 export const GEMINI_TOOL_DESCRIPTION_EXECUTION_ORDER = 'after_system_policy_tool_descriptions_only'
@@ -470,11 +471,35 @@ function applyLiteralRule(text, rule, { deadlineMs, now }) {
   return { text: nextText, matchCount, changed: nextText !== text, budgetExceeded }
 }
 
+/**
+ * Runs `regex.exec` with a hard wall-clock limit. A single synchronous exec cannot be
+ * interrupted by checking the clock between matches, and the static validator cannot
+ * prove every pattern linear (e.g. `[a-z]*[a-z]*[a-z]*!`), so execution happens in a
+ * throwaway vm context whose timeout terminates the script.
+ */
+function createBoundedRegexExec(pattern, flags) {
+  const sandbox = vm.createContext(Object.create(null))
+  sandbox.pattern = pattern
+  sandbox.flags = flags
+  vm.runInContext('globalThis.re = new RegExp(pattern, flags)', sandbox)
+  return (text, lastIndex, timeoutMs) => {
+    sandbox.text = text
+    sandbox.lastIndex = lastIndex
+    const hit = vm.runInContext(
+      '(function () { re.lastIndex = lastIndex; var m = re.exec(text); return m ? [m.index, m[0], re.lastIndex] : null })()',
+      sandbox,
+      { timeout: Math.max(1, Math.ceil(timeoutMs)) },
+    )
+    return hit ? { index: hit[0], matched: hit[1], lastIndex: hit[2] } : null
+  }
+}
+
 function applyRegexRule(text, rule, { deadlineMs, now }) {
   const maxBytes = GEMINI_TOOL_DESCRIPTION_RULE_LIMITS.maxOutputDescriptionBytes
   const maxMatches = GEMINI_TOOL_DESCRIPTION_RULE_LIMITS.maxMatchesPerRulePerTool
   const regex = assertSafeToolDescriptionRegex(rule.pattern, normalizeFlags(rule.flags, 'regex'))
-  regex.lastIndex = 0
+  const execBounded = createBoundedRegexExec(regex.source, regex.flags)
+  let searchFrom = 0
 
   let cursor = 0
   let matchCount = 0
@@ -487,14 +512,21 @@ function applyRegexRule(text, rule, { deadlineMs, now }) {
       budgetExceeded = true
       break
     }
-    const match = regex.exec(text)
+    let match
+    try {
+      match = execBounded(text, searchFrom, deadlineMs - now())
+    } catch (err) {
+      if (err?.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err
+      // A single exec ran past the budget: abandon this rule and leave the text as it was.
+      return { text, matchCount: 0, changed: false, budgetExceeded: true }
+    }
     if (!match) break
     if (matchCount >= maxMatches) {
       budgetExceeded = true
       break
     }
     const start = match.index
-    const matched = match[0]
+    const matched = match.matched
     const prefix = text.slice(cursor, start)
     const nextBytes = outBytes + byteLength(prefix) + byteLength(rule.replacement)
     if (nextBytes > maxBytes) {
@@ -506,9 +538,10 @@ function applyRegexRule(text, rule, { deadlineMs, now }) {
     outBytes = nextBytes
     matchCount += 1
     cursor = start + matched.length
+    searchFrom = match.lastIndex
     if (matched.length === 0) {
-      if (regex.lastIndex >= text.length) break
-      regex.lastIndex += 1
+      if (searchFrom >= text.length) break
+      searchFrom += 1
     }
   }
 

@@ -525,3 +525,20 @@ test('POST /api/panel/gemini/tool-description-rules/preview is read-only, admin-
   assert.equal(lastPayload.error.code, 'invalid_gemini_tool_description_rules')
   assert.equal(DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES.enabled, false)
 })
+
+test('a statically accepted polynomial-backtracking regex is cut off by a real wall-clock limit (#1784)', () => {
+  // Four adjacent unbounded classes pass the static validator but backtrack as O(n^4).
+  const pattern = '[a-z]*[a-z]*[a-z]*[a-z]*!'
+  assert.doesNotThrow(() => assertSafeToolDescriptionRegex(pattern, 'g'))
+  const description = 'a'.repeat(2000)
+  const started = Date.now()
+  const result = applyGeminiToolDescriptionRules(
+    [{ name: 'Read', description }],
+    { enabled: true, rules: [{ id: 'poly', enabled: true, mode: 'regex', pattern, replacement: 'X' }] },
+    { platform: 'gemini', budgetMs: 50 },
+  )
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 1000, `regex ran ${elapsed}ms; the budget must interrupt a single exec`)
+  assert.equal(result.preview.summary.budget_exceeded, true)
+  assert.equal(result.tools[0].description, description, 'an interrupted rule must leave the text unchanged')
+})
