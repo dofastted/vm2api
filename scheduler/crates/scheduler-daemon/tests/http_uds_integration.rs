@@ -1332,3 +1332,63 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
     assert_eq!(body["error"]["code"], "snapshot_required");
     assert_eq!(body["error"]["current_epoch"], "ep_ring");
 }
+
+/// Axum's default request-body limit is 2 MiB. The control plane sends every live
+/// sticky binding in one bootstrap request (about 370 bytes each), so a busy
+/// deployment crosses it near 5,700 bindings and could never finish recovering.
+#[tokio::test]
+async fn bootstrap_accepts_sticky_bindings_beyond_the_default_2_mib_body_limit() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+
+    let now = scheduler_core::now_ms();
+    let bindings: Vec<StickyBindingDto> = (0..12_000)
+        .map(|i| StickyBindingDto {
+            scope_kind: StickyScopeKind::Machine,
+            pool_id: CompactString::const_new("pool_1"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!(
+                "machine-{i:08}-0123456789abcdef0123456789abcdef"
+            )),
+            node_key: CompactString::from("claude_vm:vm1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            machine_id: Some(CompactString::from(format!(
+                "machine-{i:08}-0123456789abcdef0123456789abcdef"
+            ))),
+            stood_in: false,
+            bound_at_ms: now,
+            last_seen_ms: now,
+            expires_at_ms: now + 604_800_000,
+            hits: 1,
+            generation: 1,
+        })
+        .collect();
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_big"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: bindings,
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    };
+    let body = serde_json::to_value(&boot).unwrap();
+    let size = serde_json::to_vec(&body).unwrap().len();
+    assert!(
+        size > 2 * 1024 * 1024,
+        "the regression body must exceed the old 2 MiB default, got {size} bytes"
+    );
+
+    let (st, br) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/bootstrap",
+        Some(TEST_TOKEN),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bootstrap rejected: {br}");
+    assert_eq!(br["bootstrapped"], true);
+    assert_eq!(br["sticky_loaded"], 12_000);
+}

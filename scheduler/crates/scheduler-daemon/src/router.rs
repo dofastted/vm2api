@@ -1,6 +1,6 @@
 use crate::auth::require_internal_token;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,6 +24,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+/// Request-body ceiling for the internal API.
+///
+/// Axum's default is 2 MiB. Bootstrap carries every live sticky binding (about
+/// 370 bytes each) in one request, so a deployment with ~5,700 bindings could never
+/// finish recovering and stayed in fail-closed 503. This router is reachable only
+/// over the local socket with the internal token, and its one caller is the control
+/// plane, so the public-facing default does not apply.
+pub const INTERNAL_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -74,6 +83,7 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
         )
         .route("/internal/v1/admin/unrest", post(handle_unrest))
         .route("/internal/v1/events", get(handle_events))
+        .layer(DefaultBodyLimit::max(INTERNAL_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn_with_state(
             internal_token,
             require_internal_token,
