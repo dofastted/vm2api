@@ -1113,6 +1113,7 @@ async function consumePassthroughStreamResponse(
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
   let chatCreated = null
   const chatToolCallsByIdx = new Map()
+  let chatLegacyFunction = null
 
   const toolFailure = (code, message, reason = null) => {
     const err = fail(502, code, message)
@@ -1685,6 +1686,48 @@ async function consumePassthroughStreamResponse(
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
         }
+        if (delta.function_call && typeof delta.function_call === 'object') {
+          const fn = delta.function_call
+          if (typeof fn.name === 'string' && fn.name) {
+            validateToolCall(fn.name)
+            if (chatLegacyFunction && chatLegacyFunction.name !== fn.name) {
+              throw toolFailure(
+                'gemini_inference_invalid_output',
+                'Upstream changed the legacy function name.',
+                'disallowed_tool_call',
+              )
+            }
+            if (!chatLegacyFunction) {
+              chatLegacyFunction = {
+                kind: 'tool_call',
+                id: '',
+                signedId: '',
+                name: fn.name,
+                args: {},
+                _partialJson: '',
+              }
+              toolCalls.push(chatLegacyFunction)
+            }
+          }
+          if (typeof fn.arguments === 'string' && fn.arguments) {
+            if (!chatLegacyFunction) {
+              throw toolFailure(
+                'gemini_inference_invalid_output',
+                'Upstream returned legacy function arguments before its name.',
+                'undeclared_tool_call',
+              )
+            }
+            chatLegacyFunction._partialJson += fn.arguments
+            try {
+              const args = JSON.parse(chatLegacyFunction._partialJson)
+              if (args && typeof args === 'object') chatLegacyFunction.args = args
+            } catch {}
+          }
+          if (chatLegacyFunction) {
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
         if (Array.isArray(delta.tool_calls)) {
           for (const tcDelta of delta.tool_calls) {
             if (!tcDelta || typeof tcDelta !== 'object') continue
@@ -2074,8 +2117,16 @@ async function consumePassthroughStreamResponse(
         })
       const message = {
         role: 'assistant',
-        content: collectedText || (sortedChatTools.length ? null : ''),
+        content: collectedText || (sortedChatTools.length || chatLegacyFunction ? null : ''),
         ...(collectedThinking ? { reasoning_content: collectedThinking } : {}),
+        ...(chatLegacyFunction
+          ? {
+              function_call: {
+                name: chatLegacyFunction.name,
+                arguments: chatLegacyFunction._partialJson || JSON.stringify(chatLegacyFunction.args),
+              },
+            }
+          : {}),
         ...(sortedChatTools.length
           ? {
               tool_calls: sortedChatTools.map((tc, i) => ({
@@ -2100,7 +2151,8 @@ async function consumePassthroughStreamResponse(
           {
             index: 0,
             message,
-            finish_reason: finishReason || (sortedChatTools.length ? 'tool_calls' : 'stop'),
+            finish_reason:
+              finishReason || (chatLegacyFunction ? 'function_call' : sortedChatTools.length ? 'tool_calls' : 'stop'),
           },
         ],
         usage: {
