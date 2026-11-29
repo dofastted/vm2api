@@ -749,6 +749,8 @@ async fn admission_records_all_exclusion_reasons() {
             NodeTelemetryUpdate {
                 node_key: CompactString::const_new("claude_vm:n_quota"),
                 quota_util_5h_pct: Some(96.0),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("quota_5h_safety"))),
                 ..Default::default()
             },
             NodeTelemetryUpdate {
@@ -787,7 +789,12 @@ async fn admission_records_all_exclusion_reasons() {
     assert!(reasons.contains(&ExcludeReason::ModelUnsupported));
     assert!(reasons.contains(&ExcludeReason::NotSchedulable));
     assert!(reasons.contains(&ExcludeReason::InactiveHours));
-    assert!(reasons.contains(&ExcludeReason::QuotaExhausted));
+    assert!(
+        resp.explain
+            .excluded
+            .iter()
+            .any(|entry| entry.detail == "quota_5h_safety")
+    );
     assert!(reasons.contains(&ExcludeReason::MemoryPressure));
     assert!(reasons.contains(&ExcludeReason::ProxyNotReady));
     assert!(reasons.contains(&ExcludeReason::LicenseInvalid));

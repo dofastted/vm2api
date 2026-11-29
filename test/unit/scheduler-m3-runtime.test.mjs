@@ -582,9 +582,12 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
   assert.equal(acq.selected_node.node_key, 'claude_vm:vm-c2')
   await runtime.releaseLease(acq.lease_id, 'ok')
 
-  // Clear external load, set vm-c1 quota >= 95% -> Rust excludes with quota_exhausted
+  // Clear external load; an enabled Claude VM gate uses live windows and its configured line.
   extLoad = {}
-  fx.vms[0].utilization_5h = 0.97
+  fx.vms[0].policy.quota = { block_on_5h: true, limit_5h: 0.9 }
+  fx.vms[0].unified = {
+    headers: { '5h': { utilization: 0.97, reset: new Date(Date.now() + 3_600_000).toISOString() } },
+  }
   await runtime.pushTelemetryNow()
   assert.equal((await runtime.health()).config_version, verBefore)
 
@@ -598,7 +601,8 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
   })
   assert.equal(exp.selected_node.node_key, 'claude_vm:vm-c2')
   const excludedC1 = exp.explain.excluded.find((e) => e.node === 'claude_vm:vm-c1')
-  assert.equal(excludedC1?.reason, 'quota_exhausted')
+  assert.equal(excludedC1?.reason, 'not_schedulable')
+  assert.equal(excludedC1?.detail, 'quota_5h_safety')
 })
 
 test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promoteToLeader', async (t) => {
