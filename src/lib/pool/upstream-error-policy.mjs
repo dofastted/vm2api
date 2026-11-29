@@ -525,7 +525,14 @@ function classifyUpstreamResultRaw(
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
-  if (code === 'license_crag_host_over_quota' && result.upstreamExecutions === 0 && !result.committed) {
+  // Both are host-capacity answers given before any upstream execution. usage_unverified is the
+  // transient one (an entitlement republish or a slot sync racing this admission), so stopping the
+  // whole request on it turned a sub-second window into a client-visible 403. Another slot answers.
+  if (
+    (code === 'license_crag_host_over_quota' || code === 'license_crag_host_usage_unverified') &&
+    result.upstreamExecutions === 0 &&
+    !result.committed
+  ) {
     return continueWithoutCooldown({ scope: 'worker', reason: code, retrySameAccount: false })
   }
   if (/Claude native launch failed/i.test(message)) {
