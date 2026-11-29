@@ -21,12 +21,14 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
     auth_state: 'authorized',
     models: ['gemini-3-pro'],
     models_discovered: true,
+    ...(authMethod === 'oauth' ? { crag_license: { seat_required: true, valid: true } } : {}),
   }
   const envs = new Map([[id, original]])
   const calls = []
   const clearedRestrictions = []
   const releasedSeats = []
   const ensuredSeats = []
+  const boundSeats = []
   const panel = createGeminiPanelHandler({
     json: (_, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
@@ -50,10 +52,23 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
     },
     geminiScheduler: { clearRestriction: (id) => clearedRestrictions.push(id), invalidateCatalogCache() {} },
     cragSubscription: {
-      releaseEnvironment: async (id) => releasedSeats.push(id),
-      ensureEnvironmentSeat: async (id) => {
+      releaseEnvironment: async (id) => {
+        releasedSeats.push(id)
+        const env = envs.get(id)
+        envs.set(id, { ...env, crag_license: { seat_required: true, valid: false, code: 'license_required' } })
+      },
+      ensureEnvironmentSeat: async (id, { env = null } = {}) => {
         ensuredSeats.push(id)
-        return { bound: false }
+        // Match subscription.ensureEnvironmentSeat: an explicitly supplied
+        // snapshot takes precedence, and a valid license skips auto-binding.
+        const target = env ?? envs.get(id)
+        if (!target || target.auth_method === 'api_key' || target.crag_license?.valid === true) {
+          return { bound: false }
+        }
+        if (!envs.has(id)) throw new Error('environment not found')
+        boundSeats.push(id)
+        envs.set(id, { ...envs.get(id), crag_license: { seat_required: true, valid: true } })
+        return { bound: true }
       },
     },
     callHost: async (op, payload) => {
@@ -88,6 +103,7 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
     clearedRestrictions,
     releasedSeats,
     ensuredSeats,
+    boundSeats,
     request: (body, action = '', method = 'PATCH') =>
       panel({ method, body }, { setHeader() {} }, `/api/panel/gemini/environments/${id}${action}`),
   }
@@ -152,12 +168,32 @@ test('lost old-delete response keeps the replacement off instead of deleting bot
   )
 })
 
-test('failed OAuth replacement attempts to restore the old seat while preserving its metadata', async () => {
+test('failed OAuth replacement restores the released old seat using fresh host state', async () => {
   const f = fixture({ authMethod: 'oauth', failHost: (op, payload) => op === 'delete' && payload.id === 'gemini-old' })
   const result = await f.request({ auth_method: 'api_key', api_key: 'a'.repeat(30) }, '/import', 'POST')
   assert.equal(result.status, 503)
   assert.deepEqual(f.releasedSeats, [f.id])
   assert.deepEqual(f.ensuredSeats, [f.id])
+  assert.deepEqual(f.boundSeats, [f.id])
+  assert.equal(f.envs.get(f.id).crag_license.valid, true)
   assert.equal(f.owners.get(f.id), 'tenant-a')
   assert.equal(f.prefs.get(f.id).schedulable, false)
+})
+
+test('lost OAuth delete response does not bind a seat for the deleted old environment', async () => {
+  const f = fixture({
+    authMethod: 'oauth',
+    failHost: (op, payload, envs) => {
+      if (op !== 'delete' || payload.id !== 'gemini-old') return false
+      envs.delete(payload.id)
+      return true
+    },
+  })
+  const result = await f.request({ auth_method: 'api_key', api_key: 'a'.repeat(30) }, '/import', 'POST')
+  assert.equal(result.status, 503)
+  assert.deepEqual(f.releasedSeats, [f.id])
+  assert.deepEqual(f.boundSeats, [])
+  assert.equal(f.envs.has(f.id), false)
+  assert.equal(f.envs.has('gemini-new'), true)
+  assert.equal(f.prefs.get('gemini-new').schedulable, false)
 })
