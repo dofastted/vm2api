@@ -215,6 +215,37 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
   assert.equal(turn.attempt_count, 2)
 })
 
+test('converted SSE preserves nested retry controls and their precedence', async () => {
+  for (const controls of [
+    { error: { details: { retryable: false, failoverable: false } } },
+    { details: { retryable: false, failoverable: false } },
+    { retryable: false, failoverable: false, error: { retryable: true, failoverable: true } },
+    { error: { retryable: false, failoverable: false, details: { retryable: true, failoverable: true } } },
+  ]) {
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-flags-b' }], async (_op, payload) => {
+        seen.push(payload.id)
+        if (seen.length > 1) return sseOk('unexpected replay')
+        const body = {
+          ...controls,
+          status: 502,
+          error: { code: 'acp_process_failed', message: 'failed', ...controls.error },
+        }
+        const response = Readable.from([`event: error\ndata: ${JSON.stringify(body)}\n\n`])
+        response.statusCode = 200
+        response.headers = { 'content-type': 'text/event-stream' }
+        return response
+      }),
+    })
+    await assert.rejects(
+      () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'nested-no-replay' }),
+      (err) => err.code === 'gemini_inference_invalid_output' && err.retryable === false && err.failoverable === false,
+    )
+    assert.deepEqual(seen, [OAUTH_ENV.id])
+  }
+})
+
 test('gemini_session_conflict retries on same account with fresh conversation_id, without account switch', async () => {
   const envB = { ...OAUTH_ENV, id: 'env-sticky-b', proxy_id: 'proxy-b' }
   const inferCalls = []

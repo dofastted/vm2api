@@ -4083,19 +4083,24 @@ function geminiErrorInfoReason(error) {
 
 function geminiErrorControlFields(outer, inner = null) {
   const out = {}
+  const details = isPlainObject(inner?.details) ? inner.details : isPlainObject(outer?.details) ? outer.details : null
   const retryable =
     typeof outer?.retryable === 'boolean'
       ? outer.retryable
       : typeof inner?.retryable === 'boolean'
         ? inner.retryable
-        : undefined
+        : typeof details?.retryable === 'boolean'
+          ? details.retryable
+          : undefined
   if (typeof retryable === 'boolean') out.retryable = retryable
   const failoverable =
     typeof outer?.failoverable === 'boolean'
       ? outer.failoverable
       : typeof inner?.failoverable === 'boolean'
         ? inner.failoverable
-        : undefined
+        : typeof details?.failoverable === 'boolean'
+          ? details.failoverable
+          : undefined
   if (typeof failoverable === 'boolean') out.failoverable = failoverable
   const upstreamStatus = Number.isInteger(outer?.upstream_status)
     ? outer.upstream_status
