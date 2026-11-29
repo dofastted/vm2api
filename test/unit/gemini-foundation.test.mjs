@@ -4896,9 +4896,13 @@ test('(P0-2) openai-responses passthrough locks system_prompt_mode, strips kin_p
   assert.equal(sent[0].bodyObj.store, false)
   assert.deepEqual(sent[0].passthroughHeaders, {
     'x-codex-turn-metadata': '{"turn_id":"t1"}',
-    'x-codex-window-id': 'win-p0-1',
     'x-codex-exclude-stream-fields': 'obfuscation',
   })
+  assert.equal(
+    sent[0].passthroughHeaders['x-codex-window-id'],
+    undefined,
+    'raw x-codex-window-id must not be forwarded to shared worker (tenant-scoped envelope.conversation_id is used)',
+  )
   const sseText = resStream.bodyText()
   assert.match(sseText, /apply_patch_call/)
   assert.match(sseText, /response\.completed/)
@@ -5132,7 +5136,12 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
       }
     },
     async openDirectStream(target, opts) {
-      directCalls.push({ envId: target.envId, conversationId: opts.conversationId, sessionReset: opts.sessionReset })
+      directCalls.push({
+        envId: target.envId,
+        conversationId: opts.conversationId,
+        sessionReset: opts.sessionReset,
+        bodyObj: opts.bodyObj,
+      })
       const rid = nextRespId
       return {
         ok: true,
@@ -5200,7 +5209,8 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   assert.equal(directCalls[1].envId, 'env-p0-a')
   assert.equal(directCalls[1].conversationId, turn1ConvId)
 
-  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT conversationId
+  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT conversationId,
+  // AND forged previous_response_id / prompt_cache_key / conversation_id MUST NOT be forwarded in outbound body.
   nextRespId = 'resp_turn_other'
   const rOther = ccMakeRes()
   await handler(
@@ -5211,6 +5221,9 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
         model: 'gemini-4-hydrogen-high',
         stream: false,
         previous_response_id: 'resp_turn_1',
+        prompt_cache_key: 'forged_cache_key',
+        conversation_id: 'cs_forged_conv_id',
+        session_id: 'forged_session_id',
         input: 'cross-tenant probe',
       },
     }),
@@ -5223,6 +5236,14 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
     turn1ConvId,
     'cross-tenant previous_response_id must never reuse another tenant conversation_id',
   )
+  assert.equal(
+    directCalls[2].bodyObj.previous_response_id,
+    undefined,
+    'forged previous_response_id must be stripped from outbound worker body to prevent cross-tenant session lookup',
+  )
+  assert.equal(directCalls[2].bodyObj.prompt_cache_key, undefined)
+  assert.equal(directCalls[2].bodyObj.conversation_id, undefined)
+  assert.equal(directCalls[2].bodyObj.session_id, undefined)
 
   // Turn 3 (Tenant A when pinned env-p0-a is unavailable): degrades unpinned -> env-p0-b + _r1 (zero colons)
   blockEnvAPin = true
@@ -5247,6 +5268,7 @@ test('(P0-4) Codex session identity, previous_response_id pinNodeKey, tenant iso
   assert.equal(directCalls[3].envId, 'env-p0-b')
   assert.equal(directCalls[3].conversationId, `${turn1ConvId}_r1`)
   assert.equal(directCalls[3].conversationId.includes(':'), false, 'recovery conversation_id must never contain ":"')
+  assert.equal(directCalls[3].bodyObj.previous_response_id, undefined)
   assert.equal(directCalls[3].sessionReset, true)
 })
 

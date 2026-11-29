@@ -3482,12 +3482,22 @@ export function createGeminiScheduler({
 
             const lockedPromptMode = promptPolicy?.preset === 'zero' ? 'zero' : 'official_full'
             const sanitizePassthroughInbound = (src) => {
+              // Security: strip internal control keys AND raw client session/conversation hints
+              // (`previous_response_id`, `prompt_cache_key`, `conversation_id`, `session_id`, `thread_id`)
+              // so a shared CRAGGemini worker can never resolve another tenant's session via body hints;
+              // tenant-isolated `envelope.conversation_id` (`cs_<sha256>`) is the sole session key.
               const {
                 system_prompt_mode: _dropPromptMode,
                 crag_prompt: _dropCragPrompt,
                 gateway_policy: _dropGatewayPolicy,
                 restart_resume: _dropRestartResume,
                 request_id: _dropRequestId,
+                previous_response_id: _dropPrevResponseId,
+                conversation_id: _dropConversationId,
+                conversationId: _dropConversationIdCamel,
+                session_id: _dropSessionId,
+                thread_id: _dropThreadId,
+                prompt_cache_key: _dropPromptCacheKey,
                 ...clean
               } = src
               return clean

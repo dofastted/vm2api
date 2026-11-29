@@ -7,11 +7,7 @@ const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/
 const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const VALID_WIRE_PROTOCOLS = new Set(['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'])
-const PASSTHROUGH_CODEX_HEADERS = Object.freeze([
-  'x-codex-turn-metadata',
-  'x-codex-window-id',
-  'x-codex-exclude-stream-fields',
-])
+const PASSTHROUGH_CODEX_HEADERS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
 const MAX_PASSTHROUGH_HEADER_LEN = 4096
 const MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 64 * 1024

@@ -2476,11 +2476,7 @@ function logProtocolName(protocol) {
   }
 }
 
-const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze([
-  'x-codex-turn-metadata',
-  'x-codex-window-id',
-  'x-codex-exclude-stream-fields',
-])
+const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
 
 function extractCodexPassthroughHeaders(rawHeaders) {
   if (!rawHeaders || typeof rawHeaders !== 'object') return null
