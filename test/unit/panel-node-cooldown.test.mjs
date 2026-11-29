@@ -7,9 +7,11 @@ import test from 'node:test'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { buildVmDetail, buildVmList } from '../../src/lib/admin/panel-api.mjs'
 import { runVmTestChat } from '../../src/lib/admin/vm-test-chat.mjs'
+import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { needsStaleCodexCreditsRefresh } from '../../src/lib/oauth/openai-quota.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 const PERMANENT_MS = 8e15
@@ -323,4 +325,78 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
     ),
     false,
   )
+})
+
+test('panel VM list & detail surface live Codex inflight and rpm from ConcurrencyCache during Codex hops', async (t) => {
+  await initCacheRuntime({ redisConfig: null })
+  t.after(async () => {
+    await closeCacheRuntime()
+  })
+
+  const project = tmpDir('kin-codex-obs-')
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, {
+    id: 'vm-codex-obs-1',
+    name: 'vm-codex-obs-1',
+    platform: 'openai',
+    status: 'running',
+    schedulable: true,
+    codex: { has_access: true, has_refresh: true },
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const schedulerRuntime = {
+    async acquireNode() {
+      return { lease_id: 'lease-obs-1', selected_node: { node_type: 'codex_vm', node_id: 'vm-codex-obs-1' } }
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  let midHopList = null
+  let midHopDetail = null
+  const res = {
+    headersSent: false,
+    on() {},
+    off() {},
+    removeListener() {},
+  }
+  const req = {
+    headers: {},
+    on() {},
+    off() {},
+    removeListener() {},
+  }
+  const replies = []
+  await handleCodexSearch({
+    req,
+    res,
+    body: { model: 'gpt-5.4', input: 'hello' },
+    logBag: {},
+    stats: { requests: 0, errors: 0, by_route: {} },
+    json: (_res, status, body) => replies.push({ status, body }),
+    routing: { codex: { enabled: true } },
+    projectRoot: project,
+    schedulerRuntime,
+    ops: {
+      postCodexSearch: async () => {
+        midHopList = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+        midHopDetail = await buildVmDetail({ cfg, accountQuota: fakeQuota(), id: 'vm-codex-obs-1' })
+        return { status: 200, text: JSON.stringify({ ok: true }), headers: {}, accountId: 'acct-obs-1' }
+      },
+    },
+  })
+
+  assert.equal(replies[0]?.status, 200)
+  const midListItem = midHopList.data.items.find((item) => item.id === 'vm-codex-obs-1')
+  assert.equal(midListItem.inflight, 1)
+  assert.equal(midListItem.rpm, 1)
+  assert.equal(midHopDetail.data.vm.inflight, 1)
+  assert.equal(midHopDetail.data.vm.rpm, 1)
+
+  // After hop completes: inflight drops back to 0 while minute-bucket rpm stays 1
+  const postList = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+  const postItem = postList.data.items.find((item) => item.id === 'vm-codex-obs-1')
+  assert.equal(postItem.inflight, 0)
+  assert.equal(postItem.rpm, 1)
 })

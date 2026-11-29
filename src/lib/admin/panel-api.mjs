@@ -762,6 +762,27 @@ async function readStickyStatsAsync(stickyRouter, { includeSessions = false, byp
   }
 }
 
+async function prefetchCodexObservabilityAsync(vms = [], { fresh = false } = {}) {
+  const codexIds = []
+  for (const vm of vms || []) {
+    if (vm?.id && isCodexVm(vm)) codexIds.push(vm.id)
+  }
+  if (!codexIds.length) return { inflightByVmId: null, rpmByVmId: null }
+  const concurrency = getCacheRuntime()?.concurrency
+  if (!concurrency) return { inflightByVmId: null, rpmByVmId: null }
+  try {
+    const [inflightByVmId, rpmByVmId] = await Promise.all([
+      typeof concurrency.getBatchConcurrency === 'function'
+        ? concurrency.getBatchConcurrency('codex', codexIds, { fresh })
+        : null,
+      typeof concurrency.getBatchRpmCounts === 'function' ? concurrency.getBatchRpmCounts('codex', codexIds) : null,
+    ])
+    return { inflightByVmId, rpmByVmId }
+  } catch {
+    return { inflightByVmId: null, rpmByVmId: null }
+  }
+}
+
 export async function buildDashboard({
   cfg,
   accountQuota,
@@ -788,11 +809,12 @@ export async function buildDashboard({
   const dbTotalsPromise = readDashboardTotalsAsync(requestLog, { bypass })
   const opsWindowPromise = readWindowStatsAsync(requestLog, { since: opsSince, bypass })
   const stickyStatsPromise = readStickyStatsAsync(stickyRouter, { includeSessions: false, bypass })
-  const [liveById, snap] = await Promise.all([
+  const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     typeof accountQuota?.snapshotAsync === 'function'
       ? accountQuota.snapshotAsync({ fresh: bypass })
       : accountQuota.snapshot(),
+    prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
   // One snapshot + one batched async runtime lookup for the whole response:
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
@@ -810,6 +832,8 @@ export async function buildDashboard({
       role: 'admin',
       accountSnap: snap,
       runtimeById,
+      codexInflightByVmId: codexObs.inflightByVmId,
+      codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
     }),
   )
@@ -920,9 +944,10 @@ export async function buildVmList({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
-  const [liveById, snap] = await Promise.all([
+  const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
+    prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const supplierById = supplierTagStore?.mapFor?.('vm') || null
@@ -938,6 +963,8 @@ export async function buildVmList({
       role,
       accountSnap: snap,
       runtimeById,
+      codexInflightByVmId: codexObs.inflightByVmId,
+      codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
     }),
   )
@@ -996,9 +1023,10 @@ export async function buildVmDetail({
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
-  const [liveById, snap] = await Promise.all([
+  const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed, { cacheMs: 0 }),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
+    prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const summary = enrichVm(listed[0], accountQuota, active, {
@@ -1012,6 +1040,8 @@ export async function buildVmDetail({
     role,
     accountSnap: snap,
     runtimeById,
+    codexInflightByVmId: codexObs.inflightByVmId,
+    codexRpmByVmId: codexObs.rpmByVmId,
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
   })
   const acc = findAccount(accountQuota, summary, snap)
@@ -1824,7 +1854,7 @@ export async function snapshotAccountPool({
   const poolSnap = snapshotPool(proxyPool)
   const listed = listVms(cfg.paths.project, routingConfig)
   const todayPromise = readWindowStatsAsync(requestLog, { since: shanghaiDayStartIso(), bypass })
-  const [liveById, snap] = await Promise.all([
+  const [liveById, snap, codexObs] = await Promise.all([
     (async () => {
       try {
         return await collectLivePanelCredentials(cfg.paths.project, listed)
@@ -1833,6 +1863,7 @@ export async function snapshotAccountPool({
       }
     })(),
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
+    prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const vms = listed.map((v) =>
@@ -1845,6 +1876,8 @@ export async function snapshotAccountPool({
       projectRoot: cfg.paths.project,
       accountSnap: snap,
       runtimeById,
+      codexInflightByVmId: codexObs.inflightByVmId,
+      codexRpmByVmId: codexObs.rpmByVmId,
     }),
   )
   const accounts = snap?.accounts || []
@@ -2404,7 +2437,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     quota_policy: isCodex ? null : vmQuotaView(policy, vmQuotaConfig),
     quota_inherited: isCodex ? null : vmQuotaView(inheritedPolicy, globalQuotaConfig),
     openai_quota_policy: isCodex ? v.quota_policy || null : null,
-    rpm: isCodex ? openAIRuntimeSignals(v.id).rpmCount : (acc?.rpm ?? 0),
+    rpm: isCodex
+      ? Math.max(
+          Number(extras.codexRpmByVmId?.get(v.id)) || 0,
+          Number(getCacheRuntime()?.concurrency?.peekLocalRpm?.('codex', v.id)) || 0,
+          openAIRuntimeSignals(v.id).rpmCount,
+        )
+      : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
     weight: v.weight ?? 1,
     schedule_level: scheduleLevel.level,
@@ -2518,7 +2557,12 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
     conc_waiting: isCodex ? null : Number(seatRow?.conc_waiting) || 0,
     inflight: isCodex
-      ? Math.max(getCodexKernelInFlight(v.id), openAIRuntimeSignals(v.id).inFlight)
+      ? Math.max(
+          getCodexKernelInFlight(v.id),
+          Number(extras.codexInflightByVmId?.get(v.id)) || 0,
+          Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.(`codex:${v.id}`)) || 0,
+          openAIRuntimeSignals(v.id).inFlight,
+        )
       : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,
     tokens_in: acc?.tokens_in ?? 0,

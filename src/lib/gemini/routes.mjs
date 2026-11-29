@@ -1441,7 +1441,32 @@ export function createGeminiPanelHandler({
       ...opts,
     })
   }
+  const environmentMutations = new Map()
   return async function handleGeminiPanel(req, res, pathname) {
+    const resource = /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(\/.*)?$/.exec(pathname)
+    const mutation =
+      resource &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      !['/test-chat', '/terminal-ticket', '/proxy/probe'].includes(resource[2])
+    if (!mutation) return handleGeminiPanelUnlocked(req, res, pathname)
+    // Host operations yield. Serialize all configuration endpoints for the same
+    // environment so rollback cannot overwrite a later operator edit.
+    const id = resource[1]
+    const preceding = environmentMutations.get(id)
+    let release
+    const pending = new Promise((resolve) => {
+      release = resolve
+    })
+    environmentMutations.set(id, pending)
+    if (preceding) await preceding
+    try {
+      return await handleGeminiPanelUnlocked(req, res, pathname)
+    } finally {
+      release()
+      if (environmentMutations.get(id) === pending) environmentMutations.delete(id)
+    }
+  }
+  async function handleGeminiPanelUnlocked(req, res, pathname) {
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
@@ -1805,47 +1830,110 @@ export function createGeminiPanelHandler({
           if (nextOwner && !afoCfg.allow_external_owner_ids && panelUsers?.getById && !panelUsers.getById(nextOwner)) {
             return fail(404, 'user_not_found', 'user not found')
           }
-          if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
-          else geminiOwnersRepo?.remove?.(id)
         }
-        let hostEnv = null
+        const supplierOptions = {
+          fallbackOwnerId: nextOwner,
+          afoMode: false,
+          defaultSource: afoCfg.enabled ? 'afo' : 'manual',
+        }
+        // Validate the complete request before any host or metadata mutation.
+        try {
+          parseSupplierTagInput(body, supplierOptions)
+        } catch (err) {
+          return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+        }
+        let nextProxyId = null
         if (Object.hasOwn(body, 'proxy_id') && body.proxy_id != null && body.proxy_id !== '') {
-          const nextProxyId = String(body.proxy_id).trim()
+          nextProxyId = String(body.proxy_id).trim()
           if (!validId(nextProxyId)) return fail(400, 'gemini_invalid_proxy_id')
-          const currentEnv = await readEnvironment(callHost, id)
-          if (currentEnv.proxy_id !== nextProxyId) {
-            const pool = proxyPool()
-            const proxyUrl = proxyFor(pool, nextProxyId, { ownerUserId: nextOwner, forBinding: true })
-            const egressOptions = proxyEgressOptionsFor(pool, nextProxyId, { ownerUserId: nextOwner })
-            hostEnv = await callHost('proxy-bind', {
-              id,
-              previous_proxy_id: currentEnv.proxy_id,
-              proxy_id: nextProxyId,
-              proxy_url: proxyUrl,
-              ...(egressOptions ? { egress_options: egressOptions } : {}),
-            })
-            slotPrefs.clearUnschedulable(id)
-            geminiScheduler?.invalidateCatalogCache?.()
+        }
+        const currentEnv = await callHost('get', { id })
+        const previousOwner = envOwnerOf(id)
+        const previousPrefs = slotPrefs.get(id)
+        const previousTag = supplierTagStore?.get?.('gemini', id) || null
+        const proxyChanged = nextProxyId != null && currentEnv.proxy_id !== nextProxyId
+        let proxyPayload = null
+        if (proxyChanged) {
+          const pool = proxyPool()
+          const proxyUrl = proxyFor(pool, nextProxyId, { ownerUserId: nextOwner, forBinding: true })
+          const egressOptions = proxyEgressOptionsFor(pool, nextProxyId, { ownerUserId: nextOwner })
+          proxyPayload = {
+            id,
+            previous_proxy_id: currentEnv.proxy_id,
+            proxy_id: nextProxyId,
+            proxy_url: proxyUrl,
+            ...(egressOptions ? { egress_options: egressOptions } : {}),
           }
         }
-        if (maxConcurrency != null) {
-          hostEnv = await callHost('concurrency-set', { id, max_concurrency: maxConcurrency })
-        }
-        if (Object.keys(prefPatch).length > 0) {
-          slotPrefs.patch(id, prefPatch)
-        }
-        if (supplierTagStore?.applyFromBody) {
-          try {
-            supplierTagStore.applyFromBody('gemini', id, body, {
-              fallbackOwnerId: nextOwner,
-              afoMode: false,
-              defaultSource: afoCfg.enabled ? 'afo' : 'manual',
-            })
-          } catch (err) {
-            return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
+        let hostEnv = currentEnv
+        let proxyAttempted = false
+        let concurrencyAttempted = false
+        let metadataAttempted = false
+        if (proxyChanged || maxConcurrency != null) slotPrefs.patch(id, { schedulable: false })
+        try {
+          if (proxyPayload) {
+            proxyAttempted = true
+            hostEnv = await callHost('proxy-bind', proxyPayload)
           }
+          if (maxConcurrency != null) {
+            concurrencyAttempted = true
+            hostEnv = await callHost('concurrency-set', { id, max_concurrency: maxConcurrency })
+          }
+          metadataAttempted = true
+          supplierTagStore?.applyFromBody?.('gemini', id, body, supplierOptions)
+          slotPrefs.patch(id, {
+            ...previousPrefs,
+            unschedulable: slotPrefs.get(id).unschedulable,
+            ...(proxyChanged || prefPatch.schedulable === true ? { unschedulable: null } : {}),
+            ...prefPatch,
+          })
+          if (Object.hasOwn(body, 'user_id') || Object.hasOwn(body, 'owner_user_id')) {
+            if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
+            else geminiOwnersRepo?.remove?.(id)
+          }
+        } catch (err) {
+          // A transport error may arrive after the host applied a change. Restore
+          // the old configuration, and keep the account off if that is uncertain.
+          slotPrefs.patch(id, { schedulable: false })
+          let restored = true
+          if (proxyAttempted) {
+            try {
+              await callHost('proxy-bind', {
+                id,
+                previous_proxy_id: nextProxyId,
+                ...boundProxy(proxyPool, currentEnv, { ownerUserId: previousOwner, forBinding: true }),
+              })
+            } catch {
+              restored = false
+            }
+          }
+          if (concurrencyAttempted) {
+            try {
+              if (parseConcurrency(currentEnv.max_concurrency) == null) throw err
+              await callHost('concurrency-set', { id, max_concurrency: currentEnv.max_concurrency })
+            } catch {
+              restored = false
+            }
+          }
+          if (metadataAttempted) {
+            try {
+              if (previousOwner) geminiOwnersRepo?.setOwner?.(id, previousOwner)
+              else geminiOwnersRepo?.remove?.(id)
+              if (previousTag) supplierTagStore?.set?.('gemini', id, previousTag)
+              else supplierTagStore?.remove?.('gemini', id)
+            } catch {
+              restored = false
+            }
+          }
+          slotPrefs.patch(id, {
+            ...previousPrefs,
+            unschedulable: slotPrefs.get(id).unschedulable,
+            ...(!restored ? { schedulable: false } : {}),
+          })
+          geminiScheduler?.invalidateCatalogCache?.()
+          throw err
         }
-        if (!hostEnv) hostEnv = await callHost('get', { id })
+        geminiScheduler?.invalidateCatalogCache?.()
         return ok(toEnvView(hostEnv, { id, ownerUserId: nextOwner }))
       }
       if (action === 'supplier') {
@@ -1860,11 +1948,12 @@ export function createGeminiPanelHandler({
         if (Object.hasOwn(body, 'user_id') || Object.hasOwn(body, 'owner_user_id')) {
           const rawOwner = Object.hasOwn(body, 'user_id') ? body.user_id : body.owner_user_id
           nextOwner = rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
+          if (rawOwner != null && rawOwner !== '' && !nextOwner) {
+            return fail(400, 'invalid_request', '无效的租户用户 ID')
+          }
           if (nextOwner && !afoCfg.allow_external_owner_ids && panelUsers?.getById && !panelUsers.getById(nextOwner)) {
             return fail(404, 'user_not_found', 'user not found')
           }
-          if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
-          else geminiOwnersRepo?.remove?.(id)
         }
         let savedTag = null
         if (supplierTagStore?.applyFromBody) {
@@ -1877,6 +1966,10 @@ export function createGeminiPanelHandler({
           } catch (err) {
             return fail(err?.status || 400, err?.code || 'invalid_supplier_tag', String(err?.message || err))
           }
+        }
+        if (Object.hasOwn(body, 'user_id') || Object.hasOwn(body, 'owner_user_id')) {
+          if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
+          else geminiOwnersRepo?.remove?.(id)
         }
         const view = toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
         return ok({
@@ -1946,25 +2039,55 @@ export function createGeminiPanelHandler({
             },
           }),
         })
-        if (prevOwner && geminiOwnersRepo?.setOwner) geminiOwnersRepo.setOwner(created.id, prevOwner)
-        if (prevPref) {
-          const carry = {}
-          if (prevPref.schedulable === false) carry.schedulable = false
-          if (prevPref.schedule_level != null) carry.schedule_level = prevPref.schedule_level
-          if (prevPref.display_name) carry.display_name = prevPref.display_name
-          if (Object.keys(carry).length) slotPrefs.patch(created.id, carry)
+        const carry = {
+          schedulable: prevPref?.schedulable !== false,
+          schedule_level: prevPref?.schedule_level ?? null,
+          display_name: prevPref?.display_name ?? null,
         }
-        if (prevTag && supplierTagStore?.set) supplierTagStore.set('gemini', created.id, prevTag)
         if (created.id !== id) {
-          if (cragSubscription) {
-            await cragSubscription.releaseEnvironment(id, { ignoreMissing: true }).catch(() => null)
+          let releaseAttempted = false
+          try {
+            // The replacement must not be admitted until the old host resource
+            // is gone. Keep its owner and off switch if compensation also fails.
+            slotPrefs.patch(created.id, { ...carry, schedulable: false })
+            if (prevOwner) geminiOwnersRepo?.setOwner?.(created.id, prevOwner)
+            if (prevTag) supplierTagStore?.set?.('gemini', created.id, prevTag)
+            if (existingEnv.auth_method !== 'api_key' && cragSubscription?.releaseEnvironment) {
+              releaseAttempted = true
+              await cragSubscription.releaseEnvironment(id, { ignoreMissing: true })
+            }
+            await callHost('delete', { id })
+          } catch (err) {
+            let replacementDeleted = false
+            try {
+              // A lost delete response is ambiguous. Do not discard the only
+              // remaining copy unless the old environment is confirmed present.
+              const remaining = await callHost('get', { id })
+              if (remaining?.id === id) {
+                await callHost('delete', { id: created.id })
+                replacementDeleted = true
+              }
+            } catch {}
+            if (replacementDeleted) {
+              geminiOwnersRepo?.remove?.(created.id)
+              slotPrefs.remove(created.id)
+              supplierTagStore?.remove?.('gemini', created.id)
+              geminiScheduler?.clearRestriction?.(created.id)
+            }
+            if (releaseAttempted && cragSubscription?.ensureEnvironmentSeat) {
+              // Re-read host state: the pre-release snapshot still has a valid
+              // license and would suppress binding, or the old env may be gone.
+              await cragSubscription.ensureEnvironmentSeat(id).catch(() => null)
+            }
+            geminiScheduler?.invalidateCatalogCache?.()
+            throw err
           }
-          await callHost('delete', { id }).catch(() => null)
           geminiOwnersRepo?.remove?.(id)
           slotPrefs.remove(id)
           supplierTagStore?.remove?.('gemini', id)
           geminiScheduler?.clearRestriction?.(id)
         }
+        slotPrefs.patch(created.id, carry)
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(created.id, { env: created })

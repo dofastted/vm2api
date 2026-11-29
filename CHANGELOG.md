@@ -1,5 +1,90 @@
 # Changelog
 
+## 1.4.298 — 2026-11-30 · Gemini 账号配置更新：校验失败或 host 失败不再改变归属，同账号配置请求串行（外部贡献）
+
+- **Gemini 账号配置更新先校验、host 成功后才提交元数据，并按账号串行（#2233，外部贡献 `DNAlec`）**：此前两处问题——（1）账号 `PATCH` 在代理、供应商字段校验或 host 操作失败**之前**就写入 owner，请求返回 400 / 503 后账号归属仍被改变，`/supplier` 同样在拒绝供应商输入前更新 owner；（2）同一账号的并发配置请求会互相覆盖，异步回滚可能盖掉后续的人工暂停或偏好编辑。
+  - `src/lib/gemini/routes.mjs`：先完整校验 owner、代理与供应商字段，再读现有环境，再执行变更；host 的代理绑定与并发设置都成功后才提交供应商标签、偏好与 owner。补上 `/supplier` 缺少的空白 owner 校验。
+  - 修改 host 配置期间**临时暂停该账号调度**；失败后补偿恢复代理、并发与元数据；**补偿无法确认恢复时保留原归属并保持暂停**，不会让一个状态不明的账号继续接单。保留等待 host 期间调度器新写入的故障标记。
+  - 同一账号的配置写入（主 `PATCH`、`/schedulable`、`/prefs` 等）按环境 id 串行，用先进先出的 Promise 链实现，`finally` 必定释放；聊天测试 `/test-chat`、终端 ticket `/terminal-ticket`、代理探测 `/proxy/probe` 不占配置锁。
+  - 测试：新增 `test/unit/gemini-panel-atomic.test.mjs`（14 个用例，覆盖输入拒绝、host 失败、补偿回滚、回滚失败保持暂停、并发人工编辑）；作者先在未修复基线上复现了 9 个失败。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.297，且与同样改了 `routes.mjs` 的 #2232 自动合并无冲突）后重跑：相关 9 个测试文件 118 例、`npm run test:ci` 13 个文件 224 例通过。手破两处：去掉串行使“进行中的 host 编辑不能覆盖后来的 PATCH / `/schedulable` / `/prefs`”3 个用例转红（11 过 3 败）；去掉“恢复不确定时保持暂停”使对应用例转红（13 过 1 败）；还原后均为 14/14。
+  - **用例用的是桩 host，不是真实 host 的行为**；真实 host 上代理绑定失败与补偿的实际表现没有验证。
+  - 同账号配置请求现在会排队：host 调用很慢时，同一账号的后续配置请求要等前一个完成，面板响应时间会变长，长时间排队的情形没有测过。未在 `ph24` 灰度。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
+## 1.4.297 — 2026-11-30 · Gemini 错误的重试控制字段与 worker 身份不再在 host 与 SSE 路径上丢失（外部贡献）
+
+> 本版合并发布 2 个改动（#2229、#2231）。#2229 在本版发版 PR 等 CI 期间合入 `dev`，已无法拆开；`main` 只接受 `dev -> main` 的普通合并，所以合成一版。
+
+- **Gemini host 的错误信封保留 `worker_code` / `retryable` / `failoverable` / `upstream_status`（#2229，外部贡献 `DNAlec`）**：此前 Python host 的 resident 与 shard `/infer` 错误路径只返回归一化后的错误码，丢掉了 NativeFailure 携带的重试限制与原始 worker 错误码，直连客户端映射时 worker 身份也随之丢失。`partial_output_nonretryable` 因此可能被重新调度到其他账号，后续请求还会复用已损坏的会话。公开错误码不变。
+  - `scripts/gemini-host.py`：两条 host 路径以及实际的 HTTP 序列化器把这四个字段透传出去，**只输出合法的可选值**（`worker_code` 为非空字符串、`retryable` / `failoverable` 为布尔、`upstream_status` 为 400–599 的整数），其余一律不输出。
+  - `src/lib/gemini/direct-client.mjs`、`src/lib/gemini/scheduler.mjs`、`src/lib/protocol/gemini-convert.mjs`：Node 侧的 JSON 与 SSE 错误映射保留原始 `worker_code`，使现有的“损坏会话失效”逻辑继续生效；同一失败不再重放，下一次调用会建立新的会话。
+  - 测试：既有的 `test/unit/gemini-session-conflict.test.mjs` 新增用例，并新增夹具脚本 `test/fixtures/gemini-host-error-envelope.py`（用真实 host 的序列化器生成 resident 与 shard 两类错误信封，再交给调度器的 JSON / SSE 接收路径验证；测试里以固定参数 `python3 -B` 运行它，不新增测试文件）。作者先在未修复的 `dev` 上复现了失败。
+- **SSE 错误帧的重试控制字段支持从嵌套的 `details` 对象读取（#2231，外部贡献 `DNAlec`）**：v1.4.291（#2208）建立了内核错误里 `retryable` / `failoverable` 的契约，`geminiErrorControlFields` 此前只读顶层与 `inner`（嵌套的 `error`）这两处；内核把这两个字段放在 `details` 对象下输出时，会被当作没有给出而丢失，调度器随后回到缺省的“可重试、可换号”行为。
+  - `src/lib/protocol/gemini-convert.mjs`：`geminiErrorControlFields` 新增回退——顶层与 `inner` 都取不到布尔值时，再取 `details`（`inner.details` 优先，其次 `outer.details`）里的 `retryable` / `failoverable`，只接受布尔值。**只在原先得到 `undefined` 的位置增加回退，已有取值路径与优先级不变**，所以内核不带 `details` 时行为与 v1.4.296 相同。
+  - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：断言转换后的 SSE 保留嵌套的重试控制字段及其优先级。
+- **验证与已知边界**：
+  - 发布前在合入这两个改动之后的 `dev` 上重跑：Gemini 关联 19 个测试文件 306 例、`npm run test:ci` 13 个文件 224 例、4 个 Python host 测试（`gemini-host-shards`、`gemini-host-license-align`、`gemini-host-native-smoke`、`gemini-host-evidence`）全部通过。手破：去掉 #2231 的 `details` 回退，新用例转红（11 过 1 败）；去掉 host 序列化器里 `worker_code` 的透传，#2229 的夹具用例转红（12 过 1 败）；两处还原后 `gemini-session-conflict.test.mjs` 均为 13/13。
+  - #2231 的用例用的是构造的 SSE 错误帧，**不是真实内核输出**；现役 0.5.7 内核是否会在 `details` 里带这些字段没有验证。#2229 的夹具用真实 host 的序列化器生成错误信封，但没有接真实 Gemini 账号与内核；两者都未在 `ph24` 灰度。
+- 部署说明：含控制面（Node）与 `scripts/gemini-host.py` 改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；更新镜像并重启 `vm2api` 生效。**Gemini host 服务需与控制面一起更新并重启**（#2229 改了 host 的错误信封，新增字段只在两端都升级后才完整生效。按代码，这些新字段都是可选的、读取时带类型判断，新旧混搭时应当只是缺少这些字段而不报错，但我没有实际做过新旧混搭的测试）。
+
+## 1.4.296 — 2026-11-30 · CRAG 宿主额度“暂时核对不了”（`usage_unverified`）时换一个槽继续，不再直接返回 403（外部贡献）
+
+- **`license_crag_host_usage_unverified` 在请求尚未打到上游时改为换槽重试，不再直接 403（#2239，外部贡献 `panjinhe`）**：这个错误是瞬态的——宿主授权（entitlement）刚被重写，或槽位授权同步与本次准入撞在一起时，`admitOnce` 在 `publishClusterBinding` / `publishKvmBinding` 之后重读授权，前后对不上就会报，订阅层本身已把它标成可重试。但 `classifyUpstreamResult` 把它和 `license_expired`、`license_invalid` 一起归为 `scope: request, action: stop`，于是一个不到一秒的竞态窗口直接变成回给客户端的 403，而且不换槽。作者给出的生产现象：一个健康的 docker CRAG 槽上出现单次 403，`attempt_count=1`、该次尝试 1.26 秒、同一个槽前后的请求都是 200，最近一周出现 3 次。
+  - `src/lib/pool/upstream-error-policy.mjs`：`license_crag_host_usage_unverified` 与已有的 `license_crag_host_over_quota` 走同一分支——**仅当 `upstreamExecutions === 0` 且 `!committed`**（还没打到上游、也没开始回数据）时，返回 `continueWithoutCooldown({ scope: 'worker', retrySameAccount: false })`，换一个槽继续且**不给原槽冷却**；已经执行过上游或已开始回数据的请求仍然 stop。
+  - 测试并入既有的 `test/unit/upstream-error-policy.test.mjs` 与 `test/unit/failover-runner.test.mjs`（不新增测试文件）：两种错误码都会换槽；`committed` 与 `upstreamExecutions: 1` 时仍 stop；故障切换用例中 vm-01 被拒后切到 vm-02 成功且不冷却。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.295）后重跑：号池 / 故障转移 / CRAG 相关 8 个测试文件 368 例、`npm run test:ci` 13 个文件 224 例通过；手破（去掉新增的 `license_crag_host_usage_unverified` 条件）使 2 个用例转红（173 过 2 败），还原后 175/175。
+  - 作者的生产现象是修复前的证据，不是修复后的实测；用例用桩模拟 `usage_unverified` 后换槽，未接真实 CRAG 宿主，未在 `ph24` 灰度。
+  - **未单独验证的路径**：宿主级授权问题持续存在、所有槽都返回 `usage_unverified` 时，会逐个换槽直到用尽重试预算后再返回错误。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
+## 1.4.295 — 2026-11-30 · Gemini 账号重新导入时，旧环境删除失败不再丢掉租户归属（外部贡献）
+
+- **重新导入 Gemini 账号替换旧环境时，删除失败不再清掉旧 owner、让仍存活的租户账号变成平台账号（#2232，外部贡献 `DNAlec`）**：此前旧环境的 host `delete` 失败仍返回 200，并把旧 owner、调度偏好、供应商标签全部删掉；仍然存活的租户账号因此可能作为平台账号恢复调度，租户隔离被破坏。
+  - `src/lib/gemini/routes.mjs`：新环境创建后**先暂停调度**并继承旧环境的 owner、偏好与供应商标签；只有旧环境的 seat 释放（仅 OAuth 账号，API Key 账号跳过）与 host `delete` 都成功后，才清理旧元数据并把新环境恢复到原调度偏好。任何一步失败，请求返回错误而不是 200。
+  - 失败时的补偿：只在 host `get` 确认**旧环境仍然存在**之后，才补偿删除新环境并清掉它的归属、偏好、供应商标签与调度限制；`delete` 响应丢失这类无法确认的情形不再删除新环境，避免把唯一剩下的副本也删掉，新环境保持原租户归属并保持暂停，留给后续检查。
+  - OAuth 账号在 seat 已释放而替换失败时，会重新读取 host 的最新授权状态再尝试恢复旧 seat（`ensureEnvironmentSeat`），避免释放前那份仍有效的授权快照阻止重新绑定；旧环境已被删除时不再重新绑定。
+  - 测试：新增 `test/unit/gemini-import-isolation.test.mjs`（6 个用例，覆盖导入失败、补偿失败、响应丢失、OAuth seat 恢复）；作者先在未修复基线上复现了 4 失败，补丁前后分别 5/5、6/6。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.294）后重跑：6 个相关测试文件 41 例、`npm run test:ci` 13 个文件 224 例通过；手破（让补偿删除不再等待“旧环境仍存在”的确认）使其中 2 个用例转红（4 过 2 败），还原后 6/6。
+  - **用例用的是桩 host 与 CRAG 订阅桩，不是真实 host 的行为**；真实 host 上 `delete` 失败与响应丢失的实际表现没有验证，未在 `ph24` 灰度。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
+## 1.4.294 — 2026-11-30 · Codex PG 18 + Redis 8 优化 Phase C（分布式 OAuth 刷新锁与集群并发/RPM 观测）、Gemini 非可重试会话冲突不再重放（含外部贡献）
+
+> 本版合并发布 `dev` 上 v1.4.293 之后合入的两个改动（#2230 与 #2228）。#2228 在发版 PR #2238 合并前合入 `dev`，因此与 #2230 一同收口进 1.4.294。
+
+- **Codex PG 18 + Redis 8 优化 Phase C：分布式 OAuth 刷新锁、集群级 Codex `inflight`/`rpm` 观测与权威遥测防覆盖（#2228）**：
+  - `src/lib/cache/cache-client.mjs` 与 `src/lib/cache/dashboard-cache.mjs`：在 `MultiTierCacheClient` 上收口 SSOT 分布式锁原语（`acquireDistributedLock` / `releaseDistributedLock` / `renewDistributedLock`，基于 Redis `SET NX PX` + 抖动等待循环 + 属主校验 Lua 释放/续约，无 Redis 时退化为进程内锁）；`DashboardCache` 移除重复 Lua 脚本改为直接委托。引入 `sawContention` 标记：一旦观察到对端持锁争用，等待期间再遇瞬态 Redis 命令超时/报错保持 fail-closed，不再回退为本地锁。
+  - `src/lib/oauth/oauth-credentials.mjs`、`src/lib/oauth/openai-quota.mjs`、`src/lib/protocol/handle-codex.mjs`、`src/lib/admin/panel-routes.mjs`：`withCredentialRefreshLock` 对 `codex:*` 键升级为先本地串行、再抢占 Redis 分布式锁 `lock:oauth_refresh:codex:{vmId}`（默认 30s TTL / 25s 等待 / 半周期续约），原始 OAuth 令牌仍只保存在本地 `vms/<id>/codex-credentials.json`（不入 PG）。Redis 离线/初始不可达时 fail-open；Redis 健康且确认对端仍持锁超过等待时间（或争用后瞬态报错）时 fail-closed 抛出可重试 `oauth_refresh_lock_busy`，避免多实例并行消耗一次性 OpenAI refresh token 导致整槽 `oauth_revoked`。三处调用方均承接该错误：锁内/超时后优先采用对端新票，否则 quota 轮换返回非结构化 503、search 返回空串触发换槽、面板手动刷新返回 `409 refresh_in_progress`。
+  - `src/lib/cache/concurrency-cache.mjs`、`src/lib/protocol/handle-codex.mjs`、`src/lib/admin/panel-api.mjs`：`ConcurrencyCache` 新增非阻塞分钟桶 RPM 观测与批量读取（`recordRpmObservation` / `getBatchRpmCounts` / `peekLocalRpm` / `peekLocalConcurrency`）。`handleCodexProtocol`、`handleCodexSearch`、`handleCodexImages` 三条路径非阻塞镜像在途槽位（ZSET + Redis `TIME` 自动过期，释放链在 acquire 后防止快跳槽泄漏）与分钟桶 RPM；Rust `kin-scheduler` 仍是唯一调度准入权威。`buildDashboard`、`buildVmList`、`buildVmDetail`、`snapshotAccountPool` 并行批量预取 Codex 集群 `inflight` 与 `rpm`，消除单实例 `openai-account-runtime` 恒 0 盲区。
+  - `src/lib/transport/scheduler-client.mjs`：直接调用权威全量 `pushTelemetry()` 时清除 `#pendingTelemetry` 中同 `node_key` 的过期增量条目，并等待已在途的 `flushTelemetry()` 完成，避免旧的节流遥测（如前一次 429 停放）晚到覆盖更新后的全量遥测。
+  - 测试并入既有的 `test/unit/pg-redis-cache-e2e.test.mjs` 与 `test/unit/panel-node-cooldown.test.mjs`（0 新增测试文件）：覆盖真实 Redis 8 双实例 OAuth 锁串行、属主校验、争用 fail-closed、争用后瞬态报错 fail-closed、断连 fail-open、`DashboardCache` 锁委托、双实例集群 `inflight`/`rpm` 聚合与面板视图展示。
+- **`retryable:false` 的会话冲突不再触发同账号重放（#2230，外部贡献 `DNAlec`）**：Gemini 调度器遇到 `gemini_session_conflict` 时，会在同一账号上把请求重放一次（`sessionConflictRetried`）。此前这条恢复路径只排除了 `partial_output_nonretryable`，没有看内核给出的 `retryable` 字段，所以内核明确标记为不可重试的冲突（例如 `409 tool_continuation_aborted`，`retryable:false`、`failoverable:false`）也会被原样重放，可能重复一次已经出错的续接轮。
+  - `src/lib/gemini/scheduler.mjs`：`canSessionConflictRetry` 增加 `failure?.retryable !== false`。`retryable` 缺省（`undefined`）时 `!== false` 为真，**旧行为不变**；只有内核显式给出 `retryable:false` 才跳过重放。`partial_output_nonretryable` 的原有排除、损坏会话绑定的清理（`invalidateConversationBinding`）不变。
+  - 测试并入既有的 `test/unit/gemini-session-conflict.test.mjs`（新增 1 个用例，不新增测试文件）：桩 host 返回 `409 tool_continuation_aborted`（`retryable:false`、`failoverable:false`），断言只发 1 次推理请求，错误码仍为 `gemini_session_conflict` 且 `retryable === false`。
+- **验证与已知边界**：
+  - #2228 在真实 Docker PostgreSQL 18.7 + Redis 8.12.0 与编译版 Rust `kin-scheduler` 上验证通过：`pg-redis-cache-e2e`（4/4）、`pg-integration`、`pg-repos-parity`、`sqlite-to-pg-migration` 共 12/12 通过、0 跳过；17 个 Codex/缓存/OAuth/面板套件 254/254 + `responses-ws` 28/28、`npm run test:ci` 13/13 通过；手破验证（临时绕过分布式锁）使双实例 OAuth 串行用例转红（`maxActive=2 !== 1`），还原后 4/4 通过。GitHub Actions `ci`、`changes` 与 Cursor 安全复查全部通过（最终提交 `7a7fb8179` 零告警）。
+  - #2230 发布前已在合并后的 `dev`（含 v1.4.293）上验证：该测试文件 11/11、Gemini 关联 19 个文件 304 例、`npm run test:ci` 13 个文件 224 例通过；手破（删掉新增的 `retryable !== false` 条件）使新用例转红（10 过 1 败），还原后通过。
+  - **已知边界**：#2230 用例用的是桩 host，现役 0.5.7 内核未必在 409 上带 `retryable:false`，需等内核输出该字段后生效；#2228 与 #2230 均未在 `ph24` 灰度或接真实线上多实例流量。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。回退：单次 `git revert` 对应提交即可，所有 Redis 观测与锁在无 Redis 环境下自动退化为本地行为。
+
+## 1.4.293 — 2026-11-30 · Codex PG 18 + Redis 8 优化 Phase B：新增 `codex_slot_runtime` 运行态表与 Redis 镜像，PG 模式下热路径不再写 `vms/<id>.json`
+
+- **新增 Codex 运行态存储 `codex_slot_runtime`（#2227，Phase B）**：把 Codex 虚拟机的高频运行态（额度与窗口、停放、刷新健康）从静态的 `vms/<id>.json` 与只服务 Claude 的 `accounts` 表中拆出来，放进专用表。
+  - 迁移：PG `013_codex_slot_runtime.sql`、SQLite `074_codex_slot_runtime.sql`，**纯增量**（`CREATE TABLE IF NOT EXISTS` 加 2 个部分索引），不碰既有表；表里**不存 OAuth 令牌**，令牌仍只在 `vms/<id>/codex-credentials.json`，由 `kin-codex-kernel` 的 CAS 持有。
+  - `CodexRuntimeRepo`（`src/lib/db/repos/codex-runtime-repo.mjs`）：异步 PG 读取 `listAllCodexRuntimeAsync`，21 个参数的单调 `UNNEST` 批量 upsert（`upsertCodexRuntimeBatchPgAsync`），写入前严格去除令牌字段。
+  - `CodexRuntimeStore`（`src/lib/pool/codex-runtime-store.mjs`）：O(1) 的 L1 Map；Redis `quota:codex:<vmId>` 二级镜像（非阻塞）；PG 模式下 1 秒一批的 `UNNEST` 写后合并；停放、429 等关键状态变化立即刷盘，并经 `sched:` Pub/Sub 向其他实例广播；启动时从 `vms/*.json` 与非机密身份信息回填；备份恢复时通过 `registerLocalCacheClearer` 清缓存保持一致。
+  - 接入 `vm-registry.mjs`、`codex-slot.mjs`、`handle-codex.mjs`、`vm-rename.mjs`、`vm-db-sync.mjs`、`server.mjs`、`cache/index.mjs`、`database-metrics.mjs`：PG 模式下 Codex 热路径对 `vms/<id>.json` 的写入为 0，停放 / 429 时通过 `enqueueCodexVmTelemetry` 立即推送遥测。
+- **调度运行时在 PG 模式下改为异步查询（#2227）**：`SchedulerSnapshotCache` 新增 `byCodexRuntimeByVmId`；`SchedulerRuntime` 的 `syncConfigNow`、`#buildBootstrapPayload`、`deleteSticky`、`risk_audit_policy` 改走异步 `pgPool`（主线程 0 次 `Atomics.wait`），并修复 `buildConfigSnapshot` 里 Codex 的 `plan_tier` 投影。`scripts/migrate-sqlite-to-pg.mjs`（`MIGRATION_TABLES`）与 `scripts/seed-mock-sqlite.mjs` 同步，SQLite → PG 迁移覆盖新表。
+- **验证与已知边界**：
+  - 作者在真实 Docker PostgreSQL 18.7 + Redis 8.12.0 上跑过：`sqlite-to-pg-migration` 5/5（含 39 张表全量迁移与幂等）、`pg-repos-parity` + `pg-integration` 3/3、`pg-redis-cache-e2e` 3/3（含两个实例经 PG + Redis Pub/Sub 传播关键停放，654ms）；12 个 Codex / 运行态 / 调度 / VM 套件 176/176、`npm run test:ci` 13/13；手破（让 `shouldBypassVmJsonHotWrite()` 恒返回 `false`）使 `runtime-state` 的“PG 热路径对 `vms/<id>.json` 写入为 0”用例转红。
+  - 发布时我核对了两个迁移 SQL（无 DROP / ALTER 既有表 / DELETE / UPDATE，编号 013 / 074 与现有连续），**没有在合并后的 `dev` 上独立重跑上述测试**，也没有跑真实 PG 升级路径（从已有库升级到 013）。
+  - Phase C（分布式 OAuth 刷新锁、Redis 侧 Codex 并发观测）尚未做；未部署 `ph24`。
+- 部署说明：**含数据库迁移**（仅新增 `codex_slot_runtime` 表与 2 个部分索引，`IF NOT EXISTS` 可重复执行），升级重启时自动应用；零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更；更新镜像并重启 `vm2api` 生效。回退：整体 revert 该提交即可，已建的新表会被忽略，无需回滚迁移。PG 模式下 Codex 热路径不再写 `vms/<id>.json`。
+
 ## 1.4.292 — 2026-11-30 · Codex 热路径缓存与内核回收不杀在途流、虚拟机列表批量操作、新建与导入的默认值预选（含外部贡献）
 
 > 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 4 个改动（#2223、#2219、#2220、#2225）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
