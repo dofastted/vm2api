@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.296 — 2026-11-30 · CRAG 宿主额度“暂时核对不了”（`usage_unverified`）时换一个槽继续，不再直接返回 403（外部贡献）
+
+- **`license_crag_host_usage_unverified` 在请求尚未打到上游时改为换槽重试，不再直接 403（#2239，外部贡献 `panjinhe`）**：这个错误是瞬态的——宿主授权（entitlement）刚被重写，或槽位授权同步与本次准入撞在一起时，`admitOnce` 在 `publishClusterBinding` / `publishKvmBinding` 之后重读授权，前后对不上就会报，订阅层本身已把它标成可重试。但 `classifyUpstreamResult` 把它和 `license_expired`、`license_invalid` 一起归为 `scope: request, action: stop`，于是一个不到一秒的竞态窗口直接变成回给客户端的 403，而且不换槽。作者给出的生产现象：一个健康的 docker CRAG 槽上出现单次 403，`attempt_count=1`、该次尝试 1.26 秒、同一个槽前后的请求都是 200，最近一周出现 3 次。
+  - `src/lib/pool/upstream-error-policy.mjs`：`license_crag_host_usage_unverified` 与已有的 `license_crag_host_over_quota` 走同一分支——**仅当 `upstreamExecutions === 0` 且 `!committed`**（还没打到上游、也没开始回数据）时，返回 `continueWithoutCooldown({ scope: 'worker', retrySameAccount: false })`，换一个槽继续且**不给原槽冷却**；已经执行过上游或已开始回数据的请求仍然 stop。
+  - 测试并入既有的 `test/unit/upstream-error-policy.test.mjs` 与 `test/unit/failover-runner.test.mjs`（不新增测试文件）：两种错误码都会换槽；`committed` 与 `upstreamExecutions: 1` 时仍 stop；故障切换用例中 vm-01 被拒后切到 vm-02 成功且不冷却。
+- **验证与已知边界**：
+  - 发布前把 PR 合进最新 `dev`（含 v1.4.295）后重跑：号池 / 故障转移 / CRAG 相关 8 个测试文件 368 例、`npm run test:ci` 13 个文件 224 例通过；手破（去掉新增的 `license_crag_host_usage_unverified` 条件）使 2 个用例转红（173 过 2 败），还原后 175/175。
+  - 作者的生产现象是修复前的证据，不是修复后的实测；用例用桩模拟 `usage_unverified` 后换槽，未接真实 CRAG 宿主，未在 `ph24` 灰度。
+  - **未单独验证的路径**：宿主级授权问题持续存在、所有槽都返回 `usage_unverified` 时，会逐个换槽直到用尽重试预算后再返回错误。
+- 部署说明：仅控制面（Node）改动，零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无脚本与前端改动；更新镜像并重启 `vm2api` 生效。
+
 ## 1.4.295 — 2026-11-30 · Gemini 账号重新导入时，旧环境删除失败不再丢掉租户归属（外部贡献）
 
 - **重新导入 Gemini 账号替换旧环境时，删除失败不再清掉旧 owner、让仍存活的租户账号变成平台账号（#2232，外部贡献 `DNAlec`）**：此前旧环境的 host `delete` 失败仍返回 200，并把旧 owner、调度偏好、供应商标签全部删掉；仍然存活的租户账号因此可能作为平台账号恢复调度，租户隔离被破坏。
