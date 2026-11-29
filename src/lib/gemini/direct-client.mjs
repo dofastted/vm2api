@@ -1025,16 +1025,34 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         }
       }
     }
+    if (signal?.aborted) {
+      const err = new Error('The Gemini turn was cancelled.')
+      err.status = 499
+      err.code = 'gemini_inference_cancelled'
+      return Promise.resolve({ ok: false, fallback: false, error: err })
+    }
     return new Promise((resolve) => {
       let settled = false
+      let timer = null
+      let req = null
+      const onAbort = () => {
+        if (req && !req.destroyed) req.destroy()
+        const err = new Error('The Gemini turn was cancelled.')
+        err.status = 499
+        err.code = 'gemini_inference_cancelled'
+        finish({ ok: false, fallback: false, error: err })
+      }
       const finish = (outcome) => {
         if (settled) return
         settled = true
-        if (timer) clearTimeout(timer)
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (signal) signal.removeEventListener('abort', onAbort)
         resolve(outcome)
       }
-      const req = http.request(
+      req = http.request(
         {
           socketPath: target.socketPath,
           method: 'POST',
@@ -1062,28 +1080,11 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           finish({ ok: false, fallback: false, error: mapped })
         },
       )
-      const onAbort = () => {
-        req.destroy()
-        const err = new Error('The Gemini turn was cancelled.')
-        err.status = 499
-        err.code = 'gemini_inference_cancelled'
-        finish({ ok: false, fallback: false, error: err })
-      }
-      if (signal) {
-        if (signal.aborted) {
-          onAbort()
-          return
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
-      }
-      const timer = setTimeout(() => {
-        req.destroy()
-        const err = new Error('The Gemini turn timed out.')
-        err.status = 504
-        err.code = 'gemini_inference_timeout'
-        finish({ ok: false, fallback: false, error: err })
-      }, timeoutMs)
-      req.once('error', (err) => {
+      // Attach a persistent 'error' handler immediately after http.request() so
+      // destroying req on abort/timeout or post-response socket reset never escalates
+      // into an uncaughtException (socket hang up).
+      req.on('error', (err) => {
+        if (settled) return
         if (signal?.aborted) {
           onAbort()
           return
@@ -1094,6 +1095,20 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
         }
         finish({ ok: false, fallback: true })
       })
+      timer = setTimeout(() => {
+        if (!req.destroyed) req.destroy()
+        const err = new Error('The Gemini turn timed out.')
+        err.status = 504
+        err.code = 'gemini_inference_timeout'
+        finish({ ok: false, fallback: false, error: err })
+      }, timeoutMs)
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
       req.end(bodyBuf)
     })
   }
@@ -1123,11 +1138,11 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           resolve(res.statusCode === 200)
         },
       )
+      req.on('error', () => resolve(false))
       req.once('timeout', () => {
         req.destroy()
         resolve(false)
       })
-      req.once('error', () => resolve(false))
       req.end(payload)
     })
   }
