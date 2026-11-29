@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.283 — 2026-11-29 · 声明式升级调和：`POST /api/panel/fleet/reconcile` 与 `install.sh fleet-reconcile`，降低安装与升级负担
+
+- **新增一个统一的「先预览、再幂等收敛」的升级入口（#2176）**：此前每次升级后，需要在 `install.sh` 与面板的多个零散接口之间人工串联——拉 CRAG 包、逐槽 `crag-update` / `wrap-cli/sync`、`fleet-update` 遥测、KVM 基础镜像拉取。现在一条命令完成核对与收敛。
+  - `src/lib/vm/fleet-reconcile.mjs`（新增）、`src/lib/admin/panel-routes.mjs`：新增控制面接口 `POST /api/panel/fleet/reconcile`，**仅 `admin` 可调**（`super` / `user` 被拒）；请求参数逐项类型校验，订阅绑定只对 master key 或同源 admin 开放。
+  - `deploy/install.sh`：新增宿主命令 `fleet-reconcile`，参数 `--dry-run`（只预览不改）、`--pull-crag`（先拉 CRAG 发行包，可配 `--crag-version`）、`--recreate-outdated`、`--components crag,telemetry`；`scripts/fleet-services.mjs --reconcile` 为容器侧入口。
+  - **默认保守**：只自动执行 `skip` 与同镜像的 `hot_reload` / `update_stopped`；容器镜像过期或不能热加载的运行中槽位标为 `needs_recreate`（`deferred`），**不会停机**，必须显式 `--recreate-outdated`（接口为 `recreate_outdated_images: true`）才执行冷重建。遥测刷新沿用 `telemetry_unsupported` 当作跳过。
+  - **使用须知**：
+    - 升级后请先 `fleet-reconcile --dry-run` 看计划，确认后再去掉 `--dry-run`。
+    - `--recreate-outdated` 会对**全部**镜像过期的槽位冷重建，除并发数外没有按批次或比例的上限，请先用 `--dry-run` 看清影响面，再决定是否分批（用 `ids` 指定槽位）。
+    - 这是新的对外运维接口，后续变更语义有成本。
+  - 测试：`fleet-services.test.mjs`（扩充）、`panel-acl.test.mjs`、`test/deploy/test_install_schedule.py`；把「过期镜像直接重建」或「去掉 dry-run 守卫」任一处改坏，测试都会失败。
+  - 发布前在合入后的 `dev` 上验证：语法、格式、`bash -n`、安装脚本测试 33/33、217 个关联测试、`test:ci` 全部通过。
+  - **已知边界**：**没有在真实 KVM 宿主或 `ph24` 上跑过**，热加载、冷重建与 `docker pull` 路径都只在测试桩里验证；PR 说明里写的 `--crag-tag` 与 `install.sh` 实际参数 `--crag-version` 不一致，以后者为准。
+  - **评审说明**：本改动标注 `[架构评审]`，经维护者说明其目的（降低安装与升级负担）后批准合入。
+- 部署说明：零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；`install.sh` 新增 `fleet-reconcile` 子命令。重启 `vm2api` 一次即可生效。
+
 ## 1.4.282 — 2026-11-29 · Gemini 面板在宿主瞬时变慢时不再闪烁成「Gemini 0」（#2114）
 
 - **宿主瞬时错误时，在 60 秒内返回最近一次成功的 Gemini 列表快照（#2177，Fixes #2114，报告者 `nanobanana123`）**：此前 `GET /api/panel/gemini` 对所有宿主错误都返回 `200` + `available:false` + `environments:[]`。宿主变慢或重启时（超时、拒绝连接、socket 暂缺），前端用空数组覆盖已显示的列表，下一轮轮询恢复后又出现，表现为「Gemini 2 → 0 → 2」反复闪烁。

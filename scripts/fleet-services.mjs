@@ -14,8 +14,30 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const root = String(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api').replace(/\/+$/, '')
-const concurrency = Number(process.argv[3] || 4)
+const rawArgs = process.argv.slice(2)
+const flags = rawArgs.filter((arg) => arg.startsWith('--'))
+const positionals = rawArgs.filter((arg) => !arg.startsWith('--'))
+const flagValue = (name) => {
+  const prefix = `--${name}=`
+  const hit = flags.find((flag) => flag.startsWith(prefix))
+  return hit ? hit.slice(prefix.length) : ''
+}
+const hasFlag = (name) => flags.includes(`--${name}`)
+
+const root = String(positionals[0] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api').replace(/\/+$/, '')
+const concurrency = Number(flagValue('concurrency') || positionals[1] || 4)
+const reconcileMode = hasFlag('reconcile')
+const reconcileDryRun = hasFlag('dry-run')
+const reconcilePullCrag = hasFlag('pull-crag')
+const reconcileRecreateOutdated = hasFlag('recreate-outdated')
+const reconcileCragTag = flagValue('crag-tag')
+const reconcileComponentsRaw = flagValue('components')
+const reconcileComponents = reconcileComponentsRaw
+  ? reconcileComponentsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  : undefined
 const port = String(process.env.PORT || '8787')
 const base = String(process.env.KIN_AUTO_SYNC_BASE || `http://127.0.0.1:${port}`).replace(/\/+$/, '')
 const envKey = String(process.env.VM2API_API_KEY || process.env.KIN_API_KEY || '').trim()
@@ -141,10 +163,33 @@ if (!key) {
 
 try {
   const nodeIds = await slotNodeIds(key)
-  if (nodeIds.length) {
+  if (nodeIds.length && !(reconcileMode && reconcileDryRun)) {
     const offline = await waitNodeLinks(key, nodeIds)
     // Slots on these nodes fail below with node_not_ready; the rest still update.
     if (offline.length) console.warn(`[fleet-services] node link not ready: ${offline.join(', ')}`)
+  }
+  if (reconcileMode) {
+    const payload = {
+      dry_run: reconcileDryRun,
+      pull_crag: reconcilePullCrag,
+      recreate_outdated_images: reconcileRecreateOutdated,
+      concurrency,
+      ...(reconcileCragTag ? { crag_tag: reconcileCragTag } : {}),
+      ...(reconcileComponents ? { components: reconcileComponents } : {}),
+    }
+    const report = dataOf(
+      '/api/panel/fleet/reconcile',
+      await call(key, 'POST', '/api/panel/fleet/reconcile', payload, SYNC_TIMEOUT_MS),
+    )
+    console.log(JSON.stringify(report))
+    const deferred = (report.items || []).filter((item) => item.deferred)
+    if (deferred.length) {
+      console.warn(
+        `[fleet-services] deferred recreate (pass --recreate-outdated to confirm): ${deferred.map((item) => item.id).join(', ')}`,
+      )
+    }
+    if (!report.ok || Number(report.summary?.failed || 0) > 0) process.exit(1)
+    process.exit(0)
   }
   const kernels = summarizeKernelSync(
     dataOf(
