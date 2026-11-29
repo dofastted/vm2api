@@ -93,7 +93,7 @@ import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credential
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
 import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
-import { runVmTestChat } from './lib/admin/vm-test-chat.mjs'
+import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
 import {
   preheatNextWindowEnd,
@@ -760,7 +760,7 @@ healthMonitor = createHealthProbeMonitor({
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
       personaMode: 'overwrite',
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
@@ -811,7 +811,7 @@ const vmTestSchedule = new VmTestScheduleRunner({
       projectRoot: cfg.paths.project,
       vmId,
       ...params,
-      baseUrl: `http://127.0.0.1:${cfg.port}`,
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
       accountQuota,
     }),

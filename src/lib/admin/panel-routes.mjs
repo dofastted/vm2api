@@ -113,7 +113,7 @@ import {
   standardSeedPolicy,
 } from '../protocol/seed-policy.mjs'
 
-import { runVmTestChat, resolveTestModels, syncCodexCatalog } from './vm-test-chat.mjs'
+import { resolveSelfLoopbackBaseUrl, resolveTestModels, runVmTestChat, syncCodexCatalog } from './vm-test-chat.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
@@ -5809,7 +5809,7 @@ export function createPanelHandler(ctx) {
           max_tokens: body.max_tokens,
           reasoning_effort: body.reasoning_effort || body.effort,
           timeoutMs: body.timeout_ms || body.timeoutMs,
-          baseUrl: `http://127.0.0.1:${cfg.port}`,
+          baseUrl: resolveSelfLoopbackBaseUrl(cfg),
           apiKey: cfg.api_key,
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,

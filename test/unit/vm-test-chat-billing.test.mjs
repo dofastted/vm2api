@@ -11,7 +11,12 @@ import {
   CRS_OFFICIAL_AGENT_PROMPT,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { classifyClient } from '../../src/lib/protocol/client-fingerprint.mjs'
-import { runVmTestChat, buildVmTestInbound, testChatCredentialMode } from '../../src/lib/admin/vm-test-chat.mjs'
+import {
+  runVmTestChat,
+  buildVmTestInbound,
+  testChatCredentialMode,
+  resolveSelfLoopbackBaseUrl,
+} from '../../src/lib/admin/vm-test-chat.mjs'
 
 function seedVm(root, id = 'vm-01') {
   const vms = path.join(root, 'vms')
@@ -313,4 +318,17 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
     result.log.some((l) => /cli-hop/.test(l.message)),
     false,
   )
+})
+
+test('resolveSelfLoopbackBaseUrl respects non-wildcard bind HOST and maps wildcards to 127.0.0.1', () => {
+  assert.equal(resolveSelfLoopbackBaseUrl({ port: 8787 }, {}), 'http://127.0.0.1:8787')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '0.0.0.0', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '::', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '[::]', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '198.51.100.2', port: 8789 }, {}), 'http://198.51.100.2:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '2001:db8::2', port: 8789 }, {}), 'http://[2001:db8::2]:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '[2001:db8::2]', port: 8789 }, {}), 'http://[2001:db8::2]:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '::1', port: 8787 }, {}), 'http://[::1]:8787')
+  assert.equal(resolveSelfLoopbackBaseUrl({}, { HOST: '198.51.100.2', PORT: '8789' }), 'http://198.51.100.2:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '', port: 8789 }, { HOST: '198.51.100.2' }), 'http://127.0.0.1:8789')
 })
