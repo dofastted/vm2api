@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.293 — 2026-11-30 · Codex PG 18 + Redis 8 优化 Phase B：新增 `codex_slot_runtime` 运行态表与 Redis 镜像，PG 模式下热路径不再写 `vms/<id>.json`
+
+- **新增 Codex 运行态存储 `codex_slot_runtime`（#2227，Phase B）**：把 Codex 虚拟机的高频运行态（额度与窗口、停放、刷新健康）从静态的 `vms/<id>.json` 与只服务 Claude 的 `accounts` 表中拆出来，放进专用表。
+  - 迁移：PG `013_codex_slot_runtime.sql`、SQLite `074_codex_slot_runtime.sql`，**纯增量**（`CREATE TABLE IF NOT EXISTS` 加 2 个部分索引），不碰既有表；表里**不存 OAuth 令牌**，令牌仍只在 `vms/<id>/codex-credentials.json`，由 `kin-codex-kernel` 的 CAS 持有。
+  - `CodexRuntimeRepo`（`src/lib/db/repos/codex-runtime-repo.mjs`）：异步 PG 读取 `listAllCodexRuntimeAsync`，21 个参数的单调 `UNNEST` 批量 upsert（`upsertCodexRuntimeBatchPgAsync`），写入前严格去除令牌字段。
+  - `CodexRuntimeStore`（`src/lib/pool/codex-runtime-store.mjs`）：O(1) 的 L1 Map；Redis `quota:codex:<vmId>` 二级镜像（非阻塞）；PG 模式下 1 秒一批的 `UNNEST` 写后合并；停放、429 等关键状态变化立即刷盘，并经 `sched:` Pub/Sub 向其他实例广播；启动时从 `vms/*.json` 与非机密身份信息回填；备份恢复时通过 `registerLocalCacheClearer` 清缓存保持一致。
+  - 接入 `vm-registry.mjs`、`codex-slot.mjs`、`handle-codex.mjs`、`vm-rename.mjs`、`vm-db-sync.mjs`、`server.mjs`、`cache/index.mjs`、`database-metrics.mjs`：PG 模式下 Codex 热路径对 `vms/<id>.json` 的写入为 0，停放 / 429 时通过 `enqueueCodexVmTelemetry` 立即推送遥测。
+- **调度运行时在 PG 模式下改为异步查询（#2227）**：`SchedulerSnapshotCache` 新增 `byCodexRuntimeByVmId`；`SchedulerRuntime` 的 `syncConfigNow`、`#buildBootstrapPayload`、`deleteSticky`、`risk_audit_policy` 改走异步 `pgPool`（主线程 0 次 `Atomics.wait`），并修复 `buildConfigSnapshot` 里 Codex 的 `plan_tier` 投影。`scripts/migrate-sqlite-to-pg.mjs`（`MIGRATION_TABLES`）与 `scripts/seed-mock-sqlite.mjs` 同步，SQLite → PG 迁移覆盖新表。
+- **验证与已知边界**：
+  - 作者在真实 Docker PostgreSQL 18.7 + Redis 8.12.0 上跑过：`sqlite-to-pg-migration` 5/5（含 39 张表全量迁移与幂等）、`pg-repos-parity` + `pg-integration` 3/3、`pg-redis-cache-e2e` 3/3（含两个实例经 PG + Redis Pub/Sub 传播关键停放，654ms）；12 个 Codex / 运行态 / 调度 / VM 套件 176/176、`npm run test:ci` 13/13；手破（让 `shouldBypassVmJsonHotWrite()` 恒返回 `false`）使 `runtime-state` 的“PG 热路径对 `vms/<id>.json` 写入为 0”用例转红。
+  - 发布时我核对了两个迁移 SQL（无 DROP / ALTER 既有表 / DELETE / UPDATE，编号 013 / 074 与现有连续），**没有在合并后的 `dev` 上独立重跑上述测试**，也没有跑真实 PG 升级路径（从已有库升级到 013）。
+  - Phase C（分布式 OAuth 刷新锁、Redis 侧 Codex 并发观测）尚未做；未部署 `ph24`。
+- 部署说明：**含数据库迁移**（仅新增 `codex_slot_runtime` 表与 2 个部分索引，`IF NOT EXISTS` 可重复执行），升级重启时自动应用；零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更；更新镜像并重启 `vm2api` 生效。回退：整体 revert 该提交即可，已建的新表会被忽略，无需回滚迁移。PG 模式下 Codex 热路径不再写 `vms/<id>.json`。
+
 ## 1.4.292 — 2026-11-30 · Codex 热路径缓存与内核回收不杀在途流、虚拟机列表批量操作、新建与导入的默认值预选（含外部贡献）
 
 > 本版合并发布 `dev` 上 v1.4.291 之后连续合入的 4 个改动（#2223、#2219、#2220、#2225）。它们在发版前已先后合入 `dev`，无法再拆开；`main` 只接受 `dev -> main` 的普通合并，所以只能合成一版。
