@@ -820,7 +820,12 @@ fetch_release_files() {
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
-  fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
+    info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
+  else
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  fi
   fetch_file "$tag" .env.example "${INSTALL_DIR}/.env.example"
   fetch_file "$tag" VERSION "${INSTALL_DIR}/VERSION"
   fetch_file "$tag" CHANGELOG.md "${INSTALL_DIR}/CHANGELOG.md" 1
@@ -2215,6 +2220,34 @@ refresh_slot_services() {
   fi
 }
 
+refresh_kvm_runner_images() {
+  [ "$HOST_ARCH" = amd64 ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local images="" img
+  images="$(docker ps -a --filter 'label=kin.vm.runtime=kvm' --format '{{.Names}}' 2>/dev/null || true)" || true
+  [ -n "$images" ] || return 0
+  local -a pulled=()
+  local cname already
+  for cname in $images; do
+    img="$(docker inspect --format '{{.Config.Image}}' "$cname" 2>/dev/null || true)" || true
+    [ -n "$img" ] || continue
+    case "$img" in
+      sha256:*) continue ;;
+    esac
+    already=0
+    for seen in "${pulled[@]:-}"; do
+      if [ "$seen" = "$img" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" = 1 ] && continue
+    pulled+=("$img")
+    info "拉取 KVM 槽基础镜像 ${img}（不主动重启运行中槽位）"
+    docker pull "$img" || warn "拉取 ${img} 失败，保留本机缓存镜像"
+  done
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2233,6 +2266,7 @@ update_default_crag() {
     warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
     return 0
   fi
+  refresh_kvm_runner_images
   info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
   cmd_update_crag
 }

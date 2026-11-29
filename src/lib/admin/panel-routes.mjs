@@ -281,6 +281,7 @@ import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
   releaseKernelInstallSafetyHold,
   retainKernelInstallSafetyHold,
@@ -676,7 +677,7 @@ export function syncInstalledKernels(args, operation = runKernelSync) {
   const ids = kernelSyncIds(args.project, args.body)
   const exact = { ...args, body: { ...args.body, ids } }
   const run = kernelSyncTail.then(() => withKernelVmLocks(args.project, ids, () => operation(exact)))
-  kernelSyncTail = run.catch(() => {})
+  kernelSyncTail = run.catch(() => { })
   return run
 }
 
@@ -715,7 +716,7 @@ async function forgetNodeSlot(vm, subscription, manager) {
     // Local relay sockets only; a leftover one must not block forgetting the slot.
     try {
       await manager.dropSlotRelays?.(vm.id)
-    } catch {}
+    } catch { }
     return { ok: true, action: 'skipped', teardownConfirmed: true }
   })
   return gone.ok ? { ...gone, node } : gone
@@ -944,7 +945,7 @@ export function createPanelHandler(ctx) {
   const notifySchedulerConfigChanged = (reason) => {
     const rt = resolveSchedulerRuntime()
     if (!rt || typeof rt.syncConfigNow !== 'function') return
-    void rt.syncConfigNow(reason).catch(() => {})
+    void rt.syncConfigNow(reason).catch(() => { })
   }
   const handleSchedulerPools = createSchedulerPoolsHandler({
     getDb: () => apiKeyStore?.db || ctx.getDb?.() || getDb(),
@@ -1037,7 +1038,7 @@ export function createPanelHandler(ctx) {
       let hostUrl = ''
       try {
         hostUrl = host.localExitProxyUrl(vm) || ''
-      } catch {}
+      } catch { }
       if (hostUrl) {
         const r = await proxyPool.geoLookup(hostUrl, { timeoutMs: proxyPool.state?.config?.geo_timeout_ms })
         if (!r?.ok) return { ok: false, code: 'geo_lookup_failed', error: String(r?.error || 'geo lookup failed') }
@@ -1087,10 +1088,10 @@ export function createPanelHandler(ctx) {
         } else {
           vm =
             (patchVmRecord(cfg.paths.project, id, { status: 'error' }),
-            markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', {
-              message: String(startError).slice(0, 240),
-            }),
-            getVm(cfg.paths.project, id)) || vm
+              markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', {
+                message: String(startError).slice(0, 240),
+              }),
+              getVm(cfg.paths.project, id)) || vm
         }
       } else {
         vm = patchVmRecord(cfg.paths.project, id, { status: 'running' }) || vm
@@ -1868,7 +1869,7 @@ export function createPanelHandler(ctx) {
     ctx.poolScheduler?.reloadConfig?.(poolSchedulerConfig())
     try {
       await ensureRedaction(ctx.routingConfig, { projectRoot: cfg.paths.project })
-    } catch {}
+    } catch { }
   }
 
   async function prepareInheritedInferenceEngine(body) {
@@ -2092,25 +2093,25 @@ export function createPanelHandler(ctx) {
 
     notifyDbTablesMutated(tables)
     if (clearBilling) requestLog?.repo?.invalidateBillingCache?.()
-    if (namespaces.length) cache.dashboard.invalidateNamespaces(namespaces).catch(() => {})
-    if (tables.includes('settings')) cache.entity.invalidateSettings().catch(() => {})
-    if (clearUsers) cache.entity.invalidateUsers().catch(() => {})
-    if (clearGroups) cache.entity.invalidateGroups().catch(() => {})
-    if (clearPoolAccess) cache.entity.invalidatePoolAccess().catch(() => {})
+    if (namespaces.length) cache.dashboard.invalidateNamespaces(namespaces).catch(() => { })
+    if (tables.includes('settings')) cache.entity.invalidateSettings().catch(() => { })
+    if (clearUsers) cache.entity.invalidateUsers().catch(() => { })
+    if (clearGroups) cache.entity.invalidateGroups().catch(() => { })
+    if (clearPoolAccess) cache.entity.invalidatePoolAccess().catch(() => { })
     if (riskBanKindToClear === 'session') {
       invalidateRiskBanCache({ kind: 'session' })
     } else if (riskBanKindToClear === 'all') {
       invalidateRiskBanCache()
     }
     if (vmIdToClear) {
-      cache.entity.invalidateVmOwner(vmIdToClear).catch(() => {})
+      cache.entity.invalidateVmOwner(vmIdToClear).catch(() => { })
     } else if (tables.includes('vms')) {
-      cache.entity.invalidateVmOwners().catch(() => {})
+      cache.entity.invalidateVmOwners().catch(() => { })
     }
     if (clearNamesTable === '*') {
-      cache.entity.invalidateNames().catch(() => {})
+      cache.entity.invalidateNames().catch(() => { })
     } else if (clearNamesTable) {
-      cache.entity.invalidateNames(clearNamesTable).catch(() => {})
+      cache.entity.invalidateNames(clearNamesTable).catch(() => { })
     }
   }
 
@@ -2259,7 +2260,7 @@ export function createPanelHandler(ctx) {
       if (authed.source === 'env' && password) {
         try {
           buyerId = panelUsers.bootstrapFromEnv({ username: authed.username, password })?.id
-        } catch {}
+        } catch { }
       }
       const buyer = buyerId ? { id: buyerId } : authed.source === 'env' ? { configuredAdmin: true } : undefined
       const token = createPanelSession(authed.username, { role: authed.role, buyer })
@@ -2875,7 +2876,7 @@ export function createPanelHandler(ctx) {
                 vmPoolNames = new Map()
                 try {
                   for (const pool of new VmPoolsRepo(apiKeyStore.db).list()) vmPoolNames.set(pool.id, pool.name)
-                } catch {}
+                } catch { }
                 return vmPoolNames
               }
               rawById = new Map()
@@ -2968,12 +2969,12 @@ export function createPanelHandler(ctx) {
             ident.role === 'admin'
               ? normalizeMultiTierKeyConfig({ ...body, user_id: input.user_id }, { partial: false })
               : {
-                  permission_tier: 'platform',
-                  owner_id: null,
-                  category: 'oauth',
-                  allowed_endpoints: [],
-                  allowed_gemini_envs: [],
-                }
+                permission_tier: 'platform',
+                owner_id: null,
+                category: 'oauth',
+                allowed_endpoints: [],
+                allowed_gemini_envs: [],
+              }
           const isApi = isApiCategory(tierCfg.category)
           const allowsEndpoint = isMixedOrApiCategory(tierCfg.category)
           const reqGroupType = normalizeGroupType(body?.group_type)
@@ -2988,8 +2989,8 @@ export function createPanelHandler(ctx) {
           if (ident.role === 'admin' && poolBinding) {
             scopeInput.vm_pool_id =
               reqGroupType !== 'gemini' &&
-              poolBinding.default_pool_id &&
-              /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
+                poolBinding.default_pool_id &&
+                /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
                 ? poolBinding.default_pool_id
                 : null
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
@@ -3042,8 +3043,8 @@ export function createPanelHandler(ctx) {
           }
           const defaultConc = Number(
             ctx.routingConfig?.concurrency?.default_key_concurrency ??
-              ctx.routingConfig?.concurrency?.default_max_per_account ??
-              20,
+            ctx.routingConfig?.concurrency?.default_max_per_account ??
+            20,
           )
           const rec = apiKeyStore.create({
             name: body?.name,
@@ -3148,18 +3149,18 @@ export function createPanelHandler(ctx) {
           const poolBinding =
             ident.role === 'admin' && hasUnifiedPoolPatch
               ? normalizeKeyPoolBindingInput(body || {}, {
-                  current: currentRec,
-                  partial: true,
-                  poolsRepo: schedPoolsRepo,
-                })
+                current: currentRec,
+                partial: true,
+                poolsRepo: schedPoolsRepo,
+              })
               : null
           const input = normalizePanelApiKeyInput(body || {}, req)
           const tierCfg =
             ident.role === 'admin'
               ? normalizeMultiTierKeyConfig(
-                  { ...body, user_id: currentRec?.user_id },
-                  { partial: true, current: currentRec },
-                )
+                { ...body, user_id: currentRec?.user_id },
+                { partial: true, current: currentRec },
+              )
               : null
           const effectiveCategory = tierCfg ? tierCfg.category : (body?.category ?? currentRec?.category)
           const isApi = isApiCategory(effectiveCategory)
@@ -3182,8 +3183,8 @@ export function createPanelHandler(ctx) {
           if (ident.role === 'admin' && poolBinding) {
             scopeInput.vm_pool_id =
               reqGroupType !== 'gemini' &&
-              poolBinding.default_pool_id &&
-              /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
+                poolBinding.default_pool_id &&
+                /^pool_[a-f0-9]{8}$/.test(poolBinding.default_pool_id)
                 ? poolBinding.default_pool_id
                 : null
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
@@ -3331,7 +3332,7 @@ export function createPanelHandler(ctx) {
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         try {
           new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
-        } catch {}
+        } catch { }
         return json(res, 200, { ok: true, deleted: id })
       }
 
@@ -3661,7 +3662,7 @@ export function createPanelHandler(ctx) {
                 if (!tenant) jobs.unshift(usageRead({ kind: 'repo', method: 'totals' }))
                 const out = await Promise.all(jobs)
                 if (tenant) [buckets, window] = out
-                else [totals, buckets, window] = out
+                else[totals, buckets, window] = out
               } catch (err) {
                 console.warn(`[sqlite-pool] repo.stats: ${err?.message || err}`)
               }
@@ -3768,9 +3769,9 @@ export function createPanelHandler(ctx) {
         const data =
           typeof view.filterOptionsAsync === 'function'
             ? await view.filterOptionsAsync(
-                { owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('filterOptions', o) },
-              )
+              { owner_user_id: tenantId(), bypass },
+              { baseLoader: (o) => readView('filterOptions', o) },
+            )
             : await readView('filterOptions', { owner_user_id: tenantId() })
         return json(res, 200, panel.ok(data))
       }
@@ -3789,9 +3790,9 @@ export function createPanelHandler(ctx) {
         const data =
           typeof view.activeSessionsAsync === 'function'
             ? await view.activeSessionsAsync(
-                { minutes, limit, owner_user_id: tenantId(), bypass },
-                { baseLoader: (o) => readView('activeSessions', o) },
-              )
+              { minutes, limit, owner_user_id: tenantId(), bypass },
+              { baseLoader: (o) => readView('activeSessions', o) },
+            )
             : await readView('activeSessions', { minutes, limit, owner_user_id: tenantId() })
         return json(res, 200, panel.ok(data))
       }
@@ -3804,9 +3805,9 @@ export function createPanelHandler(ctx) {
         const data =
           typeof view.overviewAsync === 'function'
             ? await view.overviewAsync(
-                { tz, owner_user_id: owner, bypass },
-                { baseLoader: (o) => readView('overview', o) },
-              )
+              { tz, owner_user_id: owner, bypass },
+              { baseLoader: (o) => readView('overview', o) },
+            )
             : await readView('overview', { tz, owner_user_id: owner })
         return json(res, 200, panel.ok(data))
       }
@@ -3831,7 +3832,7 @@ export function createPanelHandler(ctx) {
         const load = async () =>
           panel.ok(
             (await readUsage('stats', 'statistics', [{ range, dimension, tz, owner_user_id }])) ??
-              new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
+            new StatisticsRepo(getDb()).statistics({ range, dimension, tz, owner_user_id }),
           )
         if (owner_user_id) {
           const snap = await getCacheRuntime().dashboard.getOrLoadSnapshot('stats-filtered', cacheKey, load, {
@@ -3868,7 +3869,7 @@ export function createPanelHandler(ctx) {
         const load = async () =>
           panel.ok(
             (await readUsage('stats', 'leaderboard', [{ range, scope, limit, tz, owner_user_id }])) ??
-              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
+            new StatisticsRepo(getDb()).leaderboard({ range, scope, limit, tz, owner_user_id }),
           )
         const customLimit = limit != null && limit !== '' && !['10', '20'].includes(String(limit))
         if (owner_user_id || customLimit) {
@@ -4102,12 +4103,12 @@ export function createPanelHandler(ctx) {
           visibleVmIds:
             ident.role === 'user'
               ? () =>
-                  new Set(
-                    filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
-                      role: ident.role,
-                      userId: ownerUserId,
-                    }).map((vm) => vm.id),
-                  )
+                new Set(
+                  filterVmsForPanel(listVms(cfg.paths.project, ctx.routingConfig), {
+                    role: ident.role,
+                    userId: ownerUserId,
+                  }).map((vm) => vm.id),
+                )
               : null,
         })
       }
@@ -4327,11 +4328,18 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/kernels/install/cancel') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
+        const batch = body?.batch === true
+        if (body?.all === true) {
+          const cancelled = cancelAllKernelInstalls({
+            allow: (vmId) => !userMissesVmId(req, cfg.paths.project, vmId),
+          })
+          return json(res, 200, panel.ok({ ok: true, cancelled }))
+        }
         const id = typeof body?.id === 'string' ? body.id : ''
         if (!id) return json(res, 400, { ok: false, error: { code: 'vm_id_required', message: '请选择虚拟机' } })
         if (userMissesVmId(req, cfg.paths.project, id))
           return json(res, 403, { ok: false, error: { code: 'forbidden', message: '无权管理所选虚拟机' } })
-        const result = cancelKernelInstall(id)
+        const result = cancelKernelInstall(id, { batch })
         if (!result.ok) return json(res, 404, { ok: false, error: { code: result.code, message: result.error } })
         return json(res, 200, panel.ok(result))
       }
@@ -5331,7 +5339,7 @@ export function createPanelHandler(ctx) {
                   : slotPolicyResult.code?.startsWith('license_')
                     ? 403
                     : slotPolicyResult.code === 'gpt_engine_forbidden' ||
-                        slotPolicyResult.code === 'crag_debian13_crag_only'
+                      slotPolicyResult.code === 'crag_debian13_crag_only'
                       ? 400
                       : 503
               return json(res, status, {
@@ -5405,8 +5413,8 @@ export function createPanelHandler(ctx) {
                 raised.code === 'vm_not_found'
                   ? 404
                   : raised.code === 'invalid_memory' ||
-                      raised.code === 'memory_not_increased' ||
-                      raised.code === 'kvm_memory_raise_forbidden'
+                    raised.code === 'memory_not_increased' ||
+                    raised.code === 'kvm_memory_raise_forbidden'
                     ? 400
                     : 502
               return json(res, status, {
@@ -5508,7 +5516,7 @@ export function createPanelHandler(ctx) {
           let base = 0
           try {
             base = successCountSince(getDb(), id, vm.policy?.warmup?.started_at || null) || 0
-          } catch {}
+          } catch { }
           const segment = startWarmup(vm, {
             targetRpm: Number.isFinite(targetRpm) ? targetRpm : cfg2.target_rpm,
             baseSuccessRequests: vm.policy?.warmup ? 0 : base,
@@ -5896,31 +5904,31 @@ export function createPanelHandler(ctx) {
           // Detach this VM only — do not unbind other slots sharing the SOCKS5.
           try {
             proxyPool.unbindVm(id)
-          } catch {}
+          } catch { }
           try {
             fs.rmSync(path.join(cfg.paths.project, 'vms', id), { recursive: true, force: true })
-          } catch {}
+          } catch { }
           fs.unlinkSync(vmPath)
           invalidateVmSlotReadCache(cfg.paths.project, id)
           try {
             vmTestSchedule.remove(id)
-          } catch {}
+          } catch { }
           if (active === id) {
             clearActiveVm(cfg.paths.project)
             try {
               clearActiveVmFromDb()
-            } catch {}
+            } catch { }
             try {
               reloadActiveVm(cfg)
-            } catch {}
+            } catch { }
           }
           try {
             removeVmFromDb(id)
-          } catch {}
+          } catch { }
           try {
             const chat = path.join(cfg.paths.project, 'vms', `${id}-chat.json`)
             if (fs.existsSync(chat)) fs.unlinkSync(chat)
-          } catch {}
+          } catch { }
           return json(
             res,
             200,
@@ -5949,7 +5957,7 @@ export function createPanelHandler(ctx) {
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
           try {
             invalidateLiveCredentialCache()
-          } catch {}
+          } catch { }
           if (!hasBoundExit(vm.proxy)) {
             try {
               const allocated = proxyPool.allocateForVm(id)
@@ -5957,13 +5965,13 @@ export function createPanelHandler(ctx) {
                 bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
                 adoptVmProxyBinding(vm, getVm(cfg.paths.project, id))
               }
-            } catch {}
+            } catch { }
           }
           if (!hasBoundExit(vm.proxy)) {
             vm =
               (patchVmRecord(cfg.paths.project, id, { status: 'stopped' }),
-              markUnschedulable(cfg.paths.project, id, 'proxy_required'),
-              getVm(cfg.paths.project, id)) || vm
+                markUnschedulable(cfg.paths.project, id, 'proxy_required'),
+                getVm(cfg.paths.project, id)) || vm
             return json(res, 409, {
               ok: false,
               error: { code: 'proxy_required', message: 'No healthy SOCKS5 is available for this VM' },
@@ -5975,10 +5983,10 @@ export function createPanelHandler(ctx) {
           if (!boot.ok) {
             vm =
               (patchVmRecord(cfg.paths.project, id, { status: 'stopped' }),
-              markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', {
-                message: String(boot.error || 'runtime start failed').slice(0, 240),
-              }),
-              getVm(cfg.paths.project, id)) || vm
+                markUnschedulable(cfg.paths.project, id, 'runtime_start_failed', {
+                  message: String(boot.error || 'runtime start failed').slice(0, 240),
+                }),
+                getVm(cfg.paths.project, id)) || vm
             if (gone.action !== 'absent') {
               return json(res, 500, {
                 ok: false,
@@ -6001,8 +6009,8 @@ export function createPanelHandler(ctx) {
           }
           vm =
             (patchVmRecord(cfg.paths.project, id, { status: 'running' }),
-            mode === 'keep' ? null : markUnschedulable(cfg.paths.project, id, 'no_credential'),
-            getVm(cfg.paths.project, id)) || vm
+              mode === 'keep' ? null : markUnschedulable(cfg.paths.project, id, 'no_credential'),
+              getVm(cfg.paths.project, id)) || vm
           return json(
             res,
             200,
@@ -6047,7 +6055,7 @@ export function createPanelHandler(ctx) {
                 fs.rmSync(file, { force: true })
                 removed.push(path.relative(cfg.paths.project, file))
               }
-            } catch {}
+            } catch { }
           }
           const vm =
             patchVmRecord(cfg.paths.project, id, (record) => {
@@ -6068,7 +6076,7 @@ export function createPanelHandler(ctx) {
             }) || prev
           try {
             invalidateLiveCredentialCache()
-          } catch {}
+          } catch { }
           // The kernel still holds the old token in memory: stop it, then bring a
           // credential-less kernel back so the slot matches an empty slot.
           const kernel = { stopped: false, restarted: false, error: null }
@@ -6088,7 +6096,7 @@ export function createPanelHandler(ctx) {
             const repo = ctx.accountQuota?.repo
             const row = repo && typeof repo.get === 'function' ? repo.get(id) : null
             if (row && typeof repo.save === 'function') repo.save({ ...row, email: null, name: id })
-          } catch {}
+          } catch { }
           const saved = getVm(cfg.paths.project, id) || vm
           return json(
             res,
@@ -6120,7 +6128,7 @@ export function createPanelHandler(ctx) {
         applyOfficialFingerprintToVm(vmPath, path.join(cfg.paths.project, 'vms', id, 'cli-home'))
         try {
           vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-        } catch {}
+        } catch { }
         return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/reconcile-fingerprint$/.test(p)) {
@@ -6304,7 +6312,7 @@ export function createPanelHandler(ctx) {
               if (tzSync?.ok && vm.status === 'running' && vm.runtime?.type === 'kvm') {
                 await pushLiveSlotTimezoneSync(cfg.paths.project, vm, tzSync).catch(() => null)
               }
-            } catch {}
+            } catch { }
           }
           let service
           if (unsupported) {
@@ -6676,7 +6684,7 @@ export function createPanelHandler(ctx) {
         // No node named: auto placement may still pick one by memory/load headroom.
         // Only for admin Docker creates whose exit is not pinned to this host.
         let placement = null
-        let releasePlacement = () => {}
+        let releasePlacement = () => { }
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
@@ -6996,7 +7004,7 @@ export function createPanelHandler(ctx) {
                 ownerUserId: vm.owner_user_id || null,
                 role: ident.role,
               })
-            } catch (e) {}
+            } catch (e) { }
           }
           if (allocated) {
             bindVmProxy(cfg.paths.project, id, proxyPool.getProxyForVm(id))
@@ -7026,7 +7034,7 @@ export function createPanelHandler(ctx) {
         if (!startError && body.activate === true) {
           try {
             activateVmSlot(id)
-          } catch (e) {}
+          } catch (e) { }
         }
         const createBindSubscription =
           !req.apiKeyKind && ident.role === 'admin' && !!ident.user && sameOriginPost(req, cfg.base_url)
@@ -7636,7 +7644,7 @@ export function createPanelHandler(ctx) {
         }
         try {
           invalidateLiveCredentialCache()
-        } catch {}
+        } catch { }
         return json(
           res,
           200,
@@ -7717,7 +7725,7 @@ export function createPanelHandler(ctx) {
         }
         try {
           invalidateLiveCredentialCache()
-        } catch {}
+        } catch { }
         return json(
           res,
           200,
@@ -7787,7 +7795,7 @@ export function createPanelHandler(ctx) {
                   description: tok.description || 'oauth_revoked',
                   status: tok.status || null,
                 })
-              } catch {}
+              } catch { }
             }
             const message =
               tok.error === 'oauth_revoked'
@@ -7804,7 +7812,7 @@ export function createPanelHandler(ctx) {
           ctx.poolScheduler?.unrestCodexNode?.(id)
           try {
             persistCodexCredentialState(cfg.paths.project, id, { error: null })
-          } catch {}
+          } catch { }
           return json(res, 200, panel.ok({ ok: true, refreshed: true, platform: 'openai' }))
         }
         if (isApiKeyMode(vm?.claude?.mode)) {
@@ -7850,7 +7858,7 @@ export function createPanelHandler(ctx) {
           if (typeof ctx.geminiScheduler?.catalog === 'function') {
             geminiCatalog = await ctx.geminiScheduler.catalog()
           }
-        } catch {}
+        } catch { }
         const catalog = {
           anthropic: listPlatformCatalogModels('anthropic'),
           openai: listPlatformCatalogModels('openai'),
@@ -7878,7 +7886,7 @@ export function createPanelHandler(ctx) {
           if (typeof ctx.geminiScheduler?.catalog === 'function') {
             geminiCatalog = await ctx.geminiScheduler.catalog()
           }
-        } catch {}
+        } catch { }
         const catalog = {
           anthropic: listPlatformCatalogModels('anthropic'),
           openai: listPlatformCatalogModels('openai'),
@@ -8147,9 +8155,9 @@ export function createPanelHandler(ctx) {
         if (!result.ok) {
           const status =
             result.error === 'no_codex_slot' ||
-            result.error === 'proxy_required' ||
-            result.error === 'invalid_request' ||
-            result.error === 'invalid_catalog_version'
+              result.error === 'proxy_required' ||
+              result.error === 'invalid_request' ||
+              result.error === 'invalid_catalog_version'
               ? 400
               : 502
           return json(res, status, {

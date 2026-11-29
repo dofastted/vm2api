@@ -324,6 +324,7 @@ function parseInspectStdout(name, stdout) {
     restartPolicy,
     securityOpts,
     init,
+    imageId,
   ] = stdout.split('|')
   // Docker reports Running=true during a restart-policy backoff; nothing can be exec'd there.
   const crashLooping = restarting === 'true'
@@ -336,6 +337,7 @@ function parseInspectStdout(name, stdout) {
     networkMode: networkMode || null,
     startedAt: startedAt || null,
     image: image || null,
+    imageId: imageId || null,
     hostname: hostname || null,
     runtime: String(runtime || '').trim() || null,
     role: String(role || '').trim() || null,
@@ -346,7 +348,27 @@ function parseInspectStdout(name, stdout) {
 }
 
 const INSPECT_FORMAT =
-  '{{.State.Running}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.State.StartedAt}}|{{.Config.Image}}|{{.Config.Hostname}}|{{index .Config.Labels "kin.vm.runtime"}}|{{index .Config.Labels "kin.vm.role"}}|{{.State.Restarting}}|{{.HostConfig.RestartPolicy.Name}}|{{json .HostConfig.SecurityOpt}}|{{.HostConfig.Init}}'
+  '{{.State.Running}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.State.StartedAt}}|{{.Config.Image}}|{{.Config.Hostname}}|{{index .Config.Labels "kin.vm.runtime"}}|{{index .Config.Labels "kin.vm.role"}}|{{.State.Restarting}}|{{.HostConfig.RestartPolicy.Name}}|{{json .HostConfig.SecurityOpt}}|{{.HostConfig.Init}}|{{.Image}}'
+
+export function resolveLocalImageId(image, { run = sh } = {}) {
+  const ref = String(image || '').trim()
+  if (!ref) return null
+  const r = run(['docker', 'image', 'inspect', '--format', '{{.Id}}', ref], { timeout: 5_000 })
+  if (!r.ok) return null
+  const id = String(r.stdout || '').trim()
+  return id || null
+}
+
+/** True when a local container's backing image ID differs from the host's current target tag ID. */
+export function slotContainerImageMismatch(existing, vm, { run = sh } = {}) {
+  if (!existing || !vm || vm.node_id) return false
+  const kvm = isKvmRuntime(vm)
+  if (kvm && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))) return false
+  const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
+  const targetImage = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
+  const targetImageId = resolveLocalImageId(targetImage, { run })
+  return !!(targetImageId && existing.imageId && existing.imageId !== targetImageId)
+}
 
 /**
  * @returns {{ status: 'found', container: object } | { status: 'missing' } | { status: 'error', error: string, code?: number }}
@@ -1101,13 +1123,22 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel 
 }
 
 /** Running slots survive Node deploy. Only an explicit recreate or a crash-looping container may docker rm -f. */
-export function shouldReplaceSlotContainer({ existing, recreate = false, network, image, runtime } = {}) {
+export function shouldReplaceSlotContainer({
+  existing,
+  recreate = false,
+  network,
+  image,
+  imageId = null,
+  runtime,
+} = {}) {
   if (!existing) return false
   if (recreate === true) return true
   if (existing.restarting) return true
   if (existing.running) return false
   const wrongNet = network != null && existing.networkMode && existing.networkMode !== network
-  const wrongImg = image != null && existing.image && existing.image !== image
+  const wrongImg =
+    (image != null && existing.image && existing.image !== image) ||
+    (imageId != null && existing.imageId && existing.imageId !== imageId)
   const haveRuntime = existing.runtime || 'docker'
   const wrongRuntime = runtime != null && haveRuntime !== runtime
   return !!(wrongNet || wrongImg || wrongRuntime)
@@ -1921,12 +1952,14 @@ async function startVmRuntimeAdmitted(
     fs.chownSync(home, runtimeUidNum(vm), Number(GID))
   } catch {}
 
+  const localImageId = !pinnedKvmImage && existing && !existing.running ? resolveLocalImageId(image) : null
   let replaceContainer =
     shouldReplaceSlotContainer({
       existing,
       recreate: replace,
       network: slotNetworkForVm(vm),
       image,
+      imageId: localImageId,
       runtime: runtimeKind(vm),
     }) ||
     (kvm && existing && kvmContainerEnvIncomplete(name, { run: sh }))

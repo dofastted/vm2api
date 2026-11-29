@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { describeKernelCatalog, reserveKernelInstallCache } from '../admin/kernel-catalog.mjs'
 import { isCragPayloadTag } from '../admin/release-kernel.mjs'
 import { isReleaseTag } from '../admin/release.mjs'
-import { cancelRustKernelStart, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
+import { cancelRustKernelStart, restartRustKernel, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 import {
   applyHold,
   applyClearHold,
@@ -25,7 +25,14 @@ import { slotExec, startSlotReady, stopSlot } from './slot-runtime.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane } from './slot-engine.mjs'
 import { vmCliHomePath } from './execution-context.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
-import { inspectInstalledCragEntry, officialCcUidGid, suspendVmRuntimeRestart } from './vm-runtime.mjs'
+import {
+  containerName,
+  inspectContainer,
+  inspectInstalledCragEntry,
+  officialCcUidGid,
+  slotContainerImageMismatch,
+  suspendVmRuntimeRestart,
+} from './vm-runtime.mjs'
 import { isCustomKvmMode, isCustomOsSlot, resolveHostSharedStoreDir } from './custom-os-runtime.mjs'
 import {
   cragSlotArch,
@@ -177,10 +184,10 @@ function prepareCragRollback(projectRoot, vm, routing, licenseCheck) {
   }
 }
 
-async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bootAttempted }) {
+async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bootAttempted, hotReload = false }) {
   const current = getVm(projectRoot, vm.id)
   if (!current) return null
-  if (bootAttempted) {
+  if (bootAttempted && !hotReload) {
     const halt = await (ops.stopSlot || stopSlot)(current)
     if (!halt?.ok) return null
     const policy = await (ops.suspendVmRuntimeRestart || suspendVmRuntimeRestart)(current)
@@ -215,11 +222,18 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   })
   if (!prior) return null
   try {
-    const boot = await (ops.startSlotReady || startSlotReady)(prior, projectRoot, {
-      routing,
-      allowMissingCredential: true,
-      useInstalledCrag: true,
-    })
+    const boot = hotReload
+      ? await (async () => {
+        const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, prior), {
+          allowMissingCredential: true,
+        })
+        return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
+      })()
+      : await (ops.startSlotReady || startSlotReady)(prior, projectRoot, {
+        routing,
+        allowMissingCredential: true,
+        useInstalledCrag: true,
+      })
     if (
       healthy(boot) &&
       boot.rust?.ok === true &&
@@ -336,17 +350,31 @@ const CANCELLED = 'kernel_install_cancelled'
 const activeInstalls = new Map()
 
 /**
- * Force-cancel one VM's install. Frees the kernel cache reservation at once so other
- * VMs can install, aborts a pending kernel start, and stops the installer at its next
- * checkpoint. A slot already stopped is left stopped under maintenance for review.
+ * Force-cancel one VM's install (or the whole enclosing batch when `batch: true`).
+ * Frees the kernel cache reservation at once so other VMs can install, aborts a pending
+ * kernel start, and stops the installer at its next checkpoint.
  */
-export function cancelKernelInstall(vmId) {
+export function cancelKernelInstall(vmId, { batch = false } = {}) {
   const active = activeInstalls.get(String(vmId || ''))
   if (!active) return { ok: false, code: 'kernel_install_not_running', error: '该虚拟机没有进行中的安装' }
   active.control.cancelled = true
+  if (batch && active.batch) active.batch.cancelled = true
   active.releaseCache?.()
   cancelRustKernelStart(vmId)
-  return { ok: true, id: vmId, kernel: active.kernel, phase: active.phase() }
+  return { ok: true, id: vmId, kernel: active.kernel, phase: active.phase(), ...(batch ? { batch: true } : {}) }
+}
+
+export function cancelAllKernelInstalls({ allow = null } = {}) {
+  const cancelled = []
+  for (const [id, active] of activeInstalls.entries()) {
+    if (typeof allow === 'function' && !allow(id)) continue
+    active.control.cancelled = true
+    if (active.batch) active.batch.cancelled = true
+    active.releaseCache?.()
+    cancelRustKernelStart(id)
+    cancelled.push({ id, kernel: active.kernel, phase: active.phase() })
+  }
+  return cancelled
 }
 
 export function listActiveKernelInstalls() {
@@ -380,11 +408,17 @@ export async function installKernelTargets({
       ...selection,
     }
   }
+  const batch = { cancelled: false }
   const items = []
   for (const target of targets) {
+    if (batch.cancelled) {
+      items.push(failure(target, CANCELLED, '批量安装已取消', false))
+      continue
+    }
     const file = path.join(projectRoot, 'vms', `${target.id}.json`)
     items.push(
       await withVmLock(file, async () => {
+        if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
         let held = false
         let stopped = false
         let stoppedPersisted = false
@@ -401,6 +435,7 @@ export async function installKernelTargets({
         const control = { cancelled: false }
         const active = {
           control,
+          batch,
           kernel: target.kernel,
           started_at: new Date().toISOString(),
           phase: () => phase,
@@ -473,7 +508,7 @@ export async function installKernelTargets({
               if (slotArch !== 'amd64') {
                 try {
                   hasAmd64 = Boolean(cragV2PackageRoot(projectRoot, 'amd64'))
-                } catch {}
+                } catch { }
               }
               return failure(
                 target,
@@ -632,31 +667,56 @@ export async function installKernelTargets({
               }
             }
             if (cancelled()) return cancelled()
-            phase = 'kernel_stop_failed'
-            const halt = await (ops.stopSlot || stopSlot)(vm)
-            if (!halt?.ok) {
-              interrupted = !!vm.node_id && INTERRUPTED_COMMAND.test(halt?.code || '')
-              return failure(target, halt?.code || phase, halt?.error || '虚拟机停止失败')
+            const runningContainer =
+              !clusterVm && isKvmRuntime(vm) && vm.status === 'running'
+                ? (ops.inspectContainer || inspectContainer)(containerName(vm.id))
+                : null
+            const containerImageOutdated =
+              !clusterVm && isKvmRuntime(vm)
+                ? (ops.slotContainerImageMismatch || slotContainerImageMismatch)(runningContainer, vm) === true
+                : false
+            hotReload =
+              updateExisting &&
+              target.kernel === 'crag' &&
+              vm.status === 'running' &&
+              !resumeId &&
+              !clusterVm &&
+              isKvmRuntime(vm) &&
+              isCustomKvmMode({ vm }) &&
+              resolveKernelDataplane(vm, routing) === 'crag' &&
+              runningContainer?.running === true &&
+              !containerImageOutdated
+
+            let candidate
+            if (!hotReload) {
+              phase = 'kernel_stop_failed'
+              const halt = await (ops.stopSlot || stopSlot)(vm)
+              if (!halt?.ok) {
+                interrupted = !!vm.node_id && INTERRUPTED_COMMAND.test(halt?.code || '')
+                return failure(target, halt?.code || phase, halt?.error || '虚拟机停止失败')
+              }
+              stopped = true
+              // Commit STOPPED immediately, even if replacement or config subsequently fails.
+              // Re-read owned fields instead of overwriting credentials changed during drain.
+              phase = 'kernel_stop_persist_failed'
+              const halted = patchVmRecord(projectRoot, target.id, (record) => {
+                record.status = 'stopped'
+                record.runtime = { ...record.runtime, ...halt.runtime, stopped: true, pid: null, ip: null }
+              })
+              if (!halted) return failure(target, 'vm_not_found', '虚拟机记录已移除', true)
+              stoppedPersisted = true
+              phase = 'kernel_restart_policy_failed'
+              // The node's stop operation already disables restart on its own daemon.
+              const policy = clusterVm
+                ? { ok: true }
+                : await (ops.suspendVmRuntimeRestart || suspendVmRuntimeRestart)(halted)
+              if (!policy?.ok)
+                return failure(target, policy?.code || phase, policy?.error || '无法关闭容器自动重启', true)
+              restartSuspended = true
+              candidate = desiredVm(halted, target.kernel)
+            } else {
+              candidate = desiredVm(vm, target.kernel)
             }
-            stopped = true
-            // Commit STOPPED immediately, even if replacement or config subsequently fails.
-            // Re-read owned fields instead of overwriting credentials changed during drain.
-            phase = 'kernel_stop_persist_failed'
-            const halted = patchVmRecord(projectRoot, target.id, (record) => {
-              record.status = 'stopped'
-              record.runtime = { ...record.runtime, ...halt.runtime, stopped: true, pid: null, ip: null }
-            })
-            if (!halted) return failure(target, 'vm_not_found', '虚拟机记录已移除', true)
-            stoppedPersisted = true
-            phase = 'kernel_restart_policy_failed'
-            // The node's stop operation already disables restart on its own daemon.
-            const policy = clusterVm
-              ? { ok: true }
-              : await (ops.suspendVmRuntimeRestart || suspendVmRuntimeRestart)(halted)
-            if (!policy?.ok)
-              return failure(target, policy?.code || phase, policy?.error || '无法关闭容器自动重启', true)
-            restartSuspended = true
-            const candidate = desiredVm(halted, target.kernel)
             const owner = officialCcUidGid(target.id)
             phase = 'kernel_materialize_failed'
             // Pull publishes immutable packages by a synchronous pointer swap. Observe the
@@ -667,10 +727,10 @@ export async function installKernelTargets({
                 target,
                 installedProduct?.code || 'kernel_package_missing',
                 installedProduct?.error || '内核缓存已变化，请重新拉取',
-                true,
+                stopped,
               )
             }
-            const changedBeforeMaterialize = checkPin(installedProduct, true)
+            const changedBeforeMaterialize = checkPin(installedProduct, stopped)
             if (changedBeforeMaterialize) return changedBeforeMaterialize
             let bindingRelease
             if (target.kernel !== 'crag' && typeof releaseStoppedBinding === 'function') {
@@ -679,14 +739,19 @@ export async function installKernelTargets({
                 record.dataplane = candidate.dataplane
                 delete record.crag_kernel_version
               })
-              if (!selected) return failure(target, 'vm_not_found', '虚拟机记录已移除', true)
+              if (!selected) return failure(target, 'vm_not_found', '虚拟机记录已移除', stopped)
               // Replacing the preinstalled CRAG package can replace its trust key.
               // Revoke the old permit while that verified package is still present.
               phase = 'crag_subscription_release_failed'
               try {
                 bindingRelease = await releaseStoppedBinding(selected)
               } catch (error) {
-                return failure(target, error.code || phase, 'CRAG 订阅绑定未能完成释放，请同步订阅状态后重试。', true)
+                return failure(
+                  target,
+                  error.code || phase,
+                  'CRAG 订阅绑定未能完成释放，请同步订阅状态后重试。',
+                  stopped,
+                )
               }
             }
             phase = 'kernel_materialize_failed'
@@ -694,12 +759,12 @@ export async function installKernelTargets({
             const laid = baked
               ? await (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel)
               : await (ops.materializeResolvedKernel || materializeResolvedKernel)(projectRoot, candidate, {
-                  ...owner,
-                  routing,
-                })
+                ...owner,
+                routing,
+              })
             if (!laid?.ok) {
               interrupted = baked && INTERRUPTED_COMMAND.test(laid?.code || '')
-              return failure(target, laid?.code || phase, laid?.error || '内核文件安装失败', true)
+              return failure(target, laid?.code || phase, laid?.error || '内核文件安装失败', stopped)
             }
             phase = 'kernel_seed_failed'
             const candidateHost = slotHost(candidate)
@@ -713,7 +778,7 @@ export async function installKernelTargets({
               timezone: candidate.timezone,
               publish: false,
             })
-            if (!config?.configPath) return failure(target, phase, '内核配置生成失败', true)
+            if (!config?.configPath) return failure(target, phase, '内核配置生成失败', stopped)
             if (target.kernel === 'crag' && !baked) prepareNativeDirectories(config.runDir, owner)
             phase = 'kernel_selection_persist_failed'
             const installedManifest =
@@ -747,7 +812,7 @@ export async function installKernelTargets({
                 installed_at: new Date().toISOString(),
               }
             })
-            if (!saved) return failure(target, 'vm_not_found', '虚拟机记录已移除', true)
+            if (!saved) return failure(target, 'vm_not_found', '虚拟机记录已移除', stopped)
             if (cancelled()) return cancelled()
             if (keepStopped) {
               patchVmRecord(projectRoot, target.id, clearInstallHold)
@@ -765,13 +830,21 @@ export async function installKernelTargets({
             }
             phase = 'kernel_start_failed'
             bootAttempted = true
-            const boot = await (ops.startSlotReady || startSlotReady)(saved, projectRoot, {
-              routing,
-              ...(target.kernel === 'crag' && {
-                allowMissingCredential: true,
-                ...(!baked && { useInstalledCrag: true }),
-              }),
-            })
+            const boot = hotReload
+              ? await (async () => {
+                const rust = await (ops.restartRustKernel || restartRustKernel)(slotExec(projectRoot, saved), {
+                  allowMissingCredential: true,
+                })
+                return { ok: rust?.ok === true, rust_ok: rust?.ok === true, rust }
+              })()
+              : await (ops.startSlotReady || startSlotReady)(saved, projectRoot, {
+                routing,
+                ...(containerImageOutdated ? { recreate: true } : {}),
+                ...(target.kernel === 'crag' && {
+                  allowMissingCredential: true,
+                  ...(!baked && { useInstalledCrag: true }),
+                }),
+              })
             if (cancelled()) return cancelled()
             if (!healthy(boot) || (target.kernel === 'crag' && boot.rust?.skipped === true)) {
               interrupted = baked && INTERRUPTED_COMMAND.test(boot?.code || '')
@@ -783,7 +856,7 @@ export async function installKernelTargets({
                 reason: boot?.rust?.rust?.reason || boot?.rust?.reason || null,
                 at: new Date().toISOString(),
               }
-              return failure(target, bootFailure.code, bootFailure.error, true)
+              return failure(target, bootFailure.code, bootFailure.error, stopped)
             }
             phase = 'kernel_running_persist_failed'
             const running = patchVmRecord(projectRoot, target.id, (record) => markRunning(record, boot, projectRoot))
@@ -804,6 +877,7 @@ export async function installKernelTargets({
               ...(bindingRelease?.reclaim_pending && { reclaim_pending: true }),
             }
           }
+          let hotReload = false
           const run = async () => {
             let result
             let thrown
@@ -812,14 +886,22 @@ export async function installKernelTargets({
             } catch (error) {
               thrown = error
             }
-            if (rollback && stopped && !installed && restartSuspended) {
+            if (rollback && !installed && ((stopped && restartSuspended) || hotReload)) {
               let recovered
               try {
-                recovered = await restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bootAttempted })
+                recovered = await restoreCragRollback({
+                  projectRoot,
+                  vm,
+                  rollback,
+                  routing,
+                  ops,
+                  bootAttempted,
+                  hotReload,
+                })
               } catch {
                 // Keep the maintenance hold and the verified backup for an operator.
               }
-              const failed = result || failure(target, thrown?.code || phase, '新内核安装或启动失败', true)
+              const failed = result || failure(target, thrown?.code || phase, '新内核安装或启动失败', stopped)
               if (recovered) {
                 installed = true
                 stopped = false
@@ -842,11 +924,11 @@ export async function installKernelTargets({
           return result.id === target.id
             ? result
             : failure(
-                target,
-                result.code || 'crag_runtime_admission_failed',
-                ADMISSION_ERRORS.get(result.code) || result.error || 'CRAG 运行准入失败',
-                stopped,
-              )
+              target,
+              result.code || 'crag_runtime_admission_failed',
+              ADMISSION_ERRORS.get(result.code) || result.error || 'CRAG 运行准入失败',
+              stopped,
+            )
         } catch (error) {
           interrupted = clusterVm && INTERRUPTED_COMMAND.test(error?.code || '')
           return failure(
