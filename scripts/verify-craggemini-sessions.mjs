@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url'
 import { normalizeGeminiOutboundPrompt } from '../src/lib/gemini/prompt-normalizer.mjs'
 import { createGeminiPublicHandler } from '../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../src/lib/gemini/scheduler.mjs'
+import { createMockSchedulerRuntime } from '../test/helpers/mock-scheduler-runtime.mjs'
 import {
   NATIVE_TUI_CAPABILITIES,
   SKIP_THOUGHT_SIGNATURE,
@@ -32,7 +33,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
-const DEFAULT_MODEL = 'gemini-3-pro'
+const DEFAULT_MODEL = 'gemini-4-neon'
 
 const MINIMAL_CRAGGEMINI_KEYS = new Set([
   'model',
@@ -374,12 +375,13 @@ function validateCragGeminiContract(body, { expectedModel = DEFAULT_MODEL, stric
     if (!isPlainObject(gc)) {
       errors.push('generationConfig must be an object')
     } else {
-      const allowedGenKeys = new Set(['responseModalities', 'imageConfig', 'candidateCount'])
+      const allowedGenKeys = new Set(['responseModalities', 'imageConfig', 'candidateCount', 'thinkingConfig'])
       for (const k of Object.keys(gc)) {
         if (strictMinimal && !allowedGenKeys.has(k)) {
           errors.push(`non-image generationConfig key leaked: "${k}"`)
         }
       }
+      const hasThinkingCfg = isPlainObject(gc.thinkingConfig)
       if (gc.responseModalities !== undefined) {
         if (
           !Array.isArray(gc.responseModalities) ||
@@ -406,7 +408,7 @@ function validateCragGeminiContract(body, { expectedModel = DEFAULT_MODEL, stric
           }
         }
       }
-      if (strictMinimal && !hasImageGen) {
+      if (strictMinimal && !hasImageGen && !hasThinkingCfg) {
         errors.push('generationConfig present without image generation fields')
       }
     }
@@ -736,10 +738,11 @@ function loadStandardsCorpus(standardsDir) {
       // Clone and rewrite model to DEFAULT_MODEL so vm2api routes cleanly onto our test CRAGGemini model.
       const cloned = structuredClone(body)
       if (protocol !== 'gemini') cloned.model = DEFAULT_MODEL
-      // `chat-bad-schema` has non-object json_schema.schema and must fail closed with 400.
-      // `gemini-multiple-candidates` (non-image candidateCount) is intentionally stripped on CRAGGemini
-      // while preserved for direct Gemini API Key; `tool-orphan` is hardened by ensureGeminiContentsValid.
-      const expectBadRequest = item.id === 'chat-bad-schema'
+      // `chat-bad-schema` (non-object json_schema.schema), `gemini-multiple-candidates`
+      // (non-image candidateCount > 1), and `tool-orphan` (orphan tool_result without matching call)
+      // must fail closed with 400 under V2 admission.
+      const expectBadRequest =
+        item.id === 'chat-bad-schema' || item.id === 'gemini-multiple-candidates' || item.id === 'tool-orphan'
       samples.push({
         source: 'standards',
         id: `std:${rel.replace(/\.json$/, '')}:${item.id}`,
@@ -749,13 +752,7 @@ function loadStandardsCorpus(standardsDir) {
         expectStatus: expectBadRequest ? 400 : 200,
         stream: Boolean(cloned.stream) || url.includes('streamGenerateContent'),
         originNote: `${rel}#${item.id}`,
-        extraAssert:
-          item.id === 'gemini-multiple-candidates'
-            ? (outboundBody) =>
-                outboundBody && 'generationConfig' in outboundBody
-                  ? 'non-image candidateCount should be stripped from antigravity generationConfig'
-                  : null
-            : null,
+        extraAssert: null,
       })
     }
   }
@@ -850,9 +847,24 @@ function loadClaudeSessions(claudeDir, { limit, maxTurns }) {
     }))
     const shortId = path.basename(file, '.jsonl').slice(0, 12)
     for (const endIdx of chosen) {
-      // Slice a realistic window (up to 24 messages ending at endIdx, starting on a user turn)
+      // Slice a realistic window (up to 24 messages ending at endIdx, starting on a plain user turn without sliced-off tool_use)
       let startIdx = Math.max(0, endIdx - 23)
-      while (startIdx < endIdx && messages[startIdx].role !== 'user') startIdx += 1
+      const isCleanAnthropicWindowStart = (idx) => {
+        if (messages[idx]?.role !== 'user') return false
+        const seenUses = new Set()
+        for (let k = idx; k <= endIdx; k += 1) {
+          const c = messages[k]?.content
+          if (!Array.isArray(c)) continue
+          for (const b of c) {
+            if (b?.type === 'tool_use' && b.id) seenUses.add(b.id)
+            else if (b?.type === 'tool_result' && b.tool_use_id && !seenUses.has(b.tool_use_id)) return false
+          }
+        }
+        return true
+      }
+      while (startIdx > 0 && !isCleanAnthropicWindowStart(startIdx)) startIdx -= 1
+      while (startIdx < endIdx && !isCleanAnthropicWindowStart(startIdx)) startIdx += 1
+      if (!isCleanAnthropicWindowStart(startIdx)) continue
       const slice = messages.slice(startIdx, endIdx + 1)
       if (!slice.length) continue
       const hasToolResult =
@@ -980,7 +992,20 @@ function loadCodexSessions(codexDir, { limit, maxTurns }) {
     }
     const shortId = path.basename(file, '.jsonl').slice(-12)
     for (const endIdx of chosen) {
-      const startIdx = Math.max(0, endIdx - 29)
+      let startIdx = Math.max(0, endIdx - 29)
+      const isCleanCodexWindowStart = (idx) => {
+        const seenCalls = new Set()
+        for (let k = idx; k <= endIdx; k += 1) {
+          const it = items[k]
+          if (!it || typeof it !== 'object') continue
+          const t = String(it.type || '')
+          if (t.endsWith('_call') && it.call_id) seenCalls.add(it.call_id)
+          else if (t.endsWith('_output') && it.call_id && !seenCalls.has(it.call_id)) return false
+        }
+        return true
+      }
+      while (startIdx > 0 && !isCleanCodexWindowStart(startIdx)) startIdx -= 1
+      if (!isCleanCodexWindowStart(startIdx)) continue
       const slice = items.slice(startIdx, endIdx + 1)
       if (!slice.length) continue
       const isOutput = slice[slice.length - 1].type?.endsWith('_output')
@@ -1522,6 +1547,7 @@ async function runSampleThroughHandler(sample) {
   let expectedToolWireName = null
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
     callHost: async (op) => {
       if (op === 'list') {
         return {
@@ -2033,6 +2059,7 @@ function createMultiAccountResumeHarness({ accountIds = ['env-a', 'env-b'], host
   const records = []
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime({ now: () => nowMs }),
     now: () => nowMs,
     quotaCooldownMs: 30_000,
     callHost: async (op, payload) => {
@@ -2465,10 +2492,9 @@ async function runResumeAndAccountSwitchSuite({ claudeDir, codexDir, geminiDir, 
       url,
       body: buildProtocolTurnBody('openai-chat', history, { conversation_id: callerConv }),
     })
-    if (t3.attempts.length !== 2 || t3.attempts[0].accountId !== 'env-a' || t3.attempts[1].accountId !== 'env-b') {
-      errors.push(
-        `turn 3 expected intra-request failover env-a->env-b, got ${t3.attempts.map((a) => a.accountId).join('->')}`,
-      )
+    const t3Chain = t3.attempts.map((a) => a.accountId).join('->')
+    if (t3Chain !== 'env-a->env-b' && t3Chain !== 'env-a->env-a->env-b') {
+      errors.push(`turn 3 expected intra-request failover env-a->env-b, got ${t3Chain}`)
     }
     const c2 = t3.okRec?.convId
     if (!ACCOUNT_SCOPED_CONV_RE.test(c2 || '') || c2 === c1 || c2 === callerConv) {

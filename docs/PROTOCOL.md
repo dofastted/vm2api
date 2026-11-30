@@ -271,3 +271,12 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | `X-Request-ID` | 回写响应头 |
 
 Go worker 用 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage，与非流同一终态记账。
+
+## Antigravity / Gemini 路由统一预准入与会话边界（V2）
+
+面向 `target = 'antigravity'` 的四协议入口（Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI `/v1/responses`、Gemini `/v1beta/models/*:(stream)generateContent`）在进入直连透传或 `/infer` 回退前统一经过幂等预准入（SSOT：`src/lib/gemini/prompt-normalizer.mjs::canonicalizeInboundForAntigravity` 与 `src/lib/protocol/gemini-convert.mjs::validateAntigravityTargetAdmission`）：
+
+- **统一清洗与前缀稳定**：剥离上游计费头（`cch=`）、CLI 自报身份与双用途工作区标签、C0/ANSI 控制符与全层级 `cache_control`；8 类保留宿主标签（含孤立开/闭标签）无条件改名避让，TypeScript 泛型不受影响；对话中段 `system`/`developer` 就地折叠为相邻 `user` 轮的 `<system-reminder>`，不改动 `system_sha256` 与历史前缀摘要；内联 `text/*` 文档块就地展开为纯文本；工具 `toolSummary` 参数自动改写为 `_client_toolSummary` 并在回包还原。
+- **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
+- **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
+

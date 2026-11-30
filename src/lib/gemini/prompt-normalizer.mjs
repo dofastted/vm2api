@@ -11,6 +11,8 @@
  * - Copy-on-write: never mutates caller request objects or arrays in place.
  */
 
+import crypto from 'node:crypto'
+
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
 
 const FENCED_CODE_BLOCK_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/g
@@ -28,8 +30,13 @@ const HOST_RESERVED_TAG_MAP = Object.freeze({
   user_request: 'caller_request',
   user_rules: 'caller_user_rules',
   user_information: 'caller_user_information',
+  additional_metadata: 'caller_additional_metadata',
+  antigravity: 'caller_antigravity',
+  agy_internal: 'caller_agy_internal',
+  system_prompt_boundary: 'caller_system_prompt_boundary',
 })
-const HOST_RESERVED_TAG_RE = /<(identity|USER_REQUEST|user_rules|user_information)(\b[^>]*)>([\s\S]*?)<\/\1>/gi
+const HOST_RESERVED_OPEN_CLOSE_RE =
+  /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary)(\b[^>]*)>/gi
 
 const SECURITY_POLICY_ANCHOR_RE =
   /\b(?:dual-use|authorized\s+security|authorization\s+context|defensive\s+security|refuse\s+requests|malicious\s+purposes|pentest(?:ing)?|security\s+(?:testing|research|assessment))\b/i
@@ -497,12 +504,16 @@ export function detectCliFamily({ headers = {}, systemText = '', firstUserText =
 function deconflictHostReservedTags(text, appliedRules) {
   let matched = false
   const out = mapOutsideFencedCode(text, (segment) => {
-    HOST_RESERVED_TAG_RE.lastIndex = 0
-    return segment.replace(HOST_RESERVED_TAG_RE, (_full, tag, attrs, inner) => {
+    HOST_RESERVED_OPEN_CLOSE_RE.lastIndex = 0
+    return segment.replace(HOST_RESERVED_OPEN_CLOSE_RE, (full, slash, tag, attrs, offset) => {
+      const prevChar = offset > 0 ? segment[offset - 1] : ''
+      if (!slash && !attrs && /^[A-Z]/.test(tag) && /[A-Za-z0-9_]/.test(prevChar)) {
+        return full
+      }
       const mapped = HOST_RESERVED_TAG_MAP[String(tag).toLowerCase()]
-      if (!mapped) return _full
+      if (!mapped) return full
       matched = true
-      return `<${mapped}${attrs || ''}>${inner}</${mapped}>`
+      return `<${slash || ''}${mapped}${attrs || ''}>`
     })
   })
   if (matched) appliedRules.add('host_tag_deconflict')
@@ -788,7 +799,7 @@ function measureTextBytes(body) {
  */
 export function normalizeGeminiOutboundPrompt(
   body,
-  { target = 'antigravity', policy = {}, headers = {}, escapeSlashes = true } = {},
+  { target = 'antigravity', policy = {}, headers = {}, escapeSlashes = true, omitSystemPromptMode = false } = {},
 ) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { body, report: null }
@@ -850,14 +861,14 @@ export function normalizeGeminiOutboundPrompt(
   const systemOpts = {
     mode,
     preset,
-    deconflictHostTags: preset === 'official_full',
+    deconflictHostTags: preset === 'official_full' || omitSystemPromptMode === true,
     appliedRules,
   }
 
   let systemChanged = false
   if (globalPrompt) {
     const existing = extractSystemText(out.systemInstruction)
-    const merged = existing ? `${globalPrompt}\n\n${existing}` : globalPrompt
+    const merged = prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts)
     const normalizedMerged = normalizeSystemText(merged, systemOpts)
     if (normalizedMerged.trim()) {
       out.systemInstruction = { parts: [{ text: normalizedMerged }] }
@@ -892,7 +903,11 @@ export function normalizeGeminiOutboundPrompt(
   })
   if (nextTools.changed) out.tools = nextTools.value
 
-  out.system_prompt_mode = preset
+  if (omitSystemPromptMode) {
+    delete out.system_prompt_mode
+  } else {
+    out.system_prompt_mode = preset
+  }
   const charsAfter = measureTextBytes(out)
 
   return {
@@ -908,4 +923,1436 @@ export function normalizeGeminiOutboundPrompt(
       chars_delta: charsAfter - charsBefore,
     },
   }
+}
+
+function isPlainObj(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v))
+}
+
+function orderedDistinctStringsLocal(items) {
+  const seen = new Set()
+  const out = []
+  for (const item of items) {
+    if (typeof item !== 'string' || seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+/** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
+const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
+
+function agyBridgeClientAlias(param) {
+  return `_client_${param}`
+}
+
+/** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
+export function clientDeclaredAgyBridgeParam(schema, param) {
+  if (!AGY_BRIDGE_INJECTED_PARAMS.has(param) || !isPlainObj(schema)) return false
+  const props = isPlainObj(schema.properties) ? schema.properties : {}
+  return Object.hasOwn(props, param)
+}
+
+/**
+ * Rename client-declared tool parameters that collide with agy bridge injection so
+ * downstream schema merging does not duplicate `required` entries (#1915).
+ * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
+ */
+export function avoidAgyBridgeParamCollisions(schema) {
+  if (!isPlainObj(schema)) return schema
+  const out = { ...schema }
+  if (!isPlainObj(out.properties)) return out
+  const props = { ...out.properties }
+  const renames = new Map()
+  for (const key of Object.keys(props)) {
+    if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
+      const alias = agyBridgeClientAlias(key)
+      if (!Object.hasOwn(props, alias)) {
+        renames.set(key, alias)
+        props[alias] = props[key]
+        delete props[key]
+      }
+    }
+  }
+  out.properties = props
+  if (Array.isArray(out.required)) {
+    out.required = orderedDistinctStringsLocal(
+      out.required.map((n) => (typeof n === 'string' && renames.has(n) ? renames.get(n) : n)),
+    )
+  }
+  return out
+}
+
+/** Align historical `functionCall.args` with the forwarded schema before antigravity (#1915). */
+export function forwardAgyBridgeToolArgs(args, schema) {
+  if (!isPlainObj(args)) return args
+  let out = null
+  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
+    if (!clientDeclaredAgyBridgeParam(schema, name)) continue
+    const alias = agyBridgeClientAlias(name)
+    if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
+      const o = out ?? { ...args }
+      out = o
+      o[alias] = args[name]
+      delete o[name]
+    }
+  }
+  return out ?? args
+}
+
+/**
+ * Restore client parameter names after antigravity forwarding (#1915).
+ * Drops bare bridge-injected keys only when the caller did not declare that param in the tool schema.
+ */
+export function restoreAgyBridgeToolArgs(args, schema = null) {
+  if (!isPlainObj(args)) return args
+  let out = null
+  const touch = () => {
+    if (!out) out = { ...args }
+    return out
+  }
+  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
+    const alias = agyBridgeClientAlias(name)
+    const hasAlias = Object.hasOwn(args, alias)
+    const hasOrig = Object.hasOwn(args, name)
+    const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
+    if (hasAlias) {
+      const o = touch()
+      o[name] = args[alias]
+      delete o[alias]
+    } else if (hasOrig && !clientDeclared) {
+      const o = touch()
+      delete o[name]
+    }
+  }
+  return out || args
+}
+
+function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
+  if (!globalPrompt) return existing || ''
+  const normGlobal = normalizeSystemText(globalPrompt, {
+    ...systemOpts,
+    appliedRules: new Set(),
+  }).trim()
+  const trimmed = (existing || '').trim()
+  if (!trimmed) return globalPrompt
+  if (
+    trimmed === globalPrompt ||
+    trimmed.startsWith(`${globalPrompt}\n\n`) ||
+    (normGlobal && (trimmed === normGlobal || trimmed.startsWith(`${normGlobal}\n\n`)))
+  ) {
+    return trimmed
+  }
+  return `${globalPrompt}\n\n${trimmed}`
+}
+
+/**
+ * Top-level keys permitted to reach CRAGGemini after gateway canonicalization.
+ * Client session/internal control keys (`STRIPPED_CLIENT_CONTROL_KEYS`) and cosmetic
+ * non-ACP metadata keys (`STRIPPED_COSMETIC_KEYS`) are stripped explicitly; any
+ * remaining key outside `ALLOWED_ANTIGRAVITY_BODY_KEYS` is handled by `observe_strip_7d`.
+ */
+export const ALLOWED_ANTIGRAVITY_BODY_KEYS = new Set([
+  'model',
+  'stream',
+  'contents',
+  'messages',
+  'input',
+  'system',
+  'systemInstruction',
+  'instructions',
+  'system_prompt_mode',
+  'tools',
+  'toolConfig',
+  'tool_config',
+  'tool_choice',
+  'generationConfig',
+  'generation_config',
+  'web_search_options',
+  'thinking',
+  'thinking_budget',
+  'thinkingBudget',
+  'output_config',
+  'output_format',
+  'extra_body',
+  'include',
+  'text',
+  'stream_options',
+  'max_tokens',
+  'max_completion_tokens',
+  'max_output_tokens',
+  'max_tokens_to_sample',
+  'temperature',
+  'top_p',
+  'top_k',
+  'stop',
+  'stop_sequences',
+  'parallel_tool_calls',
+  'reasoning',
+  'reasoning_effort',
+  'response_format',
+  'modalities',
+  'store',
+  'truncation',
+  'service_tier',
+  'frequency_penalty',
+  'presence_penalty',
+  'seed',
+  'n',
+  'functions',
+  'function_call',
+  'effort',
+  'verbosity',
+  'max_tool_calls',
+])
+
+const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
+  'conversation_id',
+  'conversationId',
+  'previous_response_id',
+  'session_id',
+  'thread_id',
+  'conversation',
+  'prompt_cache_key',
+  'prompt_cache_retention',
+  'metadata',
+  'labels',
+  '_meta',
+  'crag_prompt',
+  'gateway_policy',
+  'restart_resume',
+  'request_id',
+  'system_prompt_mode',
+])
+
+const STRIPPED_COSMETIC_KEYS = new Set([
+  'safetySettings',
+  'safety_settings',
+  'cachedContent',
+  'cached_content',
+  'betas',
+  'anthropic_version',
+  'speed',
+  'context_management',
+  'user',
+  'safety_identifier',
+])
+
+function stripCacheControlDeep(node, stats) {
+  if (Array.isArray(node)) {
+    let changed = false
+    const next = node.map((item) => {
+      const cleaned = stripCacheControlDeep(item, stats)
+      if (cleaned !== item) changed = true
+      return cleaned
+    })
+    return changed ? next : node
+  }
+  if (!isPlainObj(node)) return node
+  let changed = false
+  const out = {}
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'cache_control') {
+      stats.count += 1
+      changed = true
+      continue
+    }
+    const cleaned = stripCacheControlDeep(v, stats)
+    if (cleaned !== v) changed = true
+    out[k] = cleaned
+  }
+  return changed ? out : node
+}
+
+function extractTextFromGenericContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const item of content) {
+    if (typeof item === 'string') parts.push(item)
+    else if (isPlainObj(item) && typeof item.text === 'string') parts.push(item.text)
+  }
+  return parts.join('\n')
+}
+
+function wrapMidTurnSystemReminder(rawText, { mode, appliedRules }) {
+  if (typeof rawText !== 'string' || !rawText) return ''
+  const cleaned = normalizeSystemText(rawText, {
+    mode,
+    deconflictHostTags: false,
+    appliedRules,
+  }).trim()
+  if (!cleaned) return ''
+  if (/^<system-reminder\b[^>]*>[\s\S]*<\/system-reminder>$/i.test(cleaned)) {
+    return cleaned
+  }
+  return `<system-reminder>\n${cleaned}\n</system-reminder>`
+}
+
+function decodeInlineTextDataUri(rawUrl, fallbackMime = '') {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null
+  const isTextMime = (m) => {
+    const clean = String(m || '')
+      .trim()
+      .toLowerCase()
+      .split(';')[0]
+      .trim()
+    return (
+      clean.startsWith('text/') ||
+      clean === 'application/json' ||
+      clean === 'application/ld+json' ||
+      clean === 'application/xml' ||
+      clean === 'application/x-yaml' ||
+      clean === 'application/yaml'
+    )
+  }
+  const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(rawUrl.trim())
+  if (m) {
+    const mime = m[1] || fallbackMime
+    if (!isTextMime(mime)) return null
+    try {
+      return m[2] ? Buffer.from(m[3].replace(/\s+/g, ''), 'base64').toString('utf8') : decodeURIComponent(m[3])
+    } catch {
+      return null
+    }
+  }
+  if (isTextMime(fallbackMime) && !/^(?:https?|gs|file):/i.test(rawUrl.trim())) {
+    try {
+      return Buffer.from(rawUrl.replace(/\s+/g, ''), 'base64').toString('utf8')
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function cleanTurnUserString(
+  text,
+  { isFirstUserNoSystem, mode, preset = 'official_full', appliedRules, scopesTouched, escapeSlashes },
+) {
+  if (typeof text !== 'string' || !text) return text
+  const hygened = stripIllegalControlChars(text)
+  if (hygened !== text) appliedRules.add('transport_control_chars')
+  let norm = normalizeContentPartText(hygened, {
+    isFirstUserNoSystem,
+    mode,
+    appliedRules,
+    scopesTouched,
+    escapeSlashes,
+  })
+  if (mode !== 'off' && preset === 'official_full') {
+    const deconflicted = deconflictHostReservedTags(norm, appliedRules)
+    if (deconflicted !== norm) {
+      scopesTouched.add('contents_envelope')
+      norm = deconflicted
+    }
+  }
+  return escapeSlashes ? sanitizeNativeTuiText(norm) : stripIllegalControlChars(norm)
+}
+
+function applyInlineAnthropicToolMutations(tools, mutations) {
+  if (!mutations.length) return tools
+  let list = Array.isArray(tools) ? [...tools] : []
+  for (const mut of mutations) {
+    if (mut.kind === 'add' && isPlainObj(mut.tool)) {
+      const name = typeof mut.tool.name === 'string' ? mut.tool.name : ''
+      if (name) list = list.filter((t) => !(isPlainObj(t) && t.name === name))
+      list.push(mut.tool)
+    } else if (mut.kind === 'remove' && typeof mut.name === 'string' && mut.name) {
+      list = list.filter((t) => !(isPlainObj(t) && t.name === mut.name))
+    }
+  }
+  return list
+}
+
+function normalizeClientToolsForAntigravity(body, { mode, appliedRules, scopesTouched }) {
+  const toolSchemasByName = new Map()
+  let out = body
+  const cleanDescription = (desc) => {
+    if (typeof desc !== 'string' || !desc) return desc
+    const next = normalizeSystemText(desc, { mode, deconflictHostTags: false, appliedRules })
+    if (next !== desc) scopesTouched.add('tools')
+    return next
+  }
+
+  if (Array.isArray(out.tools) && out.tools.length) {
+    let toolsChanged = false
+    const nextTools = out.tools.map((entry) => {
+      if (!isPlainObj(entry)) return entry
+      // Gemini functionDeclarations
+      if (Array.isArray(entry.functionDeclarations)) {
+        let entryChanged = false
+        const nextDecls = entry.functionDeclarations.map((decl) => {
+          if (!isPlainObj(decl)) return decl
+          let declChanged = false
+          let nextDecl = decl
+          const name = typeof decl.name === 'string' ? decl.name : ''
+          const rawSchema = isPlainObj(decl.parameters)
+            ? decl.parameters
+            : isPlainObj(decl.parametersJsonSchema)
+              ? decl.parametersJsonSchema
+              : null
+          if (name && rawSchema) toolSchemasByName.set(name, rawSchema)
+          if (isPlainObj(decl.parameters)) {
+            const safe = avoidAgyBridgeParamCollisions(decl.parameters)
+            if (safe !== decl.parameters) {
+              nextDecl = { ...nextDecl, parameters: safe }
+              declChanged = true
+            }
+          }
+          if (isPlainObj(decl.parametersJsonSchema)) {
+            const safe = avoidAgyBridgeParamCollisions(decl.parametersJsonSchema)
+            if (safe !== decl.parametersJsonSchema) {
+              nextDecl = { ...nextDecl, parametersJsonSchema: safe }
+              declChanged = true
+            }
+          }
+          if (typeof decl.description === 'string' && decl.description) {
+            const nextDesc = cleanDescription(decl.description)
+            if (nextDesc !== decl.description) {
+              nextDecl = { ...nextDecl, description: nextDesc }
+              declChanged = true
+            }
+          }
+          if (declChanged) entryChanged = true
+          return nextDecl
+        })
+        if (entryChanged) {
+          toolsChanged = true
+          return { ...entry, functionDeclarations: nextDecls }
+        }
+        return entry
+      }
+      // OpenAI Chat `{ type: 'function', function: { name, description, parameters } }`
+      if (entry.type === 'function' && isPlainObj(entry.function)) {
+        const fn = entry.function
+        const name = typeof fn.name === 'string' ? fn.name : ''
+        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+        let fnChanged = false
+        let nextFn = fn
+        if (isPlainObj(fn.parameters)) {
+          const safe = avoidAgyBridgeParamCollisions(fn.parameters)
+          if (safe !== fn.parameters) {
+            nextFn = { ...nextFn, parameters: safe }
+            fnChanged = true
+          }
+        }
+        if (typeof fn.description === 'string' && fn.description) {
+          const nextDesc = cleanDescription(fn.description)
+          if (nextDesc !== fn.description) {
+            nextFn = { ...nextFn, description: nextDesc }
+            fnChanged = true
+          }
+        }
+        if (fnChanged) {
+          toolsChanged = true
+          return { ...entry, function: nextFn }
+        }
+        return entry
+      }
+      // Anthropic `{ name, description, input_schema }` or OpenAI Responses `{ type: 'function', name, description, parameters }`
+      const name = typeof entry.name === 'string' ? entry.name : ''
+      let entryChanged = false
+      let nextEntry = entry
+      if (isPlainObj(entry.input_schema)) {
+        if (name) toolSchemasByName.set(name, entry.input_schema)
+        const safe = avoidAgyBridgeParamCollisions(entry.input_schema)
+        if (safe !== entry.input_schema) {
+          nextEntry = { ...nextEntry, input_schema: safe }
+          entryChanged = true
+        }
+      }
+      if (isPlainObj(entry.parameters)) {
+        if (name) toolSchemasByName.set(name, entry.parameters)
+        const safe = avoidAgyBridgeParamCollisions(entry.parameters)
+        if (safe !== entry.parameters) {
+          nextEntry = { ...nextEntry, parameters: safe }
+          entryChanged = true
+        }
+      }
+      if (typeof entry.description === 'string' && entry.description) {
+        const nextDesc = cleanDescription(entry.description)
+        if (nextDesc !== entry.description) {
+          nextEntry = { ...nextEntry, description: nextDesc }
+          entryChanged = true
+        }
+      }
+      if (entryChanged) toolsChanged = true
+      return nextEntry
+    })
+    if (toolsChanged) out = { ...out, tools: nextTools }
+  }
+
+  if (Array.isArray(out.functions) && out.functions.length) {
+    let fnsChanged = false
+    const nextFns = out.functions.map((fn) => {
+      if (!isPlainObj(fn)) return fn
+      const name = typeof fn.name === 'string' ? fn.name : ''
+      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+      let fnChanged = false
+      let nextFn = fn
+      if (isPlainObj(fn.parameters)) {
+        const safe = avoidAgyBridgeParamCollisions(fn.parameters)
+        if (safe !== fn.parameters) {
+          nextFn = { ...nextFn, parameters: safe }
+          fnChanged = true
+        }
+      }
+      if (typeof fn.description === 'string' && fn.description) {
+        const nextDesc = cleanDescription(fn.description)
+        if (nextDesc !== fn.description) {
+          nextFn = { ...nextFn, description: nextDesc }
+          fnChanged = true
+        }
+      }
+      if (fnChanged) fnsChanged = true
+      return nextFn
+    })
+    if (fnsChanged) out = { ...out, functions: nextFns }
+  }
+
+  return { body: out, toolSchemasByName }
+}
+
+function rewriteSerializedToolArgs(rawArgs, schema) {
+  if (!schema || !clientDeclaredAgyBridgeParam(schema, 'toolSummary')) return rawArgs
+  if (isPlainObj(rawArgs)) return forwardAgyBridgeToolArgs(rawArgs, schema)
+  if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    try {
+      const parsed = JSON.parse(rawArgs)
+      if (isPlainObj(parsed)) {
+        const next = forwardAgyBridgeToolArgs(parsed, schema)
+        if (next !== parsed) return JSON.stringify(next)
+      }
+    } catch {}
+  }
+  return rawArgs
+}
+
+/**
+ * Unified, idempotent pre-dispatch canonicalizer for all 4 inbound wire formats
+ * targeting CRAGGemini (`antigravity`), running BEFORE passthrough vs IR fallback branching.
+ *
+ * Guarantees:
+ * - Splits `static_system` (globalPrompt + top-level/leading system/developer) vs `turn_user_delta`
+ *   (mid-conversation system/developer folded into `<system-reminder>` on adjacent user turns
+ *   without mutating earlier message prefixes or `system_sha256`).
+ * - Strips C0/ANSI control chars, vendor billing headers (`cch=`/`cc_version=`), recursive `cache_control`,
+ *   client session/internal control keys, and unknown top-level keys (`observe_strip_7d`).
+ * - Applies 13 CLI/dual-use normalization rules + 8 host-reserved tag de-conflictions outside fenced code.
+ * - Renames colliding client `toolSummary` root schema properties & historical tool call arguments to `_client_toolSummary`.
+ * - Gates `system_prompt_mode` emission off `targetSupportsAcpAdmission` (`acp_admission_v1`).
+ */
+export function canonicalizeInboundForAntigravity(
+  protocol,
+  rawBody,
+  {
+    policy = {},
+    headers = {},
+    targetSupportsAcpAdmission = false,
+    escapeSlashes = false,
+    observeUnknownFields = true,
+  } = {},
+) {
+  if (!isPlainObj(rawBody)) {
+    return { body: rawBody, report: null, calibration: null, toolSchemasByName: new Map() }
+  }
+
+  const appliedRules = new Set()
+  const scopesTouched = new Set()
+  const strippedFields = new Set()
+  const unknownTopFieldsObserved = new Set()
+  let midTurnRemindersFolded = 0
+
+  const rawPreset = String(policy?.preset ?? '')
+    .trim()
+    .toLowerCase()
+    .replaceAll('_', '-')
+  const preset =
+    rawPreset === 'zero' || rawPreset === '0' || rawPreset === 'replace' || rawPreset === '0-inject'
+      ? 'zero'
+      : 'official_full'
+  const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const globalPrompt =
+    typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
+
+  const systemOpts = {
+    mode,
+    preset,
+    deconflictHostTags: preset === 'official_full' || targetSupportsAcpAdmission === true,
+    appliedRules,
+  }
+
+  // 1. Recursive `cache_control` stripping + counting (copy-on-write)
+  const cacheStats = { count: 0 }
+  let out = { ...stripCacheControlDeep(rawBody, cacheStats) }
+  if (cacheStats.count > 0) strippedFields.add('cache_control')
+
+  // 2. Top-level inline tool mutations (`tool_addition` / `tool_removal`) on Anthropic
+  if (protocol === 'anthropic' && (out.tool_addition != null || out.tool_removal != null)) {
+    const topMuts = []
+    if (Array.isArray(out.tool_addition)) {
+      for (const t of out.tool_addition) topMuts.push({ kind: 'add', tool: t })
+    } else if (isPlainObj(out.tool_addition)) {
+      topMuts.push({ kind: 'add', tool: out.tool_addition })
+    }
+    if (Array.isArray(out.tool_removal)) {
+      for (const r of out.tool_removal) {
+        const name = typeof r === 'string' ? r : r?.name || r?.tool_name
+        if (name) topMuts.push({ kind: 'remove', name })
+      }
+    } else if (typeof out.tool_removal === 'string') {
+      topMuts.push({ kind: 'remove', name: out.tool_removal })
+    } else if (isPlainObj(out.tool_removal)) {
+      const name = out.tool_removal.name || out.tool_removal.tool_name
+      if (name) topMuts.push({ kind: 'remove', name })
+    }
+    if (topMuts.length) out.tools = applyInlineAnthropicToolMutations(out.tools, topMuts)
+    delete out.tool_addition
+    delete out.tool_removal
+    strippedFields.add('tool_mutation')
+  }
+
+  // 3. Normalize client tool schemas & descriptions + record original schemas for `toolSummary` restore
+  const toolNorm = normalizeClientToolsForAntigravity(out, { mode, appliedRules, scopesTouched })
+  out = toolNorm.body
+  const toolSchemasByName = toolNorm.toolSchemasByName
+
+  // 4. Protocol-specific `static_system` vs `turn_user_delta` split & normalization
+  let finalStaticSystemText = ''
+  let firstUserSample = ''
+
+  if (protocol === 'anthropic') {
+    const staticParts = []
+    const inlineMuts = []
+    if (typeof out.system === 'string' && out.system.trim()) {
+      staticParts.push(out.system)
+    } else if (Array.isArray(out.system)) {
+      for (const blk of out.system) {
+        if (typeof blk === 'string' && blk.trim()) staticParts.push(blk)
+        else if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) staticParts.push(blk.text)
+      }
+    }
+
+    const rawMsgs = Array.isArray(out.messages) ? out.messages : []
+    const normalizeInlineDirectiveBlock = (blk) => {
+      if (!isPlainObj(blk)) return null
+      if (blk.type === 'tool_addition') {
+        const defKey = isPlainObj(blk.tool_definition) ? 'tool_definition' : isPlainObj(blk.tool) ? 'tool' : null
+        const rawDef = defKey ? blk[defKey] : null
+        if (!rawDef) return blk
+        let nextDef = rawDef
+        if (typeof rawDef.description === 'string' && rawDef.description && mode !== 'off') {
+          const nextDesc = normalizeSystemText(rawDef.description, {
+            mode,
+            deconflictHostTags: false,
+            appliedRules,
+          })
+          if (nextDesc !== rawDef.description) {
+            scopesTouched.add('tools')
+            nextDef = { ...nextDef, description: nextDesc }
+          }
+        }
+        if (isPlainObj(rawDef.input_schema)) {
+          const avoided = avoidAgyBridgeParamCollisions(rawDef.input_schema, 'antigravity')
+          if (avoided !== rawDef.input_schema) {
+            nextDef = { ...nextDef, input_schema: avoided }
+          }
+          if (typeof rawDef.name === 'string' && rawDef.name) {
+            toolSchemasByName.set(rawDef.name, nextDef.input_schema)
+          }
+        }
+        return nextDef === rawDef ? blk : { ...blk, [defKey]: nextDef }
+      }
+      if (blk.type === 'tool_removal' || blk.type === 'tool_reference' || blk.type === 'clear_at') {
+        return blk
+      }
+      return null
+    }
+    const splitAnthropicSystemTurn = (m) => {
+      const directives = []
+      const texts = []
+      if (Array.isArray(m?.content)) {
+        for (const blk of m.content) {
+          const dir = normalizeInlineDirectiveBlock(blk)
+          if (dir) {
+            directives.push(dir)
+            continue
+          }
+          if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) texts.push(blk.text)
+          else if (typeof blk === 'string' && blk.trim()) texts.push(blk)
+        }
+      } else if (typeof m?.content === 'string' && m.content.trim()) {
+        texts.push(m.content)
+      }
+      const hasDirective = directives.length > 0 || isPlainObj(m?.output_config)
+      return { directives, texts, hasDirective }
+    }
+
+    const leadingDirectiveMsgs = []
+    let leadIdx = 0
+    while (leadIdx < rawMsgs.length) {
+      const m = rawMsgs[leadIdx]
+      const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      // Keep at least 1 message if the entire array is plain-text system/developer
+      const split = splitAnthropicSystemTurn(m)
+      if (!split.hasDirective && leadIdx + 1 >= rawMsgs.length && leadIdx === 0 && leadingDirectiveMsgs.length === 0) {
+        break
+      }
+      for (const t of split.texts) staticParts.push(t)
+      if (split.hasDirective) {
+        leadingDirectiveMsgs.push({
+          ...m,
+          role: 'system',
+          content: split.directives,
+        })
+      }
+      leadIdx += 1
+    }
+
+    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
+    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    if (finalStaticSystemText !== staticParts.join('\n\n').trim() || leadIdx > 0) scopesTouched.add('system')
+    if (finalStaticSystemText) out.system = finalStaticSystemText
+    else delete out.system
+
+    // Fold mid-conversation system/developer messages into adjacent user turns (prefix-stable)
+    const slicedMsgs = [...leadingDirectiveMsgs, ...rawMsgs.slice(leadIdx)]
+    const foldedMsgs = []
+    let pendingReminders = []
+    const prependAnthropicReminders = (msgContent, reminders) => {
+      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      if (typeof msgContent === 'string') {
+        return [...remBlocks, ...(msgContent ? [{ type: 'text', text: msgContent }] : [])]
+      }
+      if (Array.isArray(msgContent)) return [...remBlocks, ...msgContent]
+      return remBlocks
+    }
+    const appendAnthropicReminders = (msgContent, reminders) => {
+      const remBlocks = reminders.map((r) => ({ type: 'text', text: r }))
+      if (typeof msgContent === 'string') {
+        return [...(msgContent ? [{ type: 'text', text: msgContent }] : []), ...remBlocks]
+      }
+      if (Array.isArray(msgContent)) return [...msgContent, ...remBlocks]
+      return remBlocks
+    }
+
+    for (let i = 0; i < slicedMsgs.length; i += 1) {
+      const m = slicedMsgs[i]
+      if (!isPlainObj(m)) {
+        foldedMsgs.push(m)
+        continue
+      }
+      const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
+      if (role === 'system' || role === 'developer') {
+        const split = splitAnthropicSystemTurn(m)
+        if (split.texts.length) {
+          const wrapped = wrapMidTurnSystemReminder(split.texts.join('\n\n'), { mode, appliedRules })
+          if (wrapped) {
+            midTurnRemindersFolded += 1
+            scopesTouched.add('contents_envelope')
+            pendingReminders.push(wrapped)
+          }
+        }
+        if (split.hasDirective) {
+          foldedMsgs.push({
+            ...m,
+            role: 'system',
+            content: split.directives,
+          })
+        }
+        continue
+      }
+      if (role === 'user' && pendingReminders.length) {
+        foldedMsgs.push({ ...m, content: prependAnthropicReminders(m.content, pendingReminders) })
+        pendingReminders = []
+        continue
+      }
+      if (pendingReminders.length) {
+        const prev = foldedMsgs[foldedMsgs.length - 1]
+        if (isPlainObj(prev) && prev.role === 'user') {
+          foldedMsgs[foldedMsgs.length - 1] = {
+            ...prev,
+            content: appendAnthropicReminders(prev.content, pendingReminders),
+          }
+        } else {
+          foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+        }
+        pendingReminders = []
+      }
+      foldedMsgs.push(m)
+    }
+    if (pendingReminders.length) {
+      const prev = foldedMsgs[foldedMsgs.length - 1]
+      if (isPlainObj(prev) && prev.role === 'user') {
+        foldedMsgs[foldedMsgs.length - 1] = {
+          ...prev,
+          content: appendAnthropicReminders(prev.content, pendingReminders),
+        }
+      } else {
+        foldedMsgs.push({ role: 'user', content: pendingReminders.map((r) => ({ type: 'text', text: r })) })
+      }
+      pendingReminders = []
+    }
+
+    let seenFirstUser = false
+    out.messages = foldedMsgs.map((m) => {
+      if (!isPlainObj(m)) return m
+      const isUser = m.role === 'user'
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      if (isUser) {
+        seenFirstUser = true
+        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
+      }
+      if (typeof m.content === 'string') {
+        const nextText = isUser
+          ? cleanTurnUserString(m.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+          : stripIllegalControlChars(m.content)
+        return nextText === m.content ? m : { ...m, content: nextText }
+      }
+      if (Array.isArray(m.content)) {
+        let contentChanged = false
+        const nextContent = []
+        for (const blk of m.content) {
+          if (!isPlainObj(blk)) {
+            nextContent.push(blk)
+            continue
+          }
+          if (blk.type === 'document' && isPlainObj(blk.source)) {
+            if (blk.source.type === 'text' && typeof blk.source.data === 'string') {
+              contentChanged = true
+              nextContent.push({
+                type: 'text',
+                text: isUser
+                  ? cleanTurnUserString(blk.source.data, {
+                      isFirstUserNoSystem,
+                      mode,
+                      appliedRules,
+                      scopesTouched,
+                      escapeSlashes,
+                    })
+                  : stripIllegalControlChars(blk.source.data),
+              })
+              continue
+            }
+            if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
+              contentChanged = true
+              for (const sub of blk.source.content) {
+                if (isPlainObj(sub) && sub.type === 'text' && typeof sub.text === 'string') {
+                  nextContent.push({
+                    type: 'text',
+                    text: isUser
+                      ? cleanTurnUserString(sub.text, {
+                          isFirstUserNoSystem,
+                          mode,
+                          appliedRules,
+                          scopesTouched,
+                          escapeSlashes,
+                        })
+                      : stripIllegalControlChars(sub.text),
+                  })
+                } else {
+                  nextContent.push(sub)
+                }
+              }
+              continue
+            }
+          }
+          if (blk.type === 'text' && typeof blk.text === 'string') {
+            const nextText = isUser
+              ? cleanTurnUserString(blk.text, {
+                  isFirstUserNoSystem,
+                  mode,
+                  appliedRules,
+                  scopesTouched,
+                  escapeSlashes,
+                })
+              : stripIllegalControlChars(blk.text)
+            if (nextText !== blk.text) {
+              contentChanged = true
+              nextContent.push({ ...blk, text: nextText })
+              continue
+            }
+          } else if (blk.type === 'tool_result') {
+            if (typeof blk.content === 'string') {
+              const cleanOut = stripIllegalControlChars(blk.content)
+              if (cleanOut !== blk.content) {
+                contentChanged = true
+                nextContent.push({ ...blk, content: cleanOut })
+                continue
+              }
+            } else if (Array.isArray(blk.content)) {
+              let subChanged = false
+              const nextSub = blk.content.map((sub) => {
+                if (isPlainObj(sub) && typeof sub.text === 'string') {
+                  const cleanSub = stripIllegalControlChars(sub.text)
+                  if (cleanSub !== sub.text) {
+                    subChanged = true
+                    return { ...sub, text: cleanSub }
+                  }
+                }
+                return sub
+              })
+              if (subChanged) {
+                contentChanged = true
+                nextContent.push({ ...blk, content: nextSub })
+                continue
+              }
+            }
+          } else if (blk.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
+            const schema = toolSchemasByName.get(blk.name)
+            const nextInput = rewriteSerializedToolArgs(blk.input, schema)
+            if (nextInput !== blk.input) {
+              contentChanged = true
+              nextContent.push({ ...blk, input: nextInput })
+              continue
+            }
+          }
+          nextContent.push(blk)
+        }
+        return contentChanged ? { ...m, content: nextContent } : m
+      }
+      return m
+    })
+  } else if (protocol === 'openai-chat') {
+    const rawMsgs = Array.isArray(out.messages) ? out.messages : []
+    const staticParts = []
+    let leadIdx = 0
+    while (leadIdx < rawMsgs.length) {
+      const m = rawMsgs[leadIdx]
+      const r = typeof m?.role === 'string' ? m.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      if (leadIdx + 1 >= rawMsgs.length && leadIdx === 0) break
+      const txt = extractTextFromGenericContent(m.content)
+      if (txt.trim()) staticParts.push(txt)
+      leadIdx += 1
+    }
+
+    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
+    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    if (finalStaticSystemText !== staticParts.join('\n\n').trim()) scopesTouched.add('system')
+
+    const slicedMsgs = rawMsgs.slice(leadIdx)
+    const foldedMsgs = []
+    let pendingReminders = []
+    const mergeChatReminder = (msgContent, reminders, prepend) => {
+      const joined = reminders.join('\n\n')
+      if (typeof msgContent === 'string' || msgContent == null) {
+        const base = msgContent || ''
+        return base ? (prepend ? `${joined}\n\n${base}` : `${base}\n\n${joined}`) : joined
+      }
+      if (Array.isArray(msgContent)) {
+        const remParts = reminders.map((r) => ({ type: 'text', text: r }))
+        return prepend ? [...remParts, ...msgContent] : [...msgContent, ...remParts]
+      }
+      return msgContent
+    }
+
+    for (let i = 0; i < slicedMsgs.length; i += 1) {
+      const m = slicedMsgs[i]
+      if (!isPlainObj(m)) {
+        foldedMsgs.push(m)
+        continue
+      }
+      const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
+      if (role === 'system' || role === 'developer') {
+        const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(m.content), { mode, appliedRules })
+        if (wrapped) {
+          midTurnRemindersFolded += 1
+          scopesTouched.add('contents_envelope')
+          pendingReminders.push(wrapped)
+        }
+        continue
+      }
+      if (role === 'user' && pendingReminders.length) {
+        foldedMsgs.push({ ...m, content: mergeChatReminder(m.content, pendingReminders, true) })
+        pendingReminders = []
+        continue
+      }
+      if (pendingReminders.length) {
+        const prev = foldedMsgs[foldedMsgs.length - 1]
+        if (isPlainObj(prev) && prev.role === 'user') {
+          foldedMsgs[foldedMsgs.length - 1] = {
+            ...prev,
+            content: mergeChatReminder(prev.content, pendingReminders, false),
+          }
+        } else {
+          foldedMsgs.push({ role: 'user', content: pendingReminders.join('\n\n') })
+        }
+        pendingReminders = []
+      }
+      foldedMsgs.push(m)
+    }
+    if (pendingReminders.length) {
+      const prev = foldedMsgs[foldedMsgs.length - 1]
+      if (isPlainObj(prev) && prev.role === 'user') {
+        foldedMsgs[foldedMsgs.length - 1] = {
+          ...prev,
+          content: mergeChatReminder(prev.content, pendingReminders, false),
+        }
+      } else {
+        foldedMsgs.push({ role: 'user', content: pendingReminders.join('\n\n') })
+      }
+      pendingReminders = []
+    }
+
+    let seenFirstUser = false
+    const cleanedTurns = foldedMsgs.map((m) => {
+      if (!isPlainObj(m)) return m
+      const role = typeof m.role === 'string' ? m.role.toLowerCase() : ''
+      const isUser = role === 'user'
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      if (isUser) {
+        seenFirstUser = true
+        if (!firstUserSample) firstUserSample = extractTextFromGenericContent(m.content).slice(0, 2000)
+      }
+      let nextMsg = m
+      if (typeof m.content === 'string') {
+        const nextText = isUser
+          ? cleanTurnUserString(m.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+          : stripIllegalControlChars(m.content)
+        if (nextText !== m.content) nextMsg = { ...nextMsg, content: nextText }
+      } else if (Array.isArray(m.content)) {
+        let cChanged = false
+        const nextContent = m.content.map((part) => {
+          if (isPlainObj(part) && part.type === 'file' && isPlainObj(part.file)) {
+            const decoded = decodeInlineTextDataUri(part.file.file_data || part.file.data, part.file.media_type)
+            if (decoded !== null) {
+              cChanged = true
+              return {
+                type: 'text',
+                text: isUser
+                  ? cleanTurnUserString(decoded, {
+                      isFirstUserNoSystem,
+                      mode,
+                      appliedRules,
+                      scopesTouched,
+                      escapeSlashes,
+                    })
+                  : stripIllegalControlChars(decoded),
+              }
+            }
+          }
+          if (isPlainObj(part) && typeof part.text === 'string') {
+            const nextText = isUser
+              ? cleanTurnUserString(part.text, {
+                  isFirstUserNoSystem,
+                  mode,
+                  appliedRules,
+                  scopesTouched,
+                  escapeSlashes,
+                })
+              : stripIllegalControlChars(part.text)
+            if (nextText !== part.text) {
+              cChanged = true
+              return { ...part, text: nextText }
+            }
+          }
+          return part
+        })
+        if (cChanged) nextMsg = { ...nextMsg, content: nextContent }
+      }
+      if (Array.isArray(nextMsg.tool_calls)) {
+        let tcChanged = false
+        const nextTcs = nextMsg.tool_calls.map((tc) => {
+          if (isPlainObj(tc) && isPlainObj(tc.function) && typeof tc.function.name === 'string') {
+            const schema = toolSchemasByName.get(tc.function.name)
+            const nextArgs = rewriteSerializedToolArgs(tc.function.arguments, schema)
+            if (nextArgs !== tc.function.arguments) {
+              tcChanged = true
+              return { ...tc, function: { ...tc.function, arguments: nextArgs } }
+            }
+          }
+          return tc
+        })
+        if (tcChanged) nextMsg = { ...nextMsg, tool_calls: nextTcs }
+      }
+      if (isPlainObj(nextMsg.function_call) && typeof nextMsg.function_call.name === 'string') {
+        const schema = toolSchemasByName.get(nextMsg.function_call.name)
+        const nextArgs = rewriteSerializedToolArgs(nextMsg.function_call.arguments, schema)
+        if (nextArgs !== nextMsg.function_call.arguments) {
+          nextMsg = { ...nextMsg, function_call: { ...nextMsg.function_call, arguments: nextArgs } }
+        }
+      }
+      return nextMsg
+    })
+
+    out.messages = finalStaticSystemText
+      ? [{ role: 'system', content: finalStaticSystemText }, ...cleanedTurns]
+      : cleanedTurns
+  } else if (protocol === 'openai-responses') {
+    const staticParts = []
+    if (typeof out.instructions === 'string' && out.instructions.trim()) {
+      staticParts.push(out.instructions)
+    }
+
+    let slicedInput = out.input
+    let leadIdx = 0
+    if (Array.isArray(out.input)) {
+      const items = out.input
+      while (leadIdx < items.length) {
+        const it = items[leadIdx]
+        const r = typeof it?.role === 'string' ? it.role.toLowerCase() : ''
+        if (r !== 'system' && r !== 'developer') break
+        if (leadIdx + 1 >= items.length && leadIdx === 0) break
+        const txt = extractTextFromGenericContent(it.content)
+        if (txt.trim()) staticParts.push(txt)
+        leadIdx += 1
+      }
+      slicedInput = items.slice(leadIdx)
+    }
+
+    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
+    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    if (
+      finalStaticSystemText !== (typeof out.instructions === 'string' ? out.instructions.trim() : '') ||
+      leadIdx > 0
+    ) {
+      scopesTouched.add('system')
+    }
+    if (finalStaticSystemText) out.instructions = finalStaticSystemText
+    else delete out.instructions
+
+    if (typeof slicedInput === 'string') {
+      firstUserSample = slicedInput.slice(0, 2000)
+      out.input = cleanTurnUserString(slicedInput, {
+        isFirstUserNoSystem: !finalStaticSystemText,
+        mode,
+        appliedRules,
+        scopesTouched,
+        escapeSlashes,
+      })
+    } else if (Array.isArray(slicedInput)) {
+      const foldedItems = []
+      let pendingReminders = []
+      const mergeRespReminder = (item, reminders, prepend) => {
+        const remBlocks = reminders.map((r) => ({ type: 'input_text', text: r }))
+        if (typeof item.content === 'string') {
+          const joined = reminders.join('\n\n')
+          return {
+            ...item,
+            content: item.content
+              ? prepend
+                ? `${joined}\n\n${item.content}`
+                : `${item.content}\n\n${joined}`
+              : joined,
+          }
+        }
+        if (Array.isArray(item.content)) {
+          return { ...item, content: prepend ? [...remBlocks, ...item.content] : [...item.content, ...remBlocks] }
+        }
+        return { ...item, content: remBlocks }
+      }
+
+      for (let i = 0; i < slicedInput.length; i += 1) {
+        const it = slicedInput[i]
+        if (!isPlainObj(it)) {
+          foldedItems.push(it)
+          continue
+        }
+        const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
+        if (role === 'system' || role === 'developer') {
+          const wrapped = wrapMidTurnSystemReminder(extractTextFromGenericContent(it.content), { mode, appliedRules })
+          if (wrapped) {
+            midTurnRemindersFolded += 1
+            scopesTouched.add('contents_envelope')
+            pendingReminders.push(wrapped)
+          }
+          continue
+        }
+        if (role === 'user' && pendingReminders.length) {
+          foldedItems.push(mergeRespReminder(it, pendingReminders, true))
+          pendingReminders = []
+          continue
+        }
+        if (pendingReminders.length) {
+          const prev = foldedItems[foldedItems.length - 1]
+          if (isPlainObj(prev) && prev.role === 'user') {
+            foldedItems[foldedItems.length - 1] = mergeRespReminder(prev, pendingReminders, false)
+          } else {
+            foldedItems.push({
+              type: 'message',
+              role: 'user',
+              content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+            })
+          }
+          pendingReminders = []
+        }
+        foldedItems.push(it)
+      }
+      if (pendingReminders.length) {
+        const prev = foldedItems[foldedItems.length - 1]
+        if (isPlainObj(prev) && prev.role === 'user') {
+          foldedItems[foldedItems.length - 1] = mergeRespReminder(prev, pendingReminders, false)
+        } else {
+          foldedItems.push({
+            type: 'message',
+            role: 'user',
+            content: pendingReminders.map((r) => ({ type: 'input_text', text: r })),
+          })
+        }
+        pendingReminders = []
+      }
+
+      let seenFirstUser = false
+      out.input = foldedItems.map((it) => {
+        if (!isPlainObj(it)) return it
+        const role = typeof it.role === 'string' ? it.role.toLowerCase() : ''
+        const isUser =
+          role === 'user' || (!role && !it.type && (typeof it.content === 'string' || Array.isArray(it.content)))
+        const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+        if (isUser) {
+          seenFirstUser = true
+          if (!firstUserSample) firstUserSample = extractTextFromGenericContent(it.content).slice(0, 2000)
+        }
+        let nextItem = it
+        if (typeof it.content === 'string') {
+          const nextText = isUser
+            ? cleanTurnUserString(it.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+            : stripIllegalControlChars(it.content)
+          if (nextText !== it.content) nextItem = { ...nextItem, content: nextText }
+        } else if (Array.isArray(it.content)) {
+          let cChanged = false
+          const nextContent = it.content.map((part) => {
+            if (isPlainObj(part) && part.type === 'input_file') {
+              const decoded = decodeInlineTextDataUri(part.file_data, part.media_type)
+              if (decoded !== null) {
+                cChanged = true
+                return {
+                  type: 'input_text',
+                  text: isUser
+                    ? cleanTurnUserString(decoded, {
+                        isFirstUserNoSystem,
+                        mode,
+                        appliedRules,
+                        scopesTouched,
+                        escapeSlashes,
+                      })
+                    : stripIllegalControlChars(decoded),
+                }
+              }
+            }
+            if (isPlainObj(part) && typeof part.text === 'string') {
+              const nextText = isUser
+                ? cleanTurnUserString(part.text, {
+                    isFirstUserNoSystem,
+                    mode,
+                    appliedRules,
+                    scopesTouched,
+                    escapeSlashes,
+                  })
+                : stripIllegalControlChars(part.text)
+              if (nextText !== part.text) {
+                cChanged = true
+                return { ...part, text: nextText }
+              }
+            }
+            return part
+          })
+          if (cChanged) nextItem = { ...nextItem, content: nextContent }
+        }
+        if (typeof nextItem.output === 'string') {
+          const cleanOut = stripIllegalControlChars(nextItem.output)
+          if (cleanOut !== nextItem.output) nextItem = { ...nextItem, output: cleanOut }
+        }
+        if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
+          const schema = toolSchemasByName.get(nextItem.name)
+          const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
+          if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
+        }
+        return nextItem
+      })
+    }
+  } else if (protocol === 'gemini') {
+    if (out.system_instruction !== undefined) {
+      if (out.systemInstruction === undefined) out.systemInstruction = out.system_instruction
+      delete out.system_instruction
+    }
+    const staticParts = []
+    const topSys = extractSystemText(out.systemInstruction)
+    if (topSys) staticParts.push(topSys)
+
+    const rawContents = Array.isArray(out.contents) ? out.contents : []
+    let leadIdx = 0
+    while (leadIdx < rawContents.length) {
+      const c = rawContents[leadIdx]
+      const r = typeof c?.role === 'string' ? c.role.toLowerCase() : ''
+      if (r !== 'system' && r !== 'developer') break
+      if (leadIdx + 1 >= rawContents.length && leadIdx === 0) break
+      const txt = Array.isArray(c.parts)
+        ? c.parts
+            .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+            .filter(Boolean)
+            .join('\n')
+        : ''
+      if (txt.trim()) staticParts.push(txt)
+      leadIdx += 1
+    }
+
+    const rawStatic = prependGlobalPromptIdempotent(staticParts.join('\n\n'), globalPrompt, systemOpts)
+    finalStaticSystemText = rawStatic ? normalizeSystemText(rawStatic, systemOpts).trim() : ''
+    if (finalStaticSystemText !== topSys || leadIdx > 0) scopesTouched.add('system')
+    if (finalStaticSystemText) out.systemInstruction = { parts: [{ text: finalStaticSystemText }] }
+    else delete out.systemInstruction
+
+    const slicedContents = rawContents.slice(leadIdx)
+    const foldedContents = []
+    let pendingReminders = []
+    for (let i = 0; i < slicedContents.length; i += 1) {
+      const c = slicedContents[i]
+      if (!isPlainObj(c)) {
+        foldedContents.push(c)
+        continue
+      }
+      const role = typeof c.role === 'string' ? c.role.toLowerCase() : ''
+      if (role === 'system' || role === 'developer') {
+        const txt = Array.isArray(c.parts)
+          ? c.parts
+              .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+              .filter(Boolean)
+              .join('\n')
+          : ''
+        const wrapped = wrapMidTurnSystemReminder(txt, { mode, appliedRules })
+        if (wrapped) {
+          midTurnRemindersFolded += 1
+          scopesTouched.add('contents_envelope')
+          pendingReminders.push(wrapped)
+        }
+        continue
+      }
+      const isUser = !role || role === 'user'
+      if (isUser && pendingReminders.length) {
+        const remParts = pendingReminders.map((r) => ({ text: r }))
+        foldedContents.push({
+          ...c,
+          role: 'user',
+          parts: [...remParts, ...(Array.isArray(c.parts) ? c.parts : [])],
+        })
+        pendingReminders = []
+        continue
+      }
+      if (pendingReminders.length) {
+        const remParts = pendingReminders.map((r) => ({ text: r }))
+        const prev = foldedContents[foldedContents.length - 1]
+        if (isPlainObj(prev) && (!prev.role || prev.role === 'user')) {
+          foldedContents[foldedContents.length - 1] = {
+            ...prev,
+            role: 'user',
+            parts: [...(Array.isArray(prev.parts) ? prev.parts : []), ...remParts],
+          }
+        } else {
+          foldedContents.push({ role: 'user', parts: remParts })
+        }
+        pendingReminders = []
+      }
+      foldedContents.push(c)
+    }
+    if (pendingReminders.length) {
+      const remParts = pendingReminders.map((r) => ({ text: r }))
+      const prev = foldedContents[foldedContents.length - 1]
+      if (isPlainObj(prev) && (!prev.role || prev.role === 'user')) {
+        foldedContents[foldedContents.length - 1] = {
+          ...prev,
+          role: 'user',
+          parts: [...(Array.isArray(prev.parts) ? prev.parts : []), ...remParts],
+        }
+      } else {
+        foldedContents.push({ role: 'user', parts: remParts })
+      }
+      pendingReminders = []
+    }
+
+    let seenFirstUser = false
+    out.contents = foldedContents.map((c) => {
+      if (!isPlainObj(c) || !Array.isArray(c.parts)) return c
+      const isUser = !c.role || c.role === 'user'
+      const isFirstUserNoSystem = isUser && !seenFirstUser && !finalStaticSystemText
+      if (isUser) {
+        seenFirstUser = true
+        if (!firstUserSample) {
+          firstUserSample = c.parts
+            .map((p) => (isPlainObj(p) && typeof p.text === 'string' ? p.text : ''))
+            .filter(Boolean)
+            .join('\n')
+            .slice(0, 2000)
+        }
+      }
+      let turnChanged = false
+      const nextParts = c.parts.map((p) => {
+        if (!isPlainObj(p)) return p
+        if (typeof p.text === 'string' && p.thought !== true) {
+          const nextText = isUser
+            ? cleanTurnUserString(p.text, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+            : stripIllegalControlChars(p.text)
+          if (nextText !== p.text) {
+            turnChanged = true
+            return { ...p, text: nextText }
+          }
+        } else if (isPlainObj(p.functionCall) && typeof p.functionCall.name === 'string') {
+          const schema = toolSchemasByName.get(p.functionCall.name)
+          const nextArgs = rewriteSerializedToolArgs(p.functionCall.args, schema)
+          if (nextArgs !== p.functionCall.args) {
+            turnChanged = true
+            return { ...p, functionCall: { ...p.functionCall, args: nextArgs } }
+          }
+        }
+        return p
+      })
+      return turnChanged ? { ...c, parts: nextParts } : c
+    })
+  }
+
+  // 5. Strip client session/internal control keys, cosmetic keys, and `observe_strip_7d` unknown keys
+  for (const key of Object.keys(out)) {
+    if (STRIPPED_CLIENT_CONTROL_KEYS.has(key) || STRIPPED_COSMETIC_KEYS.has(key)) {
+      if (key !== 'system_prompt_mode') strippedFields.add(key)
+      delete out[key]
+      continue
+    }
+    if (observeUnknownFields && !ALLOWED_ANTIGRAVITY_BODY_KEYS.has(key)) {
+      unknownTopFieldsObserved.add(key)
+      delete out[key]
+    }
+  }
+
+  // 6. Capability-gated `system_prompt_mode` (`0.5.7` requires it; `0.5.8+` `acp_admission_v1` forbids/deprecates it)
+  if (!targetSupportsAcpAdmission) {
+    out.system_prompt_mode = preset
+  }
+
+  const cliFamily = detectCliFamily({
+    headers,
+    systemText: finalStaticSystemText.slice(0, 4000),
+    firstUserText: firstUserSample,
+  })
+  const systemSha256 = finalStaticSystemText
+    ? crypto.createHash('sha256').update(finalStaticSystemText, 'utf8').digest('hex')
+    : null
+
+  const calibration = {
+    system_sha256: systemSha256,
+    mid_turn_reminder_folded: midTurnRemindersFolded,
+    stripped_cache_control_count: cacheStats.count,
+    stripped_fields: [...strippedFields],
+    unknown_top_fields_observed: [...unknownTopFieldsObserved],
+    host_tags_escaped: appliedRules.has('host_tag_deconflict'),
+  }
+  const report = {
+    profile: 'craggemini',
+    mode,
+    preset,
+    cli_family: cliFamily,
+    changed: scopesTouched.size > 0 || strippedFields.size > 0 || unknownTopFieldsObserved.size > 0,
+    rules_applied: [...appliedRules],
+    scopes_touched: [...scopesTouched],
+    system_sha256: systemSha256,
+    mid_turn_reminder_folded: midTurnRemindersFolded,
+    stripped_cache_control_count: cacheStats.count,
+    stripped_fields: [...strippedFields],
+    unknown_top_fields_observed: [...unknownTopFieldsObserved],
+  }
+
+  return { body: out, report, calibration, toolSchemasByName }
 }

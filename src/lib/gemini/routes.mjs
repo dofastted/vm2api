@@ -2515,6 +2515,7 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'api_key_concurrency_limit',
   'api_key_model_not_allowed',
   'user_concurrency_limit',
+  'conversation_not_found',
 ])
 
 const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
@@ -2533,6 +2534,7 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'api_key_disabled',
   'api_key_expired',
   'api_key_model_not_allowed',
+  'conversation_not_found',
 ])
 
 const PUBLIC_FIXED_MESSAGE_CODES = new Set([
@@ -2561,6 +2563,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_account_suspended: [403, 'The selected upstream account is suspended for this service.'],
   gemini_account_verification_required: [403, 'The selected upstream account requires verification.'],
   gemini_auth_failed: [403, 'Upstream account authentication failed.'],
+  conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
 })
 
 function publicError(error) {
@@ -3391,9 +3394,12 @@ export function createGeminiPublicHandler({
         const msg = error?.message || 'Invalid Gemini request.'
         logBag.error_code = code
         logBag.error_message = msg
+        if (error?.details && typeof error.details === 'object') {
+          logBag.error_details = error.details
+        }
         logBag.final_state = 'failed'
         logBag.attempt_count = 0
-        return respondJson(status, protocolErrorBody(protocol, status, code, msg))
+        return respondJson(status, protocolErrorBody(protocol, status, code, msg, error?.details))
       }
     } else {
       requested = geminiTurnFromBody(body, protocol, modelFromPath)
@@ -3653,12 +3659,18 @@ export function createGeminiPublicHandler({
           logBag.skip_log = true
         }
       }
-      if (Array.isArray(turn?.attempts) && turn.attempts.length > 0) {
+      if (
+        (Array.isArray(turn?.attempts) && turn.attempts.length > 0) ||
+        turn?.acp_calibration ||
+        turn?.prompt_normalization
+      ) {
         logBag.hop_meta = {
           ...logBag.hop_meta,
           via: logBag.via,
           ...(turn.conversation_id ? { conversation_id: turn.conversation_id } : {}),
-          attempts: turn.attempts,
+          ...(Array.isArray(turn?.attempts) && turn.attempts.length > 0 ? { attempts: turn.attempts } : {}),
+          ...(turn?.prompt_normalization ? { prompt_normalization: turn.prompt_normalization } : {}),
+          ...(turn?.acp_calibration ? { acp_calibration: turn.acp_calibration } : {}),
         }
       }
       logBag.reasoning_effort = resolveGeminiReasoningEffort({
@@ -3969,6 +3981,25 @@ export function createGeminiPublicHandler({
     const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
     const stickyKey =
       codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+    const hasExplicitSessionSeed = Boolean(
+      stickyHeader ||
+        previousResponseId ||
+        parsed?.conversationId ||
+        codexStyleKey ||
+        (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
+    )
+    const hasClientTools = Boolean(
+      parsed?.tools?.length > 0 ||
+        parsed?.webSearch ||
+        parsed?.googleTools?.length > 0 ||
+        continuationCallIds.length > 0,
+    )
+    const isSingleUserTurn =
+      Array.isArray(parsed?.messages) && parsed.messages.length === 1 && parsed.messages[0]?.role === 'user'
+    const isStatefulResponsesStore = protocol === 'openai-responses' && body?.store !== false
+    const sessionEphemeral =
+      !hasExplicitSessionSeed &&
+      (Boolean(inboundIdentity?.isEphemeralProbe) || (!hasClientTools && isSingleUserTurn && !isStatefulResponsesStore))
 
     try {
       const promptPolicy = resolveCragGeminiPromptPolicy(
@@ -3980,6 +4011,9 @@ export function createGeminiPublicHandler({
         requestedEffort,
         inboundProtocol: protocol,
         rawInboundBody: body,
+        parsedIr: parsed,
+        inboundHeaders: req.headers,
+        sessionEphemeral,
         promptPolicy,
         wantStream,
         ...(activeLogCtx?.request_id ? { requestId: activeLogCtx.request_id } : {}),
@@ -3987,14 +4021,15 @@ export function createGeminiPublicHandler({
         targetBodyFor: (target, meta) => {
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}`
+          const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
               ...parsed,
               requestedModel: targetModel,
               ...(meta?.upstreamModel ? { model: meta.upstreamModel } : {}),
-              ...(target === 'antigravity' && meta?.conversationId ? { conversationId: meta.conversationId } : {}),
+              conversationId: target === 'antigravity' && meta?.conversationId ? meta.conversationId : null,
             }
             const reqBody = buildGeminiRequest(irForTarget, {
               target,
@@ -4008,6 +4043,7 @@ export function createGeminiPublicHandler({
               policy: promptPolicy,
               headers: req.headers,
               escapeSlashes,
+              omitSystemPromptMode,
             })
             built = {
               body: normalized.body,
@@ -4042,6 +4078,7 @@ export function createGeminiPublicHandler({
         continuationCallIds,
         inboundConversationId: parsed.conversationId || null,
         previousResponseId,
+        fallbackResponseId: () => encoder?.responseId || null,
         passthroughHeaders,
         requiredCapabilities: parsed.requiredCapabilities,
         unsupportedFields: parsed.unsupportedFields,
@@ -4063,6 +4100,13 @@ export function createGeminiPublicHandler({
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
           logBag.outbound_summary = summarizeBody(finalBody)
+          if (meta?.report || meta?.calibration) {
+            logBag.hop_meta = {
+              ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
+              ...(meta.report ? { prompt_normalization: meta.report } : {}),
+              ...(meta.calibration ? { acp_calibration: meta.calibration } : {}),
+            }
+          }
           if (activeLogCtx?.capture_outbound) {
             logBag.outbound_body = finalBody
             logBag.outbound_body_source = meta.source || 'craggemini'

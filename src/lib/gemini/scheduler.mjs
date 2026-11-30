@@ -14,7 +14,10 @@ import {
   createGeminiRestoreTransform,
   createSseFrameSplitter,
   parseGeminiSseFrame,
+  restoreAgyBridgeToolArgs,
+  validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
+import { canonicalizeInboundForAntigravity } from './prompt-normalizer.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
 import {
   getGeminiModelPolicy,
@@ -35,6 +38,7 @@ import {
   extractCragErrorFields,
   mapCragWorkerError,
   prepareDirectNativeTurnBody,
+  targetSupportsAcpAdmission,
   targetSupportsCleanAcpText,
   targetSupportsProviderResult,
   targetSupportsWireProtocol,
@@ -181,6 +185,7 @@ const FAILURES = {
     'The selected Gemini environment does not support the requested tools, history, parameters, or media.',
   ],
   gemini_invalid_request: [400, 'Invalid Gemini request payload.'],
+  conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
   gemini_native_tty_unavailable: [503, 'No free Linux virtual console is available for CRAGGemini.'],
   gemini_native_worker_unavailable: [503, 'The CRAGGemini native worker is unavailable.'],
   gemini_native_config_invalid: [
@@ -219,6 +224,7 @@ const NON_CIRCUIT_FAILURES = new Set([
   'gemini_api_key_invalid',
   'gemini_model_unavailable',
   'gemini_invalid_request',
+  'conversation_not_found',
   'gemini_unsupported_turn',
   'gemini_inference_tool_blocked',
   'gemini_inference_output_limit',
@@ -239,6 +245,7 @@ const NON_CIRCUIT_FAILURES = new Set([
 
 const NON_RETRYABLE_GEMINI_CODES = new Set([
   'gemini_invalid_request',
+  'conversation_not_found',
   'gemini_unsupported_turn',
   'gemini_inference_tool_blocked',
   'gemini_inference_bad_input',
@@ -1148,6 +1155,9 @@ async function consumePassthroughStreamResponse(
     wireProtocol,
     toolContract,
     model,
+    restoreContext = null,
+    toolSchemasByName = null,
+    onEarlyStop = null,
     wantStream = true,
     onRawSseFrame = null,
     onCommit = null,
@@ -1168,10 +1178,6 @@ async function consumePassthroughStreamResponse(
     ? {
         conversationId:
           typeof headerProviderResult.conversation_id === 'string' ? headerProviderResult.conversation_id : '',
-        nativeConversationId:
-          typeof headerProviderResult.native_conversation_id === 'string'
-            ? headerProviderResult.native_conversation_id
-            : '',
         awaitingToolResults: headerProviderResult.awaiting_tool_results === true,
       }
     : null
@@ -1207,11 +1213,93 @@ async function consumePassthroughStreamResponse(
   let responsesId = `resp_${crypto.randomBytes(10).toString('hex')}`
   let responsesObject = null
   const responsesSeenToolKeys = new Set()
+  const responsesSuppressedOutputIndices = new Set()
+  const responsesToolNamesByIdx = new Map()
   const responsesOutputItems = []
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
   let chatCreated = null
   const chatToolCallsByIdx = new Map()
+  const chatSuppressedToolIndices = new Set()
   let chatLegacyFunction = null
+
+  const restoreArgs = (toolName, rawArgs) => {
+    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs
+    const schema = toolSchemasByName?.get(toolName) || restoreContext?.toolMap?.get(toolName)?.schema || null
+    return restoreAgyBridgeToolArgs(rawArgs, schema)
+  }
+  const restoreJsonStr = (toolName, rawStr) => {
+    if (typeof rawStr !== 'string' || !rawStr.trim()) return rawStr
+    try {
+      const parsed = JSON.parse(rawStr)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const restored = restoreArgs(toolName, parsed)
+        if (restored !== parsed) return JSON.stringify(restored)
+      }
+    } catch {}
+    return rawStr
+  }
+  const stopSeqs = Array.isArray(restoreContext?.stopSequences)
+    ? restoreContext.stopSequences.filter((s) => typeof s === 'string' && s.length > 0)
+    : []
+  const maxOutBudgetChars =
+    Number.isInteger(restoreContext?.maxOutputTokens) && restoreContext.maxOutputTokens > 0
+      ? restoreContext.maxOutputTokens * 4
+      : 0
+  const hideThinking = Boolean(restoreContext?.hideThinking)
+  const thinkingDisplay = restoreContext?.thinkingDisplay || null
+  const disableParallelTools = Boolean(restoreContext?.disableParallelTools)
+  const includeUsage = restoreContext?.includeUsage
+  const includeEncryptedReasoning = Boolean(restoreContext?.includeEncryptedReasoning)
+  let enforcedStopSequence = false
+  let matchedStopSeq = null
+  let contentTruncated = false
+  let acceptedToolCount = 0
+  let sawChatUsageChunk = false
+
+  const clipVisiblePiece = (piece) => {
+    if (contentTruncated || !piece) return ''
+    let next = piece
+    if (maxOutBudgetChars > 0) {
+      const remaining = maxOutBudgetChars - collectedText.length
+      if (remaining <= 0) {
+        contentTruncated = true
+        stopReason = 'length'
+        finishReason = 'MAX_TOKENS'
+        onEarlyStop?.()
+        return ''
+      }
+      if (next.length > remaining) {
+        next = next.slice(0, remaining)
+        contentTruncated = true
+        stopReason = 'length'
+        finishReason = 'MAX_TOKENS'
+        onEarlyStop?.()
+      }
+    }
+    if (stopSeqs.length > 0) {
+      const combined = collectedText + next
+      let bestIdx = -1
+      let bestSeq = null
+      for (const seq of stopSeqs) {
+        const idx = combined.indexOf(seq)
+        if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+          bestIdx = idx
+          bestSeq = seq
+        }
+      }
+      if (bestIdx >= 0) {
+        const keepLen = Math.max(0, bestIdx - collectedText.length)
+        next = next.slice(0, keepLen)
+        contentTruncated = true
+        enforcedStopSequence = true
+        matchedStopSeq = bestSeq
+        stopReason = 'stop_sequence'
+        finishReason = 'STOP'
+        onEarlyStop?.()
+      }
+    }
+    return next
+  }
 
   const toolFailure = (code, message, reason = null) => {
     const err = fail(502, code, message)
@@ -1283,10 +1371,6 @@ async function consumePassthroughStreamResponse(
             meta = {
               conversationId:
                 typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
-              nativeConversationId:
-                typeof parsed.native_conversation_id === 'string'
-                  ? parsed.native_conversation_id
-                  : meta?.nativeConversationId || '',
               awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
             }
             const prUsage = usageFromProviderResult(parsed)
@@ -1320,6 +1404,7 @@ async function consumePassthroughStreamResponse(
         }
         return
       }
+      const formatAnthFrame = (ev, obj) => `event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`
       const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
       if (evType === 'message_start') {
         timing.observe({ type: 'message_start' }, now())
@@ -1346,35 +1431,75 @@ async function consumePassthroughStreamResponse(
         const block = payload?.content_block || {}
         if (block.type === 'tool_use') {
           validateToolCall(block.name)
+          if (contentTruncated || (disableParallelTools && acceptedToolCount >= 1)) {
+            anthropicBlocks.set(idx, { type: 'suppressed' })
+            return
+          }
+          acceptedToolCount += 1
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          const restoredInitial =
+            block.input && typeof block.input === 'object' ? restoreArgs(block.name, block.input) : {}
           const tc = {
             kind: 'tool_call',
             id: typeof block.id === 'string' ? block.id : '',
             signedId: typeof block.id === 'string' ? block.id : '',
             name: typeof block.name === 'string' ? block.name : '',
-            args: block.input && typeof block.input === 'object' ? { ...block.input } : {},
+            args: { ...restoredInitial },
             _partialJson: '',
+            _bufferedDeltas: false,
           }
           toolCalls.push(tc)
           anthropicBlocks.set(idx, { type: 'tool_use', tc })
-          pushDownstreamFrame(wireFrame, { substantive: true })
+          const frameToSend =
+            restoredInitial !== block.input && block.input && typeof block.input === 'object'
+              ? formatAnthFrame('content_block_start', {
+                  ...payload,
+                  content_block: { ...block, input: restoredInitial },
+                })
+              : wireFrame
+          pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
         if (block.type === 'thinking') {
-          anthropicBlocks.set(idx, { type: 'thinking', thinking: String(block.thinking || ''), signature: '' })
-          pushDownstreamFrame(wireFrame, { isThinking: true })
+          if (hideThinking && thinkingDisplay !== 'omitted') {
+            anthropicBlocks.set(idx, { type: 'suppressed' })
+            return
+          }
+          const initialThinking = hideThinking ? '' : String(block.thinking || '')
+          anthropicBlocks.set(idx, { type: 'thinking', thinking: initialThinking, signature: '' })
+          const frameToSend =
+            hideThinking && block.thinking
+              ? formatAnthFrame('content_block_start', {
+                  ...payload,
+                  content_block: { ...block, thinking: '' },
+                })
+              : wireFrame
+          pushDownstreamFrame(frameToSend, { isThinking: true })
           return
         }
         if (block.type === 'text') {
-          const initialText = String(block.text || '')
+          if (contentTruncated) {
+            anthropicBlocks.set(idx, { type: 'suppressed' })
+            return
+          }
+          const rawInitial = String(block.text || '')
+          const initialText = rawInitial ? clipVisiblePiece(rawInitial) : ''
           anthropicBlocks.set(idx, { type: 'text', text: initialText })
+          const frameToSend =
+            initialText !== rawInitial
+              ? formatAnthFrame('content_block_start', {
+                  ...payload,
+                  content_block: { ...block, text: initialText },
+                })
+              : wireFrame
           if (initialText.trim()) {
             sawVisibleText = true
             collectedText += initialText
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
-            pushDownstreamFrame(wireFrame, { substantive: true })
+            pushDownstreamFrame(frameToSend, { substantive: true })
           } else {
-            pushDownstreamFrame(wireFrame)
+            if (initialText) collectedText += initialText
+            pushDownstreamFrame(frameToSend)
           }
           return
         }
@@ -1390,31 +1515,72 @@ async function consumePassthroughStreamResponse(
         const idx = Number(payload?.index ?? 0)
         const delta = payload?.delta || {}
         const tracked = anthropicBlocks.get(idx)
+        if (tracked?.type === 'suppressed') return
         if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-          if (tracked && tracked.type === 'text') tracked.text += delta.text
-          collectedText += delta.text
-          const substantive = delta.text.trim().length > 0
+          if (contentTruncated) return
+          const piece = clipVisiblePiece(delta.text)
+          if (!piece) return
+          if (tracked && tracked.type === 'text') tracked.text += piece
+          collectedText += piece
+          const substantive = piece.trim().length > 0
           if (substantive) {
             sawVisibleText = true
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
-          pushDownstreamFrame(wireFrame, { substantive })
+          const frameToSend =
+            piece !== delta.text
+              ? formatAnthFrame('content_block_delta', { ...payload, delta: { ...delta, text: piece } })
+              : wireFrame
+          pushDownstreamFrame(frameToSend, { substantive })
           return
         }
         if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-          if (tracked?.tc) tracked.tc._partialJson += delta.partial_json
-          else if (tracked?.type === 'raw') tracked._partialJson += delta.partial_json
+          if (tracked?.tc) {
+            tracked.tc._partialJson += delta.partial_json
+            let completeParsed = null
+            try {
+              const p = JSON.parse(delta.partial_json)
+              if (p && typeof p === 'object' && !Array.isArray(p)) completeParsed = p
+            } catch {}
+            if (completeParsed && !tracked.tc._bufferedDeltas) {
+              const restored = restoreArgs(tracked.tc.name, completeParsed)
+              if (restored !== completeParsed) {
+                const newJson = JSON.stringify(restored)
+                tracked.tc._partialJson = newJson
+                tracked.tc.args = restored
+                pushDownstreamFrame(
+                  formatAnthFrame('content_block_delta', {
+                    ...payload,
+                    delta: { ...delta, partial_json: newJson },
+                  }),
+                  { substantive: true },
+                )
+                return
+              }
+            } else if (
+              tracked.tc._bufferedDeltas ||
+              tracked.tc._partialJson.includes('toolSummary') ||
+              tracked.tc._partialJson.includes('_client_')
+            ) {
+              tracked.tc._bufferedDeltas = true
+              return
+            }
+          } else if (tracked?.type === 'raw') {
+            tracked._partialJson += delta.partial_json
+          }
           pushDownstreamFrame(wireFrame, { substantive: Boolean(tracked?.tc) })
           return
         }
         if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-          if (tracked && tracked.type === 'thinking') tracked.thinking += delta.thinking
           collectedThinking += delta.thinking
+          if (hideThinking) return
+          if (tracked && tracked.type === 'thinking') tracked.thinking += delta.thinking
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           pushDownstreamFrame(wireFrame, { isThinking: true })
           return
         }
         if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+          if (hideThinking && thinkingDisplay !== 'omitted') return
           if (tracked && tracked.type === 'thinking') tracked.signature += delta.signature
           pushDownstreamFrame(wireFrame, { isThinking: true })
           return
@@ -1425,10 +1591,24 @@ async function consumePassthroughStreamResponse(
       if (evType === 'content_block_stop') {
         const idx = Number(payload?.index ?? 0)
         const tracked = anthropicBlocks.get(idx)
+        if (tracked?.type === 'suppressed') return
         if (tracked?.tc && tracked.tc._partialJson) {
           try {
             const parsedArgs = JSON.parse(tracked.tc._partialJson)
-            if (parsedArgs && typeof parsedArgs === 'object') tracked.tc.args = parsedArgs
+            if (parsedArgs && typeof parsedArgs === 'object') {
+              const restored = restoreArgs(tracked.tc.name, parsedArgs)
+              tracked.tc.args = restored
+              if (tracked.tc._bufferedDeltas) {
+                pushDownstreamFrame(
+                  formatAnthFrame('content_block_delta', {
+                    type: 'content_block_delta',
+                    index: idx,
+                    delta: { type: 'input_json_delta', partial_json: JSON.stringify(restored) },
+                  }),
+                  { substantive: true },
+                )
+              }
+            }
           } catch {}
         } else if (tracked?.type === 'raw' && tracked._partialJson && tracked.block?.type === 'server_tool_use') {
           try {
@@ -1440,7 +1620,21 @@ async function consumePassthroughStreamResponse(
         return
       }
       if (evType === 'message_delta') {
-        const sr = payload?.delta?.stop_reason
+        let sr = payload?.delta?.stop_reason
+        let frameToSend = wireFrame
+        if (enforcedStopSequence) {
+          sr = 'stop_sequence'
+          frameToSend = formatAnthFrame('message_delta', {
+            ...payload,
+            delta: { ...(payload?.delta || {}), stop_reason: 'stop_sequence', stop_sequence: matchedStopSeq },
+          })
+        } else if (contentTruncated && stopReason === 'length') {
+          sr = 'max_tokens'
+          frameToSend = formatAnthFrame('message_delta', {
+            ...payload,
+            delta: { ...(payload?.delta || {}), stop_reason: 'max_tokens', stop_sequence: null },
+          })
+        }
         if (typeof sr === 'string' && sr) {
           anthropicStopReason = sr
           sawFinish = true
@@ -1471,7 +1665,7 @@ async function consumePassthroughStreamResponse(
             cache_read_input_tokens: cacheTok,
           }
         }
-        pushDownstreamFrame(wireFrame, { isTerminal: true })
+        pushDownstreamFrame(frameToSend, { isTerminal: true })
         return
       }
       if (evType === 'message_stop') {
@@ -1513,10 +1707,19 @@ async function consumePassthroughStreamResponse(
         }
         return
       }
+      const formatRespFrame = (ev, obj) =>
+        eventName ? `event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n` : `data: ${JSON.stringify(obj)}\n\n`
       const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
-      const recordResponsesToolItem = (item, fallbackIdx = null) => {
-        if (!item || typeof item !== 'object') return false
+      const sanitizeResponsesItem = (item, fallbackIdx = null) => {
+        if (!item || typeof item !== 'object') return { kind: 'other', item }
         const type = String(item.type || '')
+        if (type === 'reasoning') {
+          if (hideThinking && !includeEncryptedReasoning) return { kind: 'suppressed', item: null }
+          if (hideThinking && includeEncryptedReasoning) {
+            return { kind: 'reasoning', item: { ...item, summary: [] } }
+          }
+          return { kind: 'reasoning', item }
+        }
         let toolName = ''
         if (type === 'function_call' || type === 'custom_tool_call') {
           toolName = typeof item.name === 'string' ? item.name : ''
@@ -1531,7 +1734,7 @@ async function consumePassthroughStreamResponse(
         } else if (type === 'tool_search_call') {
           toolName = 'tool_search'
         } else {
-          return false
+          return { kind: 'other', item }
         }
         if (toolName) {
           validateToolCall(
@@ -1544,21 +1747,34 @@ async function consumePassthroughStreamResponse(
           (typeof item.call_id === 'string' && item.call_id) ||
           (typeof item.id === 'string' && item.id) ||
           `${type}:${fallbackIdx ?? toolCalls.length}`
-        if (!responsesSeenToolKeys.has(dedupeKey)) {
+        const isNew = !responsesSeenToolKeys.has(dedupeKey)
+        if (isNew && (contentTruncated || (disableParallelTools && acceptedToolCount >= 1))) {
+          if (Number.isInteger(fallbackIdx)) responsesSuppressedOutputIndices.add(fallbackIdx)
+          return { kind: 'suppressed', item: null }
+        }
+        if (Number.isInteger(fallbackIdx) && responsesSuppressedOutputIndices.has(fallbackIdx)) {
+          return { kind: 'suppressed', item: null }
+        }
+        if (Number.isInteger(fallbackIdx) && toolName) responsesToolNamesByIdx.set(fallbackIdx, toolName)
+        let nextItem = item
+        let parsedArgs = {}
+        if (typeof item.arguments === 'string' && item.arguments.trim()) {
+          const restoredStr = restoreJsonStr(toolName, item.arguments)
+          if (restoredStr !== item.arguments) nextItem = { ...nextItem, arguments: restoredStr }
+          try {
+            const parsed = JSON.parse(restoredStr)
+            if (parsed && typeof parsed === 'object') parsedArgs = parsed
+          } catch {}
+        } else if (item.operation && typeof item.operation === 'object') {
+          parsedArgs = item.operation
+        } else if (item.action && typeof item.action === 'object') {
+          parsedArgs = item.action
+        } else if (typeof item.input === 'string') {
+          parsedArgs = { input: item.input }
+        }
+        if (isNew) {
           responsesSeenToolKeys.add(dedupeKey)
-          let parsedArgs = {}
-          if (typeof item.arguments === 'string' && item.arguments.trim()) {
-            try {
-              const parsed = JSON.parse(item.arguments)
-              if (parsed && typeof parsed === 'object') parsedArgs = parsed
-            } catch {}
-          } else if (item.operation && typeof item.operation === 'object') {
-            parsedArgs = item.operation
-          } else if (item.action && typeof item.action === 'object') {
-            parsedArgs = item.action
-          } else if (typeof item.input === 'string') {
-            parsedArgs = { input: item.input }
-          }
+          acceptedToolCount += 1
           toolCalls.push({
             kind: 'tool_call',
             id: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
@@ -1567,8 +1783,11 @@ async function consumePassthroughStreamResponse(
             ...(item.namespace ? { namespace: item.namespace } : {}),
             args: parsedArgs,
           })
+        } else {
+          const existing = toolCalls.find((tc) => tc.id === (item.call_id || item.id))
+          if (existing && Object.keys(parsedArgs).length > 0) existing.args = parsedArgs
         }
-        return true
+        return { kind: 'tool', item: nextItem }
       }
 
       if (evType === 'response.created' || evType === 'response.in_progress') {
@@ -1581,24 +1800,30 @@ async function consumePassthroughStreamResponse(
         return
       }
       if (evType === 'response.output_text.delta') {
-        const delta = typeof payload?.delta === 'string' ? payload.delta : ''
+        if (contentTruncated) return
+        const rawDelta = typeof payload?.delta === 'string' ? payload.delta : ''
+        const delta = clipVisiblePiece(rawDelta)
+        if (!delta) return
         collectedText += delta
         const substantive = delta.trim().length > 0
         if (substantive) {
           sawVisibleText = true
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         }
-        pushDownstreamFrame(wireFrame, { substantive })
+        const frameToSend = delta !== rawDelta ? formatRespFrame(evType, { ...payload, delta }) : wireFrame
+        pushDownstreamFrame(frameToSend, { substantive })
         return
       }
       if (evType === 'response.output_text.done') {
-        const doneText = typeof payload?.text === 'string' ? payload.text : ''
+        const rawDone = typeof payload?.text === 'string' ? payload.text : ''
+        const doneText = contentTruncated ? collectedText : rawDone
         if (doneText.trim()) {
           sawVisibleText = true
           if (!collectedText) collectedText = doneText
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         }
-        pushDownstreamFrame(wireFrame, { substantive: doneText.trim().length > 0 })
+        const frameToSend = doneText !== rawDone ? formatRespFrame(evType, { ...payload, text: doneText }) : wireFrame
+        pushDownstreamFrame(frameToSend, { substantive: doneText.trim().length > 0 })
         return
       }
       if (
@@ -1610,6 +1835,7 @@ async function consumePassthroughStreamResponse(
         evType === 'response.reasoning_summary_part.done'
       ) {
         if (typeof payload?.delta === 'string') collectedThinking += payload.delta
+        if (hideThinking) return
         timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         pushDownstreamFrame(wireFrame, { isThinking: true })
         return
@@ -1620,34 +1846,68 @@ async function consumePassthroughStreamResponse(
         evType === 'response.custom_tool_call_input.delta' ||
         evType === 'response.custom_tool_call_input.done'
       ) {
+        const outIdx = payload?.output_index
+        if (Number.isInteger(outIdx) && responsesSuppressedOutputIndices.has(outIdx)) return
+        let frameToSend = wireFrame
+        const tName = Number.isInteger(outIdx) ? responsesToolNamesByIdx.get(outIdx) || '' : ''
+        if (evType === 'response.function_call_arguments.done' && typeof payload?.arguments === 'string' && tName) {
+          const restoredArgs = restoreJsonStr(tName, payload.arguments)
+          if (restoredArgs !== payload.arguments) {
+            frameToSend = formatRespFrame(evType, { ...payload, arguments: restoredArgs })
+          }
+        } else if (evType === 'response.function_call_arguments.delta' && typeof payload?.delta === 'string' && tName) {
+          const restoredDelta = restoreJsonStr(tName, payload.delta)
+          if (restoredDelta !== payload.delta) {
+            frameToSend = formatRespFrame(evType, { ...payload, delta: restoredDelta })
+          }
+        }
         timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
-        pushDownstreamFrame(wireFrame, { substantive: true })
+        pushDownstreamFrame(frameToSend, { substantive: true })
         return
       }
       if (evType === 'response.output_item.added') {
-        const item = payload?.item
-        if (item?.type === 'reasoning') {
-          pushDownstreamFrame(wireFrame, { isThinking: true })
+        const outIdx = Number.isInteger(payload?.output_index) ? payload.output_index : null
+        const res = sanitizeResponsesItem(payload?.item, outIdx)
+        if (res.kind === 'suppressed') return
+        const frameToSend =
+          res.item !== payload?.item ? formatRespFrame(evType, { ...payload, item: res.item }) : wireFrame
+        if (res.kind === 'reasoning') {
+          pushDownstreamFrame(frameToSend, { isThinking: true })
           return
         }
-        if (recordResponsesToolItem(item, payload?.output_index)) {
+        if (res.kind === 'tool') {
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
-          pushDownstreamFrame(wireFrame, { substantive: true })
+          pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
-        pushDownstreamFrame(wireFrame)
+        if (contentTruncated && payload?.item?.type === 'message') {
+          if (outIdx != null) responsesSuppressedOutputIndices.add(outIdx)
+          return
+        }
+        pushDownstreamFrame(frameToSend)
         return
       }
       if (evType === 'response.output_item.done') {
-        const item = payload?.item
+        const outIdx = Number.isInteger(payload?.output_index) ? payload.output_index : null
+        if (outIdx != null && responsesSuppressedOutputIndices.has(outIdx)) return
+        const res = sanitizeResponsesItem(payload?.item, outIdx)
+        if (res.kind === 'suppressed') return
+        let item = res.item
+        if (contentTruncated && item?.type === 'message' && Array.isArray(item.content)) {
+          item = {
+            ...item,
+            content: item.content.map((p) => (typeof p?.text === 'string' ? { ...p, text: collectedText } : p)),
+          }
+        }
         if (item && typeof item === 'object') responsesOutputItems.push(item)
-        if (item?.type === 'reasoning') {
-          pushDownstreamFrame(wireFrame, { isThinking: true })
+        const frameToSend = item !== payload?.item ? formatRespFrame(evType, { ...payload, item }) : wireFrame
+        if (res.kind === 'reasoning') {
+          pushDownstreamFrame(frameToSend, { isThinking: true })
           return
         }
-        if (recordResponsesToolItem(item, payload?.output_index)) {
+        if (res.kind === 'tool') {
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
-          pushDownstreamFrame(wireFrame, { substantive: true })
+          pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
         let itemHasText = false
@@ -1660,32 +1920,55 @@ async function consumePassthroughStreamResponse(
             }
           }
         }
-        pushDownstreamFrame(wireFrame, { substantive: itemHasText })
+        pushDownstreamFrame(frameToSend, { substantive: itemHasText })
         return
       }
       if (evType === 'response.completed' || evType === 'response.incomplete') {
         sawFinish = true
-        const resp = payload?.response
-        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
-        protocolIncomplete ||= !protocolComplete
+        let resp = payload?.response
+        let frameToSend = wireFrame
         if (resp && typeof resp === 'object') {
-          responsesObject = resp
-          if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
-          if (typeof resp.model === 'string' && resp.model) reportedModel = resp.model
+          let respChanged = false
           if (Array.isArray(resp.output)) {
+            const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
-              const item = resp.output[i]
-              if (recordResponsesToolItem(item, i)) continue
-              if (item?.type === 'message' && Array.isArray(item.content)) {
-                for (const part of item.content) {
+              const rawIt = resp.output[i]
+              const res = sanitizeResponsesItem(rawIt, i)
+              if (res.kind === 'suppressed') {
+                respChanged = true
+                continue
+              }
+              let it = res.item
+              if (it !== rawIt) respChanged = true
+              if (it?.type === 'message' && Array.isArray(it.content)) {
+                if (contentTruncated) {
+                  it = {
+                    ...it,
+                    content: it.content.map((p) => (typeof p?.text === 'string' ? { ...p, text: collectedText } : p)),
+                  }
+                  respChanged = true
+                }
+                for (const part of it.content) {
                   if (typeof part?.text === 'string' && part.text.trim()) {
                     sawVisibleText = true
                     if (!collectedText) collectedText += part.text
                   }
                 }
               }
+              nextOut.push(it)
             }
+            if (respChanged) resp = { ...resp, output: nextOut }
           }
+          if (contentTruncated && typeof resp.output_text === 'string' && resp.output_text !== collectedText) {
+            resp = { ...resp, output_text: collectedText }
+            respChanged = true
+          }
+          if (respChanged) {
+            frameToSend = formatRespFrame(evType, { ...payload, response: resp })
+          }
+          responsesObject = resp
+          if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
+          if (typeof resp.model === 'string' && resp.model) reportedModel = resp.model
           if (resp.usage && typeof resp.usage === 'object') {
             const u = resp.usage
             const rawIn = Number(u.input_tokens || 0)
@@ -1703,19 +1986,23 @@ async function consumePassthroughStreamResponse(
             }
           }
           const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
-          if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
+          if (!enforcedStopSequence && contentTruncated && stopReason === 'length') {
+            finishReason = 'MAX_TOKENS'
+          } else if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
             stopReason = 'length'
             finishReason = 'MAX_TOKENS'
           } else if (evType === 'response.incomplete' && incReason === 'content_filter') {
             stopReason = 'filter'
             finishReason = 'SAFETY'
-          } else {
+          } else if (!enforcedStopSequence) {
             stopReason = toolCalls.length > 0 ? 'tool' : 'stop'
             finishReason = 'STOP'
           }
           timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
         }
-        pushDownstreamFrame(wireFrame, { isTerminal: true })
+        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
+        protocolIncomplete ||= !protocolComplete
+        pushDownstreamFrame(frameToSend, { isTerminal: true })
         return
       }
       pushDownstreamFrame(wireFrame)
@@ -1726,6 +2013,28 @@ async function consumePassthroughStreamResponse(
       if (!dataText) return
       if (dataText === '[DONE]') {
         sawFinish = true
+        if (includeUsage === true && !sawChatUsageChunk && usage) {
+          const pTok = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0)
+          const cTok = usage.output_tokens || 0
+          const synthUsageChunk = {
+            id: chatId,
+            object: 'chat.completion.chunk',
+            created: chatCreated || Math.floor(now() / 1000),
+            model: reportedModel || model,
+            choices: [],
+            usage: {
+              prompt_tokens: pTok,
+              completion_tokens: cTok,
+              total_tokens: pTok + cTok,
+              ...(usage.cache_read_tokens ? { prompt_tokens_details: { cached_tokens: usage.cache_read_tokens } } : {}),
+              ...(usage.reasoning_tokens
+                ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+                : {}),
+            },
+          }
+          sawChatUsageChunk = true
+          pushDownstreamFrame(`data: ${JSON.stringify(synthUsageChunk)}\n\n`, { isTerminal: true })
+        }
         pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
         return
       }
@@ -1750,7 +2059,7 @@ async function consumePassthroughStreamResponse(
         }
         return
       }
-      const wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
+      let wireFrame = `${trimmedFrame.replace(/\r\n/g, '\n').replace(/\n*$/, '')}\n\n`
       if (typeof payload?.id === 'string' && payload.id) chatId = payload.id
       if (typeof payload?.model === 'string' && payload.model) reportedModel = payload.model
       if (Number.isInteger(payload?.created)) chatCreated = payload.created
@@ -1770,33 +2079,63 @@ async function consumePassthroughStreamResponse(
           reasoning_tokens: thinkTok,
         }
       }
+      const choices = Array.isArray(payload?.choices) ? payload.choices : []
+      if (choices.length === 0 && payload?.usage) {
+        if (includeUsage === false) return
+        sawChatUsageChunk = true
+        pushDownstreamFrame(wireFrame, { isTerminal: sawFinish })
+        return
+      }
+
       let chunkSubstantive = false
       let chunkThinking = false
       let chunkHasFinish = false
-      const choices = Array.isArray(payload?.choices) ? payload.choices : []
+      let payloadMutated = false
+      const nextChoices = []
+
       for (const choice of choices) {
-        const delta = choice?.delta || choice?.message || {}
+        let nextChoice = choice
+        const rawDelta = choice?.delta || choice?.message || {}
+        let nextDelta = rawDelta
+        let deltaMutated = false
+
         const reasoningText =
-          typeof delta.reasoning_content === 'string'
-            ? delta.reasoning_content
-            : typeof delta.reasoning === 'string'
-              ? delta.reasoning
+          typeof rawDelta.reasoning_content === 'string'
+            ? rawDelta.reasoning_content
+            : typeof rawDelta.reasoning === 'string'
+              ? rawDelta.reasoning
               : ''
         if (reasoningText) {
-          chunkThinking = true
           collectedThinking += reasoningText
-          timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
-        }
-        if (typeof delta.content === 'string' && delta.content) {
-          collectedText += delta.content
-          if (delta.content.trim()) {
-            sawVisibleText = true
-            chunkSubstantive = true
+          if (hideThinking) {
+            nextDelta = { ...nextDelta }
+            delete nextDelta.reasoning_content
+            delete nextDelta.reasoning
+            deltaMutated = true
+          } else {
+            chunkThinking = true
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
         }
-        if (delta.function_call && typeof delta.function_call === 'object') {
-          const fn = delta.function_call
+        if (typeof rawDelta.content === 'string' && rawDelta.content) {
+          const clipped = contentTruncated ? '' : clipVisiblePiece(rawDelta.content)
+          if (clipped !== rawDelta.content) {
+            nextDelta = { ...nextDelta }
+            if (clipped) nextDelta.content = clipped
+            else delete nextDelta.content
+            deltaMutated = true
+          }
+          if (clipped) {
+            collectedText += clipped
+            if (clipped.trim()) {
+              sawVisibleText = true
+              chunkSubstantive = true
+              timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+            }
+          }
+        }
+        if (rawDelta.function_call && typeof rawDelta.function_call === 'object') {
+          const fn = rawDelta.function_call
           if (typeof fn.name === 'string' && fn.name) {
             validateToolCall(fn.name)
             if (chatLegacyFunction && chatLegacyFunction.name !== fn.name) {
@@ -1807,6 +2146,7 @@ async function consumePassthroughStreamResponse(
               )
             }
             if (!chatLegacyFunction) {
+              acceptedToolCount += 1
               chatLegacyFunction = {
                 kind: 'tool_call',
                 id: '',
@@ -1826,10 +2166,17 @@ async function consumePassthroughStreamResponse(
                 'undeclared_tool_call',
               )
             }
-            chatLegacyFunction._partialJson += fn.arguments
+            const restoredPiece = restoreJsonStr(chatLegacyFunction.name, fn.arguments)
+            if (restoredPiece !== fn.arguments) {
+              nextDelta = { ...nextDelta, function_call: { ...fn, arguments: restoredPiece } }
+              deltaMutated = true
+            }
+            chatLegacyFunction._partialJson += restoredPiece
             try {
               const args = JSON.parse(chatLegacyFunction._partialJson)
-              if (args && typeof args === 'object') chatLegacyFunction.args = args
+              if (args && typeof args === 'object') {
+                chatLegacyFunction.args = restoreArgs(chatLegacyFunction.name, args)
+              }
             } catch {}
           }
           if (chatLegacyFunction) {
@@ -1837,12 +2184,25 @@ async function consumePassthroughStreamResponse(
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
         }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tcDelta of delta.tool_calls) {
+        if (Array.isArray(rawDelta.tool_calls)) {
+          const keptTcs = []
+          let tcArrayMutated = false
+          for (const tcDelta of rawDelta.tool_calls) {
             if (!tcDelta || typeof tcDelta !== 'object') continue
             const tcIdx = Number.isInteger(tcDelta.index) ? tcDelta.index : chatToolCallsByIdx.size
+            if (chatSuppressedToolIndices.has(tcIdx)) {
+              tcArrayMutated = true
+              continue
+            }
             let entry = chatToolCallsByIdx.get(tcIdx)
             if (!entry) {
+              if (contentTruncated || (disableParallelTools && acceptedToolCount >= 1)) {
+                const fnNameCheck = tcDelta.function?.name || tcDelta.custom?.name || ''
+                if (fnNameCheck) validateToolCall(fnNameCheck)
+                chatSuppressedToolIndices.add(tcIdx)
+                tcArrayMutated = true
+                continue
+              }
               entry = {
                 kind: 'tool_call',
                 id: '',
@@ -1860,35 +2220,93 @@ async function consumePassthroughStreamResponse(
             const fnName = tcDelta.function?.name || tcDelta.custom?.name || ''
             if (typeof fnName === 'string' && fnName && !entry.name) {
               validateToolCall(fnName)
+              acceptedToolCount += 1
               entry.name = fnName
               toolCalls.push(entry)
             }
+            let nextTcDelta = tcDelta
             const argPiece = tcDelta.function?.arguments ?? tcDelta.custom?.input ?? ''
             if (typeof argPiece === 'string' && argPiece) {
-              entry._partialJson += argPiece
+              const restoredArgPiece =
+                tcDelta.function?.arguments && entry.name ? restoreJsonStr(entry.name, argPiece) : argPiece
+              if (restoredArgPiece !== argPiece && tcDelta.function) {
+                nextTcDelta = { ...tcDelta, function: { ...tcDelta.function, arguments: restoredArgPiece } }
+                tcArrayMutated = true
+              }
+              entry._partialJson += restoredArgPiece
+              try {
+                const parsedArgs = JSON.parse(entry._partialJson)
+                if (parsedArgs && typeof parsedArgs === 'object') entry.args = restoreArgs(entry.name, parsedArgs)
+              } catch {}
             }
+            keptTcs.push(nextTcDelta)
             chunkSubstantive = true
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
+          if (tcArrayMutated) {
+            nextDelta = { ...nextDelta }
+            if (keptTcs.length) nextDelta.tool_calls = keptTcs
+            else delete nextDelta.tool_calls
+            deltaMutated = true
+          }
         }
-        if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+
+        let effectiveChoiceFinish = choice?.finish_reason
+        if (typeof effectiveChoiceFinish === 'string' && effectiveChoiceFinish) {
+          if (enforcedStopSequence) {
+            effectiveChoiceFinish = 'stop'
+          } else if (contentTruncated && stopReason === 'length') {
+            effectiveChoiceFinish = 'length'
+          }
+          if (effectiveChoiceFinish !== choice.finish_reason) {
+            nextChoice = { ...nextChoice, finish_reason: effectiveChoiceFinish }
+            payloadMutated = true
+          }
           sawFinish = true
           chunkHasFinish = true
-          finishReason = choice.finish_reason
-          const fr = choice.finish_reason.toLowerCase()
+          finishReason = effectiveChoiceFinish
+          const fr = effectiveChoiceFinish.toLowerCase()
           protocolComplete = ['stop', 'tool_calls', 'function_call'].includes(fr)
           protocolIncomplete ||= !protocolComplete
-          stopReason =
-            fr === 'tool_calls' || fr === 'function_call'
-              ? 'tool'
-              : fr === 'length'
-                ? 'length'
-                : fr === 'content_filter'
-                  ? 'filter'
-                  : 'stop'
+          if (!enforcedStopSequence) {
+            stopReason =
+              fr === 'tool_calls' || fr === 'function_call'
+                ? 'tool'
+                : fr === 'length'
+                  ? 'length'
+                  : fr === 'content_filter'
+                    ? 'filter'
+                    : 'stop'
+          }
           timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
         }
+
+        if (deltaMutated) {
+          nextChoice = choice?.delta ? { ...nextChoice, delta: nextDelta } : { ...nextChoice, message: nextDelta }
+          payloadMutated = true
+        }
+        const deltaKeys = Object.keys(nextDelta || {}).filter((k) => k !== 'role' || chunkSubstantive || chunkThinking)
+        if (deltaMutated && deltaKeys.length === 0 && !effectiveChoiceFinish && !rawDelta.role) {
+          continue
+        }
+        nextChoices.push(nextChoice)
       }
+
+      if (nextChoices.length === 0 && choices.length > 0 && !payload?.usage) {
+        return
+      }
+      if (payloadMutated) {
+        const nextPayload = { ...payload, choices: nextChoices }
+        if (includeUsage === false && nextPayload.usage) delete nextPayload.usage
+        wireFrame = `data: ${JSON.stringify(nextPayload)}\n\n`
+      } else if (includeUsage === false && payload?.usage) {
+        const nextPayload = { ...payload }
+        delete nextPayload.usage
+        wireFrame = `data: ${JSON.stringify(nextPayload)}\n\n`
+      } else if (payload?.usage) {
+        sawChatUsageChunk = true
+      }
+
       pushDownstreamFrame(wireFrame, {
         isTerminal: chunkHasFinish || (sawFinish && choices.length === 0),
         substantive: chunkSubstantive,
@@ -1915,10 +2333,6 @@ async function consumePassthroughStreamResponse(
       meta = {
         conversationId:
           typeof parsed.meta.conversation_id === 'string' ? parsed.meta.conversation_id : meta?.conversationId || '',
-        nativeConversationId:
-          typeof parsed.meta.native_conversation_id === 'string'
-            ? parsed.meta.native_conversation_id
-            : meta?.nativeConversationId || '',
         awaitingToolResults: parsed.meta.awaiting_tool_results === true || meta?.awaitingToolResults === true,
       }
     }
@@ -1952,69 +2366,129 @@ async function consumePassthroughStreamResponse(
     let chunkSubstantive = false
     let chunkThinking = false
     let chunkHasFinish = false
+    let geminiCandidatesMutated = false
     const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : []
+    const nextCandidates = []
     for (const cand of candidates) {
       const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : []
+      const nextParts = []
+      let partsMutated = false
       for (const part of parts) {
         if (!part || typeof part !== 'object') continue
-        geminiParts.push(part)
         if (part.functionCall && typeof part.functionCall === 'object') {
           validateToolCall(part.functionCall.name)
+          if (contentTruncated || (disableParallelTools && acceptedToolCount >= 1)) {
+            partsMutated = true
+            continue
+          }
+          acceptedToolCount += 1
           chunkSubstantive = true
+          const rawFnArgs =
+            part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {}
+          const restoredFnArgs = restoreArgs(part.functionCall.name, rawFnArgs)
+          const nextPart =
+            restoredFnArgs !== rawFnArgs
+              ? { ...part, functionCall: { ...part.functionCall, args: restoredFnArgs } }
+              : part
+          if (nextPart !== part) partsMutated = true
+          geminiParts.push(nextPart)
+          nextParts.push(nextPart)
           toolCalls.push({
             kind: 'tool_call',
             id: typeof part.functionCall.id === 'string' ? part.functionCall.id : '',
             signedId: typeof part.functionCall.id === 'string' ? part.functionCall.id : '',
             name: typeof part.functionCall.name === 'string' ? part.functionCall.name : '',
-            args: part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {},
+            args: restoredFnArgs,
             signature: typeof part.thoughtSignature === 'string' ? part.thoughtSignature : '',
           })
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         } else if (part.thought === true) {
-          chunkThinking = true
           if (typeof part.text === 'string') collectedThinking += part.text
+          if (hideThinking) {
+            partsMutated = true
+            continue
+          }
+          chunkThinking = true
+          geminiParts.push(part)
+          nextParts.push(part)
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         } else if (part.inlineData && typeof part.inlineData.data === 'string' && part.inlineData.data) {
           chunkSubstantive = true
           sawImage = true
+          geminiParts.push(part)
+          nextParts.push(part)
           images.push({ mediaType: part.inlineData.mimeType || 'image/png', data: part.inlineData.data })
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
         } else if (typeof part.text === 'string' && part.text) {
-          collectedText += part.text
-          if (part.text.trim()) {
+          if (contentTruncated) {
+            partsMutated = true
+            continue
+          }
+          const clipped = clipVisiblePiece(part.text)
+          if (!clipped) {
+            partsMutated = true
+            continue
+          }
+          const nextPart = clipped !== part.text ? { ...part, text: clipped } : part
+          if (nextPart !== part) partsMutated = true
+          geminiParts.push(nextPart)
+          nextParts.push(nextPart)
+          collectedText += clipped
+          if (clipped.trim()) {
             sawVisibleText = true
             chunkSubstantive = true
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
+        } else {
+          geminiParts.push(part)
+          nextParts.push(part)
         }
       }
+      let nextCand = partsMutated && cand?.content ? { ...cand, content: { ...cand.content, parts: nextParts } } : cand
+      if (partsMutated) geminiCandidatesMutated = true
       if (
         typeof cand?.finishReason === 'string' &&
         cand.finishReason &&
         cand.finishReason !== 'FINISH_REASON_UNSPECIFIED'
       ) {
+        let effectiveGemFinish = cand.finishReason
+        if (enforcedStopSequence) effectiveGemFinish = 'STOP'
+        else if (contentTruncated && stopReason === 'length') effectiveGemFinish = 'MAX_TOKENS'
+        if (effectiveGemFinish !== cand.finishReason) {
+          nextCand = { ...nextCand, finishReason: effectiveGemFinish }
+          geminiCandidatesMutated = true
+        }
         sawFinish = true
         chunkHasFinish = true
-        finishReason = cand.finishReason
-        const fr = cand.finishReason.toUpperCase()
+        finishReason = effectiveGemFinish
+        const fr = effectiveGemFinish.toUpperCase()
         protocolComplete = fr === 'STOP'
         protocolIncomplete ||= !protocolComplete
-        stopReason =
-          fr === 'MAX_TOKENS'
-            ? 'length'
-            : fr === 'STOP'
-              ? toolCalls.length
-                ? 'tool'
-                : 'stop'
-              : ABNORMAL_FINISH_REASONS.has(fr)
+        if (!enforcedStopSequence) {
+          stopReason =
+            fr === 'MAX_TOKENS'
+              ? 'length'
+              : fr === 'STOP'
                 ? toolCalls.length
                   ? 'tool'
-                  : 'malformed_tool_call'
-                : 'filter'
+                  : 'stop'
+                : ABNORMAL_FINISH_REASONS.has(fr)
+                  ? toolCalls.length
+                    ? 'tool'
+                    : 'malformed_tool_call'
+                  : 'filter'
+        }
         timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
       }
+      if (partsMutated && nextParts.length === 0 && !chunkHasFinish && !rawUsage) {
+        continue
+      }
+      nextCandidates.push(nextCand)
     }
-    const cleanChunk = { ...chunk }
+    if (geminiCandidatesMutated && nextCandidates.length === 0 && !rawUsage) {
+      return
+    }
+    const cleanChunk = geminiCandidatesMutated ? { ...chunk, candidates: nextCandidates } : { ...chunk }
     delete cleanChunk.craggeminiMeta
     const wireFrame = `data: ${JSON.stringify(cleanChunk)}\n\n`
     pushDownstreamFrame(wireFrame, {
@@ -2056,7 +2530,12 @@ async function consumePassthroughStreamResponse(
   }
 
   const effectiveFinish = String(providerResult?.finish_reason || finishReason || '').toUpperCase()
-  const hasVisibleOutput = sawVisibleText || toolCalls.length > 0 || sawImage || providerResult?.visible_output === true
+  const hasVisibleOutput =
+    sawVisibleText ||
+    enforcedStopSequence ||
+    toolCalls.length > 0 ||
+    sawImage ||
+    providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
   const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
   if (
@@ -2093,11 +2572,12 @@ async function consumePassthroughStreamResponse(
       const sortedIndices = [...anthropicBlocks.keys()].sort((a, b) => a - b)
       for (const idx of sortedIndices) {
         const blk = anthropicBlocks.get(idx)
-        if (!blk) continue
+        if (!blk || blk.type === 'suppressed') continue
         if (blk.type === 'thinking') {
+          if (hideThinking && thinkingDisplay !== 'omitted') continue
           content.push({
             type: 'thinking',
-            thinking: blk.thinking || '',
+            thinking: hideThinking ? '' : blk.thinking || '',
             ...(blk.signature ? { signature: blk.signature } : {}),
           })
         } else if (blk.type === 'text') {
@@ -2107,14 +2587,15 @@ async function consumePassthroughStreamResponse(
             type: 'tool_use',
             id: blk.tc.id,
             name: blk.tc.name,
-            input: blk.tc.args || {},
+            input: restoreArgs(blk.tc.name, blk.tc.args || {}),
           })
         } else if (blk.type === 'raw' && blk.block) {
           content.push(blk.block)
         }
       }
-      const anthStop =
-        stopReason === 'tool'
+      const anthStop = enforcedStopSequence
+        ? 'stop_sequence'
+        : stopReason === 'tool'
           ? 'tool_use'
           : stopReason === 'length'
             ? 'max_tokens'
@@ -2130,7 +2611,7 @@ async function consumePassthroughStreamResponse(
         model: reportedModel || model,
         content,
         stop_reason: anthStop,
-        stop_sequence: null,
+        stop_sequence: enforcedStopSequence ? matchedStopSeq : null,
         usage: {
           input_tokens: usage?.input_tokens || 0,
           output_tokens: usage?.output_tokens || 0,
@@ -2166,7 +2647,7 @@ async function consumePassthroughStreamResponse(
                 status: 'completed',
                 call_id: tc.id || `call_${i}`,
                 name: tc.name,
-                arguments: JSON.stringify(tc.args || {}),
+                arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
               })),
             ]
         const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
@@ -2175,7 +2656,8 @@ async function consumePassthroughStreamResponse(
           id: effectiveRespId,
           object: 'response',
           created_at: Math.floor(now() / 1000),
-          status: stopReason === 'length' || stopReason === 'filter' ? 'incomplete' : 'completed',
+          status:
+            !enforcedStopSequence && (stopReason === 'length' || stopReason === 'filter') ? 'incomplete' : 'completed',
           model: reportedModel || model,
           output,
           output_text: collectedText,
@@ -2195,31 +2677,34 @@ async function consumePassthroughStreamResponse(
           if (tc._partialJson) {
             try {
               const parsedArgs = JSON.parse(tc._partialJson)
-              if (parsedArgs && typeof parsedArgs === 'object') tc.args = parsedArgs
+              if (parsedArgs && typeof parsedArgs === 'object') tc.args = restoreArgs(tc.name, parsedArgs)
             } catch {}
+          } else {
+            tc.args = restoreArgs(tc.name, tc.args || {})
           }
           return tc
         })
+      const effectiveChatTools = disableParallelTools ? sortedChatTools.slice(0, 1) : sortedChatTools
       const message = {
         role: 'assistant',
-        content: collectedText || (sortedChatTools.length || chatLegacyFunction ? null : ''),
-        ...(collectedThinking ? { reasoning_content: collectedThinking } : {}),
+        content: collectedText || (effectiveChatTools.length || chatLegacyFunction ? null : ''),
+        ...(!hideThinking && collectedThinking ? { reasoning_content: collectedThinking } : {}),
         ...(chatLegacyFunction
           ? {
               function_call: {
                 name: chatLegacyFunction.name,
-                arguments: chatLegacyFunction._partialJson || JSON.stringify(chatLegacyFunction.args),
+                arguments: JSON.stringify(restoreArgs(chatLegacyFunction.name, chatLegacyFunction.args || {})),
               },
             }
           : {}),
-        ...(sortedChatTools.length
+        ...(effectiveChatTools.length
           ? {
-              tool_calls: sortedChatTools.map((tc, i) => ({
+              tool_calls: effectiveChatTools.map((tc, i) => ({
                 id: tc.id || `call_${i}`,
                 type: 'function',
                 function: {
                   name: tc.name,
-                  arguments: tc._partialJson || JSON.stringify(tc.args || {}),
+                  arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
                 },
               })),
             }
@@ -2236,8 +2721,10 @@ async function consumePassthroughStreamResponse(
           {
             index: 0,
             message,
-            finish_reason:
-              finishReason || (chatLegacyFunction ? 'function_call' : sortedChatTools.length ? 'tool_calls' : 'stop'),
+            finish_reason: enforcedStopSequence
+              ? 'stop'
+              : finishReason ||
+                (chatLegacyFunction ? 'function_call' : effectiveChatTools.length ? 'tool_calls' : 'stop'),
           },
         ],
         usage: {
@@ -2258,7 +2745,7 @@ async function consumePassthroughStreamResponse(
           {
             index: 0,
             content: { role: 'model', parts: geminiParts },
-            finishReason: finishReason || 'STOP',
+            finishReason: enforcedStopSequence ? 'STOP' : finishReason || 'STOP',
           },
         ],
         ...(usage
@@ -2290,11 +2777,17 @@ async function consumePassthroughStreamResponse(
     model: reportedModel || model,
     reportedModel,
     text: collectedText,
-    thinking: collectedThinking,
+    thinking: hideThinking ? '' : collectedThinking,
     toolCalls,
     images,
     searches: [],
-    stopReason: toolCalls.length && stopReason === 'stop' ? 'tool' : stopReason,
+    stopReason: enforcedStopSequence
+      ? 'stop_sequence'
+      : toolCalls.length && stopReason === 'stop'
+        ? 'tool'
+        : stopReason,
+    stopSequence: enforcedStopSequence ? matchedStopSeq : null,
+    enforcedStopSequence,
     finishReason: finishReason || (sawFinish ? 'STOP' : ''),
     sawFinish,
     meta,
@@ -3164,10 +3657,14 @@ export function createGeminiScheduler({
       wantStream = true,
       geminiBody,
       targetBodyFor = null,
+      parsedIr = null,
+      inboundHeaders = null,
+      sessionEphemeral = false,
       restoreContext = null,
       continuationCallIds = [],
       inboundConversationId = null,
       previousResponseId = null,
+      fallbackResponseId = null,
       passthroughHeaders = null,
       requiredCapabilities = [],
       unsupportedFields = [],
@@ -3429,6 +3926,60 @@ export function createGeminiScheduler({
           : null
         if (responseIdBinding?.conversationId) attemptUsedConversationIds.add(responseIdBinding.conversationId)
 
+        const hasFullResponsesHistory =
+          inboundProtocol === 'openai-responses' &&
+          Array.isArray(rawInboundBody?.input) &&
+          rawInboundBody.input.some(
+            (it) =>
+              it &&
+              typeof it === 'object' &&
+              (it.role === 'assistant' || (typeof it.type === 'string' && it.type.endsWith('_call'))),
+          )
+        const throwConversationNotFound = () => {
+          const err = fail(404, 'conversation_not_found', FAILURES.conversation_not_found[1])
+          err.retryable = false
+          err.failoverable = false
+          err.tripCircuit = false
+          throw attachAttemptMeta(err)
+        }
+        let antigravityAdmissionChecked = false
+        const canonicalCache = new Map()
+        const allOAuthCandidates = dispatchAccounts.every(({ account }) => account.auth_method !== 'api_key')
+        if (
+          allOAuthCandidates &&
+          inboundProtocol &&
+          inboundProtocol !== 'gemini-session' &&
+          (parsedIr || rawInboundBody)
+        ) {
+          try {
+            validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
+              ir: parsedIr,
+              continuationBinding,
+            })
+            antigravityAdmissionChecked = true
+          } catch (admErr) {
+            admErr.retryable = false
+            admErr.failoverable = false
+            admErr.tripCircuit = false
+            throw attachAttemptMeta(admErr)
+          }
+        }
+        if (
+          allOAuthCandidates &&
+          inboundProtocol === 'openai-responses' &&
+          effectivePreviousResponseId &&
+          !hasFullResponsesHistory
+        ) {
+          const boundAcc = responseIdBinding?.accountId || continuationBinding?.accountId || null
+          if (!boundAcc || !itemByEnvId.has(boundAcc)) {
+            if (responseIdBinding) {
+              const rk = responseIdBindingKey({ ...responseBindingScope, responseId: effectivePreviousResponseId })
+              if (rk) responseIdBindings.delete(rk)
+            }
+            throwConversationNotFound()
+          }
+        }
+
         const boundSessionId =
           (continuationBinding?.accountId && itemByEnvId.has(continuationBinding.accountId)
             ? continuationBinding.sessionId
@@ -3623,6 +4174,36 @@ export function createGeminiScheduler({
             let switchedAccount = false
             let sessionReset = false
             if (target === 'antigravity') {
+              if (
+                !antigravityAdmissionChecked &&
+                inboundProtocol &&
+                inboundProtocol !== 'gemini-session' &&
+                (parsedIr || rawInboundBody)
+              ) {
+                try {
+                  validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
+                    ir: parsedIr,
+                    continuationBinding,
+                  })
+                  antigravityAdmissionChecked = true
+                } catch (admErr) {
+                  admErr.retryable = false
+                  admErr.failoverable = false
+                  admErr.tripCircuit = false
+                  throw admErr
+                }
+              }
+              if (inboundProtocol === 'openai-responses' && effectivePreviousResponseId && !hasFullResponsesHistory) {
+                const expectedAcc = responseIdBinding?.accountId || continuationBinding?.accountId || null
+                if (!expectedAcc || expectedAcc !== id || sessionConflictRetried) {
+                  const notFoundErr = fail(404, 'conversation_not_found', FAILURES.conversation_not_found[1])
+                  notFoundErr.retryable = false
+                  notFoundErr.failoverable = false
+                  notFoundErr.tripCircuit = false
+                  notFoundErr.localAccountSwitchGuard = Boolean(expectedAcc && expectedAcc !== id)
+                  throw notFoundErr
+                }
+              }
               if (isRestartResumeRetry && CONV_ID.test(restartResumeConvId || '')) {
                 outboundConversationId = restartResumeConvId
               } else if (
@@ -3721,131 +4302,147 @@ export function createGeminiScheduler({
             const supportsOpenAIChatWire =
               target === 'antigravity' && targetSupportsWireProtocol(directTarget, 'openai-chat')
             const supportsCleanAcpText = target === 'antigravity' && targetSupportsCleanAcpText(directTarget)
+            const supportsAcpAdmission = target === 'antigravity' && targetSupportsAcpAdmission(directTarget)
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
+            const effectiveSessionEphemeral =
+              supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
+
+            let canonicalized = null
+            if (
+              target === 'antigravity' &&
+              inboundProtocol &&
+              inboundProtocol !== 'gemini-session' &&
+              rawInboundBody &&
+              typeof rawInboundBody === 'object' &&
+              !Array.isArray(rawInboundBody)
+            ) {
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}`
+              canonicalized = canonicalCache.get(canonKey) || null
+              if (!canonicalized) {
+                canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
+                  policy: promptPolicy,
+                  headers: inboundHeaders,
+                  targetSupportsAcpAdmission: supportsAcpAdmission,
+                  escapeSlashes: !supportsCleanAcpText,
+                })
+                canonicalCache.set(canonKey, canonicalized)
+              }
+            }
 
             let wireProtocol = null
             let passthroughProtocol = null
             let outboundBody = null
-
-            const lockedPromptMode = promptPolicy?.preset === 'zero' ? 'zero' : 'official_full'
-            const sanitizePassthroughInbound = (src) => {
-              // Security: strip internal control keys AND raw client session/conversation hints
-              // (`previous_response_id`, `prompt_cache_key`, `conversation_id`, `session_id`, `thread_id`)
-              // so a shared CRAGGemini worker can never resolve another tenant's session via body hints;
-              // tenant-isolated `envelope.conversation_id` (`cs_<sha256>`) is the sole session key.
-              const {
-                system_prompt_mode: _dropPromptMode,
-                crag_prompt: _dropCragPrompt,
-                gateway_policy: _dropGatewayPolicy,
-                restart_resume: _dropRestartResume,
-                request_id: _dropRequestId,
-                previous_response_id: _dropPrevResponseId,
-                conversation_id: _dropConversationId,
-                conversationId: _dropConversationIdCamel,
-                session_id: _dropSessionId,
-                thread_id: _dropThreadId,
-                prompt_cache_key: _dropPromptCacheKey,
-                ...clean
-              } = src
-              return clean
-            }
+            const passthroughInput = canonicalized?.body || rawInboundBody
 
             if (
               target === 'antigravity' &&
               inboundProtocol === 'anthropic' &&
               supportsAnthropicWire &&
-              rawInboundBody &&
-              typeof rawInboundBody === 'object' &&
-              Array.isArray(rawInboundBody.messages)
+              passthroughInput &&
+              typeof passthroughInput === 'object' &&
+              Array.isArray(passthroughInput.messages)
             ) {
               wireProtocol = 'anthropic'
               passthroughProtocol = 'anthropic'
               outboundBody = {
-                ...sanitizePassthroughInbound(rawInboundBody),
+                ...passthroughInput,
                 model: resolved.upstreamModel,
-                system_prompt_mode: lockedPromptMode,
               }
-              onOutboundBody?.(outboundBody, { target, wireProtocol: 'anthropic', source: 'craggemini_anthropic' })
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: 'anthropic',
+                source: 'craggemini_anthropic',
+                report: canonicalized?.report || null,
+              })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
-              rawInboundBody &&
-              typeof rawInboundBody === 'object' &&
-              !Array.isArray(rawInboundBody) &&
-              (typeof rawInboundBody.input === 'string' || Array.isArray(rawInboundBody.input))
+              passthroughInput &&
+              typeof passthroughInput === 'object' &&
+              !Array.isArray(passthroughInput) &&
+              (typeof passthroughInput.input === 'string' || Array.isArray(passthroughInput.input))
             ) {
               wireProtocol = 'openai-responses'
               passthroughProtocol = 'openai-responses'
               outboundBody = {
-                ...sanitizePassthroughInbound(rawInboundBody),
+                ...passthroughInput,
                 model: resolved.upstreamModel,
-                system_prompt_mode: lockedPromptMode,
               }
               onOutboundBody?.(outboundBody, {
                 target,
                 wireProtocol: 'openai-responses',
                 source: 'craggemini_openai_responses',
+                report: canonicalized?.report || null,
               })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
-              rawInboundBody &&
-              typeof rawInboundBody === 'object' &&
-              !Array.isArray(rawInboundBody) &&
-              Array.isArray(rawInboundBody.messages)
+              passthroughInput &&
+              typeof passthroughInput === 'object' &&
+              !Array.isArray(passthroughInput) &&
+              Array.isArray(passthroughInput.messages)
             ) {
               wireProtocol = 'openai-chat'
               passthroughProtocol = 'openai-chat'
               outboundBody = {
-                ...sanitizePassthroughInbound(rawInboundBody),
+                ...passthroughInput,
                 model: resolved.upstreamModel,
-                system_prompt_mode: lockedPromptMode,
               }
               onOutboundBody?.(outboundBody, {
                 target,
                 wireProtocol: 'openai-chat',
                 source: 'craggemini_openai_chat',
+                report: canonicalized?.report || null,
               })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'gemini' &&
-              rawInboundBody &&
-              typeof rawInboundBody === 'object' &&
-              Array.isArray(rawInboundBody.contents) &&
+              passthroughInput &&
+              typeof passthroughInput === 'object' &&
+              Array.isArray(passthroughInput.contents) &&
               (supportsGeminiWire || (!targetBodyFor && !geminiBody))
             ) {
               const candidateBody = {
-                ...sanitizePassthroughInbound(rawInboundBody),
+                ...passthroughInput,
                 model: resolved.upstreamModel,
-                ...(outboundConversationId ? { conversation_id: outboundConversationId } : {}),
-                system_prompt_mode: lockedPromptMode,
+                ...(!supportsAcpAdmission && !effectiveSessionEphemeral && outboundConversationId
+                  ? { conversation_id: outboundConversationId }
+                  : {}),
               }
               const preparedGemini = prepareDirectNativeTurnBody(resolved.upstreamModel, candidateBody, {
                 preserveThought: true,
               })
               if (preparedGemini) {
+                if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
                 wireProtocol = supportsGeminiWire ? 'gemini' : null
                 passthroughProtocol = 'gemini'
                 outboundBody = preparedGemini
-                onOutboundBody?.(outboundBody, { target, wireProtocol: wireProtocol || 'raw', source: 'craggemini' })
+                onOutboundBody?.(outboundBody, {
+                  target,
+                  wireProtocol: wireProtocol || 'raw',
+                  source: 'craggemini',
+                  report: canonicalized?.report || null,
+                })
               }
             }
 
             if (!outboundBody) {
               if (supportsGeminiWire) wireProtocol = 'gemini'
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
+              const fallbackConvId = !supportsAcpAdmission && !effectiveSessionEphemeral ? outboundConversationId : null
               const rawOutboundBody = targetBodyFor
                 ? targetBodyFor(target, {
                     upstreamModel: resolved.upstreamModel,
                     publicModel: resolved.publicId,
-                    ...(outboundConversationId ? { conversationId: outboundConversationId } : {}),
+                    ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
                     switchedAccount,
                     escapeSlashes: !supportsCleanAcpText,
+                    omitSystemPromptMode: supportsAcpAdmission,
                   })
-                : outboundConversationId && geminiBody && typeof geminiBody === 'object'
-                  ? { ...geminiBody, conversation_id: outboundConversationId }
+                : fallbackConvId && geminiBody && typeof geminiBody === 'object'
+                  ? { ...geminiBody, conversation_id: fallbackConvId }
                   : geminiBody
               outboundBody =
                 rawOutboundBody && typeof rawOutboundBody === 'object' && 'model' in rawOutboundBody
@@ -3868,6 +4465,7 @@ export function createGeminiScheduler({
                   wireProtocol,
                   providerResult: sendProviderResult,
                   sessionReset,
+                  sessionEphemeral: effectiveSessionEphemeral,
                   conversationId: outboundConversationId,
                   ...(passthroughHeaders ? { passthroughHeaders } : {}),
                   signal,
@@ -3979,12 +4577,27 @@ export function createGeminiScheduler({
               }
             }
 
+            const cancelActiveInferEarly = () => {
+              if (activeInfer) {
+                const ref = activeInfer
+                activeInfer = null
+                if (ref.directTarget && effectiveDirectClient) {
+                  effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id).catch(() => {})
+                } else {
+                  callHost('infer-cancel', ref).catch(() => {})
+                }
+              }
+            }
+
             let collected
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
                 wireProtocol: passthroughProtocol,
-                toolContract: nativeToolContract(rawInboundBody, passthroughProtocol),
+                toolContract: nativeToolContract(canonicalized?.body || rawInboundBody, passthroughProtocol),
                 model: resolved.publicId,
+                restoreContext,
+                toolSchemasByName: canonicalized?.toolSchemasByName || null,
+                onEarlyStop: cancelActiveInferEarly,
                 wantStream,
                 onRawSseFrame,
                 onCommit: markCommitted,
@@ -4002,17 +4615,7 @@ export function createGeminiScheduler({
                 signal,
                 startedAt: turnStartedAt,
                 now,
-                onEarlyStop: () => {
-                  if (activeInfer) {
-                    const ref = activeInfer
-                    activeInfer = null
-                    if (ref.directTarget && effectiveDirectClient) {
-                      effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id).catch(() => {})
-                    } else {
-                      callHost('infer-cancel', ref).catch(() => {})
-                    }
-                  }
-                },
+                onEarlyStop: cancelActiveInferEarly,
                 onEvent: (event) => {
                   const committed = onEvent?.(event)
                   if (typeof committed === 'boolean') {
@@ -4120,21 +4723,26 @@ export function createGeminiScheduler({
               ? continuationBinding.parentRequestId || null
               : requestId || null
 
-            rememberConversation(
-              effectiveStickyKey,
-              id,
-              reportedConvId,
-              finishedAt,
-              attemptUsedConversationIds,
-              recoveryEpoch,
-            )
+            if (!effectiveSessionEphemeral) {
+              rememberConversation(
+                effectiveStickyKey,
+                id,
+                reportedConvId,
+                finishedAt,
+                attemptUsedConversationIds,
+                recoveryEpoch,
+              )
+            }
+            const fallbackRespIdVal =
+              typeof fallbackResponseId === 'function' ? fallbackResponseId() : fallbackResponseId
             const recordedResponseId =
               (typeof collected?.providerResult?.response_id === 'string' &&
                 collected.providerResult.response_id.trim()) ||
               (typeof collected?.responseId === 'string' && collected.responseId.trim()) ||
               (typeof collected?.passthroughJson?.id === 'string' && collected.passthroughJson.id.trim()) ||
+              (typeof fallbackRespIdVal === 'string' && fallbackRespIdVal.trim()) ||
               (inboundProtocol === 'openai-responses' && typeof collected?.id === 'string' && collected.id.trim()) ||
-              null
+              (inboundProtocol === 'openai-responses' ? `resp_${crypto.randomBytes(12).toString('hex')}` : null)
             if (inboundProtocol === 'openai-responses' && recordedResponseId) {
               recordResponseIdBinding(
                 { ...responseBindingScope, responseId: recordedResponseId },
@@ -4210,8 +4818,55 @@ export function createGeminiScheduler({
                 finishedAt,
               })
             }
+            const workerCal =
+              collected?.providerResult?.calibration &&
+              typeof collected.providerResult.calibration === 'object' &&
+              !Array.isArray(collected.providerResult.calibration)
+                ? collected.providerResult.calibration
+                : null
+            const gwCal = canonicalized?.calibration || null
+            const acpCalibration =
+              workerCal || gwCal || collected?.enforcedStopSequence
+                ? {
+                    schema: 'acp_calibration_v1',
+                    ...(gwCal || {}),
+                    ...(workerCal || {}),
+                    stripped_fields: [
+                      ...new Set([
+                        ...(Array.isArray(gwCal?.stripped_fields) ? gwCal.stripped_fields : []),
+                        ...(Array.isArray(workerCal?.stripped_fields) ? workerCal.stripped_fields : []),
+                      ]),
+                    ],
+                    stripped_cache_control_count:
+                      Number(gwCal?.stripped_cache_control_count || 0) +
+                      Number(workerCal?.stripped_cache_control_count || 0),
+                    normalized_rules_applied: [
+                      ...new Set([
+                        ...(Array.isArray(canonicalized?.report?.rules_applied)
+                          ? canonicalized.report.rules_applied
+                          : []),
+                        ...(Array.isArray(workerCal?.normalized_rules_applied)
+                          ? workerCal.normalized_rules_applied
+                          : []),
+                      ]),
+                    ],
+                    unknown_top_fields_observed: [
+                      ...new Set([
+                        ...(Array.isArray(gwCal?.unknown_top_fields_observed) ? gwCal.unknown_top_fields_observed : []),
+                        ...(Array.isArray(workerCal?.unknown_top_fields_observed)
+                          ? workerCal.unknown_top_fields_observed
+                          : []),
+                      ]),
+                    ],
+                    enforced_stop_sequence: Boolean(
+                      collected?.enforcedStopSequence || workerCal?.enforced_stop_sequence,
+                    ),
+                  }
+                : null
+
             return {
               ...collected,
+              ...(recordedResponseId && !collected?.responseId ? { responseId: recordedResponseId } : {}),
               account_id: id,
               auth_method: authMethod,
               model: resolved.publicId,
@@ -4223,6 +4878,8 @@ export function createGeminiScheduler({
               attempt_count: attempts,
               attempts: attemptRecords,
               upstream_status: lastUpstreamStatus ?? 200,
+              ...(acpCalibration ? { acp_calibration: acpCalibration } : {}),
+              ...(canonicalized?.report ? { prompt_normalization: canonicalized.report } : {}),
               ...(reportedConvId ? { conversation_id: reportedConvId } : {}),
               ...(isLocalToolDrain
                 ? {
@@ -4416,6 +5073,20 @@ export function createGeminiScheduler({
                 pendingReset: true,
               })
               clearToolContinuation(continuationCallIds)
+            }
+            if (
+              effectivePreviousResponseId &&
+              !error?.localAccountSwitchGuard &&
+              (failure?.status === 404 ||
+                failureCode === 'conversation_not_found' ||
+                failure?.workerCode === 'conversation_not_found' ||
+                failure?.workerCode === 'resume_not_found')
+            ) {
+              const rk = responseIdBindingKey({
+                ...responseBindingScope,
+                responseId: effectivePreviousResponseId,
+              })
+              if (rk) responseIdBindings.delete(rk)
             }
 
             const canSessionConflictRetry =

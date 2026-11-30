@@ -14,7 +14,11 @@
  */
 import crypto from 'node:crypto'
 import {
+  avoidAgyBridgeParamCollisions,
+  clientDeclaredAgyBridgeParam,
   escapeNativeTuiSlashes,
+  forwardAgyBridgeToolArgs,
+  restoreAgyBridgeToolArgs,
   sanitizeNativeTuiText,
   stripIllegalControlChars,
   stripVendorBillingLines,
@@ -25,7 +29,15 @@ import { parseUserId } from '../identity/identity-rewrite.mjs'
 import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 
-export { escapeNativeTuiSlashes, sanitizeNativeTuiText, stripIllegalControlChars }
+export {
+  avoidAgyBridgeParamCollisions,
+  clientDeclaredAgyBridgeParam,
+  escapeNativeTuiSlashes,
+  forwardAgyBridgeToolArgs,
+  restoreAgyBridgeToolArgs,
+  sanitizeNativeTuiText,
+  stripIllegalControlChars,
+}
 
 export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
 export const FULL_GEMINI_CAPABILITIES = Object.freeze([
@@ -927,95 +939,44 @@ function orderedDistinctStrings(values) {
   return out
 }
 
-/** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
-const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
-
-function agyBridgeClientAlias(param) {
-  return `_client_${param}`
+function isInlinePlainTextMime(mimeType) {
+  const m = String(mimeType || '')
+    .trim()
+    .toLowerCase()
+    .split(';')[0]
+    .trim()
+  return (
+    m.startsWith('text/') ||
+    m === 'application/json' ||
+    m === 'application/ld+json' ||
+    m === 'application/xml' ||
+    m === 'application/x-yaml' ||
+    m === 'application/yaml'
+  )
 }
 
-/** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
-export function clientDeclaredAgyBridgeParam(schema, param) {
-  if (!AGY_BRIDGE_INJECTED_PARAMS.has(param) || !isPlainObject(schema)) return false
-  const props = isPlainObject(schema.properties) ? schema.properties : {}
-  return Object.hasOwn(props, param)
+function decodeBase64Utf8IfText(media) {
+  if (!media || media.kind !== 'file' || !media.data || media.url) return null
+  if (!isInlinePlainTextMime(media.mediaType)) return null
+  try {
+    return Buffer.from(String(media.data).replace(/\s+/g, ''), 'base64').toString('utf8')
+  } catch {
+    return null
+  }
 }
 
-/**
- * Rename client-declared tool parameters that collide with agy bridge injection so
- * downstream schema merging does not duplicate `required` entries (#1915).
- * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
- */
-export function avoidAgyBridgeParamCollisions(schema) {
-  if (!isPlainObject(schema)) return schema
-  const out = { ...schema }
-  if (!isPlainObject(out.properties)) return out
-  const props = { ...out.properties }
-  const renames = new Map()
-  for (const key of Object.keys(props)) {
-    if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key)
-      if (!Object.hasOwn(props, alias)) {
-        renames.set(key, alias)
-        props[alias] = props[key]
-        delete props[key]
-      }
+const ALLOWED_REASONING_KEYS = new Set(['effort', 'summary', 'generate_summary'])
+
+function assertValidReasoningObject(reasoning) {
+  if (reasoning == null) return
+  if (!isPlainObject(reasoning)) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'reasoning must be an object.')
+  }
+  for (const k of Object.keys(reasoning)) {
+    if (!ALLOWED_REASONING_KEYS.has(k)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported reasoning parameter: ${k}`)
     }
   }
-  out.properties = props
-  if (Array.isArray(out.required)) {
-    out.required = orderedDistinctStrings(
-      out.required.map((n) => (typeof n === 'string' && renames.has(n) ? renames.get(n) : n)),
-    )
-  }
-  return out
-}
-
-/**
- * Align historical `functionCall.args` with the forwarded schema before antigravity (#1915).
- */
-export function forwardAgyBridgeToolArgs(args, schema) {
-  if (!isPlainObject(args)) return args
-  let out = null
-  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    if (!clientDeclaredAgyBridgeParam(schema, name)) continue
-    const alias = agyBridgeClientAlias(name)
-    if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
-      const o = out ?? { ...args }
-      out = o
-      o[alias] = args[name]
-      delete o[name]
-    }
-  }
-  return out ?? args
-}
-
-/**
- * Restore client parameter names after antigravity forwarding (#1915).
- * Drops bare bridge-injected keys only when the caller did not declare that param in the tool schema.
- */
-export function restoreAgyBridgeToolArgs(args, schema = null) {
-  if (!isPlainObject(args)) return args
-  let out = null
-  const touch = () => {
-    if (!out) out = { ...args }
-    return out
-  }
-  for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    const alias = agyBridgeClientAlias(name)
-    const hasAlias = Object.hasOwn(args, alias)
-    const hasOrig = Object.hasOwn(args, name)
-    const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
-    if (hasAlias) {
-      const o = touch()
-      o[name] = args[alias]
-      delete o[alias]
-    } else if (hasOrig && !clientDeclared) {
-      const o = touch()
-      delete o[name]
-    }
-  }
-  return out || args
 }
 
 /**
@@ -1630,6 +1591,9 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     if (gc.speechConfig != null) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'Audio output (speechConfig) is not supported.')
     }
+    if (gc.responseLogprobs === true || (Number.isInteger(gc.logprobs) && gc.logprobs > 0)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'responseLogprobs is not supported.')
+    }
     if (Array.isArray(gc.responseModalities) && gc.responseModalities.length) {
       const mods = gc.responseModalities.map((m) => String(m || '').toUpperCase()).filter(Boolean)
       if (mods.includes('AUDIO')) {
@@ -1637,7 +1601,19 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
       }
       generationConfig.responseModalities = mods
     }
-    if (Number.isInteger(gc.candidateCount) && gc.candidateCount > 0) {
+    if (gc.candidateCount != null) {
+      if (!Number.isInteger(gc.candidateCount) || gc.candidateCount < 1) {
+        throw makeProtocolError(400, 'gemini_invalid_request', 'candidateCount must be a positive integer.')
+      }
+      const hasImageMod =
+        Array.isArray(generationConfig.responseModalities) && generationConfig.responseModalities.includes('IMAGE')
+      if (gc.candidateCount > 1 && !hasImageMod) {
+        throw makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'candidateCount > 1 is only supported for image generation.',
+        )
+      }
       generationConfig.candidateCount = gc.candidateCount
     }
     if (Number.isInteger(gc.maxOutputTokens) && gc.maxOutputTokens > 0) {
@@ -1726,6 +1702,10 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
     hideThinking,
     thinkingDisplay: null,
     includeEncryptedReasoning: false,
+    includeUsage:
+      isPlainObject(body.stream_options) && typeof body.stream_options.include_usage === 'boolean'
+        ? body.stream_options.include_usage
+        : undefined,
     responseFormat,
     safetySettings: Array.isArray(body.safetySettings) ? body.safetySettings : null,
     cachedContent: typeof body.cachedContent === 'string' ? body.cachedContent : null,
@@ -1742,6 +1722,30 @@ function parseOpenAIChatInbound(body, { headers }) {
   if (body.n != null && body.n !== 1) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'n > 1 is not supported.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt is not supported on chat completions.')
+  }
+  if (body.logprobs === true || (Number.isInteger(body.top_logprobs) && body.top_logprobs > 0)) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'logprobs / top_logprobs is not supported.')
+  }
+  if (isPlainObject(body.logit_bias) && Object.keys(body.logit_bias).length > 0) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'logit_bias is not supported.')
+  }
+  if (body.prediction != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prediction is not supported.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
+  if (body.stream_options != null) {
+    if (!isPlainObject(body.stream_options)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stream_options must be an object.')
+    }
+    if (body.stream_options.include_usage != null && typeof body.stream_options.include_usage !== 'boolean') {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stream_options.include_usage must be a boolean.')
+    }
+  }
+  assertValidReasoningObject(body.reasoning)
   if (
     body.audio != null ||
     (Array.isArray(body.modalities) && body.modalities.some((m) => String(m || '').toLowerCase() === 'audio'))
@@ -1790,10 +1794,15 @@ function parseOpenAIChatInbound(body, { headers }) {
         const mime = fmt === 'mp3' || fmt === 'mpeg' ? 'audio/mpeg' : `audio/${fmt || 'wav'}`
         out.push({ kind: 'file', mediaType: mime, data })
       } else if (part.type === 'file' && isPlainObject(part.file)) {
+        if (part.file.file_id != null && !part.file.file_data && !part.file.data) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'file_id is not supported.')
+        }
         const fileData = part.file.file_data || part.file.data
         const media = mediaPartFromUrl(fileData, part.file.media_type || 'application/pdf')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'file part requires file_data.')
-        out.push(media)
+        const decodedText = decodeBase64Utf8IfText(media)
+        if (decodedText !== null) out.push({ kind: 'text', text: decodedText, signature: '' })
+        else out.push(media)
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported content part type: ${String(part.type)}`)
       }
@@ -1946,6 +1955,14 @@ function parseOpenAIChatInbound(body, { headers }) {
     } else if (typeof tool.type === 'string' && tool.type.startsWith('web_search')) {
       webSearch = true
       searchOptions = mergeSearchOptions(searchOptions, tool)
+    } else if (
+      typeof tool.type === 'string' &&
+      (tool.type === 'file_search' ||
+        tool.type === 'code_interpreter' ||
+        tool.type === 'mcp' ||
+        tool.type.startsWith('code_execution'))
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported server tool type: ${tool.type}`)
     } else {
       for (const [k, v] of Object.entries(tool)) {
         const camel = snakeToCamel(k)
@@ -1988,7 +2005,14 @@ function parseOpenAIChatInbound(body, { headers }) {
   }
   if (typeof body.top_p === 'number' && Number.isFinite(body.top_p)) generationConfig.topP = body.top_p
   if (typeof body.stop === 'string' && body.stop) generationConfig.stopSequences = [body.stop]
-  else if (Array.isArray(body.stop) && body.stop.length) generationConfig.stopSequences = body.stop.map(String)
+  else if (Array.isArray(body.stop)) {
+    if (body.stop.length > 4 || body.stop.some((s) => typeof s !== 'string')) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'stop must be a string or an array of up to 4 strings.')
+    }
+    if (body.stop.length) generationConfig.stopSequences = body.stop.map(String)
+  } else if (body.stop != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Invalid stop parameter.')
+  }
 
   let thinking = null
   let hideThinking = false
@@ -2091,6 +2115,10 @@ function parseOpenAIChatInbound(body, { headers }) {
     hideThinking,
     thinkingDisplay: null,
     includeEncryptedReasoning: false,
+    includeUsage:
+      isPlainObject(body.stream_options) && typeof body.stream_options.include_usage === 'boolean'
+        ? body.stream_options.include_usage
+        : undefined,
     responseFormat,
     safetySettings: null,
     cachedContent: null,
@@ -2104,6 +2132,41 @@ function parseOpenAIResponsesInbound(body, { headers }) {
   if (body.stream != null && typeof body.stream !== 'boolean') {
     throw makeProtocolError(400, 'gemini_invalid_request', 'stream must be a boolean.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt template reference is not supported.')
+  }
+  if (body.background === true) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'background responses are not supported.')
+  }
+  if (body.truncation != null && body.truncation !== 'auto' && body.truncation !== 'disabled') {
+    throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported truncation mode: ${String(body.truncation)}`)
+  }
+  if (body.stop != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'stop is not supported on Responses API.')
+  }
+  if (body.n != null && body.n !== 1) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'n > 1 is not supported.')
+  }
+  if (Number.isInteger(body.top_logprobs) && body.top_logprobs > 0) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'top_logprobs is not supported.')
+  }
+  if (Array.isArray(body.modalities) && body.modalities.some((m) => String(m || '').toLowerCase() === 'audio')) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Audio output modality is not supported.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
+  if (body.include != null) {
+    if (!Array.isArray(body.include)) {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'include must be an array.')
+    }
+    for (const inc of body.include) {
+      if (typeof inc !== 'string' || inc.trim() !== 'reasoning.encrypted_content') {
+        throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported include value: ${String(inc)}`)
+      }
+    }
+  }
+  assertValidReasoningObject(body.reasoning)
   const stream = isClientStream(body, headers)
   const systemParts = []
   if (typeof body.instructions === 'string' && body.instructions.trim()) {
@@ -2191,6 +2254,15 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       })
       return
     }
+    if (
+      typeof tool.type === 'string' &&
+      (tool.type === 'file_search' ||
+        tool.type === 'code_interpreter' ||
+        tool.type === 'mcp' ||
+        tool.type.startsWith('code_execution'))
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses server tool: ${tool.type}`)
+    }
     const fn = tool.type === 'function' && isPlainObject(tool.function) ? tool.function : tool
     if (typeof fn.name === 'string' && fn.name) {
       const rawName = fn.name
@@ -2229,14 +2301,22 @@ function parseOpenAIResponsesInbound(body, { headers }) {
       } else if (part.type === 'refusal' && typeof part.refusal === 'string') {
         if (part.refusal) out.push({ kind: 'text', text: part.refusal, signature: '' })
       } else if (part.type === 'input_image' || part.type === 'image_url') {
+        if (part.file_id != null && !part.image_url && !part.url) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'input_image file_id is not supported.')
+        }
         const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || part.url
         const media = mediaPartFromUrl(url, 'image/png')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'input_image requires image_url.')
         out.push(media)
       } else if (part.type === 'input_file') {
+        if (part.file_id != null && !part.file_data && !part.file_url) {
+          throw makeProtocolError(400, 'gemini_invalid_request', 'input_file file_id is not supported.')
+        }
         const media = mediaPartFromUrl(part.file_data || part.file_url, part.media_type || 'application/pdf')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'input_file requires file_data or file_url.')
-        out.push(media)
+        const decodedText = decodeBase64Utf8IfText(media)
+        if (decodedText !== null) out.push({ kind: 'text', text: decodedText, signature: '' })
+        else out.push(media)
       } else {
         throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Responses part type: ${String(part.type)}`)
       }
@@ -2589,6 +2669,12 @@ function parseAnthropicInbound(body, { headers }) {
   if (body.stream != null && typeof body.stream !== 'boolean') {
     throw makeProtocolError(400, 'gemini_invalid_request', 'stream must be a boolean.')
   }
+  if (body.prompt != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'prompt is not supported on Anthropic Messages.')
+  }
+  if (body.mcp_servers != null || body.container != null || body.subagents != null) {
+    throw makeProtocolError(400, 'gemini_invalid_request', 'Hosted MCP/container/subagents fields are not supported.')
+  }
   if (!Array.isArray(body.messages) || !body.messages.length) {
     throw makeProtocolError(400, 'gemini_invalid_request', 'messages must be a non-empty array.')
   }
@@ -2606,16 +2692,15 @@ function parseAnthropicInbound(body, { headers }) {
   const messages = []
   const parseAnthropicSource = (source, defaultMime) => {
     if (!isPlainObject(source)) return null
+    if (source.type === 'file') {
+      throw makeProtocolError(400, 'gemini_invalid_request', 'Anthropic Files API source (file_id) is not supported.')
+    }
     if (source.type === 'base64' && typeof source.data === 'string') {
       const mediaType = source.media_type || defaultMime
       return { kind: mediaType.startsWith('image/') ? 'image' : 'file', mediaType, data: source.data }
     }
     if (source.type === 'text' && typeof source.data === 'string') {
-      return {
-        kind: 'file',
-        mediaType: source.media_type || 'text/plain',
-        data: Buffer.from(source.data, 'utf8').toString('base64'),
-      }
+      return { kind: 'text', text: source.data, signature: '' }
     }
     if (source.type === 'url' && typeof source.url === 'string') {
       const mediaType = source.media_type || defaultMime
@@ -2652,6 +2737,14 @@ function parseAnthropicInbound(body, { headers }) {
     if (typeLower.startsWith('web_fetch')) {
       googleTools.push({ urlContext: {} })
       return
+    }
+    if (
+      typeLower.startsWith('code_execution') ||
+      typeLower === 'mcp' ||
+      typeLower === 'file_search' ||
+      typeLower === 'code_interpreter'
+    ) {
+      throw makeProtocolError(400, 'gemini_invalid_request', `Unsupported Anthropic server tool: ${tool.type}`)
     }
     if (typeLower === 'function' && isPlainObject(tool.function) && tool.function.name) {
       pushAnthropicTool({
@@ -2761,12 +2854,12 @@ function parseAnthropicInbound(body, { headers }) {
   }
 
   for (const raw of body.messages) {
-    if (!isPlainObject(raw) || !['user', 'assistant', 'system'].includes(raw.role)) {
+    if (!isPlainObject(raw) || !['user', 'assistant', 'system', 'developer'].includes(raw.role)) {
       throw makeProtocolError(400, 'gemini_invalid_request', 'Anthropic message role must be user or assistant.')
     }
     const msgEff = normalizeEffort(raw.output_config?.effort)
     if (msgEff) midTurnEffort = msgEff
-    if (raw.role === 'system') {
+    if (raw.role === 'system' || raw.role === 'developer') {
       const sysChunks = []
       if (typeof raw.content === 'string') {
         if (raw.content.trim()) sysChunks.push(raw.content)
@@ -2888,9 +2981,22 @@ function parseAnthropicInbound(body, { headers }) {
               } else if (isPlainObject(sub) && (sub.type === 'image' || sub.type === 'document')) {
                 const media = parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
                 if (media) {
-                  if (media.kind === 'image') images.push(media)
+                  if (media.kind === 'text') chunks.push(media.text)
+                  else if (media.kind === 'image') images.push(media)
                   else extraFiles.push(media)
                 }
+              } else if (
+                isPlainObject(sub) &&
+                (sub.type === 'resource_link' ||
+                  sub.type === 'audio' ||
+                  sub.type === 'video' ||
+                  sub.type === 'container_upload')
+              ) {
+                throw makeProtocolError(
+                  400,
+                  'gemini_invalid_request',
+                  `Unsupported Anthropic tool_result content block: ${String(sub.type)}`,
+                )
               }
             }
             text = chunks.join('\n')
@@ -3369,6 +3475,7 @@ function finalizeToolsAndRestoreContext(protocol, ir) {
     hideThinking: Boolean(ir.hideThinking),
     thinkingDisplay: ir.thinkingDisplay || null,
     includeEncryptedReasoning: Boolean(ir.includeEncryptedReasoning),
+    includeUsage: ir.includeUsage,
     responseFormat: ir.responseFormat || null,
     searchOptions: ir.searchOptions || null,
   }
@@ -3399,6 +3506,127 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
   const ir = finalizeToolsAndRestoreContext(protocol, rawIr)
   const capabilities = classifyGeminiCapabilities(ir)
   return { ...ir, ...capabilities }
+}
+
+export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = 190_000
+
+const ANTIGRAVITY_ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'])
+
+const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
+
+function assertValidAntigravityMedia(media) {
+  if (!media || typeof media !== 'object') return
+  if (media.url) {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      'External media URLs and fileData references are not supported on this route; provide inline base64 image data.',
+    )
+    err.details = { reason: 'unsupported_media_type' }
+    throw err
+  }
+  const mime = String(media.mediaType || '')
+    .trim()
+    .toLowerCase()
+    .split(';')[0]
+    .trim()
+  if (media.kind === 'file' || !ANTIGRAVITY_ALLOWED_IMAGE_MIMES.has(mime)) {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Unsupported media type '${mime || 'application/octet-stream'}'; only inline base64 PNG, JPEG, WebP, and GIF images are supported.`,
+    )
+    err.details = { reason: 'unsupported_media_type', media_type: mime || 'application/octet-stream' }
+    throw err
+  }
+  const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
+  if (!cleanData || cleanData.length < 4 || cleanData.length % 4 === 1 || !BASE64_CHUNK_RE.test(cleanData)) {
+    const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
+    err.details = { reason: 'invalid_media' }
+    throw err
+  }
+}
+
+/**
+ * Fail-closed pre-dispatch admission guard for CRAGGemini (`target === 'antigravity'`).
+ * Enforces V2 limits across both native wire passthrough and IR fallback paths before any worker hop:
+ * - Single-turn merged user text <= 190,000 UTF-8 bytes (`prompt_part_too_long`)
+ * - Orphan `tool_result` without preceding `tool_call` or active `continuationBinding` (`unmatched_tool_result`)
+ * - Allowlisted inline images only (no PDF, audio, video, BMP/SVG, external URLs, `fileData`, or invalid base64)
+ * - No unsupported server-hosted tools (`urlContext`, `web_fetch_*`, `codeExecution`, `googleMaps`, `fileSearch`)
+ */
+export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = null, continuationBinding = null } = {}) {
+  const parsed = ir || parseInboundToGemini(protocol, rawBody)
+
+  if (Array.isArray(parsed.googleTools) && parsed.googleTools.length > 0) {
+    const firstKey = Object.keys(parsed.googleTools[0] || {})[0] || 'server_tool'
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Unsupported server-hosted tool '${firstKey}' on this route.`,
+    )
+    err.details = { reason: 'unsupported_field', field: firstKey }
+    throw err
+  }
+
+  const seenCallIds = new Set()
+  const seenCallNames = new Set()
+  let mergedUserTextPieces = []
+
+  const flushUserTurnByteCheck = () => {
+    if (!mergedUserTextPieces.length) return
+    const joined = mergedUserTextPieces.join('\n')
+    mergedUserTextPieces = []
+    const actual = Buffer.byteLength(joined, 'utf8')
+    if (actual > MAX_ANTIGRAVITY_TURN_TEXT_BYTES) {
+      const err = makeProtocolError(
+        400,
+        'gemini_invalid_request',
+        `Single-turn user text exceeds ${MAX_ANTIGRAVITY_TURN_TEXT_BYTES} UTF-8 bytes (${actual} bytes).`,
+      )
+      err.details = { reason: 'prompt_part_too_long', limit: MAX_ANTIGRAVITY_TURN_TEXT_BYTES, actual }
+      throw err
+    }
+  }
+
+  for (const msg of parsed.messages || []) {
+    if (!msg || typeof msg !== 'object') continue
+    if (msg.role === 'assistant') {
+      flushUserTurnByteCheck()
+      for (const part of msg.parts || []) {
+        if (part?.kind === 'tool_call') {
+          if (part.id) seenCallIds.add(part.id)
+          if (part.name) seenCallNames.add(part.name)
+        }
+      }
+      continue
+    }
+    for (const part of msg.parts || []) {
+      if (!part || typeof part !== 'object') continue
+      if (part.kind === 'text' && typeof part.text === 'string' && part.text) {
+        mergedUserTextPieces.push(part.text)
+      } else if (part.kind === 'image' || part.kind === 'file') {
+        assertValidAntigravityMedia(part)
+      } else if (part.kind === 'tool_result') {
+        const matchedById = Boolean(part.callId && seenCallIds.has(part.callId))
+        const matchedByName =
+          Boolean(part.name && seenCallNames.has(part.name)) &&
+          (protocol === 'gemini' || parsed.legacyFunctions === true)
+        if (!matchedById && !matchedByName && !continuationBinding) {
+          const err = makeProtocolError(
+            400,
+            'gemini_invalid_request',
+            `Unmatched tool_result for '${part.callId || part.name || 'unknown'}': no preceding tool call in history or active session.`,
+          )
+          err.details = { reason: 'unmatched_tool_result' }
+          throw err
+        }
+        for (const img of part.images || []) assertValidAntigravityMedia(img)
+        for (const f of part.files || []) assertValidAntigravityMedia(f)
+      }
+    }
+  }
+  flushUserTurnByteCheck()
 }
 
 function hasFunctionResponse(parts) {
@@ -4768,7 +4996,6 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
         case 'meta':
           meta = {
             conversationId: event.conversationId || meta?.conversationId || '',
-            nativeConversationId: event.nativeConversationId || meta?.nativeConversationId || '',
             awaitingToolResults: event.awaitingToolResults === true || meta?.awaitingToolResults === true,
           }
           break
@@ -5131,8 +5358,12 @@ export function renderGeminiProtocolResponse(
       output.push(responsesItemFromToolCall(tc))
     }
     const status = collected.stopReason === 'length' || collected.stopReason === 'filter' ? 'incomplete' : 'completed'
+    const respId =
+      (typeof collected.responseId === 'string' && collected.responseId.startsWith('resp_') && collected.responseId) ||
+      (typeof collected.id === 'string' && collected.id.startsWith('resp_') && collected.id) ||
+      `resp_${randomHex(12)}`
     const out = {
-      id: `resp_${randomHex(12)}`,
+      id: respId,
       object: 'response',
       status,
       model: effectiveModel,
@@ -5397,11 +5628,14 @@ export function createGeminiProtocolStreamEncoder(
         if (finished) return ''
         finished = true
         const res = collector.result()
+        const includeUsage = restoreContext?.includeUsage !== false
         let out = ''
         if (!sentRole) out += chunk({ role: 'assistant', content: '' })
-        out += chunk({}, stopToOpenAIFinish(res.stopReason, { legacyFunctions }), {
-          usage: toOpenAIChatUsage(res.usage),
-        })
+        out += chunk(
+          {},
+          stopToOpenAIFinish(res.stopReason, { legacyFunctions }),
+          includeUsage ? { usage: toOpenAIChatUsage(res.usage) } : {},
+        )
         out += 'data: [DONE]\n\n'
         return out
       },
@@ -5538,7 +5772,7 @@ export function createGeminiProtocolStreamEncoder(
   }
 
   // OpenAI Responses streaming encoder
-  const respId = `resp_${randomHex(12)}`
+  let respId = `resp_${randomHex(12)}`
   const includeEnc = Boolean(restoreContext?.includeEncryptedReasoning)
   let outputIndex = 0
   let openReasoning = null // { index, id, text, signature }
@@ -5587,6 +5821,9 @@ export function createGeminiProtocolStreamEncoder(
       if (finished || !event) return ''
       collector.push(event)
       if (event.kind === 'start') {
+        if (!started && typeof event.responseId === 'string' && event.responseId.startsWith('resp_')) {
+          respId = event.responseId
+        }
         if (event.model) resolvedModel = event.model
         return ensureStart()
       }
@@ -5741,6 +5978,9 @@ export function createGeminiProtocolStreamEncoder(
       return out
     },
     result: () => collector.result(),
+    get responseId() {
+      return respId
+    },
   }
 }
 
