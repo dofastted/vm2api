@@ -952,6 +952,7 @@ test('auto-binds CRAGGemini seats on create, panel inventory reconcile, and sche
   const panel = createGeminiPanelHandler({
     json: (_res, status, payload) => responses.push({ status, payload }),
     readBody: async (req) => req.body,
+    projectRoot: root,
     proxyPool: () => ({
       snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
       getProxyByIdWithAuth: () => ({ url: 'socks5h://192.0.2.10:1080' }),

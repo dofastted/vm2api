@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
@@ -138,11 +139,15 @@ test('the native transport uses the internal Unix socket and returns Gemini SSE 
   assert.deepEqual(received, [['POST', '/internal/v1/messages', internalToken, prepareGeminiNativeTurn(turn)]])
 })
 
+const testComputersDir = mkdtempSync(path.join(os.tmpdir(), 'gemini-host-computers-'))
+after(() => rmSync(testComputersDir, { recursive: true, force: true }))
+
 function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl, extra = {}) {
   const response = { setHeader() {} }
   const panel = createGeminiPanelHandler({
     json: (_response, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
+    computersDir: testComputersDir,
     proxyPool: () => ({
       snapshot: ({ ownerUserId }) => {
         assert.equal(ownerUserId, null)
@@ -410,7 +415,26 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   const create = { name: 'Fixture', proxy_id: record.proxy_id }
   const run = setup((operation, payload) => {
     assert.equal(operation, 'create')
-    assert.deepEqual(payload, { ...create, proxy_url: 'socks5h://fixture:private@192.0.2.11:1080' })
+    if (payload.computer_profile) {
+      assert.equal(payload.name, create.name)
+      assert.equal(payload.proxy_id, create.proxy_id)
+      assert.equal(payload.proxy_url, 'socks5h://fixture:private@192.0.2.11:1080')
+      assert.equal(payload.computer_profile.platform, 'windows')
+      assert.equal(payload.telemetry_enabled, true)
+      assert.match(payload.id, /^gemini-[a-f0-9]{24}$/)
+      assert.ok(payload.system_files && typeof payload.system_files === 'object')
+      assert.deepEqual(Object.keys(payload).sort(), [
+        'computer_profile',
+        'id',
+        'name',
+        'proxy_id',
+        'proxy_url',
+        'system_files',
+        'telemetry_enabled',
+      ])
+    } else {
+      assert.deepEqual(payload, { ...create, proxy_url: 'socks5h://fixture:private@192.0.2.11:1080' })
+    }
     return { ...record, proxy_url: payload.proxy_url, billing_ready: true }
   })
   const result = await run('POST', `${root}/environments`, create)
@@ -421,6 +445,8 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     schedulable: true,
     schedule_level: 5,
     schedule_level_mode: 'auto',
+    telemetry_enabled: null,
+    effective_telemetry_enabled: true,
     kernel_version: null,
     account: null,
     created_at: null,
@@ -2521,6 +2547,7 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   const panelHandler = createGeminiPanelHandler({
     json: (res, status, payload) => ({ status, body: payload }),
     readBody: async (req) => req.body,
+    computersDir: testComputersDir,
     proxyPool: () => ({
       snapshot: () => ({ proxies: [bound] }),
       getProxyByIdWithAuth: (pid) => (pid === bound.id ? { ...bound, url: proxyUrl } : null),

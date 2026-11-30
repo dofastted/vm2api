@@ -11,9 +11,38 @@
  */
 
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
+export const GEMINI_CONFIG_KEY = 'gemini_config'
 export const DEFAULT_GEMINI_SCHEDULE_LEVEL = 5
+export const GEMINI_DEFAULT_PLATFORM = 'windows'
+export const GEMINI_FALLBACK_GEOS = Object.freeze(['New York', 'Los Angeles', 'Oregon'])
+export const DEFAULT_GEMINI_CONFIG = Object.freeze({
+  telemetry_enabled: true,
+  default_platform: GEMINI_DEFAULT_PLATFORM,
+  fallback_geos: GEMINI_FALLBACK_GEOS,
+})
 
 const UNSCHEDULABLE_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+
+export function parseGeminiTelemetryEnabled(value) {
+  if (value === null || value === undefined) return { ok: true, value: null }
+  if (typeof value === 'boolean') return { ok: true, value }
+  return { ok: false, value: null }
+}
+
+export function sanitizeGeminiConfig(raw) {
+  const telemetryEnabled = typeof raw?.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : true
+  return {
+    telemetry_enabled: telemetryEnabled,
+    default_platform: GEMINI_DEFAULT_PLATFORM,
+    fallback_geos: [...GEMINI_FALLBACK_GEOS],
+  }
+}
+
+export function resolveEffectiveTelemetryEnabled(envTelemetryEnabled, globalConfig = null) {
+  if (typeof envTelemetryEnabled === 'boolean') return envTelemetryEnabled
+  if (typeof globalConfig?.telemetry_enabled === 'boolean') return globalConfig.telemetry_enabled
+  return true
+}
 
 /**
  * Transient upstream faults park a slot only for a bounded time. Everything else
@@ -71,6 +100,7 @@ function sanitizeEntry(raw) {
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
   const name = parseGeminiDisplayName(raw.display_name)
   if (name.ok && name.value != null) out.display_name = name.value
+  if (typeof raw.telemetry_enabled === 'boolean') out.telemetry_enabled = raw.telemetry_enabled
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
   return out
@@ -78,6 +108,43 @@ function sanitizeEntry(raw) {
 
 export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.now() } = {}) {
   let memoryStore = {}
+  let memoryConfig = { telemetry_enabled: true }
+
+  function getConfig() {
+    if (!settingsRepo?.get) return sanitizeGeminiConfig(memoryConfig)
+    try {
+      const raw = settingsRepo.get(GEMINI_CONFIG_KEY, null)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return sanitizeGeminiConfig(memoryConfig)
+      return sanitizeGeminiConfig(raw)
+    } catch {
+      return sanitizeGeminiConfig(memoryConfig)
+    }
+  }
+
+  function patchConfig(update = {}) {
+    if (!update || typeof update !== 'object' || Array.isArray(update)) {
+      const err = new Error('无效的 Gemini 配置')
+      err.code = 'invalid_request'
+      err.status = 400
+      throw err
+    }
+    const current = getConfig()
+    const nextStored = { telemetry_enabled: current.telemetry_enabled }
+    if (Object.hasOwn(update, 'telemetry_enabled')) {
+      if (typeof update.telemetry_enabled !== 'boolean') {
+        const err = new Error('telemetry_enabled 必须为布尔值')
+        err.code = 'invalid_request'
+        err.status = 400
+        throw err
+      }
+      nextStored.telemetry_enabled = update.telemetry_enabled
+    }
+    memoryConfig = { ...nextStored }
+    if (settingsRepo?.set) {
+      settingsRepo.set(GEMINI_CONFIG_KEY, nextStored)
+    }
+    return sanitizeGeminiConfig(nextStored)
+  }
 
   function readAll() {
     if (!settingsRepo?.get) return { ...memoryStore }
@@ -110,23 +177,35 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
   }
 
   function get(envId) {
-    if (!envId) return { schedulable: true, schedule_level: null, display_name: null, unschedulable: null }
+    if (!envId) {
+      return {
+        schedulable: true,
+        schedule_level: null,
+        display_name: null,
+        telemetry_enabled: null,
+        unschedulable: null,
+      }
+    }
     const raw = pruneExpired(envId)
     return {
       schedulable: raw.schedulable !== false,
       schedule_level: raw.schedule_level ?? null,
       display_name: raw.display_name ?? null,
+      telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
       unschedulable: raw.unschedulable ?? null,
     }
   }
 
   function resolved(envId) {
     const raw = get(envId)
+    const globalConfig = getConfig()
     return {
       schedulable: raw.schedulable,
       schedule_level: raw.schedule_level ?? DEFAULT_GEMINI_SCHEDULE_LEVEL,
       schedule_level_mode: raw.schedule_level != null ? 'manual' : 'auto',
       display_name: raw.display_name,
+      telemetry_enabled: raw.telemetry_enabled,
+      effective_telemetry_enabled: resolveEffectiveTelemetryEnabled(raw.telemetry_enabled, globalConfig),
       unschedulable: raw.unschedulable,
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,
@@ -181,6 +260,17 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       if (parsed.value != null) current.display_name = parsed.value
       else delete current.display_name
     }
+    if (Object.hasOwn(update, 'telemetry_enabled')) {
+      const parsed = parseGeminiTelemetryEnabled(update.telemetry_enabled)
+      if (!parsed.ok) {
+        const err = new Error('telemetry_enabled 必须为布尔值或 null')
+        err.code = 'invalid_request'
+        err.status = 400
+        throw err
+      }
+      if (typeof parsed.value === 'boolean') current.telemetry_enabled = parsed.value
+      else delete current.telemetry_enabled
+    }
     if (Object.keys(current).length > 0) store[envId] = current
     else delete store[envId]
     writeAll(store)
@@ -222,6 +312,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
   return {
     get,
     resolved,
+    getConfig,
+    patchConfig,
     all() {
       const store = readAll()
       for (const envId of Object.keys(store)) pruneExpired(envId)

@@ -137,6 +137,8 @@ OAUTH_AUTH_METHODS = frozenset(
     }
 )
 OAUTH_CLIENT_KEY = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+OAUTH_CLIENT_ID = re.compile(r"[A-Za-z0-9._:/-]{1,256}\Z")
+FIREBASE_ID_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{16,8192}={0,2}\Z")
 OAUTH_PROJECT_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z")
 WIF_PROVIDER = re.compile(r"[A-Za-z0-9._:/-]{1,512}\Z")
 RELEASE_CODE = re.compile(r"CGG1-[A-Za-z0-9_-]{43}\Z")
@@ -733,7 +735,548 @@ ACCOUNT_BINDING_BASE_FIELDS = frozenset(
 ACCOUNT_BINDING_CAPABILITY_FIELDS = {
     "account_rules_v1": frozenset({"rules_mode", "rules_text"}),
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "account_identity_env_v1": frozenset(
+        {
+            "timezone",
+            "locale",
+            "request_ip_address",
+            "computer_profile_path",
+            "computer_system_dir",
+            "enable_telemetry",
+        }
+    ),
 }
+
+_SAFE_TIMEZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,3}\Z")
+_SAFE_POSIX_LOCALE_RE = re.compile(
+    r"[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})?(?:\.[A-Za-z0-9_-]{1,24})?\Z"
+)
+_SAFE_HOSTNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}\Z")
+_SAFE_MACHINE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_SAFE_INSTALLATION_ID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_SAFE_SYSFILE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_MAX_SYSFILE_BYTES = 16384
+_MAX_SYSFILE_ENTRIES = 64
+
+
+def _valid_iana_timezone(value):
+    if not isinstance(value, str):
+        return None
+    tz = value.strip()
+    if not tz or len(tz) > 64 or ".." in tz or tz.startswith("/") or tz.endswith("/"):
+        return None
+    if not _SAFE_TIMEZONE_RE.fullmatch(tz):
+        return None
+    for seg in tz.split("/"):
+        if not seg or seg in (".", ".."):
+            return None
+    return tz
+
+
+def _resolve_zoneinfo_file(tz, *, zoneinfo_root="/usr/share/zoneinfo"):
+    valid_tz = _valid_iana_timezone(tz)
+    if not valid_tz:
+        return None
+    try:
+        root = Path(zoneinfo_root).resolve()
+        candidate = (root / valid_tz).resolve()
+        if not candidate.is_relative_to(root) or candidate == root:
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def _normalize_posix_locale(value):
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > 48:
+        return None
+    if raw.upper() in ("C", "POSIX", "C.UTF-8", "C.UTF8"):
+        return "C.UTF-8"
+    # Convert BCP-47 style e.g. "en-US" -> "en_US.UTF-8"
+    if "-" in raw and "." not in raw and "_" not in raw:
+        parts = raw.split("-")
+        if len(parts) == 2 and parts[0].isalpha() and parts[1].isalnum():
+            raw = f"{parts[0].lower()}_{parts[1].upper()}.UTF-8"
+    elif "." not in raw and "_" in raw:
+        raw = f"{raw}.UTF-8"
+    return raw if _SAFE_POSIX_LOCALE_RE.fullmatch(raw) else None
+
+
+def _valid_ip_string(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed or len(trimmed) > 64:
+        return None
+    try:
+        return str(ipaddress.ip_address(trimmed))
+    except ValueError:
+        return None
+
+
+def _valid_hostname(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if _SAFE_HOSTNAME_RE.fullmatch(trimmed) else None
+
+
+def _valid_machine_id(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip().lower()
+    return trimmed if _SAFE_MACHINE_ID_RE.fullmatch(trimmed) else None
+
+
+def _valid_installation_id(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip().lower()
+    return trimmed if _SAFE_INSTALLATION_ID_RE.fullmatch(trimmed) else None
+
+
+def _clean_profile_text(value, max_len=128):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+        return None
+    return cleaned[:max_len]
+
+
+def _sanitize_computer_profile(raw):
+    if not isinstance(raw, dict):
+        return None
+    out = {
+        "schema_version": int(raw["schema_version"])
+        if type(raw.get("schema_version")) is int and 1 <= raw["schema_version"] <= 16
+        else 1,
+        "platform": _clean_profile_text(raw.get("platform"), 32) or "windows",
+    }
+    seed_id = _clean_profile_text(raw.get("seed_id"), 160)
+    if seed_id:
+        out["seed_id"] = seed_id
+    fp_rev = raw.get("fingerprint_rev")
+    out["fingerprint_rev"] = fp_rev if type(fp_rev) is int and 1 <= fp_rev <= 1_000_000 else 1
+
+    raw_egress = raw.get("egress") if isinstance(raw.get("egress"), dict) else {}
+    raw_geo = raw_egress.get("geo") if isinstance(raw_egress.get("geo"), dict) else {}
+    geo = {}
+    for key, limit in (
+        ("country", 80),
+        ("iso3166", 16),
+        ("region", 80),
+        ("region_code", 16),
+        ("city", 80),
+        ("locale", 48),
+        ("source", 32),
+    ):
+        val = _clean_profile_text(raw_geo.get(key), limit)
+        if val:
+            geo[key] = val
+    tz = _valid_iana_timezone(raw_geo.get("timezone"))
+    if tz:
+        geo["timezone"] = tz
+    out["egress"] = {
+        "bound_ip": _valid_ip_string(raw_egress.get("bound_ip")),
+        "request_ip_address": _valid_ip_string(raw_egress.get("request_ip_address")),
+        "use_client_ip_as_quota_user": (
+            raw_egress["use_client_ip_as_quota_user"]
+            if type(raw_egress.get("use_client_ip_as_quota_user")) is bool
+            else True
+        ),
+        "block_in_embargoed_countries": (
+            raw_egress["block_in_embargoed_countries"]
+            if type(raw_egress.get("block_in_embargoed_countries")) is bool
+            else False
+        ),
+        "geo": geo,
+    }
+
+    raw_device = raw.get("device") if isinstance(raw.get("device"), dict) else {}
+    device = {}
+    hostname = _valid_hostname(raw_device.get("hostname"))
+    if hostname:
+        device["hostname"] = hostname
+    machine_id = _valid_machine_id(raw_device.get("machine_id"))
+    if machine_id:
+        device["machine_id"] = machine_id
+    install_id = _valid_installation_id(raw_device.get("installation_id"))
+    if install_id:
+        device["installation_id"] = install_id
+        device["clearcut_device_id"] = (
+            _valid_installation_id(raw_device.get("clearcut_device_id")) or install_id
+        )
+    for key, limit in (
+        ("hardware_uuid", 64),
+        ("mac_address", 32),
+        ("hardware_identifier", 128),
+        ("device_fingerprint", 128),
+        ("source_profile", 128),
+        ("sys_vendor", 128),
+        ("product_name", 128),
+        ("cpu_brand", 128),
+        ("os_name", 128),
+        ("os_version", 64),
+        ("os_build", 64),
+        ("platform", 32),
+        ("locale", 48),
+        ("posix_locale", 48),
+        ("timezone", 64),
+        ("vendor", 64),
+        ("model", 128),
+    ):
+        val = _clean_profile_text(raw_device.get(key), limit)
+        if val:
+            device[key] = val
+    out["device"] = device
+
+    raw_account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+    account_meta = {
+        "principal_email": _clean_profile_text(raw_account.get("principal_email"), 254),
+        "oauth_client_id": _clean_profile_text(raw_account.get("oauth_client_id"), 256),
+        "tos_accepted": (
+            raw_account["tos_accepted"]
+            if type(raw_account.get("tos_accepted")) is bool
+            else None
+        ),
+        "is_gcp_tos": (
+            raw_account["is_gcp_tos"]
+            if type(raw_account.get("is_gcp_tos")) is bool
+            else None
+        ),
+        "has_firebase_id_token": raw_account.get("has_firebase_id_token") is True,
+    }
+    out["account"] = account_meta
+
+    raw_tel = raw.get("telemetry") if isinstance(raw.get("telemetry"), dict) else {}
+    raw_mode = raw_tel.get("mode")
+    if raw_mode in ("enabled", "on"):
+        tel_mode = "enabled"
+    elif raw_mode in ("disabled", "off"):
+        tel_mode = "disabled"
+    else:
+        tel_mode = "inherit"
+    out["telemetry"] = {
+        "enabled": raw_tel["enabled"] if type(raw_tel.get("enabled")) is bool else True,
+        "mode": tel_mode,
+        "clearcut_per_device_sampling": (
+            raw_tel["clearcut_per_device_sampling"]
+            if type(raw_tel.get("clearcut_per_device_sampling")) is bool
+            else True
+        ),
+    }
+    for ts_key in ("created_at", "updated_at", "env_id"):
+        ts_val = _clean_profile_text(raw.get(ts_key), 80)
+        if ts_val:
+            out[ts_key] = ts_val
+    return out
+
+
+def env_installation_id(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    dev = cp.get("device")
+    if not isinstance(dev, dict):
+        return None
+    return _valid_installation_id(dev.get("installation_id"))
+
+
+def env_effective_hostname(env):
+    if isinstance(env, dict):
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict) and isinstance(cp.get("device"), dict):
+            hn = _valid_hostname(cp["device"].get("hostname"))
+            if hn:
+                return hn
+    return env_hostname(env)
+
+
+def env_effective_timezone(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    geo = egress.get("geo")
+    if not isinstance(geo, dict):
+        return None
+    return _valid_iana_timezone(geo.get("timezone"))
+
+
+def env_effective_locale(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    geo = egress.get("geo")
+    if not isinstance(geo, dict):
+        return None
+    return _normalize_posix_locale(geo.get("locale"))
+
+
+def env_effective_request_ip(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    return _valid_ip_string(egress.get("request_ip_address")) or _valid_ip_string(
+        egress.get("bound_ip")
+    )
+
+
+def env_effective_telemetry(env):
+    if isinstance(env, dict):
+        if type(env.get("telemetry_enabled")) is bool:
+            return env["telemetry_enabled"]
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict) and isinstance(cp.get("telemetry"), dict):
+            val = cp["telemetry"].get("enabled")
+            if type(val) is bool:
+                return val
+    return True
+
+
+def env_identity_signature(env):
+    cp = env.get("computer_profile") if isinstance(env, dict) else None
+    fp_rev = cp.get("fingerprint_rev") if isinstance(cp, dict) else None
+    return (
+        env_effective_timezone(env),
+        env_effective_locale(env),
+        env_effective_request_ip(env),
+        env_effective_telemetry(env),
+        fp_rev,
+        env_installation_id(env),
+    )
+
+
+def extract_account_identity_env_fields(
+    env, *, computer_profile_path=None, computer_system_dir=None
+):
+    out = {"enable_telemetry": env_effective_telemetry(env)}
+    tz = env_effective_timezone(env)
+    if tz:
+        out["timezone"] = tz
+    locale = env_effective_locale(env)
+    if locale:
+        out["locale"] = locale
+    req_ip = env_effective_request_ip(env)
+    if req_ip:
+        out["request_ip_address"] = req_ip
+    if isinstance(computer_profile_path, str) and computer_profile_path:
+        out["computer_profile_path"] = computer_profile_path
+    if isinstance(computer_system_dir, str) and computer_system_dir:
+        out["computer_system_dir"] = computer_system_dir
+    return out
+
+
+def _atomic_write_bytes(target, data, *, mode=0o644, uid=None):
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = target.parent / f".{target.name}.{secrets.token_hex(6)}"
+    try:
+        with os.fdopen(
+            os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb"
+        ) as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(staging, mode)
+        if uid is not None and os.geteuid() == 0:
+            os.chown(staging, uid, uid)
+        staging.replace(target)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _write_agy_installation_ids(home_dir, uid, installation_id):
+    valid_id = _valid_installation_id(installation_id)
+    if not valid_id:
+        return False
+    gemini_dir = Path(home_dir) / ".gemini"
+    for directory in (Path(home_dir), gemini_dir):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+        if uid is not None and os.geteuid() == 0:
+            os.chown(directory, uid, uid)
+    payload = (valid_id + "\n").encode("ascii")
+    for subdir in ("antigravity-cli", "antigravity-ide"):
+        target_dir = gemini_dir / subdir
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(target_dir, 0o700)
+        if uid is not None and os.geteuid() == 0:
+            os.chown(target_dir, uid, uid)
+        _atomic_write_bytes(
+            target_dir / "installation_id", payload, mode=0o600, uid=uid
+        )
+    return True
+
+
+def _persist_computer_files(
+    env_dir,
+    *,
+    computer_profile=None,
+    system_files=None,
+    zoneinfo_root="/usr/share/zoneinfo",
+):
+    env_dir = Path(env_dir)
+    computer_dir = env_dir / "computer"
+    system_dir = computer_dir / "system"
+    etc_dir = system_dir / "etc"
+    for d in (computer_dir, system_dir, etc_dir):
+        d.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+
+    sanitized_profile = (
+        _sanitize_computer_profile(computer_profile)
+        if isinstance(computer_profile, dict)
+        else None
+    )
+    if sanitized_profile is not None:
+        _atomic_write_bytes(
+            computer_dir / "computer-profile.json",
+            (json.dumps(sanitized_profile, indent=2, sort_keys=True) + "\n").encode(
+                "utf-8"
+            ),
+            mode=0o644,
+        )
+
+    sf = system_files if isinstance(system_files, dict) else {}
+    hostname = _valid_hostname(sf.get("hostname")) or (
+        _valid_hostname(sanitized_profile.get("device", {}).get("hostname"))
+        if sanitized_profile
+        else None
+    )
+    if hostname:
+        _atomic_write_bytes(etc_dir / "hostname", (hostname + "\n").encode("ascii"), mode=0o644)
+
+    machine_id = _valid_machine_id(sf.get("machine_id")) or (
+        _valid_machine_id(sanitized_profile.get("device", {}).get("machine_id"))
+        if sanitized_profile
+        else None
+    )
+    if machine_id:
+        mid_bytes = (machine_id + "\n").encode("ascii")
+        _atomic_write_bytes(etc_dir / "machine-id", mid_bytes, mode=0o644)
+        # Keep top-level env machine-id aligned with the native computer identity.
+        _atomic_write_bytes(env_dir / "machine-id", mid_bytes, mode=0o644)
+
+    tz = _valid_iana_timezone(sf.get("timezone")) or (
+        _valid_iana_timezone(sanitized_profile.get("egress", {}).get("geo", {}).get("timezone"))
+        if sanitized_profile
+        else None
+    )
+    if tz:
+        _atomic_write_bytes(etc_dir / "timezone", (tz + "\n").encode("ascii"), mode=0o644)
+        zi_src = _resolve_zoneinfo_file(tz, zoneinfo_root=zoneinfo_root)
+        if zi_src is not None:
+            try:
+                zi_bytes = zi_src.read_bytes()
+                if 0 < len(zi_bytes) <= 65536:
+                    _atomic_write_bytes(etc_dir / "localtime", zi_bytes, mode=0o644)
+            except OSError:
+                pass
+
+    locale_val = _normalize_posix_locale(sf.get("locale")) or (
+        _normalize_posix_locale(sanitized_profile.get("egress", {}).get("geo", {}).get("locale"))
+        if sanitized_profile
+        else None
+    )
+    if locale_val:
+        _atomic_write_bytes(
+            etc_dir / "locale.conf",
+            f"LANG={locale_val}\n".encode("ascii"),
+            mode=0o644,
+        )
+
+    os_release = sf.get("os_release")
+    if isinstance(os_release, str) and 0 < len(os_release.encode("utf-8")) <= _MAX_SYSFILE_BYTES:
+        _atomic_write_bytes(etc_dir / "os-release", os_release.encode("utf-8"), mode=0o644)
+
+    kin_computer = sf.get("kin_computer")
+    if isinstance(kin_computer, str) and 0 < len(kin_computer.encode("utf-8")) <= _MAX_SYSFILE_BYTES:
+        _atomic_write_bytes(etc_dir / "kin-computer", kin_computer.encode("utf-8"), mode=0o644)
+
+    for map_key, rel_dir in (("dmi", system_dir / "dmi" / "id"), ("hardware", system_dir / "hardware")):
+        entries = sf.get(map_key)
+        if not isinstance(entries, dict):
+            continue
+        rel_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(rel_dir, 0o755)
+        if map_key == "dmi":
+            os.chmod(system_dir / "dmi", 0o755)
+        written = 0
+        for k, v in entries.items():
+            if written >= _MAX_SYSFILE_ENTRIES:
+                break
+            if not isinstance(k, str) or not _SAFE_SYSFILE_KEY_RE.fullmatch(k) or k in (".", ".."):
+                continue
+            if not isinstance(v, (str, int, float, bool)):
+                continue
+            raw_str = str(v)
+            raw_bytes = (raw_str if raw_str.endswith("\n") else raw_str + "\n").encode("utf-8")
+            if len(raw_bytes) > _MAX_SYSFILE_BYTES:
+                continue
+            _atomic_write_bytes(rel_dir / k, raw_bytes, mode=0o644)
+            written += 1
+
+    return sanitized_profile
+
+
+def _copy_computer_tree_for_uid(src_dir, dst_dir, uid):
+    src_dir = Path(src_dir)
+    dst_dir = Path(dst_dir)
+    if not src_dir.is_dir() or src_dir.is_symlink():
+        return False
+    dst_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(dst_dir, 0o755)
+    if uid is not None and os.geteuid() == 0:
+        os.chown(dst_dir, uid, uid)
+    for root_str, dirs, files in os.walk(src_dir, followlinks=False):
+        rel = Path(root_str).relative_to(src_dir)
+        target_root = dst_dir / rel
+        target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(target_root, 0o755)
+        if uid is not None and os.geteuid() == 0:
+            os.chown(target_root, uid, uid)
+        dirs[:] = [d for d in dirs if not (Path(root_str) / d).is_symlink()]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            src_file = Path(root_str) / fname
+            try:
+                fd = os.open(src_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 131072:
+                        continue
+                    data = stream.read(131073)
+                if len(data) > 131072:
+                    continue
+                _atomic_write_bytes(target_root / fname, data, mode=0o644, uid=uid)
+            except OSError:
+                continue
+    return True
 
 
 def _valid_account_rules_text(text):
@@ -2237,7 +2780,19 @@ class Agy:
         os.chown(work, self.uid, self.uid)
         if self.profile is None:
             self.initialize_home(home)
-        hostname = env_hostname(self.environment)
+        computer_dir = self.host.directory / self.environment["id"] / "computer"
+        system_dir = computer_dir / "system"
+        has_computer_system = system_dir.is_dir() and not system_dir.is_symlink()
+        hostname = env_effective_hostname(self.environment)
+        if has_computer_system:
+            hn_file = system_dir / "etc" / "hostname"
+            try:
+                if hn_file.is_file() and not hn_file.is_symlink():
+                    disk_hn = _valid_hostname(hn_file.read_text(encoding="ascii", errors="ignore"))
+                    if disk_hn:
+                        hostname = disk_hn
+            except OSError:
+                pass
         files = {
             "resolv.conf": "nameserver 1.1.1.1\noptions timeout:2 attempts:2\n",
             "passwd": f"agy:x:{self.uid}:{self.uid}:Antigravity:/home/agy:/bin/sh\n",
@@ -2251,8 +2806,48 @@ class Agy:
             target.write_text(contents, encoding="ascii")
             target.chmod(0o644)
             identity += ["--ro-bind", str(target), "/etc/" + name]
-        machine_id = self.host.ensure_env_machine_id(self.environment)
+        sys_machine_id = system_dir / "etc" / "machine-id" if has_computer_system else None
+        if (
+            sys_machine_id is not None
+            and sys_machine_id.is_file()
+            and not sys_machine_id.is_symlink()
+        ):
+            machine_id = sys_machine_id
+        else:
+            machine_id = self.host.ensure_env_machine_id(self.environment)
         identity += ["--ro-bind", str(machine_id), "/etc/machine-id"]
+        if has_computer_system:
+            tz_file = system_dir / "etc" / "timezone"
+            if tz_file.is_file() and not tz_file.is_symlink():
+                identity += ["--ro-bind", str(tz_file), "/etc/timezone"]
+            lt_file = system_dir / "etc" / "localtime"
+            if lt_file.is_file() and not lt_file.is_symlink():
+                identity += ["--ro-bind", str(lt_file), "/etc/localtime"]
+            dmi_dir = system_dir / "dmi" / "id"
+            if dmi_dir.is_dir() and not dmi_dir.is_symlink():
+                identity += ["--dir", "/etc/kin-dmi", "--ro-bind", str(dmi_dir), "/etc/kin-dmi"]
+            hw_dir = system_dir / "hardware"
+            if hw_dir.is_dir() and not hw_dir.is_symlink():
+                identity += ["--dir", "/etc/kin-hardware", "--ro-bind", str(hw_dir), "/etc/kin-hardware"]
+        if computer_dir.is_dir() and not computer_dir.is_symlink():
+            identity += [
+                "--dir",
+                "/etc/kin-computer",
+                "--ro-bind",
+                str(computer_dir),
+                "/etc/kin-computer",
+            ]
+        sandbox_tz = env_effective_timezone(self.environment)
+        if not sandbox_tz and has_computer_system:
+            tz_file = system_dir / "etc" / "timezone"
+            try:
+                if tz_file.is_file() and not tz_file.is_symlink():
+                    sandbox_tz = _valid_iana_timezone(
+                        tz_file.read_text(encoding="ascii", errors="ignore")
+                    )
+            except OSError:
+                pass
+        sandbox_lang = env_effective_locale(self.environment) or "C.UTF-8"
         if hasattr(self.host, "acquire_slot_network"):
             lease = self.host.acquire_slot_network(
                 self.slot,
@@ -2471,7 +3066,8 @@ class Agy:
             "xterm-256color",
             "--setenv",
             "LANG",
-            "C.UTF-8",
+            sandbox_lang,
+            *(["--setenv", "TZ", sandbox_tz] if sandbox_tz else []),
             "--setenv",
             "AGY_CLI_DISABLE_AUTO_UPDATE",
             "true",
@@ -2492,6 +3088,9 @@ class Agy:
             os.chown(private, self.uid, self.uid)
         private_json(settings / "settings.json", CLI_SETTINGS)
         os.chown(settings / "settings.json", self.uid, self.uid)
+        install_id = env_installation_id(self.environment)
+        if install_id:
+            _write_agy_installation_ids(home, self.uid, install_id)
 
     def launch_cli(self, argv, size):
         argv += [
@@ -2743,6 +3342,9 @@ class Headless(Agy):
                 src_cli / "cache" / "onboarding.json",
                 settings / "cache" / "onboarding.json",
             )
+        install_id = env_installation_id(self.environment)
+        if install_id:
+            _write_agy_installation_ids(home, self.uid, install_id)
         token = settings / TOKEN_NAME
         token.write_bytes(self.token_bytes)
         os.chown(token, self.uid, self.uid)
@@ -2884,6 +3486,7 @@ class NativeAgy(Agy):
         if self.pool_mode:
             # Inside vm2agy<slot>, kin-egress enforces kernel-level fail-closed SOCKS5 routing
             # under a separate UID; pass only the proxy_sha256 digest (never raw credentials).
+            computer_dir = self.host.directory / self.environment["id"] / "computer"
             acc_cfg = {
                 "account_id": self.environment["id"],
                 "env_id": self.environment["id"],
@@ -2905,6 +3508,19 @@ class NativeAgy(Agy):
                 "oauth_proxy_required": True,
                 "enabled": True,
                 **extract_account_rules_fields(self.environment, pol),
+                **extract_account_identity_env_fields(
+                    self.environment,
+                    computer_profile_path=(
+                        "/etc/kin-computer/computer-profile.json"
+                        if (computer_dir / "computer-profile.json").is_file()
+                        else None
+                    ),
+                    computer_system_dir=(
+                        "/etc/kin-computer/system"
+                        if (computer_dir / "system").is_dir()
+                        else None
+                    ),
+                ),
             }
             kernel_cfg.update(
                 {
@@ -3499,6 +4115,12 @@ class CragDaemonShard:
             token_path.write_bytes(token_bytes)
             os.chmod(token_path, 0o600)
             os.chown(token_path, self.uid, self.uid)
+        install_id = env_installation_id(env)
+        if install_id:
+            _write_agy_installation_ids(home, self.uid, install_id)
+        src_computer = self.host.directory / env_id / "computer"
+        if src_computer.is_dir() and not src_computer.is_symlink():
+            _copy_computer_tree_for_uid(src_computer, acc_root / "computer", self.uid)
         self._sync_account_license_files(env)
         return f"/accounts/{env_id}/home", f"/accounts/{env_id}/work"
 
@@ -3567,6 +4189,21 @@ class CragDaemonShard:
             if capabilities is not None
             else _worker_effective_capabilities(self)
         )
+        host = getattr(self, "host", None)
+        host_dir = getattr(host, "directory", None)
+        accounts_root = getattr(self, "accounts_root", None)
+        staged_computer = (accounts_root / env_id / "computer") if accounts_root is not None else None
+        src_computer = (host_dir / env_id / "computer") if host_dir is not None else None
+        has_profile = (
+            staged_computer is not None and (staged_computer / "computer-profile.json").is_file()
+        ) or (
+            src_computer is not None and (src_computer / "computer-profile.json").is_file()
+        )
+        has_sysdir = (
+            staged_computer is not None and (staged_computer / "system").is_dir()
+        ) or (
+            src_computer is not None and (src_computer / "system").is_dir()
+        )
         payload = {
             "account_id": env_id,
             "env_id": env_id,
@@ -3585,8 +4222,18 @@ class CragDaemonShard:
             "oauth_proxy_required": True,
             "enabled": True,
             **extract_account_rules_fields(env, pol),
+            **extract_account_identity_env_fields(
+                env,
+                computer_profile_path=(
+                    f"/accounts/{env_id}/computer/computer-profile.json"
+                    if has_profile
+                    else None
+                ),
+                computer_system_dir=(
+                    f"/accounts/{env_id}/computer/system" if has_sysdir else None
+                ),
+            ),
         }
-        host = getattr(self, "host", None)
         if getattr(host, "payload_mode", None) == "crag_subscription":
             payload["vm_id"] = env_id
             payload["license_dir"] = f"/accounts/{env_id}/crag-license"
@@ -3635,6 +4282,7 @@ class CragDaemonShard:
                 "egress_options": egress_opts,
                 "max_concurrency": env_concurrency(env),
                 "model": effective_model,
+                "identity_sig": env_identity_signature(env),
             }
             if getattr(self.host, "payload_mode", None) == "crag_subscription":
                 reg = self.accounts_root / env["id"] / "crag-license" / "registration.code"
@@ -3938,7 +4586,11 @@ class CragDaemonShard:
             effective_model = model or self.host._initial_session_model(env)
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
-            if existing is None:
+            desired_identity_sig = env_identity_signature(env)
+            if existing is None or (
+                "identity_sig" in existing
+                and existing.get("identity_sig") != desired_identity_sig
+            ):
                 caps = _worker_effective_capabilities(self)
                 payload = self._account_binding_payload(
                     env, proxy_url, effective_model, capabilities=caps
@@ -3964,6 +4616,7 @@ class CragDaemonShard:
                     "egress_options": egress_opts,
                     "max_concurrency": desired_conc,
                     "model": effective_model,
+                    "identity_sig": desired_identity_sig,
                 }
                 return True
             existing_egress_key = existing.get("egress_key", existing["proxy_hash"])
@@ -4629,6 +5282,7 @@ class Host:
         self._sandbox_probe_lock = threading.Lock()
         self._sandbox_probe_cache = None
         self._runtime_proxies = {}
+        self._egress_ip_observations = {}
         self._warm_backoff = {}
         self._warming = set()
         self.active_infers = {}
@@ -7406,6 +8060,247 @@ class Host:
         env.clear()
         env.update(updated)
 
+    def _sync_account_meta_into_computer_profile(self, env):
+        cp = env.get("computer_profile")
+        if not isinstance(cp, dict):
+            return
+        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        existing_acc = cp.get("account") if isinstance(cp.get("account"), dict) else {}
+        principal_email = (
+            _clean_profile_text(account.get("principal_email"), 254)
+            or _clean_profile_text(account.get("email"), 254)
+            or _clean_profile_text(existing_acc.get("principal_email"), 254)
+        )
+        oauth_client_id = (
+            _clean_profile_text(account.get("oauth_client_id"), 256)
+            or _clean_profile_text(existing_acc.get("oauth_client_id"), 256)
+        )
+        tos_accepted = (
+            account["tos_accepted"]
+            if type(account.get("tos_accepted")) is bool
+            else (
+                existing_acc["tos_accepted"]
+                if type(existing_acc.get("tos_accepted")) is bool
+                else None
+            )
+        )
+        is_gcp_tos = (
+            account["is_gcp_tos"]
+            if type(account.get("is_gcp_tos")) is bool
+            else (
+                existing_acc["is_gcp_tos"]
+                if type(existing_acc.get("is_gcp_tos")) is bool
+                else None
+            )
+        )
+        has_firebase = bool(
+            account.get("has_firebase_id_token") is True
+            or existing_acc.get("has_firebase_id_token") is True
+        )
+        cp["account"] = {
+            "principal_email": principal_email,
+            "oauth_client_id": oauth_client_id,
+            "tos_accepted": tos_accepted,
+            "is_gcp_tos": is_gcp_tos,
+            "has_firebase_id_token": has_firebase,
+        }
+        env_dir = self.directory / env["id"]
+        if (env_dir / "computer").is_dir():
+            _persist_computer_files(env_dir, computer_profile=cp)
+
+    def _apply_env_computer_payload(
+        self, env, body, *, preserve_device=False
+    ):
+        raw_cp = body.get("computer_profile") if isinstance(body, dict) else None
+        raw_sf = body.get("system_files") if isinstance(body, dict) else None
+        raw_tel = body.get("telemetry_enabled") if isinstance(body, dict) else None
+        if raw_tel is not None and type(raw_tel) is not bool:
+            raise Failure(400)
+        if raw_cp is not None and not isinstance(raw_cp, dict):
+            raise Failure(400)
+        if raw_sf is not None and not isinstance(raw_sf, dict):
+            raise Failure(400)
+
+        sanitized_cp = _sanitize_computer_profile(raw_cp) if isinstance(raw_cp, dict) else None
+        if preserve_device and sanitized_cp is not None and isinstance(env.get("computer_profile"), dict):
+            prev_cp = env["computer_profile"]
+            prev_dev = prev_cp.get("device") if isinstance(prev_cp.get("device"), dict) else {}
+            if prev_dev:
+                # Strategy 2A: keep existing hardware fingerprint and installation_id intact;
+                # only allow timezone / locale updates from the network sync.
+                merged_dev = dict(prev_dev)
+                next_dev = sanitized_cp.get("device") if isinstance(sanitized_cp.get("device"), dict) else {}
+                for net_key in ("timezone", "locale", "posix_locale"):
+                    if next_dev.get(net_key):
+                        merged_dev[net_key] = next_dev[net_key]
+                sanitized_cp["device"] = merged_dev
+                if prev_cp.get("seed_id"):
+                    sanitized_cp["seed_id"] = prev_cp["seed_id"]
+                if type(prev_cp.get("fingerprint_rev")) is int:
+                    sanitized_cp["fingerprint_rev"] = prev_cp["fingerprint_rev"]
+                if isinstance(prev_cp.get("egress"), dict) and prev_cp["egress"].get("bound_ip"):
+                    sanitized_cp.setdefault("egress", {})["bound_ip"] = prev_cp["egress"]["bound_ip"]
+                if isinstance(prev_cp.get("account"), dict):
+                    sanitized_cp["account"] = dict(prev_cp["account"])
+
+        if type(raw_tel) is bool:
+            env["telemetry_enabled"] = raw_tel
+            if sanitized_cp is not None:
+                sanitized_cp.setdefault("telemetry", {})["enabled"] = raw_tel
+            elif isinstance(env.get("computer_profile"), dict):
+                env["computer_profile"].setdefault("telemetry", {})["enabled"] = raw_tel
+
+        if sanitized_cp is not None:
+            env["computer_profile"] = sanitized_cp
+            if type(env.get("telemetry_enabled")) is not bool:
+                env["telemetry_enabled"] = sanitized_cp.get("telemetry", {}).get("enabled", True)
+
+        if sanitized_cp is not None or raw_sf is not None:
+            sf_to_write = dict(raw_sf) if isinstance(raw_sf, dict) else {}
+            if preserve_device and isinstance(env.get("computer_profile"), dict):
+                prev_dev = env["computer_profile"].get("device") or {}
+                if prev_dev.get("hostname"):
+                    sf_to_write["hostname"] = prev_dev["hostname"]
+                if prev_dev.get("machine_id"):
+                    sf_to_write["machine_id"] = prev_dev["machine_id"]
+                sf_to_write.pop("dmi", None)
+                sf_to_write.pop("hardware", None)
+            _persist_computer_files(
+                self.directory / env["id"],
+                computer_profile=env.get("computer_profile"),
+                system_files=sf_to_write,
+            )
+            install_id = env_installation_id(env)
+            profile_name = env.get("profile")
+            if install_id and isinstance(profile_name, str) and ATTEMPT.fullmatch(profile_name):
+                profile_home = self.directory / env["id"] / profile_name / "home"
+                if profile_home.is_dir():
+                    _write_agy_installation_ids(profile_home, self.env_uid(env), install_id)
+
+    def _observe_egress_ip(self, env, body):
+        if not isinstance(body, dict) or not isinstance(env, dict):
+            return
+        observed = _valid_ip_string(
+            body.get("request_ip_address") or body.get("egress_ip")
+        )
+        if not observed:
+            return
+        profile_ip = env_effective_request_ip(env)
+        observations = getattr(self, "_egress_ip_observations", None)
+        if observations is None:
+            observations = {}
+            self._egress_ip_observations = observations
+        entry = {
+            "observed_ip": observed,
+            "profile_ip": profile_ip,
+            "mismatch": bool(profile_ip and observed != profile_ip),
+            "at": now(),
+        }
+        prev = observations.get(env["id"])
+        observations[env["id"]] = entry
+        if entry["mismatch"] and (
+            not prev or prev.get("observed_ip") != observed or prev.get("profile_ip") != profile_ip
+        ):
+            print(
+                f"Gemini env={env['id']} observed egress IP {observed} differs from profile IP {profile_ip}",
+                file=sys.stderr,
+            )
+
+    def reset_fingerprint(self, env, body):
+        identifier = env["id"]
+        if (
+            self.running(identifier)
+            or identifier in self.terminals
+            or identifier in self.pending
+            or bool(self.active_infers.get(identifier))
+        ):
+            raise Failure(409, "gemini_operation_busy")
+        if not isinstance(body.get("computer_profile"), dict):
+            raise Failure(400)
+        self.stop_run(identifier)
+        self.stop_native_session(identifier)
+        self._remove_account_from_shard(identifier)
+        self._apply_env_computer_payload(env, body, preserve_device=False)
+        self._sync_account_meta_into_computer_profile(env)
+        self.touch_environment(env, invalidate_business=False)
+        self.save()
+        if env.get("auth_state") == "authorized":
+            self._schedule_warm_locked(identifier, force=True)
+        return self.view(env)
+
+    def set_telemetry(self, body):
+        updates = body.get("updates")
+        if isinstance(updates, list):
+            if len(updates) > MAX_ENVIRONMENTS:
+                raise Failure(400)
+            targets = []
+            for item in updates:
+                if not isinstance(item, dict):
+                    raise Failure(400)
+                eid = item.get("id")
+                val = item.get("telemetry_enabled")
+                mode = item.get("telemetry_mode")
+                if not isinstance(eid, str) or type(val) is not bool:
+                    raise Failure(400)
+                if eid in self.environments:
+                    targets.append((self.environments[eid], val, mode))
+            updated_ids = []
+            for env, val, mode in targets:
+                self._apply_single_telemetry_locked(env, val, mode)
+                updated_ids.append(env["id"])
+            if updated_ids:
+                self.save()
+            return {"updated": updated_ids}
+
+        ids = body.get("ids")
+        if isinstance(ids, list):
+            val = body.get("telemetry_enabled")
+            mode = body.get("telemetry_mode")
+            if type(val) is not bool or len(ids) > MAX_ENVIRONMENTS:
+                raise Failure(400)
+            updated_ids = []
+            for eid in ids:
+                if isinstance(eid, str) and eid in self.environments:
+                    self._apply_single_telemetry_locked(self.environments[eid], val, mode)
+                    updated_ids.append(eid)
+            if updated_ids:
+                self.save()
+            return {"updated": updated_ids}
+
+        identifier = body.get("id")
+        val = body.get("telemetry_enabled")
+        mode = body.get("telemetry_mode")
+        if not isinstance(identifier, str) or identifier not in self.environments:
+            raise Failure(404)
+        if type(val) is not bool:
+            raise Failure(400)
+        env = self.environments[identifier]
+        self._apply_single_telemetry_locked(env, val, mode)
+        self.save()
+        return self.view(env)
+
+    def _apply_single_telemetry_locked(self, env, enabled, mode=None):
+        identifier = env["id"]
+        prev_enabled = env_effective_telemetry(env)
+        env["telemetry_enabled"] = bool(enabled)
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict):
+            tel = cp.setdefault("telemetry", {})
+            tel["enabled"] = bool(enabled)
+            if isinstance(mode, str):
+                norm_mode = mode.strip().lower()
+                if norm_mode in ("inherit", "enabled", "disabled"):
+                    tel["mode"] = norm_mode
+            env_dir = self.directory / identifier
+            if (env_dir / "computer").is_dir():
+                _persist_computer_files(env_dir, computer_profile=cp)
+        self.touch_environment(env, invalidate_business=False)
+        if prev_enabled != bool(enabled) and not self.active_infers.get(identifier):
+            self.stop_native_session(identifier)
+            self._remove_account_from_shard(identifier)
+            if env.get("auth_state") == "authorized":
+                self._schedule_warm_locked(identifier, force=True)
+
     def bind_proxy(self, env, body):
         new_id = body.get("proxy_id")
         if not isinstance(new_id, str) or not ID.fullmatch(new_id):
@@ -7427,6 +8322,9 @@ class Host:
             prev_cached is not None
             and not secrets.compare_digest(prev_cached[2], new_egress_key)
         )
+        has_network_sync = isinstance(body.get("computer_profile"), dict) or isinstance(
+            body.get("system_files"), dict
+        )
         if new_id != env["proxy_id"]:
             self.stop_run(identifier)
             self.stop_native_session(identifier)
@@ -7436,10 +8334,18 @@ class Host:
             updated.pop("call_models", None)
             updated.pop("account", None)
             self.save_environment(env, updated)
-        elif egress_changed:
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            self._remove_account_from_shard(identifier)
+            if has_network_sync:
+                self._apply_env_computer_payload(env, body, preserve_device=True)
+                self.save()
+        else:
+            if has_network_sync:
+                self._apply_env_computer_payload(env, body, preserve_device=True)
+                self.touch_environment(env, invalidate_business=False)
+                self.save()
+            if egress_changed or has_network_sync:
+                self.stop_run(identifier)
+                self.stop_native_session(identifier)
+                self._remove_account_from_shard(identifier)
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
         return self.view(env)
 
@@ -7663,6 +8569,13 @@ class Host:
                 completed_proxy_url = login.proxy_url
                 completed_egress_opts = getattr(login, "egress_options", None)
                 login.close(preserve=True)
+                install_id = env_installation_id(env)
+                if install_id:
+                    _write_agy_installation_ids(
+                        self.directory / identifier / login.attempt / "home",
+                        self.env_uid(env),
+                        install_id,
+                    )
                 env.update(auth_state="authorized", profile=login.attempt)
                 self.touch_environment(env)
                 env.pop("account", None)
@@ -8185,6 +9098,16 @@ class Host:
             "models": env.get("call_models", account.get("models", [])),
             "models_discovered": bool(env.get("call_models")),
             "account": account,
+            **(
+                {"computer_profile": _sanitize_computer_profile(env["computer_profile"])}
+                if isinstance(env.get("computer_profile"), dict)
+                else {}
+            ),
+            **(
+                {"telemetry_enabled": env["telemetry_enabled"]}
+                if type(env.get("telemetry_enabled")) is bool
+                else {}
+            ),
             **({"credential_state": credential_state} if credential_state is not None else {}),
             **({"crag_license": crag_license} if crag_license is not None else {}),
             "created_at": env.get("created_at"),
@@ -8235,7 +9158,9 @@ class Host:
             return result
         return {"account": result}
 
-    def _write_imported_profile(self, env_dir, uid, token_doc, project_id=None):
+    def _write_imported_profile(
+        self, env_dir, uid, token_doc, project_id=None, installation_id=None
+    ):
         env_dir.chmod(0o711)
         profile_id = secrets.token_hex(16)
         profile_dir = env_dir / profile_id
@@ -8250,6 +9175,8 @@ class Host:
         settings_file = settings / "settings.json"
         private_json(settings_file, CLI_SETTINGS)
         os.chown(settings_file, uid, uid)
+        if installation_id:
+            _write_agy_installation_ids(home, uid, installation_id)
         token_file = settings / TOKEN_NAME
         private_json(token_file, token_doc)
         os.chown(token_file, uid, uid)
@@ -8420,6 +9347,7 @@ class Host:
             self.touch_environment(
                 env, invalidate_business=env["auth_state"] != previous_auth_state
             )
+            self._sync_account_meta_into_computer_profile(env)
             self.save()
             new_eligibility = (env.get("account") or {}).get("eligibility")
             existing_session = self.native_sessions.get(env["id"])
@@ -8473,6 +9401,7 @@ class Host:
             proxy_url = body.get("proxy_url")
             proxy_config(proxy_url)
             verify_proxy_sha256(body, proxy_url)
+            self._observe_egress_ip(env, body)
             model = body.get("model")
             if not isinstance(model, str) or not MODEL.fullmatch(model):
                 raise Failure(400, "gemini_invalid_request")
@@ -8694,11 +9623,34 @@ class Host:
                 "oauth_runtime_issue": self.oauth_runtime_issue(),
                 "environments": [self.view(env) for env in self.environments.values()],
             }
+        if operation == "telemetry-set":
+            return self.set_telemetry(body)
         if operation == "create":
             proxy_url = body.get("proxy_url")
             proxy_config(proxy_url)
             name, proxy_id = body.get("name"), body.get("proxy_id")
             method, api_key = body.get("auth_method", "oauth"), body.get("api_key")
+            requested_id = body.get("id")
+            if requested_id is not None and (
+                not isinstance(requested_id, str)
+                or not re.fullmatch(r"gemini-[0-9a-f]{24}", requested_id)
+                or requested_id in self.environments
+            ):
+                raise Failure(409 if requested_id in self.environments else 400)
+            if (
+                "computer_profile" in body
+                and body["computer_profile"] is not None
+                and not isinstance(body["computer_profile"], dict)
+            ) or (
+                "system_files" in body
+                and body["system_files"] is not None
+                and not isinstance(body["system_files"], dict)
+            ) or (
+                "telemetry_enabled" in body
+                and body["telemetry_enabled"] is not None
+                and type(body["telemetry_enabled"]) is not bool
+            ):
+                raise Failure(400)
             if (
                 not isinstance(name, str)
                 or not name.strip()
@@ -8767,9 +9719,13 @@ class Host:
                 auth_method_hint = imported.get("auth_method")
                 wif_provider = imported.get("wif_provider")
                 oauth_client_key = imported.get("oauth_client_key")
+                oauth_client_id = imported.get("oauth_client_id")
                 is_gcp_tos = imported.get("is_gcp_tos")
+                tos_accepted = imported.get("tos_accepted")
                 imported_project_id = imported.get("project_id")
                 imported_email = imported.get("email")
+                imported_principal_email = imported.get("principal_email")
+                firebase_id_token = imported.get("firebase_id_token")
                 if auth_method_hint is not None and (
                     not isinstance(auth_method_hint, str)
                     or auth_method_hint.strip().lower() not in OAUTH_AUTH_METHODS
@@ -8785,7 +9741,14 @@ class Host:
                     or not OAUTH_CLIENT_KEY.fullmatch(oauth_client_key.strip())
                 ):
                     raise Failure(400, "gemini_oauth_import_invalid")
+                if oauth_client_id is not None and (
+                    not isinstance(oauth_client_id, str)
+                    or not OAUTH_CLIENT_ID.fullmatch(oauth_client_id.strip())
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
                 if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if tos_accepted is not None and type(tos_accepted) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if imported_project_id is not None and (
                     not isinstance(imported_project_id, str)
@@ -8796,6 +9759,17 @@ class Host:
                     not isinstance(imported_email, str)
                     or not 1 <= len(imported_email.strip()) <= 254
                     or any(ch in imported_email for ch in "\r\n\x00")
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if imported_principal_email is not None and (
+                    not isinstance(imported_principal_email, str)
+                    or not 1 <= len(imported_principal_email.strip()) <= 254
+                    or any(ch in imported_principal_email for ch in "\r\n\x00")
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if firebase_id_token is not None and (
+                    not isinstance(firebase_id_token, str)
+                    or not FIREBASE_ID_TOKEN.fullmatch(firebase_id_token.strip())
                 ):
                     raise Failure(400, "gemini_oauth_import_invalid")
                 has_access_pair = access is not None and expiry is not None
@@ -8816,12 +9790,28 @@ class Host:
                         **({"auth_method": auth_method_hint.strip().lower()} if auth_method_hint else {}),
                         **({"wif_provider": wif_provider} if wif_provider else {}),
                         **({"oauth_client_key": oauth_client_key.strip()} if oauth_client_key else {}),
+                        **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
                         **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
+                        **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
                         **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
                         **({"email": imported_email.strip()} if imported_email else {}),
+                        **({"principal_email": imported_principal_email.strip()} if imported_principal_email else {}),
+                        **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
                     }
                 elif has_access_pair:
-                    credential = {"access_token": access, "expiry": expiry}
+                    credential = {
+                        "access_token": access,
+                        "expiry": expiry,
+                        **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
+                        **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
+                        **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+                        **(
+                            {"principal_email": (imported_principal_email or imported_email).strip()}
+                            if (imported_principal_email or imported_email)
+                            else {}
+                        ),
+                        **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
+                    }
                 else:
                     raise Failure(400, "gemini_oauth_import_invalid")
             taken = {env["slot"] for env in self.environments.values()}
@@ -8881,7 +9871,7 @@ class Host:
                     raise Failure(400, "gemini_oauth_import_rejected")
                 if account["state"] not in ("ok", "partial"):
                     raise Failure(502, "gemini_account_read_failed")
-            identifier = f"gemini-{secrets.token_hex(12)}"
+            identifier = requested_id or f"gemini-{secrets.token_hex(12)}"
             directory = self.directory / identifier
             directory.mkdir(mode=0o711)
             directory.chmod(0o711)
@@ -8909,6 +9899,13 @@ class Host:
                 ).hex(),
             }
             try:
+                if (
+                    body.get("computer_profile") is not None
+                    or body.get("system_files") is not None
+                    or body.get("telemetry_enabled") is not None
+                ):
+                    self._apply_env_computer_payload(env, body, preserve_device=False)
+                self._sync_account_meta_into_computer_profile(env)
                 if method == "api_key":
                     private_json(directory / "credential.json", {"api_key": api_key})
                 if imported_token_doc:
@@ -8920,6 +9917,7 @@ class Host:
                             account.get("project_id")
                             or (refresh_credential.get("project_id") if refresh_credential else None)
                         ),
+                        installation_id=env_installation_id(env),
                     )
                     env["profile"] = profile_id
                 elif credential:
@@ -8968,6 +9966,8 @@ class Host:
             return self.license_clear(env)
         if operation == "proxy-bind":
             return self.bind_proxy(env, body)
+        if operation == "fingerprint-reset":
+            return self.reset_fingerprint(env, body)
         if operation == "concurrency-set":
             raw_concurrency = body.get("max_concurrency")
             if type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY:
@@ -9407,6 +10407,7 @@ class Host:
         proxy_url = body.get("proxy_url")
         proxy_config(proxy_url)
         verify_proxy_sha256(body, proxy_url)
+        self._observe_egress_ip(env, body)
         model = body.get("model")
         request_id = body.get("request_id")
         infer_body = body.get("body")
@@ -10152,8 +11153,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.server.host.stream_infer(body, self)
                 return
             if length < 1 or length > (
-                32768
-                if operation in ("create", "test-chat")
+                131072
+                if operation in ("create", "proxy-bind", "fingerprint-reset", "telemetry-set", "test-chat")
                 else 16384
                 if operation == "license-activate"
                 else 8192
@@ -10180,6 +11181,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "maintenance-sandbox",
                 "proxy-probe",
                 "proxy-bind",
+                "fingerprint-reset",
+                "telemetry-set",
                 "concurrency-set",
                 "models",
                 "test-chat",

@@ -41,6 +41,7 @@ import {
   geminiKeyAllowsPath,
   geminiProxyEgressOptionsFor,
   geminiProxyFor,
+  geminiProxyIpFor,
   googleModelEntry,
   callGeminiHost,
   isGeminiPublicPath,
@@ -1779,6 +1780,7 @@ const geminiScheduler = createGeminiScheduler({
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>
     geminiProxyEgressOptionsFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
+  resolveProxyIp: (proxyId, envOwnerId) => geminiProxyIpFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   poolScheduler,
   stickyRouter,
   apiKeyStore,

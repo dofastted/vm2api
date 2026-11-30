@@ -1160,3 +1160,220 @@ for pool, active, idle in [
     result = host.daemon_status()
     assert result["total_active_slots"] == (2 * active if active is not None else None), result
     assert result["total_idle_slots"] == (2 * idle if idle is not None else None), result
+
+# Unified Windows computer identity: capability gate (account_identity_env_v1),
+# atomic persistence, installation_id pre-provisioning, bwrap mounts & legacy fallback,
+# Strategy 2A proxy-bind, fingerprint-reset, telemetry-set, and egress IP drift observation.
+with tempfile.TemporaryDirectory() as td_id:
+    root_id = Path(td_id)
+    env_id_u = "gemini-" + "a" * 24
+    env_dir_u = root_id / env_id_u
+    env_dir_u.mkdir(mode=0o711)
+    install_id_v1 = "33333333-3333-4333-8333-333333333301"
+    install_id_v2 = "44444444-4444-4444-8444-444444444402"
+    profile_v1 = {
+        "schema_version": 1,
+        "platform": "windows",
+        "env_id": env_id_u,
+        "seed_id": f"{env_id_u}:198.51.100.10:v1",
+        "fingerprint_rev": 1,
+        "egress": {
+            "bound_ip": "198.51.100.10",
+            "request_ip_address": "198.51.100.10",
+            "geo": {
+                "country": "United States",
+                "iso3166": "US",
+                "region": "New York",
+                "city": "New York",
+                "timezone": "America/New_York",
+                "locale": "en-US",
+                "source": "proxy_geo",
+            },
+        },
+        "device": {
+            "hostname": "DESKTOP-WIN01",
+            "machine_id": "a" * 32,
+            "mac_address": "00:1a:2b:3c:4d:01",
+            "hardware_uuid": "11111111-1111-4111-8111-111111111101",
+            "hardware_identifier": "22222222-2222-4222-8222-222222222201",
+            "device_fingerprint": "f" * 64,
+            "installation_id": install_id_v1,
+            "clearcut_device_id": install_id_v1,
+            "source_profile": "dell-win11",
+        },
+        "account": {
+            "principal_email": "alice@example.test",
+            "oauth_client_id": "123.apps.googleusercontent.com",
+            "tos_accepted": True,
+            "is_gcp_tos": False,
+            "has_firebase_id_token": True,
+            "firebase_id_token": "SECRET_MUST_BE_STRIPPED",
+        },
+        "telemetry": {"enabled": True, "mode": "inherit", "clearcut_per_device_sampling": True},
+    }
+    sysfiles_v1 = {
+        "hostname": "DESKTOP-WIN01",
+        "machine_id": "a" * 32,
+        "timezone": "America/New_York",
+        "locale": "en_US.UTF-8",
+        "dmi": {"sys_vendor": "Dell Inc.", "../escape": "bad"},
+        "hardware": {"en0_mac": "00:1a:2b:3c:4d:01"},
+    }
+    sanitized_p = impl._persist_computer_files(
+        env_dir_u, computer_profile=profile_v1, system_files=sysfiles_v1
+    )
+    assert "SECRET_MUST_BE_STRIPPED" not in json.dumps(sanitized_p)
+    assert "firebase_id_token" not in sanitized_p["account"]
+    assert sanitized_p["account"]["has_firebase_id_token"] is True
+    assert (env_dir_u / "computer" / "computer-profile.json").is_file()
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN01"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "a" * 32
+    assert (env_dir_u / "machine-id").read_text().strip() == "a" * 32
+    assert (env_dir_u / "computer" / "system" / "etc" / "timezone").read_text().strip() == "America/New_York"
+    assert (env_dir_u / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
+    assert not (env_dir_u / "computer" / "system" / "dmi" / "escape").exists()
+    # Path traversal timezone is rejected cleanly
+    assert impl._valid_iana_timezone("../../etc/passwd") is None
+    assert impl._resolve_zoneinfo_file("../../etc/passwd") is None
+
+    # Capability gate: account_identity_env_v1 passes all 6 fields when supported, strips all 6 on legacy payload
+    env_obj = {
+        "id": env_id_u,
+        "name": "u-test",
+        "proxy_id": "px-1",
+        "slot": 0,
+        "max_concurrency": 4,
+        "auth_method": "oauth",
+        "auth_state": "authorized",
+        "computer_profile": sanitized_p,
+        "telemetry_enabled": True,
+    }
+    shard_u = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+    shard_u.shard_id = "shard-u"
+    shard_u.uid = os.getuid()
+    shard_u.accounts_root = root_id / "accounts"
+    shard_u.accounts_root.mkdir(mode=0o700)
+    shard_u.policy = impl.DEFAULT_RUNTIME_POLICY
+    shard_u.host = SimpleNamespace(directory=root_id, payload_mode="legacy_release", env_uid=lambda _e: os.getuid())
+
+    # Stage account files -> writes installation_id to BOTH antigravity-cli & antigravity-ide + stages computer/
+    shard_u._stage_account_files(env_obj, (("tok",), b'{"token":{}}'))
+    cli_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-cli" / "installation_id"
+    ide_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-ide" / "installation_id"
+    assert cli_id_file.read_text().strip() == install_id_v1
+    assert ide_id_file.read_text().strip() == install_id_v1
+    assert (cli_id_file.stat().st_mode & 0o777) == 0o600
+    assert (ide_id_file.stat().st_mode & 0o777) == 0o600
+    assert (shard_u.accounts_root / env_id_u / "computer" / "computer-profile.json").is_file()
+
+    binding_new = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["account_identity_env_v1"]
+    )
+    assert binding_new["timezone"] == "America/New_York"
+    assert binding_new["locale"] == "en_US.UTF-8"
+    assert binding_new["request_ip_address"] == "198.51.100.10"
+    assert binding_new["computer_profile_path"] == f"/accounts/{env_id_u}/computer/computer-profile.json"
+    assert binding_new["computer_system_dir"] == f"/accounts/{env_id_u}/computer/system"
+    assert binding_new["enable_telemetry"] is True
+
+    binding_legacy = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["shm_ring_v2"]
+    )
+    for k in (
+        "timezone",
+        "locale",
+        "request_ip_address",
+        "computer_profile_path",
+        "computer_system_dir",
+        "enable_telemetry",
+    ):
+        assert k not in binding_legacy, f"legacy payload must strip {k}"
+
+    # Host operations: Strategy 2A bind_proxy keeps device.*, reset_fingerprint replaces it,
+    # set_telemetry toggles enable_telemetry, _observe_egress_ip tracks drift non-fatally.
+    h_u = impl.Host.__new__(impl.Host)
+    h_u.directory = root_id
+    h_u.state_file = root_id / "environments.json"
+    h_u.uid_base = os.getuid()
+    h_u.environments = {env_id_u: env_obj}
+    h_u.runs = {}
+    h_u.terminals = {}
+    h_u.pending = {}
+    h_u.active_infers = {}
+    h_u.last_inference = {}
+    h_u.native_sessions = {}
+    h_u.daemon_shards = {}
+    h_u._account_shard_map = {}
+    h_u._runtime_proxies = {}
+    h_u._egress_ip_observations = {}
+    h_u.payload_mode = "legacy_release"
+    h_u.payload_version = "0.6.0"
+    h_u.runtime_policy = impl.DEFAULT_RUNTIME_POLICY
+    h_u._schedule_warm_locked = lambda *_a, **_kw: None
+    h_u.save = lambda: None
+
+    # Imported profile gets installation_id pre-written
+    prof_id = h_u._write_imported_profile(
+        env_dir_u, os.getuid(), {"token": {"access_token": "ya29.x"}}, installation_id=install_id_v1
+    )
+    env_obj["profile"] = prof_id
+    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_text().strip() == install_id_v1
+    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_text().strip() == install_id_v1
+
+    # Strategy 2A bind_proxy updates IP/TZ, preserves device & installation_id
+    h_u.bind_proxy(
+        env_obj,
+        {
+            "proxy_id": "px-2",
+            "previous_proxy_id": "px-1",
+            "proxy_url": PROXY,
+            "computer_profile": {
+                **sanitized_p,
+                "egress": {
+                    **sanitized_p["egress"],
+                    "request_ip_address": "198.51.100.20",
+                    "geo": {**sanitized_p["egress"]["geo"], "timezone": "America/Los_Angeles"},
+                },
+                "device": {**sanitized_p["device"], "installation_id": "99999999-9999-4999-8999-999999999999"},
+            },
+            "system_files": {"timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_effective_request_ip(env_obj) == "198.51.100.20"
+    assert impl.env_effective_timezone(env_obj) == "America/Los_Angeles"
+    assert impl.env_installation_id(env_obj) == install_id_v1
+
+    # Explicit fingerprint-reset replaces device & installation_id on disk and active profile
+    h_u.reset_fingerprint(
+        env_obj,
+        {
+            "computer_profile": {
+                **sanitized_p,
+                "fingerprint_rev": 2,
+                "device": {
+                    **sanitized_p["device"],
+                    "hostname": "DESKTOP-WIN02",
+                    "machine_id": "b" * 32,
+                    "installation_id": install_id_v2,
+                    "clearcut_device_id": install_id_v2,
+                },
+            },
+            "system_files": {"hostname": "DESKTOP-WIN02", "machine_id": "b" * 32, "timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_installation_id(env_obj) == install_id_v2
+    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_text().strip() == install_id_v2
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN02"
+
+    # telemetry-set toggles enable_telemetry
+    h_u.set_telemetry({"id": env_id_u, "telemetry_enabled": False, "telemetry_mode": "disabled"})
+    assert impl.env_effective_telemetry(env_obj) is False
+    h_u.set_telemetry({"updates": [{"id": env_id_u, "telemetry_enabled": True, "telemetry_mode": "inherit"}]})
+    assert impl.env_effective_telemetry(env_obj) is True
+
+    # Egress IP observation logs drift without failing
+    h_u._observe_egress_ip(env_obj, {"request_ip_address": "203.0.113.99"})
+    assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
+    assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
+
+print("UNIFIED_IDENTITY_HOST_OK")

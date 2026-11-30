@@ -3,8 +3,11 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { after } from 'node:test'
 import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+
+const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-panel-'))
+after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
 const root = '/api/panel/gemini'
 const baseEnv = {
@@ -37,6 +40,7 @@ function makePanel({ proxies = [], callHost, owners = new Map() }) {
   const panel = createGeminiPanelHandler({
     json: (_res, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
+    computersDir: testComputersDir,
     proxyPool,
     geminiOwnersRepo,
     callHost,
@@ -400,4 +404,486 @@ test('panel test-chat status and environment view surface actual sanitized upstr
   assert.equal(env.last_inference.upstream_reason, 'TOS_VIOLATION')
   assert.match(env.last_inference.error_detail, /violation of Terms of Service/)
   assert.equal(env.last_inference.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+})
+
+test('Gemini config telemetry toggle, per-account tri-state override, Strategy 2A proxy rotation, and fingerprint reset', async () => {
+  const tmpComputers = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-identity-'))
+  try {
+    const settingsData = new Map()
+    const settingsRepo = {
+      get: (k, fb) => (settingsData.has(k) ? settingsData.get(k) : fb),
+      set: (k, v) => settingsData.set(k, v),
+    }
+    const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+    const { createUnifiedComputerIdentity, syncUnifiedIdentityNetwork, readComputerProfile } = await import(
+      '../../src/lib/identity/unified-identity.mjs'
+    )
+    const slotPrefs = createGeminiSlotPrefs({ settingsRepo })
+
+    // Use real native bin/kin-computer if present on host, otherwise deterministic stub
+    const nativeBin = '/mnt/x/vm2api/bin/kin-computer'
+    const prevBin = process.env.KIN_COMPUTER_BIN
+    const hasNative = fs.existsSync(nativeBin)
+    if (hasNative) process.env.KIN_COMPUTER_BIN = nativeBin
+    try {
+      const detectGeoCalls = []
+      const proxies = [
+        {
+          id: 'px-us-ny',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5h://198.51.100.10:1080',
+          // geo intentionally absent initially so auto detectGeo triggers
+        },
+        {
+          id: 'px-us-la',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5h://198.51.100.20:1080',
+          geo: {
+            ip: '198.51.100.20',
+            country: 'United States',
+            country_code: 'US',
+            region: 'California',
+            city: 'Los Angeles',
+            timezone: 'America/Los_Angeles',
+          },
+        },
+      ]
+
+      const hostStore = new Map()
+      const hostCalls = []
+      const stubIdentityFactory = hasNative
+        ? null
+        : {
+            createUnifiedComputerIdentity: ({
+              envId,
+              boundIp,
+              requestIp,
+              proxyGeo,
+              fingerprintRev = 1,
+              telemetryEnabled = true,
+              telemetryMode = 'inherit',
+              account = {},
+            }) => {
+              const hex = `${fingerprintRev}`.padStart(2, '0')
+              const profile = {
+                schema_version: 1,
+                platform: 'windows',
+                env_id: envId,
+                seed_id: `${envId}:${boundIp || 'noip'}:v${fingerprintRev}`,
+                fingerprint_rev: fingerprintRev,
+                egress: {
+                  bound_ip: boundIp || null,
+                  request_ip_address: requestIp || boundIp || null,
+                  use_client_ip_as_quota_user: true,
+                  block_in_embargoed_countries: false,
+                  geo: {
+                    country: proxyGeo?.country || 'United States',
+                    iso3166: proxyGeo?.country_code || 'US',
+                    region: proxyGeo?.region || 'New York',
+                    city: proxyGeo?.city || 'New York',
+                    timezone: proxyGeo?.timezone || 'America/New_York',
+                    locale: 'en-US',
+                    source: proxyGeo ? 'proxy_geo' : 'fallback_random',
+                  },
+                },
+                device: {
+                  hostname: `DESKTOP-WIN${hex}A`,
+                  mac_address: `00:1a:2b:3c:4d:${hex}`,
+                  machine_id: `${hex.repeat(16)}`,
+                  hardware_uuid: `11111111-1111-4111-8111-1111111111${hex}`,
+                  hardware_identifier: `22222222-2222-4222-8222-2222222222${hex}`,
+                  device_fingerprint: `${hex.repeat(32)}`,
+                  installation_id: `33333333-3333-4333-8333-3333333333${hex}`,
+                  clearcut_device_id: `33333333-3333-4333-8333-3333333333${hex}`,
+                  source_profile: 'dell-optiplex-win11',
+                },
+                account: {
+                  principal_email: account.principal_email || null,
+                  oauth_client_id: account.oauth_client_id || null,
+                  tos_accepted: account.tos_accepted ?? null,
+                  is_gcp_tos: account.is_gcp_tos ?? null,
+                  has_firebase_id_token: Boolean(account.has_firebase_id_token),
+                },
+                telemetry: {
+                  enabled: Boolean(telemetryEnabled),
+                  mode: telemetryMode,
+                  clearcut_per_device_sampling: true,
+                },
+              }
+              return {
+                profile,
+                computerDir: path.join(tmpComputers, envId),
+                systemFiles: {
+                  hostname: profile.device.hostname,
+                  machine_id: profile.device.machine_id,
+                  timezone: profile.egress.geo.timezone,
+                  locale: 'en_US.UTF-8',
+                  dmi: { sys_vendor: 'Dell Inc.' },
+                  hardware: { en0_mac: profile.device.mac_address },
+                },
+              }
+            },
+            syncUnifiedIdentityNetwork,
+            readComputerProfile,
+          }
+
+      const response = { setHeader() {} }
+      const panel = createGeminiPanelHandler({
+        json: (_res, status, body) => ({ status, body }),
+        readBody: async (req) => req.body,
+        geminiSlotPrefs: slotPrefs,
+        computersDir: tmpComputers,
+        ...(stubIdentityFactory ? { identityFactory: stubIdentityFactory } : {}),
+        proxyPool: () => ({
+          snapshot: () => ({ proxies }),
+          getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+          detectGeo: async (id) => {
+            detectGeoCalls.push(id)
+            if (id === 'px-us-ny') {
+              const geo = {
+                ip: '198.51.100.10',
+                country: 'United States',
+                country_code: 'US',
+                region: 'New York',
+                city: 'New York',
+                timezone: 'America/New_York',
+              }
+              proxies[0].geo = geo
+              return { ok: true, geo }
+            }
+            return { ok: false }
+          },
+        }),
+        callHost: (operation, payload) => {
+          hostCalls.push({ operation, payload })
+          if (operation === 'create') {
+            const id = payload.id || `gemini-${'a'.repeat(24)}`
+            const env = {
+              id,
+              name: payload.name,
+              proxy_id: payload.proxy_id,
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              computer_profile: payload.computer_profile,
+              telemetry_enabled: payload.telemetry_enabled ?? true,
+              account: {
+                state: 'ok',
+                email: 'acct@example.test',
+                principal_email: 'acct@example.test',
+                oauth_client_id: '12345.apps.googleusercontent.com',
+                tos_accepted: true,
+                is_gcp_tos: false,
+                has_firebase_id_token: Boolean(payload.oauth_account?.firebase_id_token),
+              },
+            }
+            hostStore.set(id, env)
+            return env
+          }
+          if (operation === 'list') {
+            return { payload_state: 'installed', environments: [...hostStore.values()] }
+          }
+          if (operation === 'get') {
+            return hostStore.get(payload.id)
+          }
+          if (operation === 'proxy-bind') {
+            const env = hostStore.get(payload.id)
+            const updated = {
+              ...env,
+              proxy_id: payload.proxy_id,
+              ...(payload.computer_profile ? { computer_profile: payload.computer_profile } : {}),
+            }
+            hostStore.set(payload.id, updated)
+            return updated
+          }
+          if (operation === 'fingerprint-reset') {
+            const env = hostStore.get(payload.id)
+            const updated = {
+              ...env,
+              computer_profile: payload.computer_profile,
+            }
+            hostStore.set(payload.id, updated)
+            return updated
+          }
+          if (operation === 'telemetry-set') {
+            if (Array.isArray(payload.updates)) {
+              for (const item of payload.updates) {
+                const env = hostStore.get(item.id)
+                if (env) env.telemetry_enabled = item.telemetry_enabled
+              }
+              return { updated: payload.updates.map((u) => u.id) }
+            }
+            const env = hostStore.get(payload.id)
+            env.telemetry_enabled = payload.telemetry_enabled
+            return env
+          }
+          if (operation === 'authorize') {
+            return {
+              url: 'https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge=abc123&code_challenge_method=S256&state=abc',
+              attempt_id: 'a'.repeat(32),
+            }
+          }
+          return {}
+        },
+      })
+      const run = (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
+
+      // 1. Default global config: telemetry_enabled = true
+      const cfg0 = await run('GET', `${root}/config`)
+      assert.equal(cfg0.status, 200)
+      assert.equal(cfg0.body.telemetry_enabled, true)
+      assert.equal(cfg0.body.data.telemetry_enabled, true)
+      assert.equal(cfg0.body.default_platform, 'windows')
+      assert.deepEqual(cfg0.body.fallback_geos, ['New York', 'Los Angeles', 'Oregon'])
+
+      // 2. Create env1 (inherit global telemetry) -> auto-detects Geo for px-us-ny & builds native Windows identity
+      const c1 = await run('POST', `${root}/environments`, {
+        name: 'win-inherit',
+        proxy_id: 'px-us-ny',
+        oauth_account: {
+          refresh_token: '1//06UnifiedToken_abc123',
+          principal_email: 'acct@example.test',
+          oauth_client_id: '12345.apps.googleusercontent.com',
+          tos_accepted: true,
+          firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.real_payload_data.real_sig',
+        },
+      })
+      assert.equal(c1.status, 200)
+      assert.deepEqual(detectGeoCalls, ['px-us-ny'])
+      const env1 = c1.body.data
+      assert.equal(env1.telemetry_enabled, null)
+      assert.equal(env1.effective_telemetry_enabled, true)
+      assert.equal(env1.computer_profile.platform, 'windows')
+      assert.equal(env1.computer_profile.egress.bound_ip, '198.51.100.10')
+      assert.equal(env1.computer_profile.egress.geo.timezone, 'America/New_York')
+      assert.equal(env1.computer_profile.account.has_firebase_id_token, true)
+      assert.doesNotMatch(JSON.stringify(env1), /real_payload_data/)
+      const origHwUuid = env1.computer_profile.device.hardware_uuid
+      const origInstallId = env1.computer_profile.device.installation_id
+      const origMac = env1.computer_profile.device.mac_address
+      assert.ok(origHwUuid && origInstallId && origMac)
+
+      // 3. Create env2 with explicit telemetry_enabled = false
+      const c2 = await run('POST', `${root}/environments`, {
+        name: 'win-off',
+        proxy_id: 'px-us-la',
+        telemetry_enabled: false,
+      })
+      assert.equal(c2.status, 200)
+      const env2 = c2.body.data
+      assert.equal(env2.telemetry_enabled, false)
+      assert.equal(env2.effective_telemetry_enabled, false)
+
+      // 4. PATCH global config telemetry_enabled = false -> only inherited env1 is pushed via telemetry-set!
+      hostCalls.length = 0
+      const cfg1 = await run('PATCH', `${root}/config`, { telemetry_enabled: false })
+      assert.equal(cfg1.status, 200)
+      assert.equal(cfg1.body.telemetry_enabled, false)
+      const telBatch = hostCalls.find((c) => c.operation === 'telemetry-set')
+      assert.ok(telBatch)
+      assert.deepEqual(telBatch.payload.updates, [{ id: env1.id, telemetry_enabled: false, telemetry_mode: 'inherit' }])
+
+      // 5. Override env1 telemetry_enabled = true via PATCH /environments/:id
+      const p1 = await run('PATCH', `${root}/environments/${env1.id}`, { telemetry_enabled: true })
+      assert.equal(p1.status, 200)
+      assert.equal(p1.body.data.telemetry_enabled, true)
+      assert.equal(p1.body.data.effective_telemetry_enabled, true)
+
+      // 6. Strategy 2A proxy rotation (PUT /environments/:id/proxy -> px-us-la): updates IP/Geo/TZ, keeps hardware & installation_id!
+      const rebound = await run('PUT', `${root}/environments/${env1.id}/proxy`, { proxy_id: 'px-us-la' })
+      assert.equal(rebound.status, 200)
+      assert.equal(rebound.body.data.computer_profile.egress.request_ip_address, '198.51.100.20')
+      assert.equal(rebound.body.data.computer_profile.egress.geo.timezone, 'America/Los_Angeles')
+      assert.equal(rebound.body.data.computer_profile.device.hardware_uuid, origHwUuid)
+      assert.equal(rebound.body.data.computer_profile.device.mac_address, origMac)
+      assert.equal(rebound.body.data.computer_profile.device.installation_id, origInstallId)
+
+      // 7. Explicit fingerprint reset -> increments fingerprint_rev & changes hardware + installation_id!
+      const resetRes = await run('POST', `${root}/environments/${env1.id}/fingerprint/reset`, {})
+      assert.equal(resetRes.status, 200)
+      assert.equal(resetRes.body.data.computer_profile.fingerprint_rev, 2)
+      assert.notEqual(resetRes.body.data.computer_profile.device.installation_id, origInstallId)
+      assert.notEqual(resetRes.body.data.computer_profile.device.hardware_uuid, origHwUuid)
+
+      // 8. Authorize carries bound request_ip_address
+      hostCalls.length = 0
+      const authRes = await run('POST', `${root}/environments/${env1.id}/authorization`)
+      assert.equal(authRes.status, 200)
+      const authCall = hostCalls.find((c) => c.operation === 'authorize')
+      assert.equal(authCall.payload.request_ip_address, '198.51.100.20')
+    } finally {
+      if (prevBin === undefined) delete process.env.KIN_COMPUTER_BIN
+      else process.env.KIN_COMPUTER_BIN = prevBin
+    }
+  } finally {
+    fs.rmSync(tmpComputers, { recursive: true, force: true })
+  }
+})
+
+test('Gemini 3-region US geo fallback when detectGeo fails, PATCH Strategy 2A proxy swap, and infer-target request_ip_address', async () => {
+  const tmpComputers = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-routes-fallback-'))
+  try {
+    const { geminiProxyIpFor } = await import('../../src/lib/gemini/routes.mjs')
+    const { createDirectCragClient } = await import('../../src/lib/gemini/direct-client.mjs')
+    const { createUnifiedComputerIdentity, syncUnifiedIdentityNetwork, readComputerProfile } = await import(
+      '../../src/lib/identity/unified-identity.mjs'
+    )
+    const nativeBin = '/mnt/x/vm2api/bin/kin-computer'
+    const prevBin = process.env.KIN_COMPUTER_BIN
+    const hasNative = fs.existsSync(nativeBin)
+    if (hasNative) process.env.KIN_COMPUTER_BIN = nativeBin
+    try {
+      const proxies = [
+        {
+          id: 'px-nogeo',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5h://203.0.113.10:1080',
+        },
+        {
+          id: 'px-or',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5h://203.0.113.30:1080',
+          geo: {
+            ip: '203.0.113.30',
+            country: 'United States',
+            country_code: 'US',
+            region: 'Oregon',
+            city: 'Portland',
+            timezone: 'America/Los_Angeles',
+          },
+        },
+      ]
+      const pool = {
+        snapshot: () => ({ proxies }),
+        getProxyByIdWithAuth: (id) => proxies.find((p) => p.id === id) || null,
+        detectGeo: async () => {
+          throw new Error('geo probe offline')
+        },
+      }
+      assert.equal(geminiProxyIpFor(pool, 'px-nogeo'), null)
+      assert.equal(geminiProxyIpFor(pool, 'px-or'), '203.0.113.30')
+
+      const hostStore = new Map()
+      const panel = createGeminiPanelHandler({
+        json: (res, status, body) => ({ status, body }),
+        readBody: async (req) => req.body,
+        proxyPool: () => pool,
+        computersDir: tmpComputers,
+        ...(hasNative
+          ? {
+              identityFactory: { createUnifiedComputerIdentity, syncUnifiedIdentityNetwork, readComputerProfile },
+            }
+          : {}),
+        callHost: async (operation, payload) => {
+          if (operation === 'create') {
+            const env = {
+              ...baseEnv,
+              id: payload.id || 'gemini-fb-1',
+              name: payload.name,
+              proxy_id: payload.proxy_id,
+              ...(payload.computer_profile ? { computer_profile: payload.computer_profile } : {}),
+              ...(typeof payload.telemetry_enabled === 'boolean'
+                ? { telemetry_enabled: payload.telemetry_enabled }
+                : {}),
+            }
+            hostStore.set(env.id, env)
+            return env
+          }
+          if (operation === 'get') return hostStore.get(payload.id)
+          if (operation === 'proxy-bind') {
+            const env = hostStore.get(payload.id)
+            const updated = {
+              ...env,
+              proxy_id: payload.proxy_id,
+              ...(payload.computer_profile ? { computer_profile: payload.computer_profile } : {}),
+            }
+            hostStore.set(env.id, updated)
+            return updated
+          }
+          return {}
+        },
+      })
+      const run = (method, pathname, body) => panel({ method, pathname, body }, { setHeader() {} }, pathname)
+
+      if (hasNative) {
+        const created = await run('POST', `${root}/environments`, { name: 'fb-env', proxy_id: 'px-nogeo' })
+        assert.equal(created.status, 200)
+        const env = created.body.data
+        assert.equal(env.computer_profile.egress.geo.source, 'fallback_random')
+        assert.equal(env.computer_profile.egress.geo.iso3166, 'US')
+        assert.ok(['New York', 'California', 'Oregon'].includes(env.computer_profile.egress.geo.region))
+        const origInstallId = env.computer_profile.device.installation_id
+        const origHwUuid = env.computer_profile.device.hardware_uuid
+
+        // PATCH proxy_id applies Strategy 2A: updates IP/Geo/TZ while keeping hardware + installation_id
+        const patched = await run('PATCH', `${root}/environments/${env.id}`, { proxy_id: 'px-or' })
+        assert.equal(patched.status, 200)
+        assert.equal(patched.body.data.computer_profile.egress.request_ip_address, '203.0.113.30')
+        assert.equal(patched.body.data.computer_profile.egress.geo.region, 'Oregon')
+        assert.equal(patched.body.data.computer_profile.device.installation_id, origInstallId)
+        assert.equal(patched.body.data.computer_profile.device.hardware_uuid, origHwUuid)
+      }
+
+      // Direct client resolveTarget forwards request_ip_address and invalidates cache on IP change
+      const inferTargetPayloads = []
+      const directClient = createDirectCragClient({
+        callHost: async (op, payload) => {
+          if (op === 'infer-target') {
+            inferTargetPayloads.push(payload)
+            return {
+              direct: true,
+              socket_path: '/tmp/fake-crag.sock',
+              token: 'a'.repeat(32),
+              message_path: '/internal/v1/messages',
+              ttl_ms: 60_000,
+            }
+          }
+          return {}
+        },
+      })
+      await directClient.resolveTarget({
+        id: 'gemini-direct-1',
+        proxyId: 'px-or',
+        proxyUrl: 'socks5h://203.0.113.30:1080',
+        proxySha256: 'abc',
+        requestIp: '203.0.113.30',
+        model: 'gemini-3-pro',
+      })
+      // Same IP hits cache
+      await directClient.resolveTarget({
+        id: 'gemini-direct-1',
+        proxyId: 'px-or',
+        proxyUrl: 'socks5h://203.0.113.30:1080',
+        proxySha256: 'abc',
+        requestIp: '203.0.113.30',
+        model: 'gemini-3-pro',
+      })
+      assert.equal(inferTargetPayloads.length, 1)
+      assert.equal(inferTargetPayloads[0].request_ip_address, '203.0.113.30')
+
+      // Changed IP re-resolves infer-target with the new IP
+      await directClient.resolveTarget({
+        id: 'gemini-direct-1',
+        proxyId: 'px-or',
+        proxyUrl: 'socks5h://203.0.113.30:1080',
+        proxySha256: 'abc',
+        requestIp: '203.0.113.99',
+        model: 'gemini-3-pro',
+      })
+      assert.equal(inferTargetPayloads.length, 2)
+      assert.equal(inferTargetPayloads[1].request_ip_address, '203.0.113.99')
+    } finally {
+      if (prevBin === undefined) delete process.env.KIN_COMPUTER_BIN
+      else process.env.KIN_COMPUTER_BIN = prevBin
+    }
+  } finally {
+    fs.rmSync(tmpComputers, { recursive: true, force: true })
+  }
 })
