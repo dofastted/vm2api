@@ -4369,13 +4369,11 @@ export function parseGeminiSseFrame(frame) {
   }
   if (eventName === 'kin_provider_result') {
     const raw = dataLines.join('\n').trim()
-    if (!raw) return { kind: 'ignore' }
     try {
       const parsed = JSON.parse(raw)
-      return isPlainObject(parsed) ? { kind: 'provider_result', data: parsed } : { kind: 'ignore' }
-    } catch {
-      return { kind: 'ignore' }
-    }
+      if (isPlainObject(parsed)) return { kind: 'provider_result', data: parsed }
+    } catch {}
+    return { kind: 'invalid', message: 'Invalid JSON object in provider result SSE frame' }
   }
   if (eventName === 'error') {
     const raw = dataLines.join('\n')
@@ -4458,6 +4456,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let reportedModel = null
   let sawTool = false
   let stopped = false
+  const finishReasons = new Set()
   let searched = false
   let mergedRawUsage = null
   let latestUsage = null
@@ -4566,6 +4565,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
       }
 
       const finishReason = candidate.finishReason
+      if (typeof finishReason === 'string' && finishReason) finishReasons.add(finishReason)
       if (
         typeof finishReason === 'string' &&
         finishReason &&
@@ -4645,6 +4645,9 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     },
     get usage() {
       return latestUsage
+    },
+    get finishReasons() {
+      return finishReasons
     },
     get sawFinish() {
       return stopped

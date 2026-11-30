@@ -3210,7 +3210,9 @@ function publicError(error, { panelDiagnostics = true, diagnosticDetail = false 
         : 502
   const mappedInboundCode =
     code === 'gemini_inference_invalid_output'
-      ? ErrorCode.UPSTREAM_EMPTY_STREAM
+      ? error?.upstreamReason === 'incomplete_stream'
+        ? ErrorCode.INCOMPLETE_RESPONSE
+        : ErrorCode.UPSTREAM_EMPTY_STREAM
       : code === 'gemini_inference_timeout'
         ? ErrorCode.UPSTREAM_TIMEOUT
         : code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable'
