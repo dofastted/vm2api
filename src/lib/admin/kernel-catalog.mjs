@@ -45,8 +45,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.11.30-crag-4.0.4',
+    label: '4.0.4（推荐）内嵌 2.1.321 协议规范 SSOT、静默剥离超版本未知字段并强制原子 Feature↔Beta 配对',
+    size: 170015568,
+    manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
+    sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',
+  },
+  {
     tag: 'payload-2026.11.30-crag-4.0.3',
-    label: '4.0.3（推荐）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
+    label: '4.0.3（历史·建议改用 4.0.4）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
     size: 169907349,
     manifestSha256: 'aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde',
     sha256: '8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd',

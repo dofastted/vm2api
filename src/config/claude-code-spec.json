@@ -1,0 +1,1077 @@
+{
+  "schema_version": 1,
+  "claude_version": "2.1.321",
+  "source": {
+    "elf_sha256": "426c33815ca6645a772f722fbff10dbf2cbdb124a8aeab733c1365dbf8bbf61f",
+    "build_date": "2026-11-09T17:01:59Z",
+    "commit": "76bc735070b3499364675700dea5f5a133152e2e",
+    "platform": "linux-x64",
+    "bunfs_modules": 3150,
+    "skills_count": 17
+  },
+  "wire_defaults": {
+    "anthropic_version": "2023-06-01",
+    "stainless_package": "0.128.0",
+    "stainless_runtime_version": "v26.12.1",
+    "static_headers": {
+      "x-claude-code-sandy-plover": "[]"
+    },
+    "billing_labels_order": [
+      "cc_version",
+      "cc_entrypoint",
+      "cch",
+      "cc_workload",
+      "cc_is_subagent",
+      "cc_prev_req",
+      "cc_prompt_id",
+      "cc_turn_origin",
+      "cc_prompt_index",
+      "cc_turn_index",
+      "cc_gateway",
+      "cc_project",
+      "cc_project_src",
+      "cc_prev_msg",
+      "cc_prev_prompt_index",
+      "cc_prev_turn_index",
+      "cc_dispatch_entrypoint"
+    ],
+    "default_betas": {
+      "default": [
+        "claude-code-20250219",
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "per-turn-control-2026-07-01",
+        "mid-conversation-tool-changes-2026-07-01",
+        "tool-provenance-2026-10-26",
+        "thinking-token-count-2026-05-13",
+        "advanced-tool-use-2025-11-20",
+        "mid-conversation-system-clear-at-2026-08-21",
+        "effort-2025-11-24",
+        "thinking-binding-controls-2026-08-01",
+        "extended-cache-ttl-2025-04-11",
+        "cache-diagnosis-2026-04-07"
+      ],
+      "haiku_5_5": [
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "claude-code-20250219",
+        "per-turn-control-2026-07-01",
+        "mid-conversation-tool-changes-2026-07-01",
+        "tool-provenance-2026-10-26",
+        "thinking-token-count-2026-05-13",
+        "advanced-tool-use-2025-11-20",
+        "mid-conversation-system-clear-at-2026-08-21",
+        "effort-2025-11-24",
+        "thinking-binding-controls-2026-08-01",
+        "extended-cache-ttl-2025-04-11",
+        "cache-diagnosis-2026-04-07"
+      ],
+      "haiku_legacy": [
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14"
+      ],
+      "auto": [
+        "claude-code-20250219",
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "mid-conversation-tool-changes-2026-07-01",
+        "tool-provenance-2026-10-26",
+        "thinking-token-count-2026-05-13",
+        "advanced-tool-use-2025-11-20",
+        "mid-conversation-system-clear-at-2026-08-21",
+        "effort-2025-11-24",
+        "thinking-binding-controls-2026-08-01",
+        "extended-cache-ttl-2025-04-11",
+        "cache-diagnosis-2026-04-07"
+      ]
+    },
+    "known_betas": [
+      "advanced-tool-use-2025-11-20",
+      "advisor-tool-2026-03-01",
+      "afk-mode-2026-01-31",
+      "auto-mode-classifier-2026-07-16",
+      "cache-diagnosis-2026-04-07",
+      "cache-keepalive-2026-09-03",
+      "ccr-byoc-2025-07-29",
+      "claude-code-20250219",
+      "claude-code-side-query-2026-09-29",
+      "compact-2026-01-12",
+      "compact-2026-09-04",
+      "context-1m-2025-08-07",
+      "context-hint-2026-04-09",
+      "context-management-2025-06-27",
+      "dangerous-tool-use-2026-09-03",
+      "effort-2025-11-24",
+      "environments-2025-11-01",
+      "extended-cache-ttl-2025-04-11",
+      "fallback-credit-2026-06-01",
+      "fast-mode-2026-02-01",
+      "files-api-2025-04-14",
+      "inline-tools-2026-09-15",
+      "interleaved-thinking-2025-05-14",
+      "mcp-client-2025-11-20",
+      "mcp-servers-2025-12-04",
+      "message-threads-2026-08-12",
+      "mid-conversation-output-config-2026-07-01",
+      "mid-conversation-system-clear-at-2026-08-21",
+      "mid-conversation-tool-changes-2026-07-01",
+      "oauth-2025-04-20",
+      "per-turn-control-2026-07-01",
+      "program-use-case-ids-2026-09-17",
+      "prompt-caching-evict-2026-05-12",
+      "prompt-caching-scope-2026-01-05",
+      "redact-thinking-2026-02-12",
+      "request-tags-2026-08-21",
+      "server-side-fallback-2026-06-01",
+      "server-side-fallback-2026-07-01",
+      "structured-outputs-2025-12-15",
+      "task-budgets-2026-03-13",
+      "thinking-binding-controls-2026-08-01",
+      "thinking-display-updates-2026-08-18",
+      "thinking-resumption-2026-07-17",
+      "thinking-token-count-2026-05-13",
+      "timing-2026-09-09",
+      "tool-provenance-2026-10-26",
+      "tool-search-tool-2025-10-19",
+      "web-search-2025-03-05"
+    ],
+    "captured_selectors": {
+      "fable": {
+        "model": "claude-fable-5-2",
+        "max_tokens": 128000,
+        "effort": "medium",
+        "beta_count": 15,
+        "cc_version": "2.1.321.20d",
+        "cch": "7320c"
+      },
+      "opus": {
+        "model": "claude-opus-5-5",
+        "max_tokens": 128000,
+        "effort": "medium",
+        "beta_count": 15,
+        "cc_version": "2.1.321.20d",
+        "cch": "53a9d"
+      },
+      "sonnet": {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 128000,
+        "effort": "medium",
+        "beta_count": 15,
+        "cc_version": "2.1.321.20d",
+        "cch": "ebb09"
+      },
+      "haiku": {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 128000,
+        "effort": "medium",
+        "beta_count": 15,
+        "cc_version": "2.1.321.20d",
+        "cch": "1d42f"
+      },
+      "auto": {
+        "model": "auto",
+        "max_tokens": 32000,
+        "effort": "high",
+        "beta_count": 14,
+        "cc_version": "2.1.321.20d",
+        "cch": "b7613"
+      }
+    }
+  },
+  "top_level_fields": {
+    "unknown_policy": "strip",
+    "core": [
+      "model",
+      "messages",
+      "system",
+      "tools",
+      "tool_choice",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "top_k",
+      "stop_sequences",
+      "thinking",
+      "output_config",
+      "context_management",
+      "stream"
+    ],
+    "conditional": {
+      "safeguards": {
+        "required_beta": "dangerous-tool-use-2026-09-03",
+        "capability": "request_safeguards",
+        "on_unsupported": "strip"
+      },
+      "speed": {
+        "values": [
+          "standard",
+          "fast"
+        ],
+        "capability": "request_speed",
+        "legacy_fast_beta": "fast-mode-2026-02-01",
+        "on_unsupported": "strip"
+      },
+      "thread": {
+        "required_beta": "message-threads-2026-08-12",
+        "capability": "message_threads_beta",
+        "on_unsupported": "strip"
+      },
+      "thread_id": {
+        "required_beta": "message-threads-2026-08-12",
+        "capability": "message_threads_beta",
+        "on_unsupported": "strip"
+      },
+      "service_tier": {
+        "values": [
+          "auto",
+          "standard_only"
+        ],
+        "capability": "request_service_tier",
+        "on_unsupported": "strip_auto_reject_standard_only"
+      },
+      "diagnostics": {
+        "required_beta": "cache-diagnosis-2026-04-07",
+        "capability": "headless_claude_bridge_v1",
+        "forbid_legacy_haiku": true,
+        "on_unsupported": "strip"
+      },
+      "fallbacks": {
+        "beta_default": "server-side-fallback-2026-07-01",
+        "beta_list": "server-side-fallback-2026-06-01",
+        "capability": "headless_claude_bridge_v1",
+        "on_unsupported": "strip"
+      },
+      "fallback_credit_token": {
+        "required_beta": "fallback-credit-2026-06-01",
+        "capability": "headless_claude_bridge_v1",
+        "max_length": 2048,
+        "on_unsupported": "strip"
+      },
+      "request_tags": {
+        "required_beta": "request-tags-2026-08-21",
+        "capability": "headless_claude_bridge_v1",
+        "on_unsupported": "strip"
+      },
+      "mcp_servers": {
+        "required_beta": "mcp-client-2025-11-20",
+        "capability": "headless_claude_bridge_v1",
+        "on_unsupported": "strip"
+      },
+      "container": {
+        "capability": "headless_claude_bridge_v1",
+        "on_unsupported": "strip"
+      },
+      "inference_geo": {
+        "capability": "headless_claude_bridge_v1",
+        "on_unsupported": "strip"
+      },
+      "cache_control": {
+        "on_unsupported": "strip"
+      }
+    },
+    "silent_strip": [
+      "metadata",
+      "betas",
+      "auto_compact_window",
+      "caller_cwd",
+      "user",
+      "store",
+      "stream_options",
+      "gateway_policy",
+      "request_context",
+      "kin_outbound_shape",
+      "request_id",
+      "delivery_mode",
+      "prompt_spec"
+    ],
+    "crag_internal": [
+      "crag_prompt",
+      "crag_prompt_spec",
+      "crag_options",
+      "crag_model",
+      "crag_persona_preset",
+      "crag_prompt_version",
+      "crag_env",
+      "cache_ttl",
+      "cacheTtl",
+      "session_slots",
+      "effort"
+    ],
+    "reject_unrepresentable": [
+      "seed",
+      "logprobs",
+      "top_logprobs",
+      "logit_bias",
+      "presence_penalty",
+      "frequency_penalty",
+      "audio",
+      "prediction"
+    ]
+  },
+  "nested_schemas": {
+    "thinking_keys": [
+      "type",
+      "budget_tokens",
+      "display",
+      "block_binding"
+    ],
+    "tool_choice_keys": [
+      "type",
+      "name",
+      "disable_parallel_tool_use"
+    ],
+    "output_config_keys": [
+      "effort",
+      "format",
+      "task_budget"
+    ],
+    "context_management_keys": [
+      "edits"
+    ],
+    "message_keys": [
+      "role",
+      "content",
+      "output_config",
+      "clear_at"
+    ],
+    "cache_control_keys": [
+      "type",
+      "ttl",
+      "scope",
+      "evict_on_complete"
+    ],
+    "custom_tool_keys": [
+      "type",
+      "name",
+      "description",
+      "input_schema",
+      "strict",
+      "eager_input_streaming",
+      "defer_loading",
+      "cache_control"
+    ],
+    "advisor_tool_keys": [
+      "type",
+      "name",
+      "model",
+      "max_uses",
+      "max_tokens",
+      "caching",
+      "defer_loading",
+      "cache_control"
+    ],
+    "provider_tool_names": {
+      "web_search_20250305": "web_search",
+      "web_search_20260209": "web_search",
+      "web_fetch_20250910": "web_fetch",
+      "web_fetch_20260209": "web_fetch",
+      "code_execution_20250522": "code_execution",
+      "code_execution_20250825": "code_execution",
+      "code_execution_20260120": "code_execution",
+      "code_execution_20260521": "code_execution",
+      "tool_search_tool_regex_20251119": "tool_search_tool_regex",
+      "tool_search_tool_bm25_20251119": "tool_search_tool_bm25"
+    },
+    "provider_execution_extra_names": [
+      "bash_code_execution",
+      "text_editor_code_execution"
+    ],
+    "provider_history_block_types": [
+      "server_tool_use",
+      "web_search_tool_result",
+      "web_fetch_tool_result",
+      "code_execution_tool_result",
+      "bash_code_execution_tool_result",
+      "text_editor_code_execution_tool_result",
+      "tool_search_tool_result",
+      "container_upload",
+      "advisor_tool_result"
+    ],
+    "block_keys_by_type": {
+      "text": [
+        "type",
+        "text",
+        "citations",
+        "cache_control"
+      ],
+      "image": [
+        "type",
+        "source",
+        "cache_control"
+      ],
+      "document": [
+        "type",
+        "source",
+        "title",
+        "context",
+        "citations",
+        "cache_control"
+      ],
+      "tool_use": [
+        "type",
+        "id",
+        "name",
+        "input",
+        "caller",
+        "extension",
+        "cache_control"
+      ],
+      "tool_result": [
+        "type",
+        "tool_use_id",
+        "content",
+        "is_error",
+        "cache_control"
+      ],
+      "thinking": [
+        "type",
+        "thinking",
+        "signature"
+      ],
+      "redacted_thinking": [
+        "type",
+        "data"
+      ],
+      "compaction": [
+        "type",
+        "content",
+        "encrypted_content",
+        "cache_control"
+      ],
+      "search_result": [
+        "type",
+        "source",
+        "title",
+        "content",
+        "citations",
+        "cache_control"
+      ],
+      "mcp_tool_use": [
+        "type",
+        "id",
+        "name",
+        "server_name",
+        "input",
+        "cache_control"
+      ],
+      "mcp_tool_result": [
+        "type",
+        "tool_use_id",
+        "content",
+        "is_error",
+        "cache_control"
+      ],
+      "tool_reference": [
+        "type",
+        "tool_name",
+        "cache_control"
+      ],
+      "tool_addition": [
+        "type",
+        "tool",
+        "cache_control"
+      ],
+      "tool_removal": [
+        "type",
+        "tool",
+        "cache_control"
+      ]
+    },
+    "inline_tool_keys_by_type": {
+      "tool_reference": [
+        "type",
+        "name"
+      ],
+      "tool_definition": [
+        "type",
+        "definition"
+      ]
+    }
+  },
+  "invariants": {
+    "max_cache_breakpoints": 4,
+    "cache_ttl_order": [
+      "1h",
+      "5m"
+    ],
+    "mid_system_must_precede_assistant_or_end": true,
+    "compaction_requires_compact_edit": true,
+    "feature_beta_atomic_pairing": true
+  },
+  "per_family": {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-2"
+  },
+  "model_groups": {
+    "per_turn_models": [
+      "claude-haiku-5-5",
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-fable-5-1",
+      "claude-fable-5-2",
+      "claude-mythos-5-2"
+    ],
+    "mid_tool_change_models": [
+      "claude-haiku-5-5",
+      "claude-sonnet-5-5",
+      "claude-opus-4-8",
+      "claude-opus-5",
+      "claude-opus-5-5",
+      "claude-fable-5",
+      "claude-fable-5-1",
+      "claude-fable-5-2",
+      "claude-mythos-5-1",
+      "claude-mythos-5-2"
+    ],
+    "mid_output_config_models": [
+      "claude-haiku-5-5",
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-fable-5-1",
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-opus-5",
+      "claude-mythos-5-1"
+    ],
+    "fast_mode_models": [
+      "claude-opus-4-8",
+      "claude-opus-5",
+      "claude-opus-5-5",
+      "claude-fable-5-2",
+      "claude-mythos-5-2"
+    ],
+    "legacy_fast_mode_models": [
+      "claude-opus-4-8",
+      "claude-opus-5"
+    ]
+  },
+  "models": [
+    {
+      "id": "claude-3-5-haiku",
+      "display_name": "Haiku 3.5",
+      "knowledge_cutoff": null,
+      "pricing": "haiku_35",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 8192,
+        "upper": 8192
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "display_name": "Haiku 4.5",
+      "knowledge_cutoff": "February 2025",
+      "pricing": "haiku_45",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 64000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "display_name": "Haiku 5.5",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "haiku_55",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-haiku-4-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "rejects_disabled_thinking",
+        "per_turn_effort",
+        "lean_prompt",
+        "org_locked_thinking",
+        "haiku_5_5_early_stopping_guidance",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-3-5-sonnet",
+      "display_name": "Sonnet 3.5",
+      "knowledge_cutoff": null,
+      "pricing": "tier_3_15",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 8192,
+        "upper": 8192
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-3-7-sonnet",
+      "display_name": "Sonnet 3.7",
+      "knowledge_cutoff": null,
+      "pricing": "tier_3_15",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 64000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-4-0",
+      "display_name": "Sonnet 4",
+      "knowledge_cutoff": "January 2025",
+      "pricing": "tier_3_15",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 64000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "display_name": "Sonnet 4.5",
+      "knowledge_cutoff": "January 2025",
+      "pricing": "tier_3_15",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 64000
+      },
+      "fallback_3p": "claude-sonnet-4-0",
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "display_name": "Sonnet 4.6",
+      "knowledge_cutoff": "August 2025",
+      "pricing": "tier_3_15",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-sonnet-4-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "adaptive_thinking",
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5",
+      "display_name": "Sonnet 5",
+      "knowledge_cutoff": "January 2026",
+      "pricing": "tier_2_10",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-sonnet-4-6",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "display_name": "Sonnet 5.5",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_2_10_cache_read_0_10",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-sonnet-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "rejects_disabled_thinking",
+        "per_turn_effort",
+        "per_turn_timing",
+        "lean_prompt",
+        "refusal_fallback",
+        "silent_turn_reminder",
+        "org_locked_thinking",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-0",
+      "display_name": "Opus 4",
+      "knowledge_cutoff": "January 2025",
+      "pricing": "tier_15_75",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 32000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-1",
+      "display_name": "Opus 4.1",
+      "knowledge_cutoff": "January 2025",
+      "pricing": "tier_15_75",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 32000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-5",
+      "display_name": "Opus 4.5",
+      "knowledge_cutoff": "May 2025",
+      "pricing": "tier_5_25",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 32000,
+        "upper": 64000
+      },
+      "fallback_3p": "claude-opus-4-1",
+      "capabilities": [
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-6",
+      "display_name": "Opus 4.6",
+      "knowledge_cutoff": "May 2025",
+      "pricing": "tier_5_25",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-4-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "adaptive_thinking",
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-7",
+      "display_name": "Opus 4.7",
+      "knowledge_cutoff": "January 2026",
+      "pricing": "tier_5_25",
+      "default_effort": "xhigh",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-4-6",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "context_management",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-4-8",
+      "display_name": "Opus 4.8",
+      "knowledge_cutoff": "January 2026",
+      "pricing": "tier_5_25",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-4-7",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "fast_mode",
+        "lean_prompt",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-5",
+      "display_name": "Opus 5",
+      "knowledge_cutoff": "May 2026",
+      "pricing": "tier_5_25",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-4-8",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "thinking_disabled_effort_cap",
+        "fast_mode",
+        "lean_prompt",
+        "refusal_fallback",
+        "opus_5_prompt_bundle",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5",
+      "display_name": "Opus 5.5",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_4_20_cache_read_0_20",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_effort",
+        "per_turn_timing",
+        "context_management",
+        "fast_mode",
+        "lean_prompt",
+        "refusal_fallback",
+        "opus_5_5_prompt_bundle",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-fable-5",
+      "display_name": "Fable 5",
+      "knowledge_cutoff": "January 2026",
+      "pricing": "tier_10_50",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-opus-5-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "context_management",
+        "lean_prompt",
+        "fable_5_mitigations",
+        "refusal_fallback",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-fable-5-1",
+      "display_name": "Fable 5.1",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_10_50_cache_read_0_25",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-fable-5",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_effort",
+        "per_turn_timing",
+        "context_management",
+        "lean_prompt",
+        "fable_5_mitigations",
+        "refusal_fallback",
+        "fable_5_1_prompt_bundle",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-fable-5-2",
+      "display_name": "Fable 5.2",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_8_40_cache_read_0_20",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": "claude-fable-5-1",
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_effort",
+        "per_turn_timing",
+        "context_management",
+        "fast_mode",
+        "lean_prompt",
+        "refusal_fallback",
+        "org_locked_thinking",
+        "fable_5_2_prompt_bundle"
+      ]
+    },
+    {
+      "id": "claude-mythos-5",
+      "display_name": "Mythos 5",
+      "knowledge_cutoff": "January 2026",
+      "pricing": "tier_10_50",
+      "default_effort": null,
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-mythos-5-1",
+      "display_name": "Mythos 5.1",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_10_50_cache_read_0_25",
+      "default_effort": "high",
+      "max_output_tokens": {
+        "default": 64000,
+        "upper": 128000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_timing",
+        "context_management",
+        "lean_prompt",
+        "fable_5_mitigations",
+        "fable_5_1_prompt_bundle",
+        "total_tokens_reminder",
+        "tool_loaded_text"
+      ]
+    },
+    {
+      "id": "claude-mythos-5-2",
+      "display_name": "Mythos 5.2",
+      "knowledge_cutoff": "June 2026",
+      "pricing": "tier_8_40_cache_read_0_20",
+      "default_effort": "medium",
+      "max_output_tokens": {
+        "default": 128000,
+        "upper": 128000
+      },
+      "fallback_3p": null,
+      "capabilities": [
+        "effort",
+        "max_effort",
+        "xhigh_effort",
+        "adaptive_thinking",
+        "rejects_disabled_thinking",
+        "mid_conv_tool_change",
+        "per_turn_effort",
+        "per_turn_timing",
+        "context_management",
+        "fast_mode",
+        "lean_prompt",
+        "org_locked_thinking",
+        "fable_5_2_prompt_bundle"
+      ]
+    }
+  ]
+}
