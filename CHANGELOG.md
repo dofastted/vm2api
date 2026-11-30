@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.320 — 2026-12-01 · Gemini 账号统一「虚拟电脑」身份、遥测开关，并钉选 CRAGGemini 0.5.10
+
+- **统一账号计算机身份、遥测三态与 CRAGGemini 0.5.10 钉选（#2330，作者 dofastted）**：
+  - **改动**（均读自合并后的代码）：
+    - 新增 `src/lib/identity/unified-identity.mjs`：按账号稳定派生并持久化 `computer_profile`（默认 `platform: "windows"`，代理没有地理信息时回落到内置的美国地区列表）；策略 2A（`syncUnifiedIdentityNetwork`）换代理 IP 时只更新 `egress` 与 `device.{timezone,locale,posix_locale}`，其余 `device.*`（hostname、machine_id 等）与 `installation_id` 保持不变；`sanitizeComputerProfileForApi` 是严格白名单视图，不展开原对象。
+    - 新增 `POST /api/panel/gemini/environments/:id/fingerprint/reset`（递增 `fingerprint_rev` 重置身份）与 `GET/PATCH/PUT /api/panel/gemini/config`（全局遥测开关）；这些接口走面板统一的 `authorizePanelRoute`，非管理员白名单里没有 Gemini 面板路径，所以只对管理员开放。
+    - 遥测解析优先级：单账号显式值 > 全局配置 > 默认开启。**默认开启遥测**，可全局或按账号关闭；全局开关变更会把未显式覆写的账号同步到宿主。
+    - `scripts/gemini-host.py`、`scripts/gemini_host_account.py`：按 `account_identity_env_v1` 能力门控下发 6 个身份字段（`timezone`、`locale`、`request_ip_address`、`computer_profile_path`、`computer_system_dir`、`enable_telemetry`），对旧载荷自动剥离；新增面板 UI（`gemini-identity-section.tsx`、全局遥测控件）。
+    - `deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 从 `payload-2026.11.30-gemini-0.5.8` 钉到 `payload-2026.11.30-gemini-0.5.10`（5 项资产，零密钥轮换）。
+  - **安全修复**：Cursor Security 评审对首个提交报告了 HIGH：以 root 运行的宿主身份写入器（`_write_agy_installation_ids`、`_copy_computer_tree_for_uid`）跟随符号链接，沙箱内进程可把 `.gemini`、`computer` 等可写目录换成指向宿主路径的符号链接，再触发指纹重置 / 身份同步 / 分片重新准备，让 root 往沙箱外写文件、改权限。修复提交 `5d46b6736` 改为逐级 `O_NOFOLLOW` 打开目录并只对已验证的 fd 操作。**我用真实符号链接独立复现并对照**：修复前的版本在 `home`、`.gemini`、`.gemini/antigravity-cli`、`computer`、`computer/system` 被换成指向宿主哨兵目录的符号链接时确实往哨兵里写入文件，修复后全部以 `ELOOP` 拒绝，哨兵无任何写入或权限变化。
+  - **验证**：`deploy/payload.json` 的 5 项资产与 release `payload-2026.11.30-gemini-0.5.10` 的 size / sha256 逐字节相等（release 无多余资产，为 prerelease）；合并最新 `dev` 后无冲突；后端 Node / Python 自带测试、编译 `kin-scheduler` 后 `npm run test:ci` 13/13、前端 `pnpm test:ci` 9 文件 100 例与 `tsc -b` 均通过；对策略 2A 保留指纹（2 处）与脱敏视图（1 处）手破均被测试拦下。
+  - **已知边界**：`gemini-host.py` 本次新增约 1500 行，我只读了身份写入、符号链接防护、遥测配置与路由权限，其余没有逐行审；**没有在 `ph24`、ARM64、KVM 客机或真实 CRAGGemini 0.5.10 载荷上验证**，也没有验证真实 Google 上游对默认开启遥测的反应，作者在 PR 正文里写明 `ph24` 灰度在发版后执行；payload 新钉选的 0.5.10 是 prerelease。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `geminiDefaultLinuxAmd64` 一处）与前端变更；零数据库迁移、零 Rust / Go 改动、零依赖变更、零密钥轮换。行为变化：**没有显式遥测设置的 Gemini 账号（包括已有账号）在使用 0.5.10 载荷时，`enable_telemetry` 都默认为开启**（`env_effective_telemetry` 对无显式值的账号回落为 `True`），需要关闭的在面板「Gemini 设置」里全局关闭，或对单个账号覆写；我只读了这条回落逻辑，没有在真实载荷上观察遥测是否真的发出。是否部署到 `ph24` 由维护者另行决定，本发布不部署。
+
 ## 1.4.319 — 2026-11-30 · CRAGGemini 不再把官方 agy CLI 固定在 1.5.9：载荷校验、拉取与维护脚本按已安装 / 官方最新版本动态绑定
 
 - **agy CLI 版本动态绑定，并补上下载校验的测试（#2328，经 #2333 合入，作者 dofastted；#2333 在其提交之上加了 1 个测试提交）**：
