@@ -245,3 +245,26 @@ export function geminiDaemonStatusQueryOptions() {
     refetchInterval: 15_000,
   })
 }
+
+export type GeminiConfig = {
+  ok?: boolean
+  telemetry_enabled: boolean
+  default_platform?: string
+  fallback_geos?: string[]
+}
+
+export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const
+
+export function geminiConfigQueryOptions() {
+  return queryOptions({
+    queryKey: GEMINI_CONFIG_KEY,
+    queryFn: () => api<GeminiConfig>('/api/panel/gemini/config'),
+  })
+}
+
+export function patchGeminiConfig(telemetry_enabled: boolean) {
+  return api<GeminiConfig>('/api/panel/gemini/config', {
+    method: 'PATCH',
+    body: JSON.stringify({ telemetry_enabled }),
+  })
+}

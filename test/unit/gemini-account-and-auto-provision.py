@@ -885,6 +885,61 @@ def test_default_oauth_elf64_extraction_env_override_and_transport_redaction():
     assert "[redacted proxy URL]" in body["_transport_error"]
 
 
+def test_real_account_identity_metadata_and_firebase_redaction():
+    def fake_post_form(_proxy, _url, form, **_kw):
+        return 200, {
+            "access_token": "ya29.real_access_tok",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }
+
+    def fake_get_json(_proxy, url, _headers=None, _body=None, **_kw):
+        if "userinfo" in url:
+            return 200, {"email": "principal@example.test"}
+        if "loadCodeAssist" in url:
+            return 200, {
+                "currentTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                "cloudaicompanionProject": "proj-real-1",
+            }
+        if "fetchAvailableModels" in url:
+            return 200, {"models": {"gemini-3-pro": {"quotaInfo": {"remainingFraction": 1.0}}}}
+        if "retrieveUserQuotaSummary" in url:
+            return 200, {"groups": []}
+        return 404, {}
+
+    clients = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "99999-consumer.apps.googleusercontent.com",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
+    }
+    with patch.object(account_mod, "post_form_json", side_effect=fake_post_form), patch.object(
+        account_mod, "get_json", side_effect=fake_get_json
+    ):
+        res = account_mod.probe_oauth_refresh_import(
+            PROXY,
+            {
+                "refresh_token": "1//06RealMetaRefresh_abc123",
+                "is_gcp_tos": False,
+                "firebase_id_token": "eyJhbGciOiJSUzI1NiJ9.real_firebase_tok.sig",
+            },
+            oauth_clients=clients,
+        )
+    tdoc = res["token_doc"]
+    acc = res["account"]
+    assert tdoc["oauth_client_id"] == "99999-consumer.apps.googleusercontent.com"
+    assert tdoc["oauth_client_key"] == "consumer"
+    assert tdoc["principal_email"] == "principal@example.test"
+    assert tdoc["tos_accepted"] is True
+    assert tdoc["is_gcp_tos"] is False
+    assert tdoc["firebase_id_token"] == "eyJhbGciOiJSUzI1NiJ9.real_firebase_tok.sig"
+    assert acc["principal_email"] == "principal@example.test"
+    assert acc["oauth_client_id"] == "99999-consumer.apps.googleusercontent.com"
+    assert acc["tos_accepted"] is True
+    assert acc["is_gcp_tos"] is False
+    assert acc["has_firebase_id_token"] is True
+    assert "firebase_id_token" not in acc
+    assert "real_firebase_tok" not in json.dumps(acc)
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -893,4 +948,5 @@ if __name__ == "__main__":
     test_unsupported_client_fallback_and_distinct_classification()
     test_refresh_token_import_exchanges_and_creates_standard_profile()
     test_default_oauth_elf64_extraction_env_override_and_transport_redaction()
+    test_real_account_identity_metadata_and_firebase_redaction()
     print("OK")
