@@ -12,12 +12,119 @@ import { slotExecArgv, slotExecContainer } from './slot-exec.mjs'
 
 let script
 const MAX_PENDING_PROJECTIONS = 16
+const MAX_PUBLISHED_CACHE_ENTRIES = 1024
 const TOKEN_RE = /^[a-f0-9]{64}$/
 const MACHINE_ID_RE = /^[a-f0-9]{32}$/
 const RETRYABLE_AGENT_ERRORS = new Set(['agent_unreachable', 'agent_timeout', 'agent_eof'])
+const DEFAULT_TRANSPORT = Object.freeze({ default: true })
 const queues = new Map()
 const holds = new Map()
+const publishedByTransport = new WeakMap()
+const rootGenerations = new Map()
+const slotGenerations = new Map()
 const localKvm = (vm) => process.platform === 'linux' && !vm?.node_id && isKvmRuntime(vm)
+
+function sha256Utf8(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function filesDigest(files, universal) {
+  return sha256Utf8(JSON.stringify({ universal: Boolean(universal), files }))
+}
+
+function rootGeneration(resolvedRoot) {
+  return rootGenerations.get(resolvedRoot) || 0
+}
+
+function bumpRootGeneration(resolvedRoot) {
+  rootGenerations.set(resolvedRoot, rootGeneration(resolvedRoot) + 1)
+}
+
+function slotKey(resolvedRoot, vmId) {
+  return `${resolvedRoot}:${vmId}`
+}
+
+function slotGeneration(resolvedRoot, vmId) {
+  return slotGenerations.get(slotKey(resolvedRoot, vmId)) || 0
+}
+
+function bumpSlotGeneration(projectRoot, vm) {
+  if (!vm?.id) return
+  const key = slotKey(path.resolve(projectRoot), vm.id)
+  slotGenerations.set(key, (slotGenerations.get(key) || 0) + 1)
+}
+
+function transportScope(options, isCustom) {
+  if (isCustom) {
+    return options?.agentClient || options?.createAgentClient || options?.runDockerExec || DEFAULT_TRANSPORT
+  }
+  return options?.runDockerExec || DEFAULT_TRANSPORT
+}
+
+function publicationCacheKey(resolvedRoot, vm, isCustom) {
+  return JSON.stringify([
+    resolvedRoot,
+    vm.id,
+    vm.runtime?.container_id || '',
+    vm.runtime?.started_at || '',
+    isCustom ? 'agent' : 'legacy',
+  ])
+}
+
+function getCachedPublication(transport, key) {
+  return publishedByTransport.get(transport)?.get(key) ?? null
+}
+
+function setCachedPublication(transport, key, entry) {
+  let records = publishedByTransport.get(transport)
+  if (!records) {
+    records = new Map()
+    publishedByTransport.set(transport, records)
+  }
+  records.delete(key)
+  records.set(key, entry)
+  if (records.size > MAX_PUBLISHED_CACHE_ENTRIES) {
+    records.delete(records.keys().next().value)
+  }
+}
+
+function deleteCachedPublication(transport, key) {
+  publishedByTransport.get(transport)?.delete(key)
+}
+
+function agentMountsReady(status, scopes) {
+  if (status?.crag_mount_projection_enabled === false) return true
+  const ro = status?.crag_mounts_ro
+  if (!ro || typeof ro !== 'object') return false
+  return scopes.every((scope) => ro[scope] === true)
+}
+
+function agentSubscriptionAlreadySynced(status, files) {
+  const pending = status?.crag_sync_pending
+  const digests = status?.crag_files_sha256
+  if (!pending || pending.license !== false || pending.host !== false) return false
+  if (!agentMountsReady(status, ['license', 'host'])) return false
+  if (!digests?.license || !digests?.host) return false
+  return (
+    digests.license['device.json'] === sha256Utf8(files.device) &&
+    digests.license['registration.code'] === sha256Utf8(files.permit) &&
+    digests.host.host_id === sha256Utf8(files.hostId) &&
+    digests.host['entitlement.code'] === sha256Utf8(files.entitlement)
+  )
+}
+
+function agentUniversalAlreadySynced(status, files) {
+  const pending = status?.crag_sync_pending
+  const digests = status?.crag_files_sha256
+  if (!pending || pending.license !== false) return false
+  if (!agentMountsReady(status, ['license'])) return false
+  if (!digests?.license || !digests?.host) return false
+  return (
+    digests.license['registration.code'] === sha256Utf8(files.permit) &&
+    !Object.hasOwn(digests.license, 'device.json') &&
+    Object.keys(digests.host).length === 0
+  )
+}
 const failure = () =>
   Object.assign(new Error('CRAG guest subscription projection failed'), {
     status: 503,
@@ -79,6 +186,7 @@ function isCustomErofsSlot(vm, options = null) {
 export function holdKvmCragSubscriptionPublications(projectRoot) {
   const root = path.resolve(projectRoot)
   holds.set(root, (holds.get(root) || 0) + 1)
+  bumpRootGeneration(root)
   let held = true
   return () => {
     if (!held) return
@@ -233,6 +341,9 @@ async function projectViaAgent(projectRoot, vm, action, files, options = {}) {
       err.retryable = false
       throw err
     }
+    if (!options.force && agentUniversalAlreadySynced(status, files)) {
+      return true
+    }
     assertAgentOk(await client.clearSubscription({ scope: 'host' }, rpcOpts))
     assertAgentOk(
       await client.publishUniversal(
@@ -293,6 +404,11 @@ async function projectViaAgent(projectRoot, vm, action, files, options = {}) {
       const err = failure()
       err.retryable = false
       throw err
+    }
+    // Cold host cache (e.g. after controller restart): if guest tmpfs already holds exact matching
+    // files with RO bind mounts and no sync-pending, skip writing sync-pending to avoid racing live inference.
+    if (!options.force && agentSubscriptionAlreadySynced(status, files)) {
+      return true
     }
 
     // Fence host scope with sync-pending while updating license + host files atomically on tmpfs.
@@ -368,22 +484,62 @@ async function project(projectRoot, vm, action, files, options = {}) {
 function publishLocal(projectRoot, vm, options, subscriptionOnly) {
   if (!localKvm(vm)) return Promise.resolve(false)
   const run = options.runDockerExec || runDockerExec
+  const resolvedRoot = path.resolve(projectRoot)
+  const isCustom = isCustomErofsSlot(vm, options)
+  const force = options.force === true
+  const transport = transportScope(options, isCustom)
+  const cacheKey = publicationCacheKey(resolvedRoot, vm, isCustom)
   return exclusive(projectRoot, vm, async () => {
     if (subscriptionOnly) assertPublicationAllowed(projectRoot)
-    if (!(await running(vm, run))) return false
     const readFiles = subscriptionOnly ? readCragSubscriptionFiles : readKvmCragLicense
+    const startRootGen = rootGeneration(resolvedRoot)
+    const startSlotGen = slotGeneration(resolvedRoot, vm.id)
+    const cached = !force ? getCachedPublication(transport, cacheKey) : null
+    if (
+      cached &&
+      cached.rootGen === startRootGen &&
+      cached.slotGen === startSlotGen &&
+      (!vm.status || vm.status === 'running')
+    ) {
+      let quickFiles = null
+      try {
+        quickFiles = readFiles(projectRoot, vm)
+      } catch {
+        quickFiles = null
+      }
+      if (quickFiles) {
+        const quickUniversal = Object.keys(quickFiles).length === 1 && quickFiles.permit?.startsWith('CRAGU1.')
+        if (quickUniversal || !holds.has(resolvedRoot)) {
+          if (filesDigest(quickFiles, quickUniversal) === cached.digest) return true
+        }
+      }
+      deleteCachedPublication(transport, cacheKey)
+    }
+    if (!(await running(vm, run))) {
+      deleteCachedPublication(transport, cacheKey)
+      return false
+    }
     let files
     try {
       files = readFiles(projectRoot, vm)
-      if (!files) return false
+      if (!files) {
+        deleteCachedPublication(transport, cacheKey)
+        return false
+      }
       const universal = Object.keys(files).length === 1 && files.permit?.startsWith('CRAGU1.')
       if (!universal) assertPublicationAllowed(projectRoot)
+      const digest = filesDigest(files, universal)
       await project(projectRoot, vm, universal ? 'publish-universal' : 'publish', files, options)
       if (!universal) assertPublicationAllowed(projectRoot)
       const current = readFiles(projectRoot, vm)
       if (JSON.stringify(current) !== JSON.stringify(files)) throw failure()
+      if (rootGeneration(resolvedRoot) === startRootGen && slotGeneration(resolvedRoot, vm.id) === startSlotGen) {
+        setCachedPublication(transport, cacheKey, { digest, rootGen: startRootGen, slotGen: startSlotGen })
+      }
       return true
     } catch (error) {
+      deleteCachedPublication(transport, cacheKey)
+      bumpSlotGeneration(projectRoot, vm)
       if (!error.retryable) {
         try {
           await project(projectRoot, vm, 'block', null, options)
@@ -408,22 +564,20 @@ export function publishLocalKvmCragLicense(projectRoot, vm, options = {}) {
 export function blockKvmCragSubscription(projectRoot, vm, options = {}) {
   if (!localKvm(vm)) return Promise.resolve(false)
   const run = options.runDockerExec || runDockerExec
-  return exclusive(
-    projectRoot,
-    vm,
-    async () => (await running(vm, run)) && project(projectRoot, vm, 'block', null, options),
-  )
+  return exclusive(projectRoot, vm, async () => {
+    bumpSlotGeneration(projectRoot, vm)
+    return (await running(vm, run)) && project(projectRoot, vm, 'block', null, options)
+  })
 }
 
 /** Only an authorized kernel switch calls this; an absent permit never clears a revocation marker. */
 export function clearKvmCragSubscription(projectRoot, vm, options = {}) {
   if (!localKvm(vm)) return Promise.resolve(false)
   const run = options.runDockerExec || runDockerExec
-  return exclusive(
-    projectRoot,
-    vm,
-    async () => (await running(vm, run)) && project(projectRoot, vm, 'clear', null, options),
-  )
+  return exclusive(projectRoot, vm, async () => {
+    bumpSlotGeneration(projectRoot, vm)
+    return (await running(vm, run)) && project(projectRoot, vm, 'clear', null, options)
+  })
 }
 
 /** Inspect guest projection status via kin-slot-agent RPC (custom-erofs) or legacy status command. */

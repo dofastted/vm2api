@@ -8,7 +8,13 @@
  * A thinking block cut mid-way cannot be closed (it needs a signature).
  */
 
-import { ErrorCode, mapUpstreamError, rewritePoolErrorForClient } from '../core/errors.mjs'
+import {
+  ErrorCode,
+  extractCragLicenseCode,
+  mapUpstreamError,
+  rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
+} from '../core/errors.mjs'
 import { semanticStatusForStreamError } from './stream-error-status.mjs'
 
 const CLOSABLE_BLOCKS = new Set(['text', 'tool_use'])
@@ -76,11 +82,11 @@ export function createAnthropicSseErrorRemapper({
   isStarted = null,
   onRetryableTruncation = null,
   strictPassthrough = false,
+  panelDiagnostics = false,
 } = {}) {
   let pendingEvent = null
   return {
     remapLine(line) {
-      if (strictPassthrough) return line
       const text = String(line)
       const trimmed = text.trimEnd()
       const bare = trimmed.trim()
@@ -101,11 +107,30 @@ export function createAnthropicSseErrorRemapper({
         return line
       }
       if (payload?.type !== 'error' && !payload?.error) return line
+      const suffix = text.slice(trimmed.length)
+      if (!panelDiagnostics && extractCragLicenseCode(payload) === 'license_invalid') {
+        const masked = sanitizeClientLicenseInvalidError(
+          { status: 403, body: payload },
+          { panelDiagnostics: false, originalBody: payload },
+        )
+        onRetryableTruncation?.(payload, masked)
+        const err = masked.body.error
+        const data = JSON.stringify({
+          type: 'error',
+          error: {
+            type: err.type,
+            message: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.request_id ? { request_id: err.request_id } : {}),
+          },
+        })
+        return `data: ${data}${suffix || '\n'}`
+      }
+      if (strictPassthrough) return line
       const hopStatus = semanticStatusForStreamError(payload)
       const mapped = rewritePoolErrorForClient(mapUpstreamError(hopStatus, payload, headers), payload)
       const err = mapped.body?.error
       if (!err) return line
-      const suffix = text.slice(trimmed.length)
       if (isStarted?.() === true && isRetryableMidStreamSseError(payload, mapped)) {
         onRetryableTruncation?.(payload, mapped)
         const data = JSON.stringify({

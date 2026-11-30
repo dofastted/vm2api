@@ -1512,3 +1512,40 @@ test('Requirement 4: 503 local storage / WAL / queue faults route on worker with
   assert.equal(generic503.cooldownUntil, null)
   assert.equal(generic503.circuit, true)
 })
+
+test('CRAG license_invalid stops by default, fails over once without cooldown after hop retry, and stops if committed', () => {
+  const body = {
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  }
+  const direct = classifyUpstreamResult({ ok: false, status: 403, committed: false, body })
+  assert.equal(direct.scope, 'request')
+  assert.equal(direct.action, 'stop')
+  assert.equal(direct.reason, 'license_invalid')
+  assert.equal(direct.cooldownUntil, null)
+
+  const afterHopRetry = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: false,
+    license_retried: true,
+    body,
+  })
+  assert.equal(afterHopRetry.scope, 'worker')
+  assert.equal(afterHopRetry.action, 'continue')
+  assert.equal(afterHopRetry.reason, 'license_invalid')
+  assert.equal(afterHopRetry.retrySameAccount, false)
+  assert.equal(afterHopRetry.cooldownUntil, null)
+
+  const committed = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: true,
+    license_retried: true,
+    body,
+  })
+  assert.equal(committed.action, 'stop')
+})

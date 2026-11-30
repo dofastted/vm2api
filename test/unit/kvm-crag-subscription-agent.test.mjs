@@ -507,3 +507,172 @@ linuxTest('end-to-end cross-process integration with real Python kin-slot-agent 
   assert.deepEqual(fs.readdirSync(path.join(cragRoot, 'license')), [])
   assert.equal(runner.calls.filter((c) => c.args[0] === 'exec').length, 0)
 })
+
+linuxTest(
+  'custom-erofs publish hits digest cache (zero RPCs / zero sync-pending), invalidates on mutation/block/hold/force, and skips cold-cache rewrite when guest digests match',
+  async (t) => {
+    const { root, vm, rights } = createFixture(t, { kernel: 'crag-debian13' })
+    const expectedFiles = readCragSubscriptionFiles(root, vm)
+    const sha256 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
+
+    const ops = []
+    const runner = inspectRunningRunner(true)
+    const mockAgent = {
+      status: async () => {
+        ops.push('status')
+        return { ok: true, result: { tmpfs_ok: true, machine_id: vm.fingerprint.guest_machine_id } }
+      },
+      blockSubscription: async (p) => {
+        ops.push(`block:${p.scope}`)
+        return { ok: true, result: { blocked: true } }
+      },
+      publishSubscription: async (p) => {
+        ops.push(`publish:${p.scope}:${p.files.map((f) => f.rel).join(',')}`)
+        return { ok: true, result: { count: p.files.length } }
+      },
+      clearSubscription: async (p) => {
+        ops.push(`clear:${p.scope}`)
+        return { ok: true, result: { cleared: true } }
+      },
+    }
+
+    // 1. First publish writes once; subsequent publishes on unchanged files perform zero RPCs and zero docker inspects.
+    assert.equal(
+      await publishKvmCragSubscription(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    assert.deepEqual(ops, [
+      'status',
+      'block:host',
+      'publish:license:device.json,registration.code',
+      'publish:host:host_id,entitlement.code',
+    ])
+    const inspectCountAfterFirst = runner.calls.length
+    ops.length = 0
+
+    for (let i = 0; i < 3; i++) {
+      assert.equal(
+        await publishLocalKvmCragLicense(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+        true,
+      )
+    }
+    assert.deepEqual(ops, [], 'warm digest cache must skip all guest RPCs and never touch sync-pending')
+    assert.equal(runner.calls.length, inspectCountAfterFirst, 'warm cache must skip redundant container inspect')
+
+    // 2. force: true bypasses the warm digest cache.
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, {
+        runDockerExec: runner.runDockerExec,
+        agentClient: mockAgent,
+        force: true,
+      }),
+      true,
+    )
+    assert.deepEqual(ops, [
+      'status',
+      'block:host',
+      'publish:license:device.json,registration.code',
+      'publish:host:host_id,entitlement.code',
+    ])
+    ops.length = 0
+
+    // 3. Renewing entitlement changes digest and pushes updated files once, then hits cache again.
+    rights({ revision: 2 })
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    assert.equal(ops.includes('publish:host:host_id,entitlement.code'), true)
+    ops.length = 0
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    assert.deepEqual(ops, [])
+
+    // 4. blockKvmCragSubscription invalidates slot generation so next publish re-delivers.
+    assert.equal(
+      await blockKvmCragSubscription(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    ops.length = 0
+    assert.equal(
+      await publishKvmCragSubscription(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    assert.equal(ops.includes('publish:host:host_id,entitlement.code'), true)
+    ops.length = 0
+
+    // 5. holdKvmCragSubscriptionPublications invalidates root generation so post-hold restore re-delivers.
+    const releaseHold = holdKvmCragSubscriptionPublications(root)
+    releaseHold()
+    assert.equal(
+      await publishKvmCragSubscription(root, vm, { runDockerExec: runner.runDockerExec, agentClient: mockAgent }),
+      true,
+    )
+    assert.equal(ops.includes('publish:host:host_id,entitlement.code'), true)
+
+    // 6. Cold cache after controller restart: matching status digests skip block:host and publish completely.
+    const latestFiles = readCragSubscriptionFiles(root, vm)
+    assert.notEqual(latestFiles.entitlement, expectedFiles.entitlement)
+    const coldOps = []
+    const coldAgent = {
+      status: async () => {
+        coldOps.push('status')
+        return {
+          ok: true,
+          result: {
+            tmpfs_ok: true,
+            machine_id: vm.fingerprint.guest_machine_id,
+            crag_mounts_ro: { license: true, host: true },
+            crag_mount_projection_enabled: true,
+            crag_sync_pending: { license: false, host: false },
+            crag_files_sha256: {
+              license: {
+                'device.json': sha256(latestFiles.device),
+                'registration.code': sha256(latestFiles.permit),
+              },
+              host: {
+                host_id: sha256(latestFiles.hostId),
+                'entitlement.code': sha256(latestFiles.entitlement),
+              },
+            },
+          },
+        }
+      },
+      blockSubscription: async (p) => {
+        coldOps.push(`block:${p.scope}`)
+        return { ok: true, result: { blocked: true } }
+      },
+      publishSubscription: async (p) => {
+        coldOps.push(`publish:${p.scope}`)
+        return { ok: true, result: { count: p.files.length } }
+      },
+    }
+    const coldRunner = inspectRunningRunner(true)
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, { runDockerExec: coldRunner.runDockerExec, agentClient: coldAgent }),
+      true,
+    )
+    assert.deepEqual(coldOps, ['status'], 'cold-cache matching guest status must not raise sync-pending or rewrite')
+
+    // Second call on same coldAgent hits warm cache -> zero RPCs.
+    coldOps.length = 0
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, { runDockerExec: coldRunner.runDockerExec, agentClient: coldAgent }),
+      true,
+    )
+    assert.deepEqual(coldOps, [])
+
+    // force: true overrides cold status match and rewrites.
+    assert.equal(
+      await publishLocalKvmCragLicense(root, vm, {
+        runDockerExec: coldRunner.runDockerExec,
+        agentClient: coldAgent,
+        force: true,
+      }),
+      true,
+    )
+    assert.deepEqual(coldOps, ['status', 'block:host', 'publish:license', 'publish:host'])
+  },
+)

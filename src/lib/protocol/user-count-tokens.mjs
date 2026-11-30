@@ -3,10 +3,14 @@
  * Peek only — never bind/unbind sticky or bill tokens_in.
  */
 import {
+  isCragLicenseInvalidResult,
   makeError,
   mapUpstreamError,
+  resolveLicenseInvalidRetryDelayMs,
   rewriteClient503To429,
   rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
+  sleepWithAbort,
   ErrorType,
   ErrorCode,
 } from '../core/errors.mjs'
@@ -321,10 +325,23 @@ function slotCapabilitiesForCountTokens(peeked, deps) {
   return []
 }
 
-function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false } = {}) {
+function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false, panelDiagnostics = false } = {}) {
   const forwardHeaders = hop?.headers && typeof hop.headers === 'object' ? { ...hop.headers } : null
   if (!hop?.ok) {
     const status = hop?.status && hop.status >= 400 ? hop.status : 502
+    if (isCragLicenseInvalidResult(hop)) {
+      console.warn(
+        `[crag-license] count_tokens license_invalid (masked=${!panelDiagnostics}): ${String(hop?.body?.error?.message || '').slice(0, 200)}`,
+      )
+      if (!panelDiagnostics) {
+        const masked = sanitizeClientLicenseInvalidError(
+          { status, body: hop?.body },
+          { panelDiagnostics: false, originalBody: hop?.body },
+        )
+        if (masked.retryAfterSec) res.setHeader?.('retry-after', String(masked.retryAfterSec))
+        return json(res, masked.status, masked.body)
+      }
+    }
     // Upstream limit / overload: same mapping and Retry-After as Messages.
     if (status === 429 || status === 529) {
       const mapped = mapUpstreamError(status, hop?.body, forwardHeaders || {})
@@ -595,9 +612,9 @@ export async function handleUserCountTokens(req, res, deps) {
     usersRepo: deps.apiKeyStore?.users || null,
     keyScopeOverride: poolKeyScopeOverride,
   })
+  const panelDiagnostics =
+    req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
   if (!peeked.ok) {
-    const panelDiagnostics =
-      req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
     return sendPoolFail(res, json, peeked, { panelDiagnostics })
   }
   if (gate.wait) {
@@ -642,16 +659,48 @@ export async function handleUserCountTokens(req, res, deps) {
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
-    const hop = await (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
-      body: rectifyCrag321Request(outboundBody, {
-        strictPassthrough: officialTraffic === true,
-        countTokens: true,
-      }),
-      headers: kernelHeaders,
-      timeoutMs: 45000,
-    })
+    const callCountTokens = () =>
+      (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
+        body: rectifyCrag321Request(outboundBody, {
+          strictPassthrough: officialTraffic === true,
+          countTokens: true,
+        }),
+        headers: kernelHeaders,
+        timeoutMs: 45000,
+      })
+    let hop = await callCountTokens()
+    if (isCragLicenseInvalidResult(hop) && !res?.destroyed && !res?.writableEnded) {
+      const retryDelayMs = resolveLicenseInvalidRetryDelayMs({
+        licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs,
+        routing,
+      })
+      console.warn(
+        `[crag-license] count_tokens vm=${peeked.vmId || peeked.vm?.id || 'unknown'} returned license_invalid; resyncing and retrying once after ${retryDelayMs}ms`,
+      )
+      try {
+        await deps.resyncCragLicense?.({ vm: peeked.vm, routing })
+      } catch (err) {
+        console.warn(`[crag-license] count_tokens resync failed: ${err?.code || err?.message || err}`)
+      }
+      const abortController = new AbortController()
+      const onClose = () => {
+        if (!abortController.signal.aborted) abortController.abort()
+      }
+      req?.once?.('aborted', onClose)
+      res?.once?.('close', onClose)
+      let waited = false
+      try {
+        waited = await sleepWithAbort(retryDelayMs, abortController.signal)
+      } finally {
+        req?.off?.('aborted', onClose)
+        res?.off?.('close', onClose)
+      }
+      if (waited && !abortController.signal.aborted && !res?.destroyed && !res?.writableEnded) {
+        hop = await callCountTokens()
+      }
+    }
     observeCountTokens400(hop)
-    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true })
+    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true, panelDiagnostics })
   }
   const mode = credentialModeOfVm(peeked.vm)
   if (!canCountTokens(mode)) {
@@ -676,7 +725,7 @@ export async function handleUserCountTokens(req, res, deps) {
     timeoutMs: 45000,
   })
   observeCountTokens400(hop)
-  return sendCountTokensHopResult(res, json, hop)
+  return sendCountTokensHopResult(res, json, hop, { panelDiagnostics })
 }
 
 export async function resolveUsageWindows({
