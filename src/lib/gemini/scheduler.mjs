@@ -380,6 +380,12 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (quotaMeta.upstreamReason || mapped.upstreamReason || extracted.upstreamReason) {
     err.upstreamReason = quotaMeta.upstreamReason || mapped.upstreamReason || extracted.upstreamReason
   }
+  if (mapped.validationUrl || extracted.validationUrl) {
+    err.validationUrl = mapped.validationUrl || extracted.validationUrl
+  }
+  if (mapped.appealUrl || extracted.appealUrl) {
+    err.appealUrl = mapped.appealUrl || extracted.appealUrl
+  }
   if (quotaMeta.contentRejected || extracted.contentRejected || errCode === 'gemini_content_rejected') {
     err.contentRejected = true
     err.retryable = false
@@ -540,6 +546,8 @@ function known(error) {
     if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) out.retryAfterMs = error.retryAfterMs
     if (error.retryAfter != null) out.retryAfter = error.retryAfter
     if (typeof error.upstreamReason === 'string' && error.upstreamReason) out.upstreamReason = error.upstreamReason
+    if (typeof error.validationUrl === 'string' && error.validationUrl) out.validationUrl = error.validationUrl
+    if (typeof error.appealUrl === 'string' && error.appealUrl) out.appealUrl = error.appealUrl
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
     if (error.contentRejected === true) out.contentRejected = true
@@ -3707,7 +3715,11 @@ export function createGeminiScheduler({
       }
 
       const turnStartedAt = Number.isFinite(startedAt) ? startedAt : now()
-      const gate = apiKeyStore?.acquire?.(apiKeyRecord)
+      const gate = apiKeyRecord
+        ? typeof apiKeyStore?.acquireAsync === 'function'
+          ? await apiKeyStore.acquireAsync(apiKeyRecord)
+          : apiKeyStore?.acquire?.(apiKeyRecord)
+        : null
       if (gate && !gate.ok) {
         const err = fail(gate.status || 429, gate.code, gate.message)
         const details = apiKeyGateDetails(gate)
@@ -5379,9 +5391,11 @@ export function createGeminiScheduler({
             outcome: signal?.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
           })
         }
-        try {
-          apiKeyStore?.release?.(apiKeyRecord)
-        } catch {}
+        if (apiKeyRecord) {
+          try {
+            apiKeyStore?.release?.(apiKeyRecord)
+          } catch {}
+        }
       }
     },
 
