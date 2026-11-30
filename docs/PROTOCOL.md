@@ -280,3 +280,10 @@ Go worker 用 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传
 - **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
 
+### Gemini 流终态验证
+
+原生直通与 Gemini IR 回退在工具必需检查、会话保存和成功结算前验证流终态。裸 EOF 不代表成功：需要协议结束证据（Anthropic 的 stop reason + `message_stop`、Chat 的 finish reason + `[DONE]`、Responses 的匹配终态事件/状态、Gemini 的 finishReason），或 worker 明确的 `provider_complete=true`，或网关实际触发的本地长度/停止序列限制。缺失证据或显式 `provider_complete=false` 返回 502 `incomplete_response`；已有输出时保留 HTTP 200 并发送协议错误帧，不补成功终态、不再次调度。
+
+header 与多个 `kin_provider_result` body 记录合并后，任何明确的未完成/无可见输出标记都不会被后续记录覆盖。正常长度截断与过滤终态保留原协议语义；有本地停止或 provider 完成证据时，可补齐缺失的客户端终态，且 `[DONE]` / `message_stop` 始终置于最后。正常完成却未调用必需工具仍按工具契约错误处理。取消和显式上游错误优先，已观察到的 usage 在失败/取消路径中保留；稀疏 provider usage 按字段覆盖，不累计相加或把缺失字段当作零。
+
+尾部错误帧也参与上述校验：无效 JSON、非对象载荷，以及空内容或 `[DONE]` 作为错误事件数据时均拒绝；注释/普通心跳仍忽略。provider 完成信息只能补充缺失终态，不能覆盖矛盾的 Responses 事件/状态或明确 Gemini 异常结束原因。发生多种失败时，用户取消优先，其次为已解析上游错误，最后为传输异常；取消检查覆盖最终缓冲 flush。usage 按帧到达顺序更新，仅覆盖当前帧明确提供的字段，不在结束时重放旧快照。Responses 补终态按输出项身份合并 added/delta/done，保留已完成和在途正文/工具，冲突身份拒绝，不将已裁剪正文恢复为原始超限内容。

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.325 — 2026-12-01 · Gemini 原生直通：流没有终态证据时不再记成功，改为 502 `gemini_inference_invalid_output`
+
+- **Gemini 流在成功结算前验证终态，裸 EOF 与畸形尾帧不再被当成成功（#2325，作者 DNAlec）**：
+  - **问题**（作者描述）：Gemini 原生直通收到文本或工具块后直接 EOF 时，可能仍返回成功并记录 `verified`；要求必须调用工具的请求则可能把同一次截断误归为本地工具契约失败；Anthropic、Chat、Responses 的畸形尾帧也可能被静默忽略。**我在 `origin/dev` 上用真实调度器 + 路由 + `usage_logs` 夹具复现了前一半**：「文本后直接 EOF」与「`functionCall` 后直接 EOF」被记成成功（`error_code=null`）。
+  - **改动**（读自合并后的代码与 `docs/PROTOCOL.md` 新增的「Gemini 流终态验证」一节）：
+    - `src/lib/gemini/scheduler.mjs`：新增 `assertStreamCompleted`，在工具必需检查、会话续接保存和成功结算之前验证终态；缺失完成证据则返回 `502 gemini_inference_invalid_output`（`upstreamReason=incomplete_stream`），已经向客户端提交的流发送协议错误帧、不重放请求。完成证据按协议区分：Anthropic 的 stop reason + `message_stop`、Chat 的 finish reason + `[DONE]`、Responses 的匹配终态事件或状态、Gemini 的 `finishReason`，或 worker 的完成元数据，或实际触发的本地停止。
+    - header 与多个 `kin_provider_result` body 记录合并后，明确的未完成 / 无可见输出标记不会被后来的成功记录覆盖；正常的长度截断、过滤与本地停止序列保留各自协议语义。
+    - 拒绝畸形 JSON、非对象载荷与截断的 provider 结果，错误事件携带空数据或 `[DONE]` 也会被拒绝；`usage` 按帧顺序更新稀疏字段，不会被清零或回滚到旧快照。
+    - `src/lib/gemini/responses-output.mjs`（新增）：按输出项身份合并 Responses 的 added / delta / done，保留在途正文、工具参数与原始 ID。
+  - **验证**：伤害扫描无命中；合并最新 `dev` 后 `gemini-native-tool-contract` 103、`gemini-responses-output` 8、`gemini-convert` 28、`gemini-foundation` 50、`gemini-quota-runtime-integration` 12、`gemini-request-log` 15、`gemini-host` 46 全部通过，编译 `kin-scheduler` 后 `npm run test:ci` 13/13；Node 22 容器里 `gemini-native-tool-contract` 带调度器后 103/103。**手破 4 处**（完成断言整体失效、provider 报不完整仍放行、不再把协议矛盾当失败、必需工具判定还原成旧的「文本即成功」）分别有 20、4、2、2 个用例失败，全部被拦下。
+  - **已知边界与风险**：
+    - **兼容性变化**：此前被当作成功的缺终态 / 畸形流，现在会明确失败；完整 JSON 终态仅缺最后一个 SSE 分隔符仍可解析。
+    - **最大的未验证点**：这个改动成立的前提是真实上游的**成功**响应总会带终态证据（`finishReason`、`message_stop`、完成元数据之一）。仓库里没有真实的 Gemini / CRAGGemini 响应样本，`verify-craggemini-sessions.mjs` 回放的是请求侧样本，所以我无法证明所有正常的真实流都带终态；如果存在不带终态的成功流，升级后会被误判成 502 `gemini_inference_invalid_output`。**建议部署后先观察这个错误码的比例**。
+    - 作者的合成复现不用于断言某条历史生产请求的根因；没有调用真实模型，没有在 `ph24`、ARM64 上验证。
+- 部署说明：仅控制面（Node）源码与协议文档变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.324 — 2026-12-01 · 面板区分 Google AI Ultra 的 20x 与 5x 档位
 
 - **Gemini 账号展示 Google tier id，Ultra 20x 与 5x 不再同名（#2352，接管并取代 #2348；作者 panjinhe，#2352 在其提交之上加了 1 个测试提交）**：
