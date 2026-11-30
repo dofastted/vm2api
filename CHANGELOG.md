@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.329 — 2026-12-01 · Gemini 换号失败后，attempt 记录写入真实结局并打日志
+
+- **`switchNode` 失败且请求随即失败退出时，把结局写回那条 attempt 记录，并打一条结构化日志（#2366，Refs #2289；作者 dofastted，Codex 施工、我评审并退回过一次）**：
+  - **问题**（读源码得出，报告者现场我没有复现）：`src/lib/gemini/scheduler.mjs` 在调用 `switchNode` 之前就把本次尝试写成 `action=failover`、`terminal_state=failed_retryable`（并且没有传 `errorCode` / `errorDetails`）。如果随后的换号请求失败（非终态 `SchedulerApiError`），而同账号短重试又被禁止（本地工具契约失败，例如 `undeclared_tool_call`，就是这种），代码会原样重抛原来的 502，不写日志，也不更新记录——记录于是停在“打算换号、结果没有第 2 次”，也就是 #2289 报告者看到的“`attempt_count=1`、`failover`、`failed_retryable`、没有 #2”。
+  - **改动**（读自合并后的代码）：在 `switchNode` 失败且不会再有第 2 次尝试的各个出口（非终态错误、终态 422 / 403 / `poison_abort` / `pool_forbidden`、配额耗尽、调度器不可用、其它异常，以及同账号重试后重新 acquire 失败的各出口）抛出前，带全量原字段再 `complete` 一次：`action=stop`、`terminal_state=failed`、`error_code=scheduler_switch_failed`（出口上已有更具体的 code 时用它），`error_details_json` 经现有 `sanitizeErrorDetailsForLog` 白名单带 `source=scheduler_switch`、`upstream_code`、`reason=switch_error_status_<N>` 和去掉 URL 后截断的 `root_cause`；同时打一条 `gemini-scheduler-switch-failed` 日志（`request_id`、`attempt_no`、`node_key`、`account_id`、switch 错误码与状态，不含错误文案和代理 URL）。**客户端取消不算换号失败**（`signal` 已中止、`AbortError`、`ABORT_ERR`）：不写回、不打日志。
+  - **没有改**：返回给客户端的错误码 / 状态 / 文案（本地工具契约失败仍是 502 `upstream_empty_stream`）；`canSwitchToOther` / `canSameAccountTransient` 的判定、重试预算、冷却、健康惩罚、尝试次数；`request-attempts-repo.mjs` 与 `pg-log-writer.mjs` 的 SQL、sanitizer 白名单；成功换号或同账号重试成功进入第 2 次尝试的路径（首条记录仍是 `failover` / `failed_retryable`）。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233，`gemini-native-tool-contract` 整个文件 142/142（新增 18 个用例，用真实内存 SQLite 仓储断言落盘的行）；28 个关联测试文件里无 `python3` 的 4 个文件在本机重跑 64/64。真实 PostgreSQL 18.7 上用探针验证了第二次写入在同批次和跨批次都会覆盖 `action` / `terminal_state` / `error_code` / `error_details_json` 并保留首次写入的字段，没有 PG 21000。撤掉源码补丁后 14 个用例变红，七处手破各被拦下。
+  - **已知边界**：
+    - **只补可观测性**：这个版本不改任何重试行为，也不声称解决了报告者的 502；报告者现场一直没能复现，我不知道他那三条是不是走了这条路径。已经写成 `failover` 的历史记录不会被回写。
+    - 换号失败频繁时，每次出口会多打一行 `console.error`，没有估算量级，也没有限流。
+    - 面板对 `action=stop` 加 `scheduler_switch_failed` 的显示我没有看截图；`src` / `web` / `test` / `docs` 里没有发现依赖“这类记录 `action` 恒为 `failover`”的消费者。
+    - PG 探针是一次性的，不是入库测试（PG 用例需要外置 PG）。同一 PG 下 `pg-log-writer.test.mjs` 里有 1 个既有失败 `PG migrations 011 and 012 …`（断言最后一个迁移是 012，现在是 013；`origin/dev` 基线同样失败，不需要 PG 也会红，来自 `292743b1f`），与本版无关，后续单独修。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.328 — 2026-12-01 · Gemini 流在响应头之后长时间无字节时由 Node 取消，停滞的流不再无限占住会话门禁
 
 - **Gemini SSE 读流循环增加 Node 侧“静默”看门狗（#2361，Refs #2288；作者 dofastted，Codex 施工、我复核）**：
