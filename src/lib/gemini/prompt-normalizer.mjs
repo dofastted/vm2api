@@ -1154,7 +1154,9 @@ const CACHE_CONTROL_ENVELOPES = {
     tool_addition: 'tool',
   },
   message: { content: 'block', parts: 'block', output: 'block' },
-  tool: { function: 'tool', functionDeclarations: 'tool', function_declarations: 'tool' },
+  // `definition` is the inline `tool_addition.tool = { type: 'tool_definition', definition }` wrapper; its
+  // `input_schema` is deliberately absent so caller-owned schemas stay opaque.
+  tool: { function: 'tool', functionDeclarations: 'tool', function_declarations: 'tool', definition: 'tool' },
   block: {},
   source: { content: 'block' },
 }

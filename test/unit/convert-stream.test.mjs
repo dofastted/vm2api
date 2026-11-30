@@ -1534,3 +1534,42 @@ test('Antigravity cache metadata removal preserves opaque schemas, arguments and
     )
   }
 })
+
+test('Antigravity cache metadata removal also strips markers inside an inline tool_addition definition', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const marker = { type: 'ephemeral' }
+  const schema = { type: 'object', properties: { cache_control: { type: 'string' } }, required: ['cache_control'] }
+  const raw = {
+    model: 'gemini-4-neon',
+    messages: [
+      {
+        role: 'system',
+        content: [
+          {
+            type: 'tool_addition',
+            // 真实形状：tool_addition.tool = { type: 'tool_definition', definition }（见 anthropic-policy.mjs）
+            tool: {
+              type: 'tool_definition',
+              definition: { name: 'configure', description: 'x', input_schema: schema, cache_control: marker },
+            },
+          },
+        ],
+      },
+      { role: 'user', content: 'go' },
+    ],
+  }
+  const before = structuredClone(raw)
+  const { body, calibration } = canonicalizeInboundForAntigravity('anthropic', raw, {
+    targetSupportsAcpAdmission: true,
+  })
+  const definition = body.messages[0].content[0].tool.definition
+  assert.equal(definition.cache_control, undefined, 'protocol marker on the inline definition is stripped')
+  assert.deepEqual(definition.input_schema, schema, 'a business property named cache_control stays untouched')
+  assert.equal(calibration.stripped_cache_control_count, 1)
+  assert.deepEqual(raw, before, 'does not mutate input')
+  assert.deepEqual(
+    canonicalizeInboundForAntigravity('anthropic', body, { targetSupportsAcpAdmission: true }).body,
+    body,
+    'idempotent',
+  )
+})
