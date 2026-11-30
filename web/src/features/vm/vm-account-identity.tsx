@@ -3,6 +3,7 @@ import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import { credentialRegistrationOf } from '@/lib/cred-type'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -64,7 +65,7 @@ export function VmAccountIdentity({ vm }: { vm: Vm }) {
           className={cn('rounded px-1 font-semibold', tierVisual(vm).badge)}
         >
           {vm.gemini
-            ? vm.gemini.account?.plan || 'Gemini'
+            ? geminiPlanLabel(vm.gemini.account) || 'Gemini'
             : claudeTier(vm).label}
         </span>
         <span aria-hidden='true'>|</span>

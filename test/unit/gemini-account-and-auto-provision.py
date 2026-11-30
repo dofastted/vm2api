@@ -98,6 +98,7 @@ def test_account_antigravity_ua_and_auto_onboard():
     assert result["email"] == "fresh@example.test"
     assert result["project_id"] == "proj-onboarded-1"
     assert result["plan"] == "Google AI Pro"
+    assert result["plan_id"] == "g1-pro-tier"
     assert result["models"] == ["claude-sonnet-4-6-high", "gemini-3-pro", "gpt-oss-120b-medium"]
     assert result["model_catalog"] == [
         {"id": "claude-sonnet-4-6-high", "provider": "anthropic", "quota_group": "3p"},
@@ -938,6 +939,30 @@ def test_real_account_identity_metadata_and_firebase_redaction():
     assert acc["has_firebase_id_token"] is True
     assert "firebase_id_token" not in acc
     assert "real_firebase_tok" not in json.dumps(acc)
+    # No paidTier in this loadCodeAssist answer, so the tier id comes from currentTier.
+    assert acc["plan"] == "Google AI Pro"
+    assert acc["plan_id"] == "g1-pro-tier"
+
+
+def test_tier_id_keeps_only_well_formed_google_tier_ids():
+    """The tier id is shown in the panel and used to label Ultra 20x vs 5x: reject anything odd."""
+    assert account_mod.tier_id({"id": "g1-ultra-tier"}) == "g1-ultra-tier"
+    assert account_mod.tier_id({"id": "g1-ultra-lite-tier"}) == "g1-ultra-lite-tier"
+    assert account_mod.tier_id({"id": "a" * 64}) == "a" * 64
+    for bad in (
+        {"id": "a" * 65},
+        {"id": "G1-ULTRA-TIER"},
+        {"id": "g1-ultra-tier\n"},
+        {"id": "g1-ultra-tier\nX-Injected: 1"},
+        {"id": "g1 ultra"},
+        {"id": "<script>alert(1)</script>"},
+        {"id": ""},
+        {"id": 123},
+        {},
+        "g1-ultra-tier",
+        None,
+    ):
+        assert account_mod.tier_id(bad) is None, bad
 
 
 if __name__ == "__main__":
@@ -949,4 +974,5 @@ if __name__ == "__main__":
     test_refresh_token_import_exchanges_and_creates_standard_profile()
     test_default_oauth_elf64_extraction_env_override_and_transport_redaction()
     test_real_account_identity_metadata_and_firebase_redaction()
+    test_tier_id_keeps_only_well_formed_google_tier_ids()
     print("OK")
