@@ -184,6 +184,7 @@ async function startMockCragSlot(t, root, id, { handler }) {
         url: req.url,
         token: req.headers['x-kin-internal-token'],
         sessionHeader: req.headers['x-claude-code-session-id'],
+        tenantHeader: req.headers['x-tenant-id'],
         body: parsed,
       })
       handler(req, res, parsed)
@@ -373,7 +374,7 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
   ]
   const routing = {
     inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
-    agent_sessions: { allowed_key_ids: ['key-allowed'] },
+    agent_sessions: { allowed_key_ids: ['key-allowed', 'key-other'] },
   }
 
   let nextBody = null
@@ -435,6 +436,10 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     assert.equal(boundSlotId, 'vm-a')
     assert.equal(slotA.requests.length, 1)
     assert.equal(slotA.requests[0].token, 'tok-vm-a')
+    assert.equal(slotA.requests[0].tenantHeader, 'managed:key-allowed')
+    assert.match(slotA.requests[0].body.session_id, /^ks_[a-f0-9]{48}$/)
+    assert.notEqual(slotA.requests[0].body.session_id, 'sess-sticky-1')
+    assert.equal(slotA.requests[0].sessionHeader, slotA.requests[0].body.session_id)
     assert.equal(usageCalls.length, 1)
     assert.equal(usageCalls[0].keyId, 'key-allowed')
     assert.deepEqual(usageCalls[0].usage, {
@@ -460,7 +465,10 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     await handleAgentSessions(req, res)
     vmInflight.clear()
     assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['x-claude-code-session-id'], 'sess-sticky-1')
+    assert.equal(JSON.parse(Buffer.concat(res.chunks).toString('utf8')).session_id, 'sess-sticky-1')
     assert.equal(slotA.requests.length, 2)
+    assert.equal(slotA.requests[1].body.session_id, slotA.requests[0].body.session_id)
     assert.equal(slotB.requests.length, 0)
     assert.equal(usageCalls.length, 2)
     assert.equal(usageCalls[1].opts.officialCost, 0.0033)
@@ -492,10 +500,54 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     }
     assert.equal(slotA.cancels.length, 1)
     assert.equal(slotA.cancels[0].token, 'tok-vm-a')
-    assert.equal(slotA.cancels[0].body.session_id, 'sess-sticky-1')
+    assert.equal(slotA.cancels[0].body.session_id, slotA.requests[0].body.session_id)
+    assert.notEqual(slotA.cancels[0].body.session_id, 'sess-sticky-1')
     assert.ok(slotA.cancels[0].body.request_id)
     assert.equal(usageCalls.length, 2, 'cancelled turn without terminal result must not bill')
     assert.equal(finishedLogs.at(-1).final_state, 'cancelled')
     assert.equal(acquireCount, releaseCount, 'managed key slot must always be released')
+  }
+
+  // 6. Cross-tenant isolation: another allowlisted key submitting the exact same session_id on the
+  //    same slot gets a distinct tenant-bound kernel session_id and cannot resume or cancel key-allowed.
+  {
+    const saved = activeVms
+    activeVms = [saved[0]]
+    nextBody = { session_id: 'sess-sticky-1', prompt: 'other key turn', stream: false }
+    const req = makeAgentReq({ apiKeyRecord: { id: 'key-other', group_type: 'all' } })
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.headers['x-claude-code-session-id'], 'sess-sticky-1')
+    assert.equal(JSON.parse(Buffer.concat(res.chunks).toString('utf8')).session_id, 'sess-sticky-1')
+    const otherReq = slotA.requests.at(-1)
+    assert.equal(otherReq.tenantHeader, 'managed:key-other')
+    assert.match(otherReq.body.session_id, /^ks_[a-f0-9]{48}$/)
+    assert.notEqual(otherReq.body.session_id, slotA.requests[0].body.session_id)
+
+    const abortCtrl = new AbortController()
+    nextBody = { session_id: 'sess-sticky-1', prompt: 'hang-cancel', stream: true }
+    const reqCancel = makeAgentReq({
+      apiKeyRecord: { id: 'key-other', group_type: 'all' },
+      signal: abortCtrl.signal,
+    })
+    const resCancel = makeAgentRes()
+    const origWrite = resCancel.write.bind(resCancel)
+    resCancel.write = (chunk) => {
+      const ok = origWrite(chunk)
+      if (!abortCtrl.signal.aborted) {
+        setTimeout(() => abortCtrl.abort(new Error('other_key_cancel')), 15)
+      }
+      return ok
+    }
+    await handleAgentSessions(reqCancel, resCancel)
+    const deadline = Date.now() + 2000
+    while (slotA.cancels.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+    activeVms = saved
+    assert.equal(slotA.cancels.length, 2)
+    assert.equal(slotA.cancels[1].body.session_id, otherReq.body.session_id)
+    assert.notEqual(slotA.cancels[1].body.session_id, slotA.requests[0].body.session_id)
   }
 })

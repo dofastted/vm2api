@@ -86,6 +86,35 @@ function hasValidAgentPrompt(body) {
   return false
 }
 
+function resolveAgentTenantPrincipal(req) {
+  if (req?.apiKeyRecord?.id != null && String(req.apiKeyRecord.id).trim()) {
+    return `managed:${String(req.apiKeyRecord.id).trim()}`
+  }
+  if (req?.apiKeyKind === 'master') return 'master'
+  if (req?.panelRole === 'admin') {
+    const adminId = String(req.panelUser?.id || req.panelUserId || 'admin').trim() || 'admin'
+    return `panel:${adminId}`
+  }
+  return `kind:${String(req?.apiKeyKind || 'panel').trim() || 'panel'}`
+}
+
+/**
+ * Binds caller-supplied `session_id` to the authenticated tenant principal so two
+ * allowlisted API keys sharing a `native_multisession` slot can never collide on,
+ * `--resume`, or cancel each other's CRAG kernel session.
+ */
+export function deriveScopedKernelSessionId(tenantPrincipal, sessionId) {
+  const digest = crypto
+    .createHash('sha256')
+    .update('vm2api-agent-session-v1\0')
+    .update(String(tenantPrincipal || 'panel'))
+    .update('\0')
+    .update(String(sessionId || ''))
+    .digest('hex')
+    .slice(0, 48)
+  return `ks_${digest}`
+}
+
 export function createHandleAgentSessions(deps = {}) {
   const {
     json,
@@ -393,6 +422,8 @@ export function createHandleAgentSessions(deps = {}) {
     logBag.session_id = sessionId
 
     const keyScopeId = req.apiKeyRecord?.id || req.apiKeyKind || 'panel'
+    const tenantPrincipal = resolveAgentTenantPrincipal(req)
+    const kernelSessionId = deriveScopedKernelSessionId(tenantPrincipal, sessionId)
     const stickyKey = `agent_sess:${keyScopeId}:${sessionId}`
     let bound = null
     if (stickyRouter) {
@@ -461,11 +492,12 @@ export function createHandleAgentSessions(deps = {}) {
       const exec = slotExec(projectRoot, selectedVm)
       const result = await dispatchAgentSession({
         exec,
-        body: { ...body, session_id: sessionId },
+        body: { ...body, session_id: kernelSessionId },
         routing,
         signal: clientAbort.signal,
         requestId: logCtx.request_id,
-        sessionId,
+        sessionId: kernelSessionId,
+        tenantId: tenantPrincipal,
         acceptHeader: req.headers?.accept || '',
         timeoutMs: cfg?.limits?.upstream_timeout_ms || 600_000,
         maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
@@ -474,13 +506,14 @@ export function createHandleAgentSessions(deps = {}) {
           if (streamingHeadersSent || responseClosed(res)) return
           streamingHeadersSent = true
           const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
+          const publicSessionId = resSessionId && resSessionId !== kernelSessionId ? resSessionId : sessionId
           const headers = corsHeaders(
             {
               'content-type': contentType,
               'cache-control': 'no-cache, no-transform',
               connection: 'keep-alive',
               'x-accel-buffering': 'no',
-              'x-claude-code-session-id': resSessionId || sessionId,
+              'x-claude-code-session-id': publicSessionId,
               ...(res._kinRequestId ? { 'x-request-id': res._kinRequestId } : {}),
             },
             req,
@@ -494,14 +527,16 @@ export function createHandleAgentSessions(deps = {}) {
       })
 
       logBag.upstream_status = result?.status || null
-      if (result?.sessionId && result.sessionId !== sessionId) {
-        logBag.session_id = result.sessionId
+      const publicResultSessionId =
+        result?.sessionId && result.sessionId !== kernelSessionId ? result.sessionId : sessionId
+      if (publicResultSessionId !== sessionId) {
+        logBag.session_id = publicResultSessionId
         if (stickyRouter?.bind) {
           try {
-            stickyRouter.bind(`agent_sess:${keyScopeId}:${result.sessionId}`, {
+            stickyRouter.bind(`agent_sess:${keyScopeId}:${publicResultSessionId}`, {
               accountId,
               vmId: selectedVm.id,
-              sessionId: result.sessionId,
+              sessionId: publicResultSessionId,
             })
           } catch {}
         }
@@ -540,8 +575,12 @@ export function createHandleAgentSessions(deps = {}) {
       logBag.final_state = result.terminalUsage?.isError ? 'error' : 'verified'
       clientAbort.settle()
       if (body.stream === false) {
-        res.setHeader?.('x-claude-code-session-id', result.sessionId || sessionId)
-        return json(res, result.status || 200, result.body)
+        res.setHeader?.('x-claude-code-session-id', publicResultSessionId)
+        const responseBody =
+          result.body && typeof result.body === 'object' && result.body.session_id === kernelSessionId
+            ? { ...result.body, session_id: publicResultSessionId }
+            : result.body
+        return json(res, result.status || 200, responseBody)
       }
       if (!responseClosed(res)) res.end()
     } finally {

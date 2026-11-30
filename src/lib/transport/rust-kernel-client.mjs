@@ -299,6 +299,7 @@ export async function dispatchRustAgentSession(opts = {}) {
     signal,
     requestId = randomUUID(),
     sessionId: explicitSessionId = '',
+    tenantId = '',
     acceptHeader = '',
     timeoutMs = 600_000,
     maxRequestBytes = 0,
@@ -380,6 +381,7 @@ export async function dispatchRustAgentSession(opts = {}) {
     'x-internal-token': internalToken,
     'x-claude-code-session-id': sessionId,
   }
+  if (tenantId) headers['x-tenant-id'] = String(tenantId)
   if (acceptHeader) headers.accept = String(acceptHeader)
 
   return new Promise((resolve) => {
