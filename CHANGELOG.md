@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.310 — 2026-11-30 · 修复协议整流（非指令 `role: "system"` 后接 `user` 与 `compaction` 缺策略）、Beta 门控 400 误分类并钉选 CRAG 4.0.3（#2301）
+
+- **协议 400 修复、拒绝分类校准与 CRAG 4.0.3 钉选（#2301，关联内核 PR `dofastted/crag#50`）**：
+  - **钉选 CRAG 4.0.3 载荷与目录**：`deploy/payload.json` 升级 `crag_release` 至公开 prerelease `payload-2026.11.30-crag-4.0.3`（12 资产，归档 `crag-v2-licensed-amd64.tar.gz` `169907349` B，SHA-256 `8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd`，`manifest.json` SHA-256 `aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde`，零密钥轮换，保留 `issuer_public_key_id: 9dbb4bc2…` 与 `payload_key_id: 835451e2…`）；`src/lib/admin/kernel-catalog.mjs` 将 `4.0.3` 置顶推荐、`4.0.2` 标为历史。CRAG `4.0.3` 在 Mode B 复用 `wire.rs` 请求体 Beta SSOT（补齐 `safeguards` → `dangerous-tool-use-2026-09-03` 及 15+ 请求体 Beta 推导）并保留调用方 `anthropic-beta` 请求头，消除 CRAG `4.0.0–4.0.2` 上的 `safeguards: Extra inputs are not permitted` 400 回归。
+  - **非指令 `role: "system"` 后接 `role: "user"` 整流**：`src/lib/protocol/crag-321-rectifier.mjs` 在 `needsStructuralRectification` 与 Stage 4B 补齐后继校验（跳过仅含 `output_config` 的空指令回合），拦截 `["user","system","user"]`（含 `role: "developer"` 映射）与 `[assistant(server_tool_result), system, user]` 透传上游触发的 `role 'system' must precede an 'assistant' message or end the array` 400：纯文本系统块折入相邻 `user` 回合（保留 `tool_result` 前置顺序），`tool_addition`/`tool_removal`/`clear_at` 等协议块延后至合并后的 `user` 回合之后；同步修正 `test/unit/crag-321-rectifier.test.mjs` 原有错误快路径断言。
+  - **`compaction` 块自动补齐 `compact_20260112` 策略**：在 `src/lib/protocol/sanitize.mjs` 抽出单一真源辅助 `ensureCompactionContextManagement`，由 `sanitize.mjs`（含 `normalizeAnthropicMessages` 与 canonical reuse 路径）及 `crag-321-rectifier.mjs` 共享，当 `messages[]` 含 `compaction` 块（尤其前置 `assistant` 补合成 `user` 后落于 `messages.1.content.0`）且 `context_management.edits` 缺少 `compact_*` 策略时追加 `{ type: "compact_20260112" }`，保留已有其他策略与 `compact_*` 零修改快路径。
+  - **顶层 Beta 门控 400 准确归类**：`src/lib/core/refusal-guard.mjs` 的 `classifyUpstream400` 将顶层 Beta 门控字段（`safeguards|speed|thread(_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers`）的 `Extra inputs are not permitted` 归类为 `beta_or_header_invalid`，不再误报为 `tool_schema_invalid`；`tools.*` 与 `input_schema` 校验失败维持 `tool_schema_invalid`。
+  - **验证与已知边界**：#2301 合并前通过 `npm run test:ci`（13/13 文件，229/229）、8 个核心关联单测文件（137/137）及额外 8 个协议关联单测文件全绿；5 项手破验证（含 1 字节载荷篡改）均真实复现 FAIL 并还原 PASS；从 GitHub Release `payload-2026.11.30-crag-4.0.3` 实测拉取 11 项 CRAG 文件并通过 `fetch-payload.mjs --check` 与 `verifyCragV2Tree()`（`software_version: 4.0.3`、`kernel_generation: 5`、`claudeVersion: 2.1.321`）；CI run `46401237132` 与 Cursor Approval / Security Agent 全绿；0 新增测试文件。**未在发版前验证**：`ph24` 生产滚动部署与 live `safeguards` / `["user","developer","user"]` 端到端实测（将在本版镜像发布后立即执行）、全量 553 后端单测与 ARM64 构建。
+- 部署说明：包含控制面（Node）源码改动与 `deploy/payload.json` CRAG `4.0.3` 钉选；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.309 — 2026-11-30 · Codex 槽位访问令牌过期时自动轮换并重试当前请求（#2294，取代 #2292）
 
 - **Codex 过期访问令牌自愈（#2294，作者 grain-lu 的 #2292 加维护者修正）**：
