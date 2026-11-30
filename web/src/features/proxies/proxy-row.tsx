@@ -16,6 +16,7 @@ import {
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -80,6 +81,13 @@ export type ProxyRowPending = {
 export const PROXY_ROW_GRID =
   '@3xl/plist:grid @3xl/plist:grid-cols-[minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
+export const PROXY_ROW_GRID_SELECT =
+  '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_88px_minmax(0,1.3fr)_auto] @3xl/plist:items-center @3xl/plist:gap-x-3'
+
+/** 行内点到这些元素时不触发批量选中。 */
+const ROW_INTERACTIVE =
+  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
+
 /** 行内最多铺几片槽位，再多折成「+N」，展开后看全。 */
 const INLINE_CHIPS = 2
 
@@ -97,6 +105,8 @@ export function ProxyRow({
   dragVm,
   pending,
   actions,
+  selected,
+  onToggleSelect,
 }: {
   proxy: VmProxySnap
   vms: Vm[]
@@ -108,6 +118,8 @@ export function ProxyRow({
   dragVm: string
   pending: ProxyRowPending
   actions: ProxyRowActions
+  selected?: boolean
+  onToggleSelect?: (id: string, shiftKey?: boolean) => void
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -144,9 +156,12 @@ export function ProxyRow({
       : ''
   const hidden = Math.max(0, ids.length - INLINE_CHIPS)
 
+  const selectable = Boolean(onToggleSelect)
+
   return (
     <li
       id={`proxy-row-${id}`}
+      data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
       onDragOver={(e) => {
@@ -172,6 +187,10 @@ export function ProxyRow({
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
+        selectable &&
+          selected &&
+          !over &&
+          'bg-primary/[0.06] shadow-[inset_2px_0_0_var(--primary)]',
         dragVm && !accepts && !alreadyHere && 'opacity-40',
         accepts &&
           'shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--primary)_35%,transparent)]',
@@ -179,18 +198,46 @@ export function ProxyRow({
       )}
     >
       <div
+        onClick={
+          onToggleSelect
+            ? (e) => {
+                if (
+                  (e.target as HTMLElement | null)?.closest(ROW_INTERACTIVE)
+                ) {
+                  return
+                }
+                onToggleSelect(id, e.shiftKey)
+              }
+            : undefined
+        }
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5',
-          PROXY_ROW_GRID
+          selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID,
+          selectable && 'cursor-pointer'
         )}
       >
+        {onToggleSelect ? (
+          <div className='flex shrink-0 items-center justify-center'>
+            <Checkbox
+              checked={Boolean(selected)}
+              aria-label={`选择 ${name}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect(id, e.shiftKey)
+              }}
+            />
+          </div>
+        ) : null}
         <button
           type='button'
           aria-expanded={open}
           aria-controls={detailId}
           onClick={() => setOpen((v) => !v)}
           title={open ? '收起详情' : '展开详情'}
-          className='group/name flex min-w-0 basis-full items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto'
+          className={cn(
+            'group/name flex min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto',
+            selectable ? 'basis-[calc(100%-32px)]' : 'basis-full'
+          )}
         >
           <ChevronDown
             aria-hidden='true'
