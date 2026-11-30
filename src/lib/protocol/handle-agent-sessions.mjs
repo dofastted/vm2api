@@ -303,14 +303,14 @@ export function createHandleAgentSessions(deps = {}) {
     logBag.stream = body.stream !== false
     if (typeof body.model === 'string' && body.model.trim()) {
       logBag.model = body.model.trim()
-      const modelDenied = keyModelError(req, logBag.model, { anthropic: true })
-      if (modelDenied) {
-        stats.errors++
-        logBag.error_code = modelDenied.body.error.code
-        logBag.error_message = modelDenied.body.error.message
-        logBag.final_state = 'rejected'
-        return json(res, modelDenied.status, modelDenied.body)
-      }
+    }
+    const modelDenied = keyModelError(req, logBag.model, { anthropic: true })
+    if (modelDenied) {
+      stats.errors++
+      logBag.error_code = modelDenied.body.error.code
+      logBag.error_message = modelDenied.body.error.message
+      logBag.final_state = 'rejected'
+      return json(res, modelDenied.status, modelDenied.body)
     }
 
     const projectRoot = cfg?.paths?.project || ''
@@ -390,9 +390,8 @@ export function createHandleAgentSessions(deps = {}) {
       if (st === 'stopped' || st === 'paused' || st === 'disabled') return false
       if (kernelFaults.has(vm.id)) return false
       if (
-        logBag.model &&
         vm.policy?.allowed_models?.length &&
-        !modelMatchesAllowlist(logBag.model, vm.policy.allowed_models)
+        (!logBag.model || !modelMatchesAllowlist(logBag.model, vm.policy.allowed_models))
       ) {
         return false
       }
@@ -490,9 +489,10 @@ export function createHandleAgentSessions(deps = {}) {
 
     try {
       const exec = slotExec(projectRoot, selectedVm)
+      const { body: _nestedBody, ...sanitizedBody } = body
       const result = await dispatchAgentSession({
         exec,
-        body: { ...body, session_id: kernelSessionId },
+        body: { ...sanitizedBody, session_id: kernelSessionId },
         routing,
         signal: clientAbort.signal,
         requestId: logCtx.request_id,

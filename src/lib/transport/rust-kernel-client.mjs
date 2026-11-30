@@ -349,8 +349,9 @@ export async function dispatchRustAgentSession(opts = {}) {
     }
   }
 
+  const { body: _nestedBody, ...safeBody } = body && typeof body === 'object' ? body : {}
   const outboundBody = {
-    ...body,
+    ...safeBody,
     session_id: sessionId,
     request_id: requestId,
   }

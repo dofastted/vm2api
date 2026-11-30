@@ -510,10 +510,16 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
 
   // 6. Cross-tenant isolation: another allowlisted key submitting the exact same session_id on the
   //    same slot gets a distinct tenant-bound kernel session_id and cannot resume or cancel key-allowed.
+  //    Nested `body` envelopes cannot smuggle an unscoped `session_id` or `model` into CRAG.
   {
     const saved = activeVms
     activeVms = [saved[0]]
-    nextBody = { session_id: 'sess-sticky-1', prompt: 'other key turn', stream: false }
+    nextBody = {
+      session_id: 'sess-sticky-1',
+      prompt: 'other key turn',
+      stream: false,
+      body: { session_id: slotA.requests[0].body.session_id, model: 'claude-opus-4-6', prompt: 'smuggled' },
+    }
     const req = makeAgentReq({ apiKeyRecord: { id: 'key-other', group_type: 'all' } })
     const res = makeAgentRes()
     await handleAgentSessions(req, res)
@@ -522,6 +528,7 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     assert.equal(JSON.parse(Buffer.concat(res.chunks).toString('utf8')).session_id, 'sess-sticky-1')
     const otherReq = slotA.requests.at(-1)
     assert.equal(otherReq.tenantHeader, 'managed:key-other')
+    assert.equal(otherReq.body.body, undefined)
     assert.match(otherReq.body.session_id, /^ks_[a-f0-9]{48}$/)
     assert.notEqual(otherReq.body.session_id, slotA.requests[0].body.session_id)
 
@@ -549,5 +556,37 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     assert.equal(slotA.cancels.length, 2)
     assert.equal(slotA.cancels[1].body.session_id, otherReq.body.session_id)
     assert.notEqual(slotA.cancels[1].body.session_id, slotA.requests[0].body.session_id)
+  }
+
+  // 7. Model-restricted key or slot fails closed when request omits `model`.
+  {
+    nextBody = { prompt: 'missing model' }
+    const req = makeAgentReq({
+      apiKeyRecord: { id: 'key-allowed', group_type: 'all', allowed_models: ['claude-haiku-4-5'] },
+    })
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    assert.equal(res.statusCode, 400)
+    const payload = JSON.parse(Buffer.concat(res.chunks).toString('utf8'))
+    assert.equal(payload.error.code, 'api_key_model_not_allowed')
+
+    const saved = activeVms
+    activeVms = [
+      {
+        id: 'vm-a',
+        platform: 'anthropic',
+        dataplane: 'crag',
+        status: 'running',
+        shm_profile: 'native_multisession',
+        policy: { allowed_models: ['claude-haiku-4-5'] },
+      },
+    ]
+    const req2 = makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' } })
+    const res2 = makeAgentRes()
+    await handleAgentSessions(req2, res2)
+    activeVms = saved
+    assert.equal(res2.statusCode, 503)
+    const payload2 = JSON.parse(Buffer.concat(res2.chunks).toString('utf8'))
+    assert.equal(payload2.error.code, 'agent_session_slot_unavailable')
   }
 })
