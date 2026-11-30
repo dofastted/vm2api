@@ -17,11 +17,13 @@ import { pathToFileURL } from 'node:url'
 import { readRoutingConfigFile } from '../src/lib/core/config.mjs'
 import { closeDatabaseAsync, openDatabaseAsync } from '../src/lib/db/database.mjs'
 import { unitCircuit } from '../src/lib/pool/unit-circuit.mjs'
+import { isValidVmId } from '../src/lib/vm/vm-file.mjs'
 import {
   DEFAULT_DISK_WARN_PCT,
   MAINTAIN_COMPONENTS,
   formatMaintainTable,
   maintainFleet,
+  normalizeMaintainComponents,
 } from '../src/lib/vm/vm-maintain.mjs'
 
 const VALUE_FLAGS = new Set(['root', 'ids', 'components', 'concurrency', 'disk-warn-pct', 'crag-tag'])
@@ -107,15 +109,20 @@ export function parseMaintainArgs(argv = [], env = process.env) {
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
-        if (!list.length) return { ok: false, error: '--ids requires at least one VM ID' }
+        if (!list.length || list.some((id) => !isValidVmId(id))) {
+          return { ok: false, error: '--ids must be a non-empty list of valid VM IDs' }
+        }
         opts.ids = list
       } else if (key === 'components') {
         const list = val
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean)
-        if (!list.length) return { ok: false, error: '--components requires at least one component' }
-        opts.components = list
+        const normalized = normalizeMaintainComponents(list)
+        if (!normalized) {
+          return { ok: false, error: `--components must be a subset of: ${MAINTAIN_COMPONENTS.join(',')}` }
+        }
+        opts.components = normalized
       } else if (key === 'concurrency') {
         const n = Number(val)
         if (!Number.isInteger(n) || n < 1 || n > 8) {
@@ -343,6 +350,7 @@ export async function runVmMaintainCli(argv = process.argv.slice(2), deps = {}) 
     console.log(formatMaintainTable(report))
   }
 
+  if (String(report.code || '').startsWith('maintain_invalid_')) return 64
   if (!report.ok || Number(report.summary?.failed || 0) > 0) return 1
   if (opts.dryRun && opts.strict && (report.summary?.drift_found > 0 || report.summary?.warned > 0)) return 2
   return 0

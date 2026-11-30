@@ -421,7 +421,10 @@ function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv }) {
     findings.push({
       code,
       severity: 'fixable',
-      detail: `machine.disk_gb=${rawDiskGb ?? 'unset'} < floor ${floorGb}G`,
+      detail:
+        rawDiskGb > VM_DISK_GB_MAX
+          ? `machine.disk_gb=${rawDiskGb} > max ${VM_DISK_GB_MAX}G`
+          : `machine.disk_gb=${rawDiskGb ?? 'unset'} < floor ${floorGb}G`,
     })
     plannedActions.push('fix_disk_gb_config')
   }
@@ -511,7 +514,11 @@ function applyVmLogicalFixes(projectRoot, vm, { targetDiskGb, containerEnv, clea
     const kvm = isKvmRuntime(record)
     const hasMachine = record.machine && typeof record.machine === 'object'
     if ((kvm || hasMachine) && targetDiskGb >= VM_DISK_GB_MIN && targetDiskGb <= VM_DISK_GB_MAX) {
-      if (!Number.isInteger(record.machine?.disk_gb) || record.machine.disk_gb < targetDiskGb) {
+      if (
+        !Number.isInteger(record.machine?.disk_gb) ||
+        record.machine.disk_gb < targetDiskGb ||
+        record.machine.disk_gb > VM_DISK_GB_MAX
+      ) {
         record.machine = { ...(hasMachine ? record.machine : {}), disk_gb: targetDiskGb }
         applied.push('fix_disk_gb_config')
       }

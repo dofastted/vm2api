@@ -863,7 +863,7 @@ test('vm-maintain CLI and fleet-services --maintain enforce flags, exit codes, a
       kernel: 'crag-debian13',
       dataplane: 'crag',
       runtime: { type: 'kvm' },
-      machine: { disk_gb: 1 },
+      machine: { disk_gb: 500 },
       proxy_cli_enabled: true,
     }),
   )
@@ -874,6 +874,12 @@ test('vm-maintain CLI and fleet-services --maintain enforce flags, exit codes, a
 
   const badFlag = await runScript('scripts/vm-maintain.mjs', ['--bogus-flag'])
   assert.equal(badFlag.code, 64)
+
+  const badComponents = await runScript('scripts/vm-maintain.mjs', ['--components=bogus'])
+  assert.equal(badComponents.code, 64)
+
+  const badIds = await runScript('scripts/vm-maintain.mjs', ['--ids=../bad'])
+  assert.equal(badIds.code, 64)
 
   const conflict = await runScript('scripts/vm-maintain.mjs', ['--dry-run', '--apply'])
   assert.equal(conflict.code, 64)
@@ -934,6 +940,19 @@ test('vm-maintain CLI and fleet-services --maintain enforce flags, exit codes, a
       const out = JSON.parse(res.stdout)
       assert.equal(out.mode, 'apply')
       assert.equal(out.summary.remediated, 1)
+      const vmAfter = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8'))
+      assert.equal(vmAfter.machine.disk_gb, 1)
     },
   )
+
+  // Subsequent --dry-run --strict after --apply exits 0 (disk_gb > VM_DISK_GB_MAX fully remediated)
+  const cleanStrict = await runScript('scripts/vm-maintain.mjs', [
+    root,
+    '--dry-run',
+    '--strict',
+    '--offline',
+    '--components=config',
+    '--json',
+  ])
+  assert.equal(cleanStrict.code, 0, cleanStrict.stdout)
 })
