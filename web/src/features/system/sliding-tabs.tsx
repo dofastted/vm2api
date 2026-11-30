@@ -23,6 +23,7 @@ export function SlidingTabs<T extends string>({
   onChange,
   ariaLabel,
   variant = 'segmented',
+  wrapDescriptions = false,
   className,
 }: {
   items: readonly SlidingTabItem<T>[]
@@ -30,6 +31,7 @@ export function SlidingTabs<T extends string>({
   onChange: (value: T) => void
   ariaLabel: string
   variant?: 'segmented' | 'cards'
+  wrapDescriptions?: boolean
   className?: string
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -215,7 +217,14 @@ export function SlidingTabs<T extends string>({
               ) : null}
             </span>
             {item.description ? (
-              <span className='line-clamp-1 w-full text-xs text-muted-foreground'>
+              <span
+                className={cn(
+                  'w-full text-xs text-muted-foreground',
+                  wrapDescriptions
+                    ? 'leading-5 break-words whitespace-normal'
+                    : 'line-clamp-1'
+                )}
+              >
                 {item.description}
               </span>
             ) : null}

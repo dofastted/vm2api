@@ -35,7 +35,7 @@ test('applyCragGeminiPromptPolicy handles official_full and zero modes with opti
   })
   assert.equal(officialWithGlobal.system_prompt_mode, 'official_full')
   assert.deepEqual(officialWithGlobal.systemInstruction, {
-    parts: [{ text: 'Global rule.\n\nRespond in JSON.' }],
+    parts: [{ text: 'Global rule.' }, { text: 'Respond in JSON.' }],
   })
 
   const zeroWithCaller = applyCragGeminiPromptPolicy(base, { preset: 'zero', globalPrompt: '' })

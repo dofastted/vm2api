@@ -249,7 +249,7 @@ test('normalizeGeminiOutboundPrompt cleans systemInstruction, contents system en
   assert.deepEqual(second.body, normalized)
 })
 
-test('normalizeGeminiOutboundPrompt handles relocated first-user CLI prompt when systemInstruction is absent', () => {
+test('normalizeGeminiOutboundPrompt handles relocated first-user CLI prompt with explicit leading scope', () => {
   const req = {
     model: 'gemini-3-pro',
     contents: [
@@ -257,20 +257,19 @@ test('normalizeGeminiOutboundPrompt handles relocated first-user CLI prompt when
         role: 'user',
         parts: [
           {
-            text: 'You are Cline, an autonomous coding agent.\n\nTask: refactor src/index.ts',
+            text: 'You are Cline, an autonomous coding agent.',
           },
+          { text: 'Task: refactor src/index.ts' },
         ],
       },
     ],
   }
   const { body: normalized, report } = normalizeGeminiOutboundPrompt(req, {
     target: 'antigravity',
-    policy: { preset: 'official_full', normalization: 'auto' },
+    policy: { preset: 'official_full', normalization: 'auto', injectionScope: 'leading' },
   })
-  assert.equal(
-    normalized.contents[0].parts[0].text,
-    'You are a coding assistant, an autonomous coding agent.\n\nTask: refactor src/index.ts',
-  )
+  assert.equal(normalized.contents[0].parts[0].text, 'You are a coding assistant, an autonomous coding agent.')
+  assert.equal(normalized.contents[0].parts[1].text, req.contents[0].parts[1].text)
   assert.equal(report.cli_family, 'cline')
   assert.ok(report.scopes_touched.includes('contents_envelope'))
 })
@@ -323,13 +322,13 @@ test('normalizeGeminiOutboundPrompt isolates target=gemini (API key) and support
   assert.doesNotMatch(off.body.systemInstruction.parts[0].text, /x-anthropic-billing-header/)
   assert.match(off.body.systemInstruction.parts[0].text, /<identity>You are Claude Code/)
 
-  // 4. CRAGGemini strict mode: also normalizes dual-use parenthetical in plain user turn
+  // 4. Strict mode preserves ordinary user prose, including security terminology.
   const strict = normalizeGeminiOutboundPrompt(base, {
     target: 'antigravity',
     policy: { preset: 'official_full', normalization: 'strict' },
   })
-  assert.doesNotMatch(strict.body.contents[0].parts[0].text, /C2 frameworks/i)
-  assert.ok(strict.report.scopes_touched.includes('contents_strict'))
+  assert.equal(strict.body.contents[0].parts[0].text, base.contents[0].parts[0].text)
+  assert.ok(!strict.report.scopes_touched.includes('contents_strict'))
 })
 
 test('detectCliFamily classifies major CLIs from headers or prompt signatures', () => {
@@ -578,7 +577,7 @@ test('normalizes expanded upstream-429 trigger phrases (Hermes, omp, OpenCode, p
     assert.equal(normalizeSystemText(once, { mode: 'auto' }), once, `not idempotent for: ${input}`)
   }
 
-  // Codex user-turn identity line is neutralized even when top-level systemInstruction is present.
+  // An explicit Codex instruction carrier is normalized even with a top-level system.
   const out = normalizeGeminiOutboundPrompt(
     {
       systemInstruction: { parts: [{ text: 'Follow repository guidelines.' }] },
@@ -586,7 +585,7 @@ test('normalizes expanded upstream-429 trigger phrases (Hermes, omp, OpenCode, p
         {
           role: 'user',
           parts: [
-            { text: 'You are Codex, an agent based on GPT-5. Please inspect src/app.mjs.' },
+            { text: '<identity>You are Codex, an agent based on GPT-5.</identity> Please inspect src/app.mjs.' },
             { text: '```txt\nYou are Codex, a coding agent based on GPT-5.\n```' },
           ],
         },

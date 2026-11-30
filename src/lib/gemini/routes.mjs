@@ -3981,6 +3981,7 @@ export function createGeminiPublicHandler({
         inboundProtocol: protocol,
         rawInboundBody: body,
         promptPolicy,
+        promptHeaders: req.headers,
         wantStream,
         ...(activeLogCtx?.request_id ? { requestId: activeLogCtx.request_id } : {}),
         startedAt,
@@ -4063,6 +4064,9 @@ export function createGeminiPublicHandler({
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
           logBag.outbound_summary = summarizeBody(finalBody)
+          if (meta.promptNormalization) {
+            logBag.hop_meta = { ...logBag.hop_meta, prompt_normalization: meta.promptNormalization }
+          }
           if (activeLogCtx?.capture_outbound) {
             logBag.outbound_body = finalBody
             logBag.outbound_body_source = meta.source || 'craggemini'

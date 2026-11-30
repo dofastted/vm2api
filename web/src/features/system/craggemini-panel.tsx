@@ -15,6 +15,7 @@ import {
   cragGeminiPersonaFromCompat,
   type CragGeminiPersona,
 } from './google-prompt'
+import { PromptCleanup } from './prompt-cleanup'
 import { RawJsonDisclosure } from './raw-json-panel'
 import { SlidingTabs } from './sliding-tabs'
 
@@ -28,12 +29,14 @@ const GOOGLE_MODE_OPTIONS: readonly {
   {
     value: 'official_full',
     label: '官方提示词',
-    description: '保留官方基础提示词，追加全局与调用方 system',
+    description:
+      '默认保留官方基础提示词，随后追加全局与调用方系统指令；清理仅作用于追加内容',
   },
   {
     value: 'zero',
     label: '0注入',
-    description: '不注入官方提示词，仅发送全局或调用方 system',
+    description:
+      '不注入官方提示词，仅发送全局与调用方系统指令；两者都为空时发送空提示词，清理仍由下方配置控制',
   },
 ]
 
@@ -283,6 +286,7 @@ export function CragGeminiPanel({
     <div className='space-y-5'>
       <SlidingTabs
         variant='cards'
+        wrapDescriptions
         ariaLabel='Google 系统提示词模式'
         items={modeTabs}
         value={active}
@@ -343,6 +347,7 @@ export function CragGeminiPanel({
                 </div>
                 <Textarea
                   id='google-global-system-prompt'
+                  aria-describedby='google-global-system-prompt-help'
                   rows={5}
                   value={globalPrompt}
                   aria-invalid={overLimit || undefined}
@@ -359,6 +364,15 @@ export function CragGeminiPanel({
                   }
                   className='font-mono text-xs leading-6'
                 />
+                <p
+                  id='google-global-system-prompt-help'
+                  className='text-xs leading-5 text-muted-foreground'
+                >
+                  留空：不添加全局指令，保留当前模式下的官方与调用方内容。
+                  填写：将此文本放在调用方系统指令之前；官方模式下仍位于官方基础提示词之后。
+                  最多 32,768
+                  字符，清空只移除此处文本，不删除调用方指令；启用侧载时此文本仍保留在系统字段。
+                </p>
                 {overLimit ? (
                   <p className='text-xs text-destructive'>
                     Google 全局系统提示词超过 {CRAGGEMINI_SYSTEM_PROMPT_MAX}{' '}
@@ -366,6 +380,8 @@ export function CragGeminiPanel({
                   </p>
                 ) : null}
               </div>
+
+              <PromptCleanup compat={compat} onChange={onChange} />
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
                 <p>

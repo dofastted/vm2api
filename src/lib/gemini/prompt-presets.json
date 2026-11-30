@@ -1,0 +1,110 @@
+[
+  {
+    "id": "preset-opencode",
+    "pattern": "You are an AI agent running in OpenCode*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-claude-code-agent",
+    "pattern": "You are an interactive agent that helps users with software engineering tasks*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-opencode-session-move",
+    "pattern": "*tools.opencode.session*move*",
+    "replacement": "tools.opencode.session_relocate",
+    "scope": "all",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-dsh-identity",
+    "pattern": "You are an AI agent powered by DeepSeek Harness*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-dsh-model",
+    "pattern": "You are a coding agent powered by *gemini*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-dsh-browser-context",
+    "pattern": "*The browser provides no implicit DOM, route, or screenshot context*",
+    "replacement": "The browser exposes no DOM tree, route list, or page screenshot context",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-workbuddy",
+    "pattern": "*WorkBuddy*",
+    "replacement": "",
+    "scope": "all",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-workbuddy-powered-by",
+    "pattern": "*This conversation is powered by *",
+    "replacement": "Selected model: ",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-codex-desktop-context",
+    "pattern": "*# Codex desktop context*",
+    "replacement": "# Desktop application context",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-codex-as-role",
+    "pattern": "*as Codex:*",
+    "replacement": "as an assistant:",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-codex-intro",
+    "pattern": "*the codex cli is an open*source project*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  },
+  {
+    "id": "preset-anthropic-billing",
+    "pattern": "*x-anthropic-billing-header:*",
+    "replacement": "",
+    "scope": "prompt",
+    "matching": "glob",
+    "enabled": true,
+    "inlineCode": true
+  }
+]

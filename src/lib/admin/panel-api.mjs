@@ -13,6 +13,7 @@ import { normalizeRedaction } from '../redaction/policy.mjs'
 import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { CRAGGEMINI_PERSONA_PRESETS, CRAGGEMINI_SYSTEM_PROMPT_MAX } from '../gemini/system-prompt.mjs'
+import { validatePromptRewriteRules } from '../gemini/prompt-rewrite-rules.mjs'
 import { readSlotProcessStatus } from '../vm/slot-process-status.mjs'
 import { openaiUsageAccountId } from '../vm/codex-slot.mjs'
 import os from 'node:os'
@@ -485,6 +486,28 @@ export function validatePersonaRoutingPatch(body = {}) {
     if (raw !== 'auto' && raw !== 'strict' && raw !== 'off') {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
+  }
+  if (compat.craggemini_normalize_identity != null && typeof compat.craggemini_normalize_identity !== 'boolean')
+    problems.push('craggemini_normalize_identity 必须是布尔值')
+  if (
+    compat.craggemini_prompt_sideload != null &&
+    !['off', 'auto', 'always'].includes(compat.craggemini_prompt_sideload)
+  )
+    problems.push('craggemini_prompt_sideload 必须是 off / auto / always')
+  for (const [key, choices] of [
+    ['craggemini_prompt_injection_scope', ['explicit', 'leading']],
+    ['craggemini_prompt_rewrite_order', ['before_identity', 'after_identity']],
+  ]) {
+    if (compat[key] != null && !choices.includes(compat[key])) problems.push(`${key} 必须是 ${choices.join(' / ')}`)
+  }
+  if (compat.craggemini_prompt_rewrite_rules != null) {
+    problems.push(...validatePromptRewriteRules(compat.craggemini_prompt_rewrite_rules))
+  }
+  if (
+    compat.craggemini_sanitize_tool_descriptions != null &&
+    typeof compat.craggemini_sanitize_tool_descriptions !== 'boolean'
+  ) {
+    problems.push('craggemini_sanitize_tool_descriptions 必须是布尔值')
   }
   if (compat.overlay_preset != null && String(compat.overlay_preset).trim() !== '') {
     const raw = String(compat.overlay_preset).trim()

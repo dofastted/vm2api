@@ -1,3 +1,4 @@
+import { normalizeCragGeminiNativePrompt } from './native-prompt.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -3161,6 +3162,7 @@ export function createGeminiScheduler({
       inboundProtocol = null,
       rawInboundBody = null,
       promptPolicy = null,
+      promptHeaders = null,
       wantStream = true,
       geminiBody,
       targetBodyFor = null,
@@ -3765,7 +3767,6 @@ export function createGeminiScheduler({
                 model: resolved.upstreamModel,
                 system_prompt_mode: lockedPromptMode,
               }
-              onOutboundBody?.(outboundBody, { target, wireProtocol: 'anthropic', source: 'craggemini_anthropic' })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
@@ -3782,11 +3783,6 @@ export function createGeminiScheduler({
                 model: resolved.upstreamModel,
                 system_prompt_mode: lockedPromptMode,
               }
-              onOutboundBody?.(outboundBody, {
-                target,
-                wireProtocol: 'openai-responses',
-                source: 'craggemini_openai_responses',
-              })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
@@ -3803,11 +3799,6 @@ export function createGeminiScheduler({
                 model: resolved.upstreamModel,
                 system_prompt_mode: lockedPromptMode,
               }
-              onOutboundBody?.(outboundBody, {
-                target,
-                wireProtocol: 'openai-chat',
-                source: 'craggemini_openai_chat',
-              })
             } else if (
               target === 'antigravity' &&
               inboundProtocol === 'gemini' &&
@@ -3829,8 +3820,25 @@ export function createGeminiScheduler({
                 wireProtocol = supportsGeminiWire ? 'gemini' : null
                 passthroughProtocol = 'gemini'
                 outboundBody = preparedGemini
-                onOutboundBody?.(outboundBody, { target, wireProtocol: wireProtocol || 'raw', source: 'craggemini' })
               }
+            }
+
+            if (outboundBody && passthroughProtocol) {
+              const normalized = normalizeCragGeminiNativePrompt(outboundBody, {
+                protocol: passthroughProtocol,
+                policy: promptPolicy || {},
+                headers: promptHeaders || {},
+              })
+              outboundBody = normalized.body
+              onOutboundBody?.(outboundBody, {
+                target,
+                wireProtocol: wireProtocol || 'raw',
+                source:
+                  passthroughProtocol === 'gemini'
+                    ? 'craggemini'
+                    : `craggemini_${passthroughProtocol.replaceAll('-', '_')}`,
+                promptNormalization: normalized.report,
+              })
             }
 
             if (!outboundBody) {
