@@ -2956,6 +2956,7 @@ export class SchedulerRuntime {
     const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
+      Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
       (!isMaster && normalizeGroupType(apiKeyRecord?.group_type) === 'gemini')
 
     // Fast path: if snapshot has no inventory indexed yet, preserve explicit list as-is.
@@ -3196,7 +3197,15 @@ export class SchedulerRuntime {
       })
     }
 
-    api_key_scope = this.#applyGeminiQuotaScope(api_key_scope, model, params.requestedEffort ?? params.requested_effort)
+    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
+    const isAdminPin = isAdminDiagnostic && Boolean(pinNodeKey)
+    if (!isAdminPin) {
+      api_key_scope = this.#applyGeminiQuotaScope(
+        api_key_scope,
+        model,
+        params.requestedEffort ?? params.requested_effort,
+      )
+    }
 
     const rawRequestId = String(params.requestId ?? params.request_id ?? '').trim() || crypto.randomUUID()
     const resolvedProtocol =
@@ -3208,7 +3217,6 @@ export class SchedulerRuntime {
           : modelFamily === 'gemini'
             ? 'google'
             : 'http')
-    const isAdminDiagnostic = Boolean(params.isAdminDiagnostic ?? params.is_admin_diagnostic ?? false)
     const requestId = scopeSchedulerRequestId(rawRequestId, {
       api_key_scope,
       origin_pool_id: originPoolId,
@@ -3297,7 +3305,9 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
-    await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
+    if (!(req.is_admin_diagnostic && req.pin_node_key)) {
+      await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
+    }
     return { ...res, _request: req }
   }
 

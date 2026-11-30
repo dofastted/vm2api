@@ -1013,13 +1013,62 @@ NATIVE_CAPABILITIES = (
     "thinking",
     "multimodal",
 )
+_SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
+_SAFE_ERROR_SECRET_RE = re.compile(
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    re.IGNORECASE,
+)
+_SAFE_VALIDATION_ACTION_URL_RE = re.compile(
+    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+)
+_SAFE_APPEAL_ACTION_URL_RE = re.compile(
+    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+)
+
+
+def _safe_error_action_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    candidate = value.strip()
+    if not candidate or "#" in candidate:
+        return None
+    if not (
+        _SAFE_VALIDATION_ACTION_URL_RE.fullmatch(candidate)
+        or _SAFE_APPEAL_ACTION_URL_RE.fullmatch(candidate)
+    ):
+        return None
+    parts = candidate.split("/", 3)
+    if len(parts) < 4 or "@" in parts[2]:
+        return None
+    return candidate
+
+
+def _normalize_error_reason(value):
+    if not isinstance(value, str):
+        return None
+    token = value.strip().upper()
+    return token if _SAFE_ERROR_REASON_RE.fullmatch(token) else None
+
+
+def _sanitize_host_error_detail(value, limit=300):
+    if not isinstance(value, str):
+        return None
+    cleaned = _SAFE_ERROR_SECRET_RE.sub("[redacted]", value)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit] if cleaned else None
+
+
 # Fixed categories only: process output and exception details are not inventory data.
 INFERENCE_ERROR_CODES = frozenset(
     {
         "gemini_account_ineligible",
+        "gemini_account_suspended",
         "gemini_account_verification_required",
         "gemini_api_key_invalid",
+        "gemini_auth_failed",
         "gemini_client_unsupported",
+        "gemini_content_rejected",
         "gemini_inference_bad_input",
         "gemini_inference_cancelled",
         "gemini_inference_failed",
@@ -1038,6 +1087,7 @@ INFERENCE_ERROR_CODES = frozenset(
         "gemini_oauth_required",
         "gemini_proxy_error",
         "gemini_quota_exhausted",
+        "gemini_upstream_unavailable",
         *LICENSE_ERROR_CODES,
     }
 )
@@ -6430,11 +6480,17 @@ class Host:
         had_blocking = (
             account.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
             or "validation_url" in account
+            or "appeal_url" in account
+            or "upstream_reason" in account
         )
         if not had_blocking:
             return False
         account.pop("eligibility", None)
         account.pop("validation_url", None)
+        account.pop("appeal_url", None)
+        account.pop("upstream_reason", None)
+        account.pop("error_code", None)
+        account.pop("error_message", None)
         ts = now()
         account["checked_at"] = ts
         account["eligibility_verified_at"] = ts
@@ -6445,12 +6501,21 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
-    def _clear_eligibility_verified_on_failure_locked(self, identifier, error_code):
+    def _clear_eligibility_verified_on_failure_locked(
+        self,
+        identifier,
+        error_code,
+        *,
+        detail=None,
+        upstream_reason=None,
+        validation_url=None,
+    ):
         if error_code not in (
             "gemini_account_verification_required",
             "gemini_location_unsupported",
             "gemini_client_unsupported",
             "gemini_account_ineligible",
+            "gemini_account_suspended",
         ):
             return
         env = self.environments.get(identifier)
@@ -6462,9 +6527,27 @@ class Host:
             "gemini_location_unsupported": "location_unsupported",
             "gemini_client_unsupported": "client_unsupported",
             "gemini_account_ineligible": "ineligible",
+            "gemini_account_suspended": "ineligible",
         }[error_code]
+        safe_detail = _sanitize_host_error_detail(detail)
+        safe_reason = _normalize_error_reason(upstream_reason)
+        if error_code == "gemini_account_suspended" and not safe_reason:
+            safe_reason = "ACCOUNT_SUSPENDED"
+        safe_url = _safe_error_action_url(validation_url)
         account.pop("eligibility_verified_at", None)
         account["eligibility"] = mapped
+        account["error_code"] = error_code
+        if safe_detail:
+            account["error_message"] = safe_detail
+        if safe_reason:
+            account["upstream_reason"] = safe_reason
+        else:
+            account.pop("upstream_reason", None)
+        if safe_url:
+            if safe_url.startswith("https://accounts.google.com/"):
+                account["validation_url"] = safe_url
+            else:
+                account["appeal_url"] = safe_url
         account["checked_at"] = now()
         private_json(self.state_file, self.environments)
 
@@ -6728,9 +6811,26 @@ class Host:
         return {"last_inference": None}
 
     @staticmethod
-    def finish_inference(evidence, state, code=None):
+    def finish_inference(
+        evidence,
+        state,
+        code=None,
+        *,
+        detail=None,
+        upstream_reason=None,
+        validation_url=None,
+    ):
         if state == "failed" and code == "gemini_inference_cancelled":
             state = "cancelled"
+        safe_detail = (
+            _sanitize_host_error_detail(detail) if state == "failed" else None
+        )
+        safe_reason = (
+            _normalize_error_reason(upstream_reason) if state == "failed" else None
+        )
+        safe_url = (
+            _safe_error_action_url(validation_url) if state == "failed" else None
+        )
         evidence.update(
             state=state,
             finished_at=now(),
@@ -6740,6 +6840,24 @@ class Host:
                 else None
             ),
         )
+        if safe_detail and safe_detail != code:
+            evidence["error_detail"] = safe_detail
+        else:
+            evidence.pop("error_detail", None)
+        if safe_reason:
+            evidence["upstream_reason"] = safe_reason
+        else:
+            evidence.pop("upstream_reason", None)
+        if safe_url:
+            if safe_url.startswith("https://accounts.google.com/"):
+                evidence["validation_url"] = safe_url
+                evidence.pop("appeal_url", None)
+            else:
+                evidence["appeal_url"] = safe_url
+                evidence.pop("validation_url", None)
+        else:
+            evidence.pop("validation_url", None)
+            evidence.pop("appeal_url", None)
 
     def touch_environment(self, env, *, invalidate_business=True):
         # Keep host-test lifecycle unchanged; business proofs use a separate epoch.
@@ -6818,16 +6936,35 @@ class Host:
                 }
             )
             error = result.get("error") if result["state"] == "failed" else None
+            err_code = error.get("code") if isinstance(error, dict) else None
+            err_detail = error.get("message") if isinstance(error, dict) else None
+            err_reason = error.get("upstream_reason") if isinstance(error, dict) else None
+            err_url = (
+                error.get("validation_url") or error.get("appeal_url")
+                if isinstance(error, dict)
+                else None
+            )
             self.finish_inference(
                 entry["evidence"],
                 result["state"],
-                error.get("code") if isinstance(error, dict) else None,
+                err_code,
+                detail=err_detail,
+                upstream_reason=err_reason,
+                validation_url=err_url,
             )
-            if result["state"] == "completed":
-                for env_id, item in self.runs.items():
-                    if item is entry:
+            for env_id, item in getattr(self, "runs", {}).items():
+                if item is entry:
+                    if result["state"] == "completed":
                         self._clear_eligibility_on_inference_success_locked(env_id)
-                        break
+                    elif result["state"] == "failed" and err_code:
+                        self._clear_eligibility_verified_on_failure_locked(
+                            env_id,
+                            err_code,
+                            detail=err_detail,
+                            upstream_reason=err_reason,
+                            validation_url=err_url,
+                        )
+                    break
             entry["process"].close()
             entry["process"] = None
             entry["result"] = result
@@ -8260,11 +8397,13 @@ class Host:
                     "error_message",
                     "http_status",
                     "eligibility",
+                    "upstream_reason",
                     "validation_url",
+                    "appeal_url",
                 ):
                     if account.get(err_key) is not None:
                         previous[err_key] = account[err_key]
-                    elif err_key in ("error_code", "error_message", "http_status"):
+                    elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
                 env["account"] = account
@@ -9402,16 +9541,24 @@ class Host:
                     slot_map.pop(ctx["request_id"], None)
                     if not slot_map:
                         self.active_infers.pop(identifier, None)
+                error_meta = ctx.get("error_meta") or {}
                 self.finish_inference(
                     evidence,
                     final_state,
                     None if final_state == "completed" else final_code,
+                    detail=error_meta.get("detail"),
+                    upstream_reason=error_meta.get("upstream_reason"),
+                    validation_url=error_meta.get("validation_url"),
                 )
                 if final_state == "completed":
                     self._clear_eligibility_on_inference_success_locked(identifier)
                 elif final_state == "failed":
                     self._clear_eligibility_verified_on_failure_locked(
-                        identifier, final_code
+                        identifier,
+                        final_code,
+                        detail=error_meta.get("detail"),
+                        upstream_reason=error_meta.get("upstream_reason"),
+                        validation_url=error_meta.get("validation_url"),
                     )
 
     @staticmethod
@@ -9491,6 +9638,7 @@ class Host:
         retryable=None,
         failoverable=None,
         upstream_status=None,
+        validation_url=None,
     ):
         extra = {}
         if retry_after_ms is not None:
@@ -9507,6 +9655,8 @@ class Host:
             extra["failoverable"] = failoverable
         if type(upstream_status) is int and 400 <= upstream_status <= 599:
             extra["upstream_status"] = upstream_status
+        if isinstance(validation_url, str) and validation_url.strip():
+            extra["validation_url"] = validation_url.strip()
         handler.send_json_error(status, code, message, **extra)
 
     def _stream_api_key_infer(self, ctx, handler):
@@ -9836,29 +9986,46 @@ class Host:
                 else None
             )
             code = diagnostic or error.code
+            raw_msg = None if diagnostic is not None else error.message
+            if isinstance(raw_msg, str) and raw_msg:
+                redacted_msg = self._redact_bytes(raw_msg.encode("utf-8", "replace"), creds).decode(
+                    "utf-8", "replace"
+                )
+                safe_msg = _sanitize_host_error_detail(redacted_msg)
+            else:
+                safe_msg = None
+            upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
+            validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
             if code in (
                 "gemini_location_unsupported",
                 "gemini_account_verification_required",
                 "gemini_client_unsupported",
                 "gemini_account_ineligible",
+                "gemini_account_suspended",
             ):
                 status = 403
-                message = None
+                message = safe_msg
             else:
                 status = error.status or 502
-                message = error.message
+                message = safe_msg or error.message
+            ctx["error_meta"] = {
+                "detail": safe_msg,
+                "upstream_reason": upstream_reason,
+                "validation_url": validation_url,
+            }
             self._emit_json_error(
                 handler,
                 status,
                 code,
                 message,
                 retry_after_ms=error.retry_after_ms,
-                upstream_reason=getattr(error, "upstream_reason", None),
+                upstream_reason=upstream_reason,
                 content_rejected=getattr(error, "content_rejected", False),
                 worker_code=getattr(error, "worker_code", None),
                 retryable=getattr(error, "retryable", None),
                 failoverable=getattr(error, "failoverable", None),
                 upstream_status=getattr(error, "upstream_status", None),
+                validation_url=validation_url,
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):

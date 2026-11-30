@@ -47,6 +47,7 @@ import {
   isGeminiSharedPath,
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
+  parseMasterPinnedGeminiEnvId,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -2519,6 +2520,9 @@ const server = http.createServer(async (req, res) => {
 
     if (isGeminiPublicPath(p)) {
       if (!(await requireAuthAsync(req, res))) return
+      if (parseMasterPinnedGeminiEnvId(req)) {
+        return handleGeminiPublic(req, res)
+      }
       const gemGen = req.method === 'POST' ? parseGeminiGeneratePath(p) : null
       const backend = resolveInferenceBackend(req)
       if (gemGen && backend === 'api') {

@@ -186,6 +186,51 @@ class EligibilityDiagnostic:
         self.pending.clear()
 
 
+_GOOGLE_VALIDATION_URL_RE = re.compile(
+    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+)
+_GOOGLE_APPEAL_URL_RE = re.compile(
+    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+)
+_SAFE_UPSTREAM_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    re.IGNORECASE,
+)
+
+
+def _safe_google_action_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    candidate = value.strip()
+    if not candidate or "#" in candidate:
+        return None
+    if not (_GOOGLE_VALIDATION_URL_RE.fullmatch(candidate) or _GOOGLE_APPEAL_URL_RE.fullmatch(candidate)):
+        return None
+    parts = candidate.split("/", 3)
+    if len(parts) < 4 or "@" in parts[2]:
+        return None
+    return candidate
+
+
+def _normalize_upstream_reason(value):
+    if not isinstance(value, str):
+        return None
+    token = value.strip().upper()
+    return token if _SAFE_UPSTREAM_REASON_RE.fullmatch(token) else None
+
+
+def _sanitize_error_detail(value, limit=300):
+    if not isinstance(value, str):
+        return None
+    cleaned = _SECRET_TOKEN_RE.sub("[redacted]", value)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    return cleaned[:limit]
+
+
 class NativeFailure(Exception):
     def __init__(
         self,
@@ -200,6 +245,7 @@ class NativeFailure(Exception):
         retryable=None,
         failoverable=None,
         upstream_status=None,
+        validation_url=None,
     ):
         super().__init__(message or code)
         self.code = code
@@ -212,6 +258,7 @@ class NativeFailure(Exception):
         self.retryable = retryable if isinstance(retryable, bool) else None
         self.failoverable = failoverable if isinstance(failoverable, bool) else None
         self.upstream_status = upstream_status
+        self.validation_url = _safe_google_action_url(validation_url)
 
 
 def _object(pairs):
@@ -703,10 +750,32 @@ def _extract_crag_error_fields(payload):
         nested = obj["response"]["error"]
     raw_details = nested.get("details") if isinstance(nested, dict) and isinstance(nested.get("details"), list) else obj.get("details")
     detail_reasons = []
+    validation_url = _safe_google_action_url(
+        obj.get("validation_url")
+        or obj.get("appeal_url")
+        or (nested.get("validation_url") if isinstance(nested, dict) else None)
+        or (nested.get("appeal_url") if isinstance(nested, dict) else None)
+    )
     if isinstance(raw_details, list):
         for item in raw_details:
-            if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"].strip():
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("reason"), str) and item["reason"].strip():
                 detail_reasons.append(item["reason"].strip())
+            if validation_url is None:
+                meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                for key in ("validation_url", "validationUrl", "verification_url", "verificationUrl", "appeal_url", "appealUrl", "url"):
+                    candidate = _safe_google_action_url(meta.get(key))
+                    if candidate:
+                        validation_url = candidate
+                        break
+            if validation_url is None and isinstance(item.get("links"), list):
+                for link in item["links"]:
+                    if isinstance(link, dict):
+                        candidate = _safe_google_action_url(link.get("url"))
+                        if candidate:
+                            validation_url = candidate
+                            break
 
     nested_details_obj = (
         nested.get("details")
@@ -802,6 +871,7 @@ def _extract_crag_error_fields(payload):
         "content_rejected": content_rejected,
         "retryable": retryable,
         "failoverable": failoverable,
+        "validation_url": validation_url,
     }
 
 
@@ -871,22 +941,33 @@ def _map_effective_403(payload, message, extracted=None, *, make_err=None):
             if isinstance(info.get("failoverable"), bool)
             else True,
             upstream_status=403,
+            validation_url=info.get("validation_url"),
         )
 
     if code == "gemini_auth_failed" or reason in ("AUTH_FAILED", "GEMINI_AUTH_FAILED"):
         return _build("gemini_auth_failed", 403, message, upstream_reason=reason or "AUTH_FAILED")
     if code == "gemini_account_suspended" or reason in ("ACCOUNT_SUSPENDED", "GEMINI_ACCOUNT_SUSPENDED"):
         return _build("gemini_account_suspended", 403, message, upstream_reason=reason or "ACCOUNT_SUSPENDED")
+    is_tos_text = bool(_TOS_DISABLED_TEXT_RE.search(hay))
     if (
         code == "gemini_account_ineligible"
         or reason in ("TOS_VIOLATION", "ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
-        or _TOS_DISABLED_TEXT_RE.search(hay)
+        or is_tos_text
     ):
+        resolved_reason = (
+            "TOS_VIOLATION"
+            if (reason == "TOS_VIOLATION" or is_tos_text)
+            else (
+                reason
+                if reason in ("ACCOUNT_INELIGIBLE", "SUBSCRIPTION_REQUIRED", "INSUFFICIENT_TIER")
+                else "ACCOUNT_INELIGIBLE"
+            )
+        )
         return _build(
             "gemini_account_ineligible",
             403,
             message,
-            upstream_reason=reason or ("TOS_VIOLATION" if _TOS_DISABLED_TEXT_RE.search(hay) else "ACCOUNT_INELIGIBLE"),
+            upstream_reason=resolved_reason,
         )
     if code == "gemini_account_verification_required" or reason == "VALIDATION_REQUIRED":
         return _build("gemini_account_verification_required", 403, message, upstream_reason=reason or "VALIDATION_REQUIRED")
@@ -969,6 +1050,7 @@ def _map_worker_error(http_status, payload):
             retryable=eff_retryable,
             failoverable=eff_failoverable,
             upstream_status=eff_upstream,
+            validation_url=extracted.get("validation_url"),
         )
 
     if isinstance(code, str) and code in LICENSE_ERROR_CODES:
@@ -1619,6 +1701,14 @@ class NativeInvocation:
             if isinstance(result.get("text"), str):
                 for secret in self._secrets:
                     result["text"] = result["text"].replace(secret, "[redacted]")
+            err_obj = result.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                msg = err_obj["message"]
+                for secret in self._secrets:
+                    msg = msg.replace(secret, "[redacted]")
+                err_obj["message"] = _sanitize_error_detail(msg) or ""
+                if not err_obj["message"]:
+                    err_obj.pop("message", None)
             self._snapshot = result
         except (OSError, ValueError, RecursionError, NativeFailure) as error:
             code = (
@@ -1843,7 +1933,17 @@ def _worker_main():
         request = json.loads(raw, object_pairs_hook=_object)
         result = run_request(request)
     except NativeFailure as error:
-        result = {"state": "failed", "text": "", "error": {"code": error.code}}
+        err_payload = {"code": error.code}
+        detail = _sanitize_error_detail(error.message)
+        if detail and detail != error.code:
+            err_payload["message"] = detail
+        reason = _normalize_upstream_reason(error.upstream_reason)
+        if reason:
+            err_payload["upstream_reason"] = reason
+        action_url = _safe_google_action_url(error.validation_url)
+        if action_url:
+            err_payload["validation_url"] = action_url
+        result = {"state": "failed", "text": "", "error": err_payload}
     except (ValueError, RecursionError):
         result = {
             "state": "failed",

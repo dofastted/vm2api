@@ -374,21 +374,29 @@ export function createMockSchedulerRuntime({
       rawList = []
     }
 
+    const isAdminPin = params.isAdminDiagnostic === true && Boolean(params.pinNodeKey)
+    const pinnedTargetKey = isAdminPin ? splitNodeKey(params.pinNodeKey, nodeType).nodeKey : null
     const normalized = []
     for (const item of rawList || []) {
       const cand = normalizeNodeEntry(item, nodeType)
-      if (!cand || !cand.schedulable) continue
+      if (!cand) continue
+      const matchesAdminPin = isAdminPin && cand.nodeKey === pinnedTargetKey
+      if (!cand.schedulable && !matchesAdminPin) continue
       if (allowedSet && !allowedSet.has(cand.nodeKey) && !allowedSet.has(cand.nodeId)) continue
       if (excluded.has(cand.nodeKey) || excluded.has(cand.nodeId)) continue
-      if (unschedulableNodes.has(cand.nodeKey)) continue
+      if (unschedulableNodes.has(cand.nodeKey) && !matchesAdminPin) continue
       if (heldVms.has(cand.nodeId) || heldVms.has(cand.nodeKey)) continue
       if (
+        !matchesAdminPin &&
         cand.nodeType === 'gemini_env' &&
         poolScheduler?.unitCircuit?.inspect?.(`gemini:${cand.nodeId}`)?.ok === false
       ) {
         continue
       }
       normalized.push(cand)
+    }
+    if (isAdminPin && pinnedTargetKey && !normalized.some((c) => c.nodeKey === pinnedTargetKey)) {
+      return []
     }
     return normalized
   }

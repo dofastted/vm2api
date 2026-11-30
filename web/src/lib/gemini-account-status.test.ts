@@ -567,6 +567,44 @@ describe('gemini_native_config_invalid status copy', () => {
       blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
     })
   })
+
+  it('distinguishes TOS_VIOLATION and suspended accounts with safe Google appeal links', () => {
+    expect(
+      geminiInferenceErrorLabel('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('违反服务条款')
+    expect(
+      geminiInferenceErrorAction('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('TOS_VIOLATION')
+    expect(geminiInferenceErrorLabel('gemini_account_suspended')).toContain(
+      '已停用'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_suspended')).toContain(
+      '申诉'
+    )
+    expect(geminiInferenceErrorLabel('gemini_auth_failed')).toContain('403')
+
+    const tosNotice = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      error_message:
+        'This service has been disabled in this account for violation of Terms of Service.',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+    })
+    expect(tosNotice).toMatchObject({
+      label: expect.stringContaining('TOS_VIOLATION'),
+      validationUrl: null,
+      appealUrl: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      detail: expect.stringContaining('Terms of Service'),
+      advisory: false,
+    })
+
+    const unsafeAppeal = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      appeal_url: 'https://evil.example/forms',
+    })
+    expect(unsafeAppeal?.appealUrl).toBeNull()
+  })
 })
 
 describe('Gemini quota and business completion evidence', () => {
