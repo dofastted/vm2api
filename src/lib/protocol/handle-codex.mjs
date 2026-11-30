@@ -1443,9 +1443,14 @@ export async function handleCodexProtocol({
       ) {
         const heal = await rotateCodexAccessForRequest(projectRoot, vm, {
           proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
+          fetchImpl: ops.fetchImpl,
           refresh: ops.refreshCodexAccessToken,
         })
-        if (heal.rotated) {
+        if (heal.grantDead) {
+          // The token endpoint answered revocation: park the slot through the grant-dead branch
+          // below, otherwise every request would hit the token endpoint again with a dead RT.
+          result = { ...result, grantDead: true }
+        } else if (heal.rotated) {
           attempts += 1
           hops += 1
           logBag.attempt_count += 1
@@ -1593,7 +1598,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      if (!policyRefusal && isCodexGrantDead(result)) {
+      if (!policyRefusal && (result?.grantDead === true || isCodexGrantDead(result))) {
         try {
           persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
           markCodexGrantDead(projectRoot, vm.id, {
@@ -1733,7 +1738,11 @@ function searchCredentials(projectRoot, vm) {
  * credential file): passing null would make refreshSearchAccess return the
  * on-disk token as "already different" and never hit the token endpoint.
  */
-async function rotateCodexAccessForRequest(projectRoot, vm, { proxyUrl, fetchImpl, refresh } = {}) {
+async function rotateCodexAccessForRequest(
+  projectRoot,
+  vm,
+  { proxyUrl, fetchImpl, refresh = refreshCodexAccessToken } = {},
+) {
   const used = searchCredentials(projectRoot, vm).access
   const next = await refreshSearchAccess(projectRoot, vm, used, { proxyUrl, fetchImpl, refresh })
   if (typeof next === 'string' && next.startsWith('grant-dead:')) return { rotated: false, grantDead: true }
