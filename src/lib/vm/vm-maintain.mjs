@@ -1079,6 +1079,11 @@ export async function maintainFleet(
         const kvmImage = container?.imageId || container?.image || kvmImageForKernel(vm.kernel)
         const doResize = async () => {
           const fresh = getVm(projectRoot, vm.id) || vm
+          const restartSlot = () =>
+            (ops.startSlotReady || startSlotReady)(getVm(projectRoot, vm.id) || fresh, projectRoot, {
+              routing,
+              allowMissingCredential: true,
+            })
           if (wasRunning) {
             const stopped = await (ops.stopSlot || stopSlot)(fresh)
             if (!stopped?.ok) return { ok: false, error: stopped?.error || 'stop_slot_failed' }
@@ -1102,16 +1107,23 @@ export async function maintainFleet(
                 projectRoot,
                 run,
               })
-          if (!resizeRes?.ok) return resizeRes
+          if (!resizeRes?.ok) {
+            // The slot was serving before maintenance: a failed resize must not leave it stopped.
+            if (wasRunning) {
+              const restarted = await restartSlot()
+              if (!restarted?.ok) {
+                const cause = resizeRes?.error || resizeRes?.code || 'disk_resize_failed'
+                return {
+                  ...resizeRes,
+                  ok: false,
+                  error: `${cause}; restart after failed resize also failed: ${restarted?.error || 'restart_slot_failed'}`,
+                }
+              }
+            }
+            return resizeRes
+          }
           if (wasRunning) {
-            const booted = await (ops.startSlotReady || startSlotReady)(
-              getVm(projectRoot, vm.id) || fresh,
-              projectRoot,
-              {
-                routing,
-                allowMissingCredential: true,
-              },
-            )
+            const booted = await restartSlot()
             if (!booted?.ok) return { ok: false, error: booted?.error || 'restart_after_resize_failed' }
           }
           return { ok: true, changed: resizeRes.changed !== false }

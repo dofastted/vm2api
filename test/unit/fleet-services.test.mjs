@@ -783,6 +783,78 @@ test('resizeSlotStateExt4 expands real ext4 image with e2fsck/resize2fs preservi
   assert.equal(fs.statSync(stateImg).size, 128 * 1024 * 1024)
 })
 
+async function applyFailedResize(t, { running, resizeResult, startResult = { ok: true } }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-maintain-failed-resize-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms', 'vm-01', 'kvm'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({
+      id: 'vm-01',
+      status: running ? 'running' : 'stopped',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      claude: { account_tier: 'max' },
+      machine: { memory: '1g', vcpus: 2, disk_gb: 2, mac: '52:54:00:11:22:33', disk_serial: 'KIN111' },
+    }),
+  )
+  fs.writeFileSync(path.join(root, 'vms', 'vm-01', 'kvm', 'slot-state.ext4'), Buffer.alloc(32 * 1024 * 1024))
+  const calls = []
+  const report = await maintainFleet(root, {
+    dryRun: false,
+    components: ['config', 'disk'],
+    ops: {
+      inspectContainerOutcome: (name) => ({
+        status: 'found',
+        container: { name, running, restarting: false, image: 'img:latest', imageId: 'sha256:aaa' },
+      }),
+      readDockerContainerEnv: () => ({
+        KIN_KVM_MAC: '52:54:00:11:22:33',
+        KIN_KVM_DISK_SERIAL: 'KIN111',
+        KIN_KVM_DISK_GB: '2',
+      }),
+      slotContainerImageMismatch: () => false,
+      execGuestDf: () => null,
+      stopSlot: async (vm) => (calls.push(`stop:${vm.id}`), { ok: true }),
+      startSlotReady: async (vm) => (calls.push(`start:${vm.id}`), startResult),
+      resizeSlotStateExt4: () => (calls.push('resize'), resizeResult),
+    },
+  })
+  return { calls, report, item: report.items.find((x) => x.id === 'vm-01') }
+}
+
+test('maintainFleet --apply restarts a running slot it stopped when the offline resize fails', async (t) => {
+  const resizeResult = {
+    ok: false,
+    code: 'e2fsprogs_unavailable',
+    error: 'e2fsck/resize2fs and fallback KVM image unavailable',
+  }
+  const failed = await applyFailedResize(t, { running: true, resizeResult })
+  assert.deepEqual(failed.calls, ['stop:vm-01', 'resize', 'start:vm-01'])
+  assert.equal(failed.report.ok, false)
+  assert.equal(failed.report.summary.failed, 1)
+  assert.match(failed.item.error, /fallback KVM image unavailable/)
+  assert.doesNotMatch(failed.item.error, /restart after failed resize/)
+
+  // The restart itself can fail too: both causes must reach the report, the resize error first.
+  const both = await applyFailedResize(t, {
+    running: true,
+    resizeResult,
+    startResult: { ok: false, error: 'kernel_not_ready' },
+  })
+  assert.deepEqual(both.calls, ['stop:vm-01', 'resize', 'start:vm-01'])
+  assert.match(
+    both.item.error,
+    /^e2fsck\/resize2fs and fallback KVM image unavailable; restart after failed resize also failed: kernel_not_ready$/,
+  )
+
+  // A slot that was already stopped must stay stopped: nothing to stop, nothing to start.
+  const idle = await applyFailedResize(t, { running: false, resizeResult })
+  assert.deepEqual(idle.calls, ['resize'])
+  assert.equal(idle.report.summary.failed, 1)
+})
+
 test('maintainFleet reconciles DB inventory drift and clears stale circuits and expired runtime cooldowns', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-maintain-db-circuit-'))
   const dataDir = path.join(root, 'data')
