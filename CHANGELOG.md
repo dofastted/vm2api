@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.302 — 2026-11-30 · 集成 CRAG 4.0.0 V5.1 `native_shm` 双平面、`/v1/agent/sessions` 原生会话网关与 Panel-SSOT 凭据同步
+
+- **CRAG 4.0.0 V5.1 控制面集成与载荷钉选（#2259，关联内核 PR `dofastted/crag#47` `33dc1711`）**：
+  - **载荷与目录钉选**：`deploy/payload.json` 升级 `crag_release` 至公开 prerelease `payload-2026.11.30-crag-4.0.0`（12 资产，归档 `crag-v2-licensed-amd64.tar.gz` `169859835` B，SHA-256 `9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a`，`manifest.json` SHA-256 `4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2`，零密钥轮换，保留 `issuer_public_key_id: 9dbb4bc2…` 与 `payload_key_id: 835451e2…`）；`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES` 置顶 `4.0.0（推荐）` 并保留 `3.1.31` 历史条目。
+  - **沙箱与槽位分级**：`src/lib/vm/crag-v2-seccomp.json` 保留既有 `unshare(0x10020000)` 规则并新增 `unshare(1342308352)`（`0x50020000 = CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWNET`）；`slot-engine.mjs` / `slot-capacity.mjs` / `vm-registry.mjs` / `vm-runtime.mjs` / `rust-kernel-supervisor.mjs` 维持既有 `co_located_256m` 为默认配置，同时支持显式 opt-in `native_multisession`（1g/2g/3g 分级与 `memory_high_mib` 软限，保留 `crag-v2-seccomp.json`）。
+  - **`POST /v1/agent/sessions` 原生会话路由与安全隔离**：新增 `src/lib/protocol/handle-agent-sessions.mjs` 并挂载至 `src/server.mjs`，普通 API key 默认 403 fail-closed，须经 `keyAllowsAgentSessions` 放行且命中已启用 `native_multisession` 的槽位；下发内核前将调用方 `session_id` 按认证主体 SHA-256 域分离绑定为 `ks_<48hex>` 并携带 `x-tenant-id`（杜绝共享槽位跨 key `--resume` 或 `/internal/v1/cancel` 越权），无条件校验 key/slot 级 `allowed_models`（缺省 `model` fail-closed）并剥离嵌套 `body` 信封，支持客户端断连取消透传与终态计费。
+  - **Panel-SSOT 凭据推送同步**：`slot-host.mjs` 与 `rust-kernel-client.mjs` 在只读凭据投影后非阻塞触发 `POST /internal/v1/credentials/sync`，配合 CRAG `4.0.0` `PrincipalController` 热重载最新凭据。
+  - **测试并入**：全部新增回归用例并入既有 7 个单元测试文件，0 新增测试文件。
+- **验证与已知边界**：
+  - 合并前（#2259 Head `f619c7b39`）：`npx biome check` 18 文件 0 错；`node --check` 通过；`npm run test:ci` 13/13（225/225）；9 个直接关联单测套件 110/110；`node scripts/fetch-payload.mjs --check` 实时拉取 `payload-2026.11.30-crag-4.0.0` 全量 29 文件通过且 `verifyCragV2Tree()` 返回 `ok: true`；GitHub Actions `ci`（run `46337625098`）、`Cursor Approval Agent`、`Cursor Security Agent`（在 `08c74e2f1` / `f619c7b39` 修复 HIGH 跨 key `session_id` 与 MEDIUM 缺省 `model` 告警后复审零新告警）全部通过。
+  - 手破验证 4 项：篡改 `crag-v2` SHA-256 使 `fetch-payload.mjs --check` 失败；移除 `0x50020000` seccomp 规则使 `kernel-install-sandbox` 失败；退回裸 `sessionId` 使 `rust-kernel-health` 失败；退回条件 `keyModelError` 使 `rust-kernel-health` 失败；四项还原后全绿。
+  - **没有验证的**：本地未运行全量 553 个 Node 单测与未改动子系统（`web/` / Go / Rust / Python）；本次发版镜像构建完成后再进入 `ph24` 零停机升级与实机 WSL `claude` 端到端验证。
+- 部署说明：控制面（Node）与 `deploy/payload.json` 变更（CRAG 升级至 `4.0.0`），零数据库迁移、零 Rust / Go / 前端改动、零密钥轮换；更新控制面镜像 `ghcr.io/dofastted/vm2api:v1.4.302-amd64` 并将宿主 `share/crag/kernels/v2/` 与 `store/crag/current` 对齐至 `4.0.0` 后，对运行中的 Anthropic KVM 槽位通过 `kin-slot-agent` `restart_crag` 热重载生效（默认维持 `co_located_256m`，`native_multisession` 按槽位显式启用）。
+
 ## 1.4.301 — 2026-11-30 · 修复 `dev` 上一直静默变红的 Gemini 维护守护进程导入测试（仅测试，运行时零改动）
 
 - **测试夹具补上 `gemini_agy_patch.py`（#2256）**：`test/unit/gemini-maintenance-daemon-import.py` 的 2 个用例在 `dev` 上已经失败了好几天，却一直没人发现。
