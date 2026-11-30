@@ -154,7 +154,14 @@ export async function syncGeminiEnvironment(
   await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
 }
 
-export type GeminiError = { code?: string; message: string }
+export type GeminiError = {
+  code?: string
+  message: string
+  detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+}
 
 export function geminiError(error: unknown, fallback: string): GeminiError {
   return isApiError(error)

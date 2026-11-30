@@ -8,6 +8,8 @@ import {
   geminiEligibilityNotice,
   geminiInferenceErrorAction,
   groupGeminiModels,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { Button } from '@/components/ui/button'
@@ -54,15 +56,47 @@ const resultLabels = {
 }
 
 function ErrorMessage({ error }: { error: GeminiError }) {
-  const action = geminiInferenceErrorAction(error.code)
+  const action = geminiInferenceErrorAction(error.code, error.upstream_reason)
+  const detail = error.detail?.trim() || null
+  const validationUrl = safeGoogleValidationUrl(error.validation_url)
+  const appealUrl = safeGoogleAppealUrl(
+    error.appeal_url ?? error.validation_url
+  )
   return (
-    <div className='space-y-1'>
+    <div className='space-y-1.5'>
       <p role='alert' className='text-sm text-destructive'>
         {error.message}
         {error.code ? ` (${error.code})` : ''}
       </p>
+      {detail ? (
+        <p className='rounded-md border border-destructive/20 bg-destructive/5 px-2.5 py-1.5 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+          {error.upstream_reason ? `${error.upstream_reason}: ` : ''}
+          {detail}
+        </p>
+      ) : null}
       {action ? (
         <p className='text-xs text-muted-foreground'>{action}</p>
+      ) : null}
+      {appealUrl ? (
+        <a
+          href={appealUrl}
+          target='_blank'
+          rel='noopener noreferrer'
+          className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+        >
+          打开 Google 申诉页
+          <ExternalLink className='size-3' />
+        </a>
+      ) : validationUrl ? (
+        <a
+          href={validationUrl}
+          target='_blank'
+          rel='noopener noreferrer'
+          className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+        >
+          打开 Google 验证页
+          <ExternalLink className='size-3' />
+        </a>
       ) : null}
       {isGeminiHostIssue(error.code) ? <GeminiMaintenanceLink /> : null}
     </div>
@@ -186,7 +220,22 @@ export function GeminiTestPanel({
                 <p className='text-xs text-muted-foreground'>
                   {eligibilityNotice.action}
                 </p>
-                {eligibilityNotice.validationUrl ? (
+                {eligibilityNotice.detail ? (
+                  <p className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                    {eligibilityNotice.detail}
+                  </p>
+                ) : null}
+                {eligibilityNotice.appealUrl ? (
+                  <a
+                    href={eligibilityNotice.appealUrl}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                    className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                  >
+                    打开 Google 申诉页
+                    <ExternalLink className='size-3' />
+                  </a>
+                ) : eligibilityNotice.validationUrl ? (
                   <a
                     href={eligibilityNotice.validationUrl}
                     target='_blank'

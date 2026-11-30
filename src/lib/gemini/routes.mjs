@@ -542,6 +542,43 @@ function probeView(result) {
   }
 }
 
+const SAFE_UPSTREAM_REASON = /^[A-Z][A-Z0-9_]{1,63}$/
+const UPSTREAM_SECRET_RE = /(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1\/\/[A-Za-z0-9._-]{20,})/gi
+const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
+
+function normalizeUpstreamReason(value) {
+  if (typeof value !== 'string') return null
+  const token = value.trim().toUpperCase()
+  return SAFE_UPSTREAM_REASON.test(token) ? token : null
+}
+
+function sanitizeUpstreamDetail(value, maxLen = 300) {
+  if (typeof value !== 'string') return null
+  const cleaned = redactProxyAuth(value)
+    .replace(UPSTREAM_SECRET_RE, '[redacted]')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned ? cleaned.slice(0, maxLen) : null
+}
+
+function safeGoogleAppealUrl(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
+  try {
+    const url = new URL(value.trim())
+    if (url.username || url.password || url.hash) return null
+    if (url.origin === 'https://forms.gle' && SAFE_FORMS_PATH.test(url.pathname) && !url.search) {
+      return url.href
+    }
+    if (url.origin === 'https://support.google.com') {
+      return url.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 function runView(result) {
   if (!RUN_STATES.has(result?.state) || typeof result.text !== 'string') throw hostError(PROTOCOL_ERROR)
   const view = { state: result.state, text: redactProxyAuth(result.text).slice(0, MAX_TEST_TEXT) }
@@ -555,7 +592,23 @@ function runView(result) {
     const supplied = result.error?.code
     const code =
       typeof supplied === 'string' && Object.hasOwn(RUN_ERRORS, supplied) ? supplied : 'gemini_inference_failed'
-    view.error = { code, message: RUN_ERRORS[code][1] }
+    const upstreamReason = normalizeUpstreamReason(result.error?.upstream_reason)
+    const rawDetail = sanitizeUpstreamDetail(result.error?.message)
+    const detail = rawDetail && rawDetail !== code ? rawDetail : null
+    const validationUrl = safeGoogleValidationUrl(result.error?.validation_url)
+    const appealUrl = safeGoogleAppealUrl(result.error?.appeal_url || result.error?.validation_url)
+    const message =
+      code === 'gemini_account_ineligible' && upstreamReason === 'TOS_VIOLATION'
+        ? 'Google 因违反服务条款已停用该账号（403 TOS_VIOLATION），请提交申诉或更换其他账号'
+        : RUN_ERRORS[code][1]
+    view.error = {
+      code,
+      message,
+      ...(detail ? { detail } : {}),
+      ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+      ...(validationUrl ? { validation_url: validationUrl } : {}),
+      ...(appealUrl ? { appeal_url: appealUrl } : {}),
+    }
   }
   return view
 }
@@ -579,7 +632,9 @@ function accountView(account) {
   if (!ACCOUNT_STATES.has(account?.state)) return null
   const current = account.state === 'ok' || account.state === 'partial'
   const eligibility = ACCOUNT_ELIGIBILITIES.has(account?.eligibility) ? account.eligibility : null
+  const upstreamReason = normalizeUpstreamReason(account?.upstream_reason)
   const validationUrl = safeGoogleValidationUrl(account?.validation_url)
+  const appealUrl = safeGoogleAppealUrl(account?.appeal_url || account?.validation_url)
   const modelCatalog = items(account.model_catalog, 128, (entry) =>
     modelName(entry?.id) &&
     ANTIGRAVITY_PROVIDERS.has(entry?.provider) &&
@@ -606,7 +661,9 @@ function accountView(account) {
     plan: text(account.plan),
     expires_at: text(account.expires_at),
     ...(eligibility ? { eligibility } : {}),
+    ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
     ...(validationUrl ? { validation_url: validationUrl } : {}),
+    ...(appealUrl ? { appeal_url: appealUrl } : {}),
     ...(errorCode ? { error_code: errorCode } : {}),
     ...(errorMessage ? { error_message: errorMessage } : {}),
     ...(httpStatus != null ? { http_status: httpStatus } : {}),
@@ -655,15 +712,24 @@ function lastInferenceView(value) {
   const startedAt = inferenceTimestamp(value.started_at)
   const finishedAt = state === 'running' ? null : inferenceTimestamp(value.finished_at)
   if (!model || !startedAt || (state !== 'running' && !finishedAt)) return null
+  const errorCode =
+    (state === 'failed' || state === 'cancelled') && INFERENCE_ERROR_CODES.has(value.error_code)
+      ? value.error_code
+      : null
+  const errorDetail = state === 'failed' ? sanitizeUpstreamDetail(value.error_detail) : null
+  const upstreamReason = state === 'failed' ? normalizeUpstreamReason(value.upstream_reason) : null
+  const validationUrl = state === 'failed' ? safeGoogleValidationUrl(value.validation_url) : null
+  const appealUrl = state === 'failed' ? safeGoogleAppealUrl(value.appeal_url || value.validation_url) : null
   return {
     state,
     model,
     started_at: startedAt,
     finished_at: finishedAt,
-    error_code:
-      (state === 'failed' || state === 'cancelled') && INFERENCE_ERROR_CODES.has(value.error_code)
-        ? value.error_code
-        : null,
+    error_code: errorCode,
+    ...(errorDetail ? { error_detail: errorDetail } : {}),
+    ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+    ...(validationUrl ? { validation_url: validationUrl } : {}),
+    ...(appealUrl ? { appeal_url: appealUrl } : {}),
   }
 }
 

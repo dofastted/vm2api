@@ -427,6 +427,48 @@ assert (
     )
     == "TOS_VIOLATION"
 )
+# Regression: 403 ToS violation carrying a Google appeal URL (forms.gle) must NOT be misclassified
+# as validation_required, and must preserve both the real error text and safe appeal URL.
+tos_with_appeal = native._map_worker_error(
+    403,
+    {
+        "error": {
+            "code": "gemini_account_verification_required",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "upstream_status": 403,
+            "validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9",
+        }
+    },
+)
+assert tos_with_appeal.code == "gemini_account_ineligible", tos_with_appeal.code
+assert tos_with_appeal.upstream_reason == "TOS_VIOLATION", tos_with_appeal.upstream_reason
+assert tos_with_appeal.validation_url == "https://forms.gle/hGzM9MEUv2azZsrb9", tos_with_appeal.validation_url
+assert "Terms of Service" in (tos_with_appeal.message or "")
+assert native._safe_google_action_url("https://evil.example/phish") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9?x=1") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9#frag") is None
+
+import gemini_host_account as account_mod
+acct_tos = account_mod.classify_http_error(
+    403,
+    {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "details": [
+                {
+                    "reason": "TOS_VIOLATION",
+                    "metadata": {"validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9"},
+                }
+            ],
+        }
+    },
+)
+assert acct_tos["error_code"] == "gemini_account_ineligible", acct_tos
+assert acct_tos.get("upstream_reason") == "TOS_VIOLATION", acct_tos
+assert acct_tos.get("appeal_url") == "https://forms.gle/hGzM9MEUv2azZsrb9", acct_tos
+assert "validation_url" not in acct_tos, acct_tos
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 401}).code == "gemini_oauth_required"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 404}).code == "gemini_model_unavailable"
 assert native._map_worker_error(504, {"code": "first_byte_timeout"}).code == "gemini_inference_timeout"

@@ -309,3 +309,95 @@ test('POST /environments/:id/models returns call_models/models and preserves str
     }
   }
 })
+
+test('panel test-chat status and environment view surface actual sanitized upstream 403 details and appeal link', async () => {
+  const proxyUrl = 'http://user:pass@proxy.example.com:8080'
+  const { createHash } = await import('node:crypto')
+  const proxySha = createHash('sha256').update(proxyUrl).digest('hex')
+  const run = makePanel({
+    proxies: [
+      {
+        id: 'px-platform',
+        enabled: true,
+        status: 'ok',
+        owner_user_id: null,
+        url: proxyUrl,
+      },
+    ],
+    callHost: async (operation) => {
+      if (operation === 'test-chat-status') {
+        return {
+          state: 'failed',
+          text: '',
+          error: {
+            code: 'gemini_account_ineligible',
+            upstream_reason: 'TOS_VIOLATION',
+            message:
+              'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Bearer secret-tok-123',
+            validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+          },
+        }
+      }
+      if (operation === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              ...baseEnv,
+              account: {
+                state: 'ok',
+                checked_at: '2026-11-30T09:01:42Z',
+                email: 'ylx184685@gmail.com',
+                project_id: 'aicode-consumers',
+                region: null,
+                plan: 'Google AI Pro',
+                expires_at: null,
+                eligibility: 'ineligible',
+                upstream_reason: 'TOS_VIOLATION',
+                error_code: 'gemini_account_ineligible',
+                error_message: 'This service has been disabled in this account for violation of Terms of Service.',
+                appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+                quotas: [],
+                credits: [],
+              },
+              last_inference_proxy_sha256: proxySha,
+              last_inference: {
+                state: 'failed',
+                model: 'gemini-4-hydrogen-high',
+                started_at: '2026-11-30T09:01:42Z',
+                finished_at: '2026-11-30T09:01:43Z',
+                error_code: 'gemini_account_ineligible',
+                error_detail: 'This service has been disabled in this account for violation of Terms of Service.',
+                upstream_reason: 'TOS_VIOLATION',
+                appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+              },
+            },
+          ],
+        }
+      }
+      return {}
+    },
+  })
+
+  const statusRes = await run('GET', `${root}/environments/${baseEnv.id}/test-chat/${'a'.repeat(32)}`)
+  assert.equal(statusRes.status, 200)
+  const snap = statusRes.body.data
+  assert.equal(snap.state, 'failed')
+  assert.equal(snap.error.code, 'gemini_account_ineligible')
+  assert.equal(snap.error.upstream_reason, 'TOS_VIOLATION')
+  assert.match(snap.error.message, /违反服务条款/)
+  assert.match(snap.error.detail, /violation of Terms of Service/)
+  assert.doesNotMatch(snap.error.detail, /secret-tok-123/)
+  assert.equal(snap.error.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.equal(snap.error.validation_url, undefined)
+
+  const listRes = await run('GET', root)
+  assert.equal(listRes.status, 200)
+  const env = listRes.body.data.environments[0]
+  assert.equal(env.account.upstream_reason, 'TOS_VIOLATION')
+  assert.equal(env.account.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.equal(env.account.validation_url, undefined)
+  assert.equal(env.last_inference.upstream_reason, 'TOS_VIOLATION')
+  assert.match(env.last_inference.error_detail, /violation of Terms of Service/)
+  assert.equal(env.last_inference.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+})

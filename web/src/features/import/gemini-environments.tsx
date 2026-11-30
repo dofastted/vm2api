@@ -17,6 +17,8 @@ import {
   geminiInferenceErrorLabel,
   geminiUnschedulableLabel,
   groupGeminiModels,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
@@ -69,6 +71,10 @@ export type GeminiInferenceStatus = {
   started_at: string
   finished_at: string | null
   error_code: string | null
+  error_detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
 }
 
 export type GeminiCragLicense = {
@@ -189,7 +195,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
       | 'client_unsupported'
       | 'ineligible'
       | null
+    upstream_reason?: string | null
     validation_url?: string | null
+    appeal_url?: string | null
     error_code?: string | null
     error_message?: string | null
     http_status?: number | null
@@ -729,14 +737,65 @@ function EnvironmentData({
                 environment.last_inference.started_at
             )}
             {environment.last_inference.state === 'failed'
-              ? ` · ${geminiInferenceErrorLabel(environment.last_inference.error_code)}`
+              ? ` · ${geminiInferenceErrorLabel(
+                  environment.last_inference.error_code,
+                  environment.last_inference.upstream_reason
+                )}`
               : ''}
           </dd>
         ) : null}
         {environment.last_inference?.state === 'failed' &&
-        geminiInferenceErrorAction(environment.last_inference.error_code) ? (
+        environment.last_inference.error_detail ? (
+          <dd className='mt-1 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+            {environment.last_inference.upstream_reason
+              ? `${environment.last_inference.upstream_reason}: `
+              : ''}
+            {environment.last_inference.error_detail}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        geminiInferenceErrorAction(
+          environment.last_inference.error_code,
+          environment.last_inference.upstream_reason
+        ) ? (
           <dd className='mt-0.5 text-xs text-muted-foreground'>
-            {geminiInferenceErrorAction(environment.last_inference.error_code)}
+            {geminiInferenceErrorAction(
+              environment.last_inference.error_code,
+              environment.last_inference.upstream_reason
+            )}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        (safeGoogleAppealUrl(
+          environment.last_inference.appeal_url ??
+            environment.last_inference.validation_url
+        ) ||
+          safeGoogleValidationUrl(
+            environment.last_inference.validation_url
+          )) ? (
+          <dd className='mt-1'>
+            {(() => {
+              const appeal = safeGoogleAppealUrl(
+                environment.last_inference.appeal_url ??
+                  environment.last_inference.validation_url
+              )
+              const verify = safeGoogleValidationUrl(
+                environment.last_inference.validation_url
+              )
+              const href = appeal || verify
+              if (!href) return null
+              return (
+                <a
+                  href={href}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  {appeal ? '打开 Google 申诉页' : '打开 Google 验证页'}
+                  <ExternalLink className='size-3' />
+                </a>
+              )
+            })()}
           </dd>
         ) : null}
       </div>
@@ -869,7 +928,40 @@ function EnvironmentData({
                 : `上游资格状态 · ${notice.label}`}
             </dt>
             <dd className='text-xs text-muted-foreground'>{notice.action}</dd>
-            {notice.validationUrl ? (
+            {notice.detail ? (
+              <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                {notice.detail}
+              </dd>
+            ) : null}
+            {notice.appealUrl ? (
+              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                <a
+                  href={notice.appealUrl}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  打开 Google 申诉页
+                  <ExternalLink className='size-3' />
+                </a>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className='h-6 px-2 text-xs'
+                  onClick={async () => {
+                    if (await copyText(notice.appealUrl!)) {
+                      toast.success('已复制 Google 申诉链接')
+                    } else {
+                      toast.error('复制失败，请点击链接直接打开')
+                    }
+                  }}
+                >
+                  <Copy className='mr-1 size-3' />
+                  复制申诉链接
+                </Button>
+              </dd>
+            ) : notice.validationUrl ? (
               <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
                 <a
                   href={notice.validationUrl}

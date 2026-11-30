@@ -162,11 +162,17 @@ export function GeminiSlotStatus({
   const notice = geminiEligibilityNotice(environment.account, lastInference)
   const failed =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorLabel(lastInference.error_code)
+      ? geminiInferenceErrorLabel(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
   const failureAction =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorAction(lastInference.error_code)
+      ? geminiInferenceErrorAction(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
   const business = geminiBusinessEvidenceValid(environment)
     ? environment.last_business_success

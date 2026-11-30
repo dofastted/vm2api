@@ -281,6 +281,7 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
     msg = _sanitize_error_message(raw_msg)
     reason = None
     validation_url = None
+    appeal_url = None
     details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
     for item in details:
         if not isinstance(item, dict):
@@ -288,17 +289,28 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
         if not reason and isinstance(item.get("reason"), str) and item.get("reason").strip():
             reason = item["reason"].strip().upper()
         meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        for key in ("validation_url", "validationUrl", "verification_url", "verificationUrl", "url"):
-            candidate = safe_google_validation_url(meta.get(key))
-            if candidate and not validation_url:
-                validation_url = candidate
-        if not validation_url and isinstance(item.get("links"), list):
+        for key in ("validation_url", "validationUrl", "verification_url", "verificationUrl", "appeal_url", "appealUrl", "url"):
+            val = meta.get(key)
+            if not validation_url:
+                candidate = safe_google_validation_url(val)
+                if candidate:
+                    validation_url = candidate
+            if not appeal_url:
+                candidate = safe_google_appeal_url(val)
+                if candidate:
+                    appeal_url = candidate
+        if isinstance(item.get("links"), list):
             for link in item["links"]:
                 if isinstance(link, dict):
-                    candidate = safe_google_validation_url(link.get("url"))
-                    if candidate:
-                        validation_url = candidate
-                        break
+                    link_url = link.get("url")
+                    if not validation_url:
+                        candidate = safe_google_validation_url(link_url)
+                        if candidate:
+                            validation_url = candidate
+                    if not appeal_url:
+                        candidate = safe_google_appeal_url(link_url)
+                        if candidate:
+                            appeal_url = candidate
 
     eligibility = None
     if status == 0:
@@ -314,18 +326,32 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "http_status": 401,
         }
     if status == 403:
-        if reason == "VALIDATION_REQUIRED" or validation_url:
+        is_tos = reason == "TOS_VIOLATION" or (
+            isinstance(msg, str) and bool(_TOS_DISABLED_TEXT_RE.search(msg))
+        )
+        is_suspended = reason == "ACCOUNT_SUSPENDED" or (
+            isinstance(msg, str) and bool(_ACCOUNT_SUSPENDED_TEXT_RE.search(msg))
+        )
+        upstream_reason = reason
+        if is_tos:
+            eligibility = "ineligible"
+            code = "gemini_account_ineligible"
+            upstream_reason = upstream_reason or "TOS_VIOLATION"
+            fallback_msg = "Google 因违反服务条款已停用该账号 (403 TOS_VIOLATION)"
+        elif is_suspended:
+            eligibility = "ineligible"
+            code = "gemini_account_suspended"
+            upstream_reason = upstream_reason or "ACCOUNT_SUSPENDED"
+            fallback_msg = "Google 已停用或封禁该账号的 Antigravity 服务 (403)"
+        elif reason == "VALIDATION_REQUIRED" or validation_url:
             eligibility = "verification_required"
             code = "gemini_account_verification_required"
+            upstream_reason = upstream_reason or "VALIDATION_REQUIRED"
             fallback_msg = "Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)"
         elif reason == "UNSUPPORTED_REGION":
             eligibility = "location_unsupported"
             code = "gemini_location_unsupported"
             fallback_msg = "当前账号或代理出口地区不受支持 (403 UNSUPPORTED_REGION)"
-        elif reason == "TOS_VIOLATION":
-            eligibility = "ineligible"
-            code = "gemini_account_ineligible"
-            fallback_msg = "Google 因违反服务条款已停用该账号 (403 TOS_VIOLATION)"
         elif reason == "UNSUPPORTED_CLIENT":
             eligibility = "client_unsupported"
             code = "gemini_client_unsupported"
@@ -344,8 +370,12 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "http_status": 403,
             "eligibility": eligibility,
         }
+        if upstream_reason:
+            out["upstream_reason"] = upstream_reason
         if validation_url:
             out["validation_url"] = validation_url
+        if appeal_url:
+            out["appeal_url"] = appeal_url
         return out
     if status == 429:
         return {
@@ -632,7 +662,16 @@ _ONBOARD_BLOCKING_REASONS = frozenset(
     {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION"}
 )
 _GOOGLE_VALIDATION_URL = re.compile(
-    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+)
+_GOOGLE_APPEAL_URL = re.compile(
+    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+)
+_TOS_DISABLED_TEXT_RE = re.compile(
+    r"terms of service|service has been disabled in this account", re.IGNORECASE
+)
+_ACCOUNT_SUSPENDED_TEXT_RE = re.compile(
+    r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE
 )
 
 
@@ -640,7 +679,20 @@ def safe_google_validation_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
     candidate = value.strip()
+    if "#" in candidate:
+        return None
     if _GOOGLE_VALIDATION_URL.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def safe_google_appeal_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    candidate = value.strip()
+    if "#" in candidate:
+        return None
+    if _GOOGLE_APPEAL_URL.fullmatch(candidate):
         return candidate
     return None
 
@@ -1322,8 +1374,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
             account["http_status"] = err_info["http_status"]
             if err_info.get("eligibility") and not account.get("eligibility"):
                 account["eligibility"] = err_info["eligibility"]
+            if err_info.get("upstream_reason") and not account.get("upstream_reason"):
+                account["upstream_reason"] = err_info["upstream_reason"]
             if err_info.get("validation_url") and not account.get("validation_url"):
                 account["validation_url"] = err_info["validation_url"]
+            if err_info.get("appeal_url") and not account.get("appeal_url"):
+                account["appeal_url"] = err_info["appeal_url"]
     return checked(state, **account)
 
 
