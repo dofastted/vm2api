@@ -5,6 +5,7 @@ import {
   assistantStopReason,
   assistantVisibleOutput,
   classify503Subcategory,
+  extractCragLicenseCode,
   isCompleteAssistantMessage,
   isClientCancelledResult,
   isIncompleteAssistantMessage,
@@ -523,6 +524,7 @@ function classifyUpstreamResultRaw(
   const message = bodyMessage(result.body)
   const code = bodyCode(result.body)
   const workerCode = resultErrorCode(result)
+  const licenseCode = extractCragLicenseCode(result.body)
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
@@ -536,6 +538,11 @@ function classifyUpstreamResultRaw(
   ) {
     return continueWithoutCooldown({ scope: 'worker', reason: code, retrySameAccount: false })
   }
+  // After one resync+backoff retry on a single slot still answers license_invalid before commit,
+  // try another healthy slot without cooling down the account; a second slot stops immediately.
+  if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
+    return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
+  }
   if (/Claude native launch failed/i.test(message)) {
     return {
       scope: 'worker',
@@ -548,6 +555,7 @@ function classifyUpstreamResultRaw(
     }
   }
   if (
+    licenseCode ||
     [code, workerCode].some((value) =>
       /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
         value,
@@ -557,7 +565,7 @@ function classifyUpstreamResultRaw(
     return {
       scope: 'request',
       action: 'stop',
-      reason: code || workerCode,
+      reason: licenseCode || code || workerCode,
       cooldownUntil: null,
       retrySameAccount: false,
     }

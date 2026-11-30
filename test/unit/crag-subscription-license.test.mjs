@@ -669,7 +669,7 @@ test('KVM guest publication sends only the verified slot bundle over stdin and c
     publishKvmCragLicense(root, guest, { runDockerExec }),
     publishKvmCragLicense(root, guest, { runDockerExec }),
   ])
-  assert.equal(sent.length, 2)
+  assert.equal(sent.length, 1)
   assert.deepEqual(Object.keys(sent[0]).sort(), ['device', 'entitlement', 'hostId', 'permit'])
   assert.equal(sent[0].hostId, hostId)
   assert.equal(sent[0].permit, permit.code)
@@ -677,6 +677,9 @@ test('KVM guest publication sends only the verified slot bundle over stdin and c
   const renewal = issueHostEntitlement(root, hostId, { revision: 2 })
   replace(entitlement, renewal.code)
   await publishKvmCragLicense(root, guest, { runDockerExec })
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].entitlement, renewal.code)
+  await publishKvmCragLicense(root, guest, { runDockerExec, force: true })
   assert.equal(sent.length, 3)
   assert.equal(sent[2].entitlement, renewal.code)
 })
