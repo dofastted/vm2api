@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import {
   mapUpstreamError,
   passthroughUpstreamError,
@@ -1173,4 +1174,26 @@ test('CRAG license_invalid is recognized from error.type/message, preserved loca
   assert.equal(loggedPayload?.error?.type, 'license_invalid')
   assert.doesNotMatch(outLine, /license|encrypted package|authentic replacement/i)
   assert.match(outLine, new RegExp(CLIENT_OVERLOAD_429_MESSAGE))
+})
+
+// #2343 follow-up: the retry backoff is awaited inside a request, so it must keep the event loop
+// alive. With an unref()'d timer, `await sleepWithAbort()` never settled when nothing else held the
+// process open (as in a bare `node --test` file in CI), and the awaiting test was cancelled.
+test('sleepWithAbort settles even when nothing else keeps the event loop alive', () => {
+  const errorsUrl = new URL('../../src/lib/core/errors.mjs', import.meta.url).href
+  const script = `
+    import { sleepWithAbort } from ${JSON.stringify(errorsUrl)}
+    const started = Date.now()
+    const waited = await sleepWithAbort(40)
+    console.log(JSON.stringify({ waited, elapsed: Date.now() - started }))
+  `
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.doesNotMatch(run.stderr, /unsettled top-level await/i)
+  const out = JSON.parse(run.stdout.trim().split('\n').pop())
+  assert.equal(out.waited, true)
+  assert.ok(out.elapsed >= 30, `expected to wait for the delay, waited ${out.elapsed}ms`)
 })

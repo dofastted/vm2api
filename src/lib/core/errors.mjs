@@ -205,7 +205,8 @@ export function sleepWithAbort(ms, signal = null) {
       signal?.removeEventListener?.('abort', onAbort)
       resolve(true)
     }, delay)
-    timer.unref?.()
+    // Deliberately not unref()'d: this backoff is awaited inside a request, and an unref'd timer
+    // lets the process drop the wait when nothing else holds the event loop open.
     signal?.addEventListener?.('abort', onAbort, { once: true })
   })
 }
