@@ -169,7 +169,7 @@ const response = {
   usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
 }
 
-function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop } = {}) {
+function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop, refresh } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-relay-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   for (const id of ['gpt-a', 'gpt-b']) {
@@ -250,6 +250,7 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         assert.equal(ownsCodexKernelInFlight(exec.vmId, opts?.requestLease), true)
         return { ok: true }
       },
+      ...(refresh ? { refreshCodexAccessToken: refresh } : {}),
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {
@@ -527,4 +528,110 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.upstream?.first_text_ms, 12)
   assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})
+
+const expired401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: {
+    error: {
+      code: 'invalid_api_key',
+      message: 'Provided authentication token is expired. Please try signing in again.',
+    },
+  },
+}
+
+const revoked401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: { error: { code: 'invalid_api_key', message: 'invalidated oauth token' } },
+}
+
+test('Codex 401 token-expired rotates the access token and retries the same hop', async (t) => {
+  let hops = 0
+  const refreshCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async (args) => {
+      refreshCalls.push(args)
+      return {
+        ok: true,
+        access_token: 'at-rotated-2',
+        refresh_token: 'rt-kept',
+        expires_at: Date.now() + 240 * 3600_000,
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0].refreshToken, 'test-only')
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-rotated-2')
+})
+
+test('Codex 401 revoked does not rotate or retry', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return revoked401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: 'should-not-happen' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  assert.equal(hops, 1)
+  assert.equal(refreshCalls, 0)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+})
+
+test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => ({ ok: false, error: 'refresh_failed' }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  assert.equal(hops, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+})
+
+test('Codex token-expired retry happens once even when the retry is still 401', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: `at-rotated-${refreshCalls}`, refresh_token: 'rt-kept' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  assert.equal(hops, 2)
+  assert.equal(refreshCalls, 1)
 })
