@@ -202,6 +202,8 @@ const INFERENCE_ERROR_CODES = new Set([
   'gemini_native_bridge_timeout',
 ])
 const INFERENCE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
+// Google tier id (g1-ultra-tier, g1-ultra-lite-tier, ...): the only field that separates Ultra plans.
+const PLAN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const FAILURE = 'gemini_host_unavailable'
 const PROTOCOL_ERROR = 'gemini_host_protocol_error'
 const SOCKET_ERRORS = new Map([
@@ -707,6 +709,7 @@ function accountView(account) {
     project_id: text(account.project_id),
     region: text(account.region),
     plan: text(account.plan),
+    ...(typeof account.plan_id === 'string' && PLAN_ID.test(account.plan_id) ? { plan_id: account.plan_id } : {}),
     expires_at: text(account.expires_at),
     ...(eligibility ? { eligibility } : {}),
     ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),

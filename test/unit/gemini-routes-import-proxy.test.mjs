@@ -355,6 +355,7 @@ test('panel test-chat status and environment view surface actual sanitized upstr
                 project_id: 'aicode-consumers',
                 region: null,
                 plan: 'Google AI Pro',
+                plan_id: 'g1-pro-tier',
                 expires_at: null,
                 eligibility: 'ineligible',
                 upstream_reason: 'TOS_VIOLATION',
@@ -398,6 +399,7 @@ test('panel test-chat status and environment view surface actual sanitized upstr
   const listRes = await run('GET', root)
   assert.equal(listRes.status, 200)
   const env = listRes.body.data.environments[0]
+  assert.equal(env.account.plan_id, 'g1-pro-tier')
   assert.equal(env.account.upstream_reason, 'TOS_VIOLATION')
   assert.equal(env.account.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
   assert.equal(env.account.validation_url, undefined)

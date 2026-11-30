@@ -37,6 +37,7 @@ import {
   geminiInferenceErrorLabel,
   geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -620,7 +621,9 @@ function ProdCell({ vm }: { vm: Vm }) {
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const tier = claudeTier(vm)
-  const plan = vm.gemini ? vm.gemini.account?.plan || 'Gemini' : tier.label
+  const plan = vm.gemini
+    ? geminiPlanLabel(vm.gemini.account) || 'Gemini'
+    : tier.label
   const crag =
     (vm.resolved_dataplane ?? vm.dataplane) === 'crag' ||
     vm.gemini?.auth_method === 'oauth'
