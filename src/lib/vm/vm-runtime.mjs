@@ -30,6 +30,8 @@ import { workerPaths as transportWorkerPaths } from '../transport/go-worker-clie
 import {
   activeCragManifestForSlot,
   assertCliHopAllowed,
+  isNativeMultisessionSlot,
+  NATIVE_MULTISESSION_PROFILE,
   resolveKernelDataplane,
   resolveCragKernelVersion,
   resolveOfficialCcInference,
@@ -567,7 +569,7 @@ export function cragDockerSandboxArgs(vm, routing = {}, options = {}) {
   const crag =
     !isCodexVm(vm) && resolveKernelDataplane(vm, routing) === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
   if (!crag) return ['--security-opt', 'no-new-privileges']
-  if (isV4CustomOsDockerSlot(vm, routing, options)) {
+  if (isV4CustomOsDockerSlot(vm, routing, options) && !isNativeMultisessionSlot(vm, routing, options)) {
     return ['--security-opt', 'no-new-privileges', '--init']
   }
   const profile = cragDockerAppArmorProfile(options)
@@ -637,7 +639,7 @@ export function nativeSlotSandboxNeedsRecreate(existing, vm, routing = {}, optio
   )
     return false
   const opts = existing.securityOpts || []
-  if (isV4CustomOsDockerSlot(vm, routing, options)) {
+  if (isV4CustomOsDockerSlot(vm, routing, options) && !isNativeMultisessionSlot(vm, routing, options)) {
     const hasLegacyOverride = opts.some(
       (option) => String(option).startsWith('seccomp=') || String(option).startsWith('apparmor='),
     )
@@ -1638,6 +1640,11 @@ export function buildKvmRunArgs({
     resolvedAgentToken = ensureSlotAgentToken(kvmDir)
   }
   const env = kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing })
+  if (isNativeMultisessionSlot(vm, routing)) {
+    const limits = slotCreationLimits(vm, routing)
+    env.push(`CRAG_SHM_PROFILE=${NATIVE_MULTISESSION_PROFILE}`)
+    if (limits.memoryHighMiB) env.push(`CRAG_MEMORY_HIGH_MIB=${limits.memoryHighMiB}`)
+  }
   const customMounts = []
   if (customKvm) {
     const resolvedStoreMode = String(storeMode || process.env.KIN_KVM_STORE_MODE || DEFAULT_KVM_STORE_MODE).trim()
@@ -1781,15 +1788,27 @@ export function buildKvmRunArgs({
   ]
 }
 
+/** Profile-specific env vars for explicitly authorized `native_multisession` slots. */
+export function cragSlotProfileEnvArgs(vm, routing = {}, options = null) {
+  if (isCodexVm(vm) || !isNativeMultisessionSlot(vm, routing, options)) return []
+  const limits = slotCreationLimits(vm, routing, options)
+  return [
+    '-e',
+    `CRAG_SHM_PROFILE=${NATIVE_MULTISESSION_PROFILE}`,
+    ...(limits.memoryHighMiB ? ['-e', `CRAG_MEMORY_HIGH_MIB=${limits.memoryHighMiB}`] : []),
+  ]
+}
+
 /** Creation-only resources: restarting an existing container does not change its limits. */
-export function dockerSlotResourceArgs(vm, routing) {
-  const { memory, pids } = slotCreationLimits(vm, routing)
+export function dockerSlotResourceArgs(vm, routing, options = null) {
+  const { memory, pids, memoryHigh } = slotCreationLimits(vm, routing, options)
   const cpus = slotDockerCpus(vm)
   return [
     '--memory',
     memory,
     '--memory-swap',
     memory,
+    ...(memoryHigh ? ['--memory-reservation', memoryHigh] : []),
     '--pids-limit',
     String(pids),
     ...(cpus > 0 ? ['--cpus', String(cpus)] : []),
@@ -2185,6 +2204,7 @@ async function startVmRuntimeAdmitted(
       gid: Number(GID),
       hostOf,
     })
+    const nativeMultisession = !codex && isNativeMultisessionSlot(vm, resolvedRouting, { capabilities: activeCragCaps })
     args = [
       'docker',
       'run',
@@ -2196,7 +2216,7 @@ async function startVmRuntimeAdmitted(
       ...slotNet.args,
       '--restart',
       slotRestartPolicy(vm, resolvedRouting),
-      ...dockerSlotResourceArgs(vm, resolvedRouting),
+      ...dockerSlotResourceArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       '--user',
       runtimeUser(vm),
       ...(typeof process.getuid === 'function' && process.getuid() === 0
@@ -2204,7 +2224,7 @@ async function startVmRuntimeAdmitted(
         : ['--group-add', String(process.getgid())]),
       '--read-only',
       '--tmpfs',
-      '/tmp:rw,noexec,nosuid,size=32m',
+      `/tmp:rw,noexec,nosuid,size=${nativeMultisession ? '64m' : '32m'}`,
       ...cragDockerSandboxArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       '--cap-drop',
       'ALL',
@@ -2252,6 +2272,7 @@ async function startVmRuntimeAdmitted(
       `KIN_VM_NAME=${slotName}`,
       '-e',
       `KIN_VM_OS=${kernel}`,
+      ...cragSlotProfileEnvArgs(vm, resolvedRouting, { capabilities: activeCragCaps }),
       ...(process.env.KIN_VM_HOST_GATEWAY === '1' ? ['--add-host', 'host.docker.internal:host-gateway'] : []),
       '--dns',
       '8.8.8.8',

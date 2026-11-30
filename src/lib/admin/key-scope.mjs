@@ -1096,3 +1096,85 @@ export function filterModelsForPoolAccess(
     }),
   )
 }
+
+export const AGENT_SESSION_SCOPES = Object.freeze(['agent:sessions', 'agent_sessions', 'native_multisession'])
+
+export function parseKeyScopes(value) {
+  return parseAllowedVms(value).map((scope) => scope.toLowerCase())
+}
+
+function configuredAgentSessionAllowlist(routing, env) {
+  const fromRouting = parseAllowedIds(
+    routing?.agent_sessions?.allowed_key_ids ?? routing?.inference?.agent_sessions_allowed_key_ids,
+  )
+  const fromEnv = parseAllowedIds(env?.KIN_AGENT_SESSIONS_ALLOWLIST_KEYS)
+  return new Set([...fromRouting, ...fromEnv])
+}
+
+/**
+ * Strict fail-closed authorization for `POST /v1/agent/sessions`.
+ * Ordinary API keys (and un-allowlisted master/panel callers) are DENIED (403)
+ * unless explicitly granted by per-key scope/flag or allowlist config.
+ */
+export function keyAllowsAgentSessions(req, { routing = null, env = process.env } = {}) {
+  const denied = (code = 'agent_sessions_forbidden', message = 'API key is not authorized for /v1/agent/sessions') => ({
+    allowed: false,
+    code,
+    message,
+  })
+  if (!req || typeof req !== 'object') return denied()
+
+  if (req.apiKeyKind === 'managed' || req.apiKeyRecord) {
+    const rec = req.apiKeyRecord
+    if (!rec || typeof rec !== 'object') return denied()
+    const groupType = normalizeGroupType(rec.group_type, { fallback: 'all' }) || 'all'
+    if (groupType === 'gemini' || groupType === 'openai') {
+      return denied('key_group_mismatch', 'This key cannot access Claude agent sessions')
+    }
+    const category = normalizeKeyCategory(rec.category, { fallback: 'oauth' }) || 'oauth'
+    if (category === 'api') {
+      return denied('agent_sessions_forbidden', 'API-only key is not authorized for CRAG agent sessions')
+    }
+    if (rec.allow_agent_sessions === false || rec.agent_sessions === false) {
+      return denied()
+    }
+    if (
+      rec.allow_agent_sessions === true ||
+      rec.allow_agent_sessions === 1 ||
+      rec.agent_sessions === true ||
+      rec.agent_sessions === 1
+    ) {
+      return { allowed: true, reason: 'key_flag' }
+    }
+    const scopes = parseKeyScopes(rec.scopes ?? rec.allowed_scopes)
+    if (scopes.some((s) => AGENT_SESSION_SCOPES.includes(s))) {
+      return { allowed: true, reason: 'key_scope' }
+    }
+    const allowlist = configuredAgentSessionAllowlist(routing, env)
+    if (rec.id && allowlist.has(String(rec.id).trim())) {
+      return { allowed: true, reason: 'key_allowlist' }
+    }
+    return denied()
+  }
+
+  if (req.apiKeyKind === 'master') {
+    if (routing?.agent_sessions?.allow_master === false) return denied()
+    if (
+      routing?.agent_sessions?.allow_master === true ||
+      env?.KIN_AGENT_SESSIONS_ALLOW_MASTER === '1' ||
+      req.agentSessionsAllowed === true
+    ) {
+      return { allowed: true, reason: 'master_allowlisted' }
+    }
+    return denied()
+  }
+
+  if (req.panelRole === 'admin') {
+    if (routing?.agent_sessions?.allow_panel_admin === true || env?.KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN === '1') {
+      return { allowed: true, reason: 'panel_admin_allowlisted' }
+    }
+    return denied()
+  }
+
+  return denied()
+}

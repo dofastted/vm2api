@@ -45,8 +45,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.11.30-crag-4.0.0',
+    label: '4.0.0（推荐）V5.1 native_shm 双平面接管、overmount+NetNS 沙箱与 Panel-SSOT 凭据同步',
+    size: 169859835,
+    manifestSha256: '4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2',
+    sha256: '9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a',
+  },
+  {
     tag: 'payload-2026.11.28-crag-3.1.31',
-    label: '3.1.31（推荐）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
+    label: '3.1.31（历史·V4 Headless Bridge）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
     size: 168956657,
     manifestSha256: '270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0',
     sha256: '58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9',

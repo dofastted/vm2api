@@ -42,6 +42,7 @@ import {
   CONTAINER_CLI_NODE_BIN,
   isHeadlessBridgeCaps,
   KERNEL_NATIVE_SLOT_COUNT,
+  NATIVE_MULTISESSION_PROFILE,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
   LOCAL_CRAG_CLAUDE,
@@ -52,6 +53,7 @@ import {
   resolveCragKernelVersion,
   resolveKernelDataplane,
   resolveSlotPersonaPreset,
+  resolveSlotShmProfile,
 } from '../vm/slot-engine.mjs'
 import {
   ensureOfficialCredentialLink,
@@ -74,7 +76,7 @@ import { kvmCragAppArmorCommand } from '../vm/kvm-crag-apparmor.mjs'
 import { clearKvmCragSubscription } from '../vm/kvm-crag-subscription.mjs'
 import { createKvmSlotAgentClient, readSlotAgentToken, syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
 import { workerPaths } from './go-worker-client.mjs'
-import { effectiveSlotCount } from '../vm/slot-capacity.mjs'
+import { effectiveSlotCount, resolveNativeMultisessionCapacity } from '../vm/slot-capacity.mjs'
 
 /**
  * The native host is authenticated separately from account scheduling readiness.
@@ -1602,7 +1604,14 @@ export function writeKernelConfig(
     ...(wireProfileReadonlyDir !== undefined ? { wireProfileReadonlyDir } : {}),
   })
   const claudeBin = resolvedClaude.bin
-  const capacityOptions = activeCragManifest?.capabilities ? { capabilities: activeCragManifest.capabilities } : null
+  const shmProfile = resolveSlotShmProfile(target, kernelRouting)
+  const capacityOptions =
+    activeCragManifest?.capabilities || shmProfile === NATIVE_MULTISESSION_PROFILE
+      ? {
+          ...(activeCragManifest?.capabilities ? { capabilities: activeCragManifest.capabilities } : {}),
+          ...(shmProfile === NATIVE_MULTISESSION_PROFILE ? { shmProfile } : {}),
+        }
+      : null
   const tz = String(timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || '').trim()
   const loc = String(locale || target.locale || target.fingerprint?.locale || previous.locale || '').trim()
   const defaultCacheTtl = routing != null ? cacheTtlFromRouting(routing) : normalizeCacheTtl(previous.default_cache_ttl)
@@ -1681,6 +1690,11 @@ export function writeKernelConfig(
     config.asset_dir = '/run/kin/crag-native-assets'
     config.work_dir = '/run/kin/work'
     config.cli_version = ''
+    if (shmProfile === NATIVE_MULTISESSION_PROFILE) {
+      const multisessionCap = resolveNativeMultisessionCapacity(target, kernelRouting)
+      config.shm_profile = NATIVE_MULTISESSION_PROFILE
+      config.memory_high_mib = multisessionCap.memoryHighMiB
+    }
     const slotCustomOs =
       resolvedClaude.customOs ||
       resolvedClaude.sharedStore ||
@@ -1778,7 +1792,9 @@ export function writeKernelConfig(
     sessionPolicyChanged:
       changed &&
       config.runtime_variant === 'crag-v2' &&
-      (previous.session_slots !== config.session_slots || previous.prewarm_enabled !== config.prewarm_enabled),
+      (previous.session_slots !== config.session_slots ||
+        previous.prewarm_enabled !== config.prewarm_enabled ||
+        (previous.shm_profile || '') !== (config.shm_profile || '')),
     persona_preset: config.persona_preset,
   }
 }

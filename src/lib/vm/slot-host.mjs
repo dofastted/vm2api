@@ -104,9 +104,14 @@ import { isCustomKvmMode } from './custom-os-runtime.mjs'
 import { resolveSlotAgentConnection, syncCustomKvmSlotFiles } from './kvm-slot-agent-client.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
 import { stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
+import { triggerRustKernelCredentialsSync } from '../transport/rust-kernel-client.mjs'
 import { readLocalSlotSeedFiles } from './slot-seed.mjs'
 
 const noop = async () => ({ skipped: true })
+const syncLocalCredentials = async (vm, slotDir) => {
+  triggerRustKernelCredentialsSync(vm, slotDir)
+  return { skipped: true }
+}
 
 async function isLocalSlotContainerRunning(vm, { dockerApi = localDocker, inspect = inspectContainerOrNull } = {}) {
   const name = vm?.runtime?.container_name || (vm?.id ? containerName(vm.id) : '')
@@ -166,6 +171,11 @@ export async function pushCustomKvmSlotCredentials(vm, slotDir, deps = {}) {
       synced?.message || 'Failed to sync credentials to custom-erofs KVM guest',
     )
   }
+  triggerRustKernelCredentialsSync(
+    vm,
+    slotDir,
+    deps.notifyKernelCredentialsSync ? { notify: deps.notifyKernelCredentialsSync } : undefined,
+  )
   return { pushed: true, synced: synced.synced || ['credentials'] }
 }
 
@@ -263,8 +273,8 @@ const LOCAL_HOST = Object.freeze({
     }
   },
   queueSyncRun: () => null,
-  syncCredentials: noop,
-  onImport: noop,
+  syncCredentials: syncLocalCredentials,
+  onImport: syncLocalCredentials,
   afterRefresh: noop,
 })
 
@@ -341,8 +351,16 @@ function nodeHost(nodeId) {
       return bytes?.toString('utf8') || ''
     },
     queueSyncRun: (vm, slotDir) => queueSlotPush(vm, slotDir, ['run']),
-    syncCredentials: (vm, slotDir) => pushSlotCredentials(vm, slotDir),
-    onImport: (vm, slotDir) => pushSlotCredentials(vm, slotDir),
+    syncCredentials: async (vm, slotDir) => {
+      const result = await pushSlotCredentials(vm, slotDir)
+      triggerRustKernelCredentialsSync(vm, slotDir)
+      return result
+    },
+    onImport: async (vm, slotDir) => {
+      const result = await pushSlotCredentials(vm, slotDir)
+      triggerRustKernelCredentialsSync(vm, slotDir)
+      return result
+    },
     afterRefresh: noop,
   }
 }
