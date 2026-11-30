@@ -607,6 +607,144 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
 }
 
 #[tokio::test]
+async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_affecting_normal_routing()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("pool_claude"),
+                    members: vec![member_cfg(
+                        "claude_vm:vm_off",
+                        NodeType::ClaudeVm,
+                        "vm_off",
+                        1,
+                    )],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("pool_gemini"),
+                    members: vec![member_cfg(
+                        "gemini_env:gem_off",
+                        NodeType::GeminiEnv,
+                        "gem_off",
+                        1,
+                    )],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm_off",
+                    NodeType::ClaudeVm,
+                    "vm_off",
+                    Provider::Anthropic,
+                    5,
+                    1,
+                    1,
+                ),
+                node_cfg(
+                    "gemini_env:gem_off",
+                    NodeType::GeminiEnv,
+                    "gem_off",
+                    Provider::Google,
+                    5,
+                    1,
+                    1,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm_off"),
+                schedulable: Some(false),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:gem_off"),
+                schedulable: Some(false),
+                ..Default::default()
+            },
+        ],
+    });
+
+    // Normal traffic must still exclude unschedulable nodes.
+    let normal_claude = base_req("nc1", "pool_claude", "m", ModelFamily::Claude, "s1", None);
+    assert_eq!(
+        eng.acquire(normal_claude).await.err().unwrap().code(),
+        ErrorCode::PoolExhausted
+    );
+    let normal_gem = base_req(
+        "ng1",
+        "pool_gemini",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "s2",
+        None,
+    );
+    assert_eq!(
+        eng.acquire(normal_gem).await.err().unwrap().code(),
+        ErrorCode::PoolExhausted
+    );
+
+    // Admin diagnostic pin succeeds on unschedulable Claude and Gemini slots.
+    let mut pin_claude = base_req("pc1", "pool_claude", "m", ModelFamily::Claude, "s3", None);
+    pin_claude.is_admin_diagnostic = true;
+    pin_claude.pin_node_key = Some(CompactString::const_new("claude_vm:vm_off"));
+    let rc = eng.acquire(pin_claude).await.unwrap();
+    assert_eq!(rc.selected_node.node_key, "claude_vm:vm_off");
+    release_ok(&eng, &rc.lease_id);
+
+    let mut pin_gem = base_req(
+        "pg1",
+        "pool_gemini",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "s4",
+        None,
+    );
+    pin_gem.is_admin_diagnostic = true;
+    pin_gem.pin_node_key = Some(CompactString::const_new("gemini_env:gem_off"));
+    let rg = eng.acquire(pin_gem).await.unwrap();
+    assert_eq!(rg.selected_node.node_key, "gemini_env:gem_off");
+    // Put gem_off into cooldown via a 429 release; admin diagnostic pin on Gemini must still probe it.
+    eng.release(ReleaseRequest {
+        lease_id: rg.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("quota".to_owned()),
+        retry_after_sec: Some(60),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    let mut pin_gem_cooled = base_req(
+        "pg2",
+        "pool_gemini",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "s5",
+        None,
+    );
+    pin_gem_cooled.is_admin_diagnostic = true;
+    pin_gem_cooled.pin_node_key = Some(CompactString::const_new("gemini_env:gem_off"));
+    let rg2 = eng.acquire(pin_gem_cooled).await.unwrap();
+    assert_eq!(rg2.selected_node.node_key, "gemini_env:gem_off");
+    release_ok(&eng, &rg2.lease_id);
+}
+
+#[tokio::test]
 async fn admission_records_all_exclusion_reasons() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     let mut n_disabled = node_cfg(

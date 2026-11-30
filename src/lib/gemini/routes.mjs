@@ -318,6 +318,20 @@ export function isGeminiPanelPath(value) {
   return value === PANEL_PATH || value.startsWith(`${PANEL_PATH}/`)
 }
 
+/**
+ * Resolve a master-key diagnostic pin header (`x-kin-pin-vm`, `x-kin-vm-id`, or `x-kin-vm`)
+ * to a validated Gemini environment ID. Non-master keys are always ignored (returns null).
+ */
+export function parseMasterPinnedGeminiEnvId(req) {
+  if (req?.apiKeyKind !== 'master') return null
+  const raw = String(
+    req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'] || req?.headers?.['x-kin-vm'] || '',
+  ).trim()
+  if (!raw) return null
+  const stripped = raw.replace(/^(?:gemini_env|gemini):/i, '')
+  return validId(stripped) ? stripped : null
+}
+
 const GEMINI_GENERATE_PATH_RE = /^\/(v1beta|v1)\/models\/([^/:]+):(generateContent|streamGenerateContent)$/
 const GEMINI_MODEL_GET_PATH_RE = /^\/(v1beta|v1)\/models\/([^/:]+)$/
 
@@ -1408,6 +1422,141 @@ export function createGeminiTerminal({ proxyPool, geminiOwnersRepo = null, callH
   })
 }
 
+const PANEL_TEST_RUN_TTL_MS = 10 * 60 * 1000
+const PANEL_TEST_RUN_TIMEOUT_MS = 180 * 1000
+const PANEL_TEST_RUN_MAX_TEXT_BYTES = 1024 * 1024
+
+function mapPublicErrorToRunCode(rawCode, status) {
+  const code = typeof rawCode === 'string' ? rawCode.trim() : ''
+  if (code && Object.hasOwn(RUN_ERRORS, code)) return code
+  if (code === 'upstream_rate_limit' || code === 'gemini_pool_overloaded' || status === 429) {
+    return 'gemini_quota_exhausted'
+  }
+  if (code === 'upstream_auth' || status === 401) return 'gemini_oauth_required'
+  if (code === 'upstream_timeout' || status === 504 || status === 408) return 'gemini_inference_timeout'
+  if (code === 'upstream_empty_stream') return 'gemini_inference_invalid_output'
+  if (code === 'slot_busy' || code === 'node_busy' || code === 'pinned_node_unavailable') {
+    return 'gemini_operation_busy'
+  }
+  if (code === 'kernel_unavailable') return 'gemini_native_worker_unavailable'
+  if (code === 'upstream_network') return 'gemini_proxy_error'
+  if (code === 'upstream_overloaded' || status === 529 || status === 503) return 'gemini_upstream_unavailable'
+  if (code === 'model_not_found' || status === 404) return 'gemini_model_unavailable'
+  if (status === 403) return 'gemini_account_ineligible'
+  return 'gemini_inference_failed'
+}
+
+function extractGeminiLoopbackError(status, payload) {
+  const err = payload?.error && typeof payload.error === 'object' ? payload.error : {}
+  const details = Array.isArray(err.details) ? err.details : []
+  const errorInfo =
+    details.find((d) => d && typeof d === 'object' && typeof d.reason === 'string' && d.reason.trim()) || null
+  const meta = errorInfo?.metadata && typeof errorInfo.metadata === 'object' ? errorInfo.metadata : {}
+  const rawCode =
+    (typeof errorInfo?.reason === 'string' && errorInfo.reason.trim()) ||
+    (typeof err.code === 'string' && err.code.trim()) ||
+    ''
+  const code = mapPublicErrorToRunCode(rawCode, status)
+  const out = { code }
+  if (typeof err.message === 'string' && err.message.trim()) out.message = err.message.trim()
+  if (typeof meta.upstream_reason === 'string' && meta.upstream_reason.trim()) {
+    out.upstream_reason = meta.upstream_reason.trim()
+  }
+  if (typeof meta.validation_url === 'string' && meta.validation_url.trim()) {
+    out.validation_url = meta.validation_url.trim()
+  }
+  if (typeof meta.appeal_url === 'string' && meta.appeal_url.trim()) {
+    out.appeal_url = meta.appeal_url.trim()
+  }
+  return out
+}
+
+function parseGeminiSseChunkIntoRun(rawJson, run) {
+  let payload
+  try {
+    payload = JSON.parse(rawJson)
+  } catch {
+    return
+  }
+  if (!payload || typeof payload !== 'object') return
+  if (payload.error && typeof payload.error === 'object') {
+    run.sseError = extractGeminiLoopbackError(Number(payload.error.code) || 502, payload)
+    return
+  }
+  const response = payload.response && typeof payload.response === 'object' ? payload.response : payload
+  if (response.error && typeof response.error === 'object') {
+    run.sseError = extractGeminiLoopbackError(Number(response.error.code) || 502, response)
+    return
+  }
+  const candidates = Array.isArray(response.candidates) ? response.candidates : []
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue
+    const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : []
+    for (const part of parts) {
+      if (!part || typeof part !== 'object' || typeof part.text !== 'string' || !part.text) continue
+      if (part.thought === true) continue
+      const next = run.text + part.text
+      if (Buffer.byteLength(next, 'utf8') <= PANEL_TEST_RUN_MAX_TEXT_BYTES) {
+        run.text = next
+      }
+    }
+    const finish = candidate.finishReason
+    if (finish && finish !== 'FINISH_REASON_UNSPECIFIED') {
+      run.sawFinish = true
+    }
+  }
+  const meta = response.usageMetadata
+  if (meta && typeof meta === 'object') {
+    const promptTokens = Number.isFinite(Number(meta.promptTokenCount))
+      ? Math.max(0, Math.trunc(meta.promptTokenCount))
+      : 0
+    const cached = Math.min(
+      promptTokens,
+      Number.isFinite(Number(meta.cachedContentTokenCount)) ? Math.max(0, Math.trunc(meta.cachedContentTokenCount)) : 0,
+    )
+    const candTokens = Number.isFinite(Number(meta.candidatesTokenCount))
+      ? Math.max(0, Math.trunc(meta.candidatesTokenCount))
+      : 0
+    const thoughtTokens = Number.isFinite(Number(meta.thoughtsTokenCount))
+      ? Math.max(0, Math.trunc(meta.thoughtsTokenCount))
+      : 0
+    const total = Number.isFinite(Number(meta.totalTokenCount)) ? Math.max(0, Math.trunc(meta.totalTokenCount)) : 0
+    run.usage = {
+      input_tokens: Math.max(0, promptTokens - cached),
+      output_tokens: candTokens + thoughtTokens,
+      ...(cached > 0 ? { cache_read_tokens: cached } : {}),
+      total_tokens: total || promptTokens + candTokens + thoughtTokens,
+    }
+  }
+}
+
+function loopbackHttpPost(rawUrl, { headers, body, signal }) {
+  const target = new URL(rawUrl)
+  if (target.protocol !== 'http:') throw new Error('loopback requires http')
+  const payload = Buffer.from(String(body || ''), 'utf8')
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port || 80,
+        path: `${target.pathname}${target.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'content-length': payload.byteLength,
+          connection: 'close',
+        },
+        agent: false,
+        signal,
+      },
+      (res) => resolve(res),
+    )
+    req.once('error', reject)
+    req.write(payload)
+    req.end()
+  })
+}
+
 export function createGeminiPanelHandler({
   json,
   readBody,
@@ -1427,6 +1576,7 @@ export function createGeminiPanelHandler({
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
+  testChatLoopback = null,
   now = Date.now,
 }) {
   const maintenance = createGeminiMaintenanceHandler({ json, readBody })
@@ -1450,6 +1600,236 @@ export function createGeminiPanelHandler({
     }
   // Last good inventory per owner filter, so one tenant's view never answers another's.
   const lastGoodInventory = new Map()
+  // Managed loopback test-chat runs (keyed by environment id) that go through the full
+  // public single-call Gemini entry point (`/v1beta/models/<model>:streamGenerateContent?alt=sse`)
+  // so every panel test-chat follows Antigravity V2 admission/normalization and logs to requestLog.
+  const panelTestRuns = new Map()
+  const resolveTestChatLoopback = () => {
+    const raw = typeof testChatLoopback === 'function' ? testChatLoopback() : testChatLoopback
+    if (!raw || typeof raw !== 'object') return null
+    const baseUrl = String(raw.baseUrl || '')
+      .trim()
+      .replace(/\/$/, '')
+    const apiKey = String(raw.apiKey || '').trim()
+    if (!baseUrl || !apiKey) return null
+    return { baseUrl, apiKey, fetchImpl: typeof raw.fetchImpl === 'function' ? raw.fetchImpl : null }
+  }
+  const pruneExpiredPanelTestRuns = () => {
+    const ts = now()
+    for (const [envId, run] of panelTestRuns.entries()) {
+      if (run.deadline <= ts) {
+        try {
+          run.controller?.abort?.()
+        } catch {}
+        panelTestRuns.delete(envId)
+      }
+    }
+  }
+  const startPanelLoopbackTestRun = ({ envId, model, prompt, target }) => {
+    pruneExpiredPanelTestRuns()
+    const prev = panelTestRuns.get(envId)
+    if (prev) {
+      prev.cancelled = true
+      try {
+        prev.controller?.abort?.()
+      } catch {}
+      panelTestRuns.delete(envId)
+    }
+    const runId = crypto.randomBytes(16).toString('hex')
+    const controller = new AbortController()
+    const timeoutTimer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        run.timedOut = true
+        controller.abort()
+      }
+    }, PANEL_TEST_RUN_TIMEOUT_MS)
+    if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref()
+    const run = {
+      id: runId,
+      envId,
+      model,
+      state: 'running',
+      text: '',
+      usage: null,
+      error: null,
+      sseError: null,
+      sawFinish: false,
+      cancelled: false,
+      timedOut: false,
+      controller,
+      deadline: now() + PANEL_TEST_RUN_TTL_MS,
+    }
+    panelTestRuns.set(envId, run)
+
+    const url = `${target.baseUrl}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
+    const reqHeaders = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      authorization: `Bearer ${target.apiKey}`,
+      'x-api-key': target.apiKey,
+      'x-kin-pin-vm': envId,
+      'x-kin-vm': `gemini:${envId}`,
+      'user-agent': 'kin-console-test/1.0',
+    }
+    // Single-turn standard Gemini payload with no session seed -> triggers
+    // validateAntigravityTargetAdmission + canonicalizeInboundForAntigravity + X-Craggemini-Session-Ephemeral: 1.
+    const reqBody = JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    })
+
+    const finishRun = () => {
+      clearTimeout(timeoutTimer)
+      run.deadline = now() + PANEL_TEST_RUN_TTL_MS
+    }
+
+    const consumeStreamText = (chunkText, state) => {
+      state.buf += chunkText
+      for (;;) {
+        const idx = state.buf.indexOf('\n')
+        if (idx < 0) break
+        let line = state.buf.slice(0, idx)
+        state.buf = state.buf.slice(idx + 1)
+        if (line.endsWith('\r')) line = line.slice(0, -1)
+        if (!line) {
+          if (state.dataLines.length) {
+            const raw = state.dataLines.join('\n').trim()
+            state.dataLines = []
+            if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
+          }
+          continue
+        }
+        if (line.startsWith('data:')) {
+          const val = line.slice(5)
+          state.dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+        }
+      }
+    }
+
+    const finalizeStream = (state) => {
+      if (state.buf) consumeStreamText('\n', state)
+      if (state.dataLines.length) {
+        const raw = state.dataLines.join('\n').trim()
+        state.dataLines = []
+        if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
+      }
+      if (run.cancelled) return
+      if (run.sseError) {
+        run.state = 'failed'
+        run.error = run.sseError
+        return
+      }
+      if (!run.text.trim() && !run.sawFinish) {
+        run.state = 'failed'
+        run.error = { code: 'gemini_inference_invalid_output' }
+        return
+      }
+      run.state = 'completed'
+    }
+
+    const execute = async () => {
+      try {
+        if (target.fetchImpl) {
+          const res = await target.fetchImpl(url, {
+            method: 'POST',
+            headers: reqHeaders,
+            body: reqBody,
+            signal: controller.signal,
+          })
+          const status = Number(res?.status) || 502
+          const ctype = String(res?.headers?.get?.('content-type') || '').toLowerCase()
+          if (status < 200 || status >= 300) {
+            let errPayload = null
+            try {
+              errPayload = await res.json()
+            } catch {
+              try {
+                const txt = await res.text()
+                errPayload = txt ? { error: { message: txt.slice(0, 600) } } : null
+              } catch {}
+            }
+            if (!run.cancelled) {
+              run.state = 'failed'
+              run.error = extractGeminiLoopbackError(status, errPayload)
+            }
+            return
+          }
+          if (!ctype.includes('text/event-stream')) {
+            const bodyJson = await res.json().catch(() => null)
+            if (bodyJson) parseGeminiSseChunkIntoRun(JSON.stringify(bodyJson), run)
+            finalizeStream({ buf: '', dataLines: [] })
+            return
+          }
+          const sseState = { buf: '', dataLines: [] }
+          const reader = res.body?.getReader?.()
+          if (reader) {
+            const dec = new TextDecoder()
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              consumeStreamText(dec.decode(value, { stream: true }), sseState)
+            }
+            const tail = dec.decode()
+            if (tail) consumeStreamText(tail, sseState)
+          } else if (typeof res.text === 'function') {
+            consumeStreamText(await res.text(), sseState)
+          }
+          finalizeStream(sseState)
+          return
+        }
+
+        const res = await loopbackHttpPost(url, {
+          headers: reqHeaders,
+          body: reqBody,
+          signal: controller.signal,
+        })
+        const status = Number(res.statusCode) || 502
+        const ctype = String(res.headers?.['content-type'] || '').toLowerCase()
+        if (status < 200 || status >= 300) {
+          const chunks = []
+          for await (const chunk of res) chunks.push(chunk)
+          const rawText = Buffer.concat(chunks).toString('utf8')
+          let errPayload = null
+          try {
+            errPayload = rawText ? JSON.parse(rawText) : null
+          } catch {
+            errPayload = rawText ? { error: { message: rawText.slice(0, 600) } } : null
+          }
+          if (!run.cancelled) {
+            run.state = 'failed'
+            run.error = extractGeminiLoopbackError(status, errPayload)
+          }
+          return
+        }
+        if (!ctype.includes('text/event-stream')) {
+          const chunks = []
+          for await (const chunk of res) chunks.push(chunk)
+          const rawText = Buffer.concat(chunks).toString('utf8')
+          if (rawText) parseGeminiSseChunkIntoRun(rawText, run)
+          finalizeStream({ buf: '', dataLines: [] })
+          return
+        }
+        const sseState = { buf: '', dataLines: [] }
+        const dec = new TextDecoder()
+        for await (const chunk of res) {
+          consumeStreamText(dec.decode(chunk, { stream: true }), sseState)
+        }
+        const tail = dec.decode()
+        if (tail) consumeStreamText(tail, sseState)
+        finalizeStream(sseState)
+      } catch (err) {
+        if (run.cancelled) return
+        run.state = 'failed'
+        run.error = run.timedOut
+          ? { code: 'gemini_inference_timeout' }
+          : { code: 'gemini_inference_failed', ...(err?.message ? { message: String(err.message).slice(0, 300) } : {}) }
+      } finally {
+        finishRun()
+      }
+    }
+
+    void execute()
+    return { run_id: runId }
+  }
   const inventoryKeyOf = (req) => {
     try {
       const sp = new URL(req?.url || PANEL_PATH, 'http://127.0.0.1').searchParams
@@ -2319,6 +2699,29 @@ export function createGeminiPanelHandler({
       if (runId !== undefined) {
         if (action !== 'test-chat' || !['GET', 'DELETE'].includes(req.method)) return fail(404, 'not_found')
         if (!validRunId(runId)) return fail(400, 'gemini_invalid_run_id')
+        pruneExpiredPanelTestRuns()
+        const localRun = panelTestRuns.get(id)
+        if (localRun && localRun.id === runId) {
+          if (req.method === 'GET') {
+            return ok(
+              runView({
+                state: localRun.state,
+                text: localRun.text,
+                ...(localRun.usage ? { usage: localRun.usage } : {}),
+                ...(localRun.error ? { error: localRun.error } : {}),
+              }),
+            )
+          }
+          localRun.cancelled = true
+          try {
+            localRun.controller?.abort?.()
+          } catch {}
+          panelTestRuns.delete(id)
+          return ok({ cancelled: true })
+        }
+        if (resolveTestChatLoopback()) {
+          throw hostError('gemini_run_not_found', 404)
+        }
         const payload = { id, run_id: runId }
         if (req.method === 'GET') return ok(runView(await callHost('test-chat-status', payload)))
         const result = await callHost('test-chat-cancel', payload)
@@ -2387,9 +2790,27 @@ export function createGeminiPanelHandler({
         if (!model) return fail(400, 'gemini_invalid_model')
         if (!validPrompt(prompt)) return fail(400, 'gemini_invalid_prompt')
         const environment = await readEnvironment(callHost, id)
+        const proxyTarget = boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) })
+        const loopbackTarget = resolveTestChatLoopback()
+        if (loopbackTarget) {
+          if (environment.auth_state !== 'authorized' || environment.oauth_imported === true) {
+            throw hostError('gemini_environment_not_ready', 409)
+          }
+          const envModels = Array.isArray(environment.models) ? environment.models : []
+          if (!envModels.includes(model)) {
+            throw hostError('gemini_model_unavailable', 409)
+          }
+          const started = startPanelLoopbackTestRun({
+            envId: id,
+            model,
+            prompt,
+            target: loopbackTarget,
+          })
+          return ok({ run_id: started.run_id })
+        }
         const result = await callHost('test-chat', {
           id,
-          ...boundProxy(proxyPool, environment, { ownerUserId: envOwnerOf(id) }),
+          ...proxyTarget,
           model,
           prompt,
         })
@@ -3279,6 +3700,8 @@ export function createGeminiPublicHandler({
       })
     }
     const baseGeminiScope = geminiScopeFromReq(req)
+    const pinnedGeminiEnvId = parseMasterPinnedGeminiEnvId(req)
+    const panelDiagnostics = Boolean(pinnedGeminiEnvId)
     const url = new URL(req.url || PUBLIC_PATH, 'http://127.0.0.1')
     const googleModels = url.pathname === '/v1beta/models'
     const singleModelGet = req.method === 'GET' ? parseGeminiModelGetPath(url.pathname) : null
@@ -3567,7 +3990,7 @@ export function createGeminiPublicHandler({
     logBag.session_id = inboundSessionId || THIRD_PARTY_CLIENT_SESSION_ID
     logBag.outbound_session_id = inboundSessionId
 
-    if (keyGroupType === 'all' && !isAntigravityRoutedModel(targetModel)) {
+    if (keyGroupType === 'all' && !panelDiagnostics && !isAntigravityRoutedModel(targetModel)) {
       const msg = 'All-access keys must address Antigravity non-Gemini models with the ag- prefix.'
       logBag.error_code = 'gemini_model_unavailable'
       logBag.error_message = msg
@@ -3694,7 +4117,7 @@ export function createGeminiPublicHandler({
     }
 
     const healthMonitor = typeof getHealthMonitor === 'function' ? getHealthMonitor() : null
-    if (healthMonitor && protocol !== 'gemini-session' && isGeminiSeriesId(targetModel)) {
+    if (healthMonitor && !panelDiagnostics && protocol !== 'gemini-session' && isGeminiSeriesId(targetModel)) {
       const canonicalProtocol = logProtocolName(protocol)
       const healthBody =
         body && typeof body === 'object' && !Array.isArray(body)
@@ -3980,8 +4403,6 @@ export function createGeminiPublicHandler({
           return
         }
         observeGeminiError(error)
-        const panelDiagnostics =
-          req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
         const mapped = publicError(error, { panelDiagnostics })
         logBag.error_code = mapped.loggedCode || mapped.body.error.code
         logBag.error_message = mapped.logMessage || mapped.body.error.message
@@ -4206,10 +4627,19 @@ export function createGeminiPublicHandler({
         originPoolId: poolAccess.originPool?.id || poolAccess.effectivePool?.id || null,
         jevDowngradePoolId,
         noQueue,
-        allowUnprefixedNonGemini: keyGroupType === 'gemini',
+        allowUnprefixedNonGemini: keyGroupType === 'gemini' || panelDiagnostics,
         ...(activeSchedulerRuntime ? { schedulerRuntime: activeSchedulerRuntime } : {}),
-        ...(catalogSnapshot ? { catalogSnapshot } : {}),
+        ...(!panelDiagnostics && catalogSnapshot ? { catalogSnapshot } : {}),
         ...geminiScope,
+        ...(pinnedGeminiEnvId
+          ? {
+              ownerScope: { type: 'any' },
+              pinNodeKey: `gemini_env:${pinnedGeminiEnvId}`,
+              isAdminDiagnostic: true,
+              strictPin: true,
+              allowedEnvIds: [pinnedGeminiEnvId],
+            }
+          : {}),
         onResetStream: resetStreamBuffer,
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
@@ -4309,8 +4739,6 @@ export function createGeminiPublicHandler({
         return
       }
       observeGeminiError(error)
-      const panelDiagnostics =
-        req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
       const mapped = publicError(error, { panelDiagnostics })
       logBag.error_code = mapped.loggedCode || mapped.body.error.code
       logBag.error_message = mapped.logMessage || mapped.body.error.message

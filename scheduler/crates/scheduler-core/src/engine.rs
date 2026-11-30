@@ -1200,19 +1200,29 @@ impl SchedulerEngine {
         {
             let mut st = rt.inner.lock();
 
-            // Re-check health/probe invariants atomically inside the NodeMutable lock
-            if st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok {
+            // Re-check health/probe invariants atomically inside the NodeMutable lock.
+            // Admin diagnostic pins (`is_admin_diagnostic=true` + `pin_node_key`) are explicitly
+            // targeting a single slot for panel test-chat / diagnostics, so unschedulable or
+            // off-hours slots remain testable without toggling `schedulable`. Gemini diagnostic
+            // pins also bypass node/model cooldowns so operators see live upstream results;
+            // concurrency limits are still enforced.
+            let is_admin_pin = req.is_admin_diagnostic
+                && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
+            if !is_admin_pin
+                && (st.permanent_unschedulable || !st.schedulable || !st.active_hours_ok)
+            {
                 return None;
             }
             if cand.is_probe_one {
                 if st.probe_in_flight {
                     return None;
                 }
-            } else if st.node_cooldown_until_ms > now
-                || st
-                    .model_cooldowns
-                    .get(&req.model)
-                    .is_some_and(|mc| mc.until_ms > now)
+            } else if !(is_admin_pin && cand.node_type == scheduler_proto::NodeType::GeminiEnv)
+                && (st.node_cooldown_until_ms > now
+                    || st
+                        .model_cooldowns
+                        .get(&req.model)
+                        .is_some_and(|mc| mc.until_ms > now))
             {
                 return None;
             }

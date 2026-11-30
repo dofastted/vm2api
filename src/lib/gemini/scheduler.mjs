@@ -3519,7 +3519,12 @@ export function createGeminiScheduler({
     completionEvidence: (environment, proxyUrl) =>
       inferenceEvidence.view(environment.id, inferenceEvidenceBinding(environment, proxyUrl)),
 
-    async catalog({ ownerScope = PLATFORM_SCOPE, allowedEnvIds = null, forceRefresh = false } = {}) {
+    async catalog({
+      ownerScope = PLATFORM_SCOPE,
+      allowedEnvIds = null,
+      forceRefresh = false,
+      includeUnschedulable = false,
+    } = {}) {
       if (cragSubscription?.hasSyncPending?.()) {
         await cragSubscription.recover().catch(() => null)
         invalidateCatalogCache()
@@ -3574,7 +3579,7 @@ export function createGeminiScheduler({
         if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
         if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) continue
         const pref = slotPrefs?.resolved?.(environment.id) ?? null
-        if (pref && (pref.schedulable === false || pref.unschedulable != null)) continue
+        if (!includeUnschedulable && pref && (pref.schedulable === false || pref.unschedulable != null)) continue
         if (resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
@@ -3682,6 +3687,7 @@ export function createGeminiScheduler({
       noQueue = false,
       pinNodeKey = null,
       isAdminDiagnostic = false,
+      strictPin = false,
       allowUnprefixedNonGemini = null,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -3760,16 +3766,32 @@ export function createGeminiScheduler({
 
       try {
         signal?.throwIfAborted()
-        if (isBlockedUpstreamGeminiModel(model) || !isGeminiModelEnabled(getGeminiModelPolicy(), model)) {
+        const adminPinNodeKey =
+          isAdminDiagnostic === true && typeof pinNodeKey === 'string' && pinNodeKey.trim() ? pinNodeKey.trim() : null
+        const strictAdminPin = strictPin === true && Boolean(adminPinNodeKey)
+        const activePolicy = getGeminiModelPolicy()
+        const modelAllowedByPolicy =
+          isGeminiModelEnabled(activePolicy, model) ||
+          (strictAdminPin && isGeminiModelEnabled(activePolicy, classifyAntigravityModel(model).public_id))
+        if (isBlockedUpstreamGeminiModel(model) || !modelAllowedByPolicy) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
         }
-        const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
-        const effectiveAllowedEnvIds = isManagedPool ? null : allowedEnvIds
+        const pinnedEnvId = strictAdminPin
+          ? adminPinNodeKey.startsWith('gemini_env:')
+            ? adminPinNodeKey.slice('gemini_env:'.length)
+            : adminPinNodeKey
+          : null
+        const isManagedPool = !pinnedEnvId && Boolean(poolAccess && poolAccess.legacy === false)
+        const effectiveAllowedEnvIds = pinnedEnvId ? [pinnedEnvId] : isManagedPool ? null : allowedEnvIds
         const defaultEffort = isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null
         const rawCatalog =
-          catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
+          !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
             ? catalogSnapshot
-            : await this.catalog({ ownerScope, allowedEnvIds: effectiveAllowedEnvIds })
+            : await this.catalog({
+                ownerScope,
+                allowedEnvIds: effectiveAllowedEnvIds,
+                includeUnschedulable: Boolean(pinnedEnvId),
+              })
         const accountAllowedByScope = (account) => {
           if (!account?.id) return false
           if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) return false
@@ -3777,7 +3799,7 @@ export function createGeminiScheduler({
           return true
         }
         const catalog =
-          catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
+          !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
             ? {
                 ...rawCatalog,
                 accounts: rawCatalog.accounts.filter(accountAllowedByScope),
@@ -4024,7 +4046,7 @@ export function createGeminiScheduler({
           sessionId: resolvedSessionId,
           sessionIdSource: inboundIdentity?.sessionSource || null,
           parentSessionId: inboundIdentity?.parentSessionId || null,
-          isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe),
+          isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe || sessionEphemeral || adminPinNodeKey),
           noQueue: noQueue === true,
         }
 
@@ -4032,8 +4054,7 @@ export function createGeminiScheduler({
         // Normal non-admin requests NEVER pass `pinNodeKey` (Rust enforces `is_admin_diagnostic=true`
         // and rejects non-admin pins with 403 `forbidden`). Tool continuations and `previous_response_id`
         // reuse the recorded `sessionId` so Rust routes via `scheduler_sticky_bindings` and degrades cleanly.
-        const adminPinNodeKey =
-          isAdminDiagnostic === true && typeof pinNodeKey === 'string' && pinNodeKey.trim() ? pinNodeKey.trim() : null
+        // An explicit admin diagnostic pin is STRICT: never silently fall back to another account.
         let acquired
         const acquireInitial = async (targetPinNodeKey = null) =>
           rt.acquireNode(
@@ -4046,7 +4067,7 @@ export function createGeminiScheduler({
             { signal },
           )
         try {
-          if (adminPinNodeKey) {
+          if (adminPinNodeKey && !strictAdminPin) {
             try {
               acquired = await acquireInitial(adminPinNodeKey)
             } catch (pinErr) {
@@ -4065,7 +4086,7 @@ export function createGeminiScheduler({
               }
             }
           } else {
-            acquired = await acquireInitial(null)
+            acquired = await acquireInitial(adminPinNodeKey)
           }
         } catch (err) {
           if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
@@ -4100,8 +4121,9 @@ export function createGeminiScheduler({
           const { account, resolved } = item
           // A same-account retry retains its lease and bypasses acquire/switch.
           // Recheck the latest host projection before counting or dispatching it.
+          // Admin diagnostic pins bypass stale local quota short-circuits to surface live upstream state.
           const currentAccount = lastEnvironments.find((env) => env.id === account.id)?.account || account
-          const quota = evaluateGeminiQuota(currentAccount, resolved, now())
+          const quota = adminPinNodeKey ? { exhausted: false } : evaluateGeminiQuota(currentAccount, resolved, now())
           if (quota.exhausted) {
             await releaseActiveLeaseNow({ outcome: 'aborted' })
             const exhausted = fail(
@@ -4973,7 +4995,9 @@ export function createGeminiScheduler({
 
             // Inherit Anthropic circuit policy: never park an account into persistent
             // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
+            // Admin diagnostic pins never trip the pool circuit.
             if (
+              adminPinNodeKey ||
               isLocalToolFailure ||
               failure?.tripCircuit === false ||
               failure?.failoverable === false ||
@@ -5008,6 +5032,7 @@ export function createGeminiScheduler({
 
             // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
             const canRateLimitRetryOnce =
+              !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_quota_exhausted' &&
               failure?.contentRejected !== true &&
@@ -5090,6 +5115,7 @@ export function createGeminiScheduler({
             }
 
             const canSessionConflictRetry =
+              !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
               failure?.retryable !== false &&
@@ -5153,11 +5179,13 @@ export function createGeminiScheduler({
 
             const currentNodeKey = formatNodeKey('gemini_env', id)
             const canSwitchToOther =
+              !adminPinNodeKey &&
               continueAllowed &&
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
 
             const canSameAccountTransient =
+              !adminPinNodeKey &&
               continueAllowed &&
               failure?.retryable !== false &&
               !isLocalToolFailure &&
@@ -5208,14 +5236,18 @@ export function createGeminiScheduler({
             lastError = attachAttemptMeta(failure)
 
             if (!willRetryOrFailover) {
-              await releaseActiveLeaseNow({
-                outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-                http_status: failureReport.http_status || undefined,
-                error_class: failureReport.error_class,
-                error_signature: failureReport.error_signature,
-                error_message: failureReport.error_message,
-                retry_after_sec: failureReport.retry_after_sec,
-              })
+              if (adminPinNodeKey) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+              } else {
+                await releaseActiveLeaseNow({
+                  outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+                  http_status: failureReport.http_status || undefined,
+                  error_class: failureReport.error_class,
+                  error_signature: failureReport.error_signature,
+                  error_message: failureReport.error_message,
+                  retry_after_sec: failureReport.retry_after_sec,
+                })
+              }
               throw lastError
             }
 
@@ -5369,6 +5401,7 @@ export function createGeminiScheduler({
       noQueue = false,
       pinNodeKey = null,
       isAdminDiagnostic = false,
+      strictPin = false,
       allowUnprefixedNonGemini = null,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -5393,6 +5426,7 @@ export function createGeminiScheduler({
         noQueue,
         pinNodeKey,
         isAdminDiagnostic,
+        strictPin,
         allowUnprefixedNonGemini,
         ownerScope,
         allowedEnvIds,
