@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.307 — 2026-11-30 · 修复 `vm-maintain` 离线扩容失败后运行中槽位停在停止状态；更正 1.4.306 部署说明
+
+- **`vm-maintain --apply` 扩容失败时重新拉起原本在运行的槽位（#2283，修复 #2275 引入的缺陷）**：
+  - **根因**：`src/lib/vm/vm-maintain.mjs` 的 `doResize` 对“运行中、宿主上镜像小于目标”的 KVM 槽位先 `stopSlot`，再离线扩容；扩容失败（`e2fsprogs_unavailable`、`e2fsck_failed`、`resize2fs_failed`、`truncate_failed` 等）时直接返回失败，没有重启尝试。`install.sh upgrade` 升级后自动执行 `vm-maintain --apply`，而 `scripts/vm-maintain.mjs` 不传 `watchdog` / `poolScheduler`，没有 hold 也没有排空，所以失败时槽位被停掉后留在停止状态，升级脚本以退出码 1 结束。控制面容器内没有宿主 `e2fsprogs`，扩容要靠 `kvmImage` 起一次性容器，这条路径失败就会触发。
+  - **修复**：扩容失败且槽位原本在运行时，先调用 `startSlotReady` 拉起，再返回原来的扩容错误；拉起也失败时错误文本同时带两个原因（扩容错误在前，后接 `; restart after failed resize also failed: ` 与启动失败原因）；原本停着的槽位不会被启动；成功路径与停止失败路径不变。
+  - **验证与已知边界**：在 `dev` 上用现有 `fleet-services` 夹具复现（失败时调用序列为 `stop, resize`，无 `start`），修复后为 `stop, resize, start`；`npm run test:ci` 229/229，`fleet-services` 与 `panel-upgrade-script` 共 28/28，`test/deploy` 112/112；三处手破（不重启、丢失重启失败原因、停着的槽位也被启动）各被对应断言拦下。回归并入既有 `fleet-services.test.mjs`，0 新增测试文件。**未验证**：真实 KVM 槽位与真实 `e2fsprogs` 上的扩容和回退、`ph24`、控制面 watchdog 对被 CLI 停掉的槽位的行为（修复不依赖它）。**未改**：CLI 路径仍不排空在途请求。
+- **更正 1.4.306 的部署说明**：1.4.306 小节写道“运行中容器的重建仍是保守的 `deferred`，只有显式传 `--recreate-outdated` 才会重建”。这句只适用于镜像过期或配置漂移引起的重建。对宿主上镜像小于目标容量的运行中 KVM 槽位，`vm-maintain --apply`（包括 `install.sh upgrade` 升级后自动执行的那一次）会先停止该槽位、离线扩容、再启动，**不需要** `--recreate-outdated`；CLI 路径不排空在途请求，该槽位上的在途请求会被中断。手动运行时可用 `--no-resize` 跳过扩容；升级后自动执行的那一次没有这个开关，是否可以跳过我没有核实。已按 `ph24` 的只读演练记录，`vm-31..40` 的宿主镜像已不小于目标，预计不会触发；这是对 #2275 自述演练结果的引用，未在 `ph24` 上重新核对。
+- 部署说明：仅控制面（Node）源码变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.306 — 2026-11-30 · VM 磁盘默认值与统一 VM 维护（`vm-maintain`）、客户端 503→429 改写、`/v1/agent/sessions` 公开会话 ID 与流生命周期
 
 - **VM 磁盘默认值对齐、统一 VM 维护入口 `vm-maintain`、客户端 503→429 改写（#2275）**：
