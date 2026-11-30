@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import {
   callGoWorker,
   callWorkerPost,
@@ -273,7 +274,7 @@ export function extractAgentSessionTerminalUsage(event, fallbackModel = null) {
     (typeof modelFromUsage === 'string' && modelFromUsage.trim()) ||
     (typeof fallbackModel === 'string' && fallbackModel.trim()) ||
     null
-  const isError = event.is_error === true || event.subtype === 'error' || event.subtype === 'error_during_execution'
+  const isError = event.is_error === true || String(event.subtype || '').startsWith('error')
   return {
     usage,
     model,
@@ -284,11 +285,31 @@ export function extractAgentSessionTerminalUsage(event, fallbackModel = null) {
   }
 }
 
+// Only protocol session fields are mapped; tool arguments and assistant text are caller data.
+function publicAgentSessionResponse(value, publicSessionId) {
+  if (!publicSessionId || !value || typeof value !== 'object' || Array.isArray(value)) return value
+  const mapEvent = (event) =>
+    event && typeof event === 'object' && typeof event.session_id === 'string'
+      ? { ...event, session_id: publicSessionId }
+      : event
+  const out = { ...mapEvent(value) }
+  if (value.result?.type === 'result') out.result = mapEvent(value.result)
+  if (Array.isArray(value.events)) out.events = value.events.map(mapEvent)
+  return out
+}
+
+function isAgentSessionResult(event) {
+  return (
+    event?.type === 'result' &&
+    (event.subtype === 'success' || event.is_error === true || String(event.subtype || '').startsWith('error'))
+  )
+}
+
 const AGENT_SESSION_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 /**
  * Proxy `POST /internal/v1/agent/sessions` to a slot's CRAG kernel over its authenticated
- * Unix socket with streaming chunk passthrough, `AbortSignal` -> `/internal/v1/cancel`
+ * Unix socket with framed streaming, `AbortSignal` -> `/internal/v1/cancel`
  * propagation, and terminal `result` event usage extraction.
  */
 export async function dispatchRustAgentSession(opts = {}) {
@@ -299,6 +320,7 @@ export async function dispatchRustAgentSession(opts = {}) {
     signal,
     requestId = randomUUID(),
     sessionId: explicitSessionId = '',
+    publicSessionId = '',
     tenantId = '',
     acceptHeader = '',
     timeoutMs = 600_000,
@@ -392,7 +414,6 @@ export async function dispatchRustAgentSession(opts = {}) {
     let cancelSent = false
     let observedModel =
       typeof outboundBody.model === 'string' && outboundBody.model.trim() ? outboundBody.model.trim() : null
-    let lastResultEvent = null
     let terminalUsage = null
 
     const clearTimer = () => {
@@ -444,26 +465,27 @@ export async function dispatchRustAgentSession(opts = {}) {
       signal.addEventListener('abort', onAbort, { once: true })
     }
 
-    const inspectFrameJson = (rawLine) => {
-      const trimmed = rawLine.trim()
-      if (!trimmed) return
-      let jsonText = trimmed
-      if (trimmed.startsWith('data:')) {
-        jsonText = trimmed.slice(5).trim()
-        if (!jsonText || jsonText === '[DONE]') return
-      } else if (trimmed.startsWith('event:') || trimmed.startsWith(':')) {
-        return
-      }
-      const frame = parseJsonSafe(jsonText)
-      if (!frame || typeof frame !== 'object') return
-      const frameModel = frame.model || frame.message?.model
-      if (typeof frameModel === 'string' && frameModel.trim()) {
-        observedModel = frameModel.trim()
-      }
-      if (frame.type === 'result') {
-        lastResultEvent = frame
+    const recordResult = (frame) => {
+      const frameModel = frame?.model || frame?.message?.model
+      if (typeof frameModel === 'string' && frameModel.trim()) observedModel = frameModel.trim()
+      if (isAgentSessionResult(frame) && !terminalUsage) {
+        // Capture before forwarding so cancellation after the final event cannot erase usage.
+        terminalUsage = extractAgentSessionTerminalUsage(frame, observedModel)
+        onResultEvent?.(terminalUsage)
       }
     }
+
+    const failure = (code, message, status = 502) => ({
+      ok: false,
+      status,
+      sessionId,
+      requestId,
+      terminalUsage,
+      via: 'rust-kernel',
+      body: { type: 'error', error: { type: 'api_error', code, message } },
+    })
+
+    const incomplete = () => failure('agent_session_incomplete', 'Agent session ended without a terminal result')
 
     upstreamReq = http.request(
       {
@@ -479,47 +501,46 @@ export async function dispatchRustAgentSession(opts = {}) {
           const chunks = []
           let bytes = 0
           res.on('data', (chunk) => {
+            if (settled) return
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             bytes += buf.length
-            if (bytes <= AGENT_SESSION_MAX_RESPONSE_BYTES) chunks.push(buf)
+            if (bytes > AGENT_SESSION_MAX_RESPONSE_BYTES) {
+              finish(failure('agent_session_response_too_large', 'Agent session response exceeds size limit'))
+              triggerUpstreamCancel()
+              upstreamReq.destroy()
+              return
+            }
+            chunks.push(buf)
           })
           res.on('end', () => {
+            if (settled) return
             const text = Buffer.concat(chunks).toString('utf8')
-            const parsed = parseJsonSafe(text) ?? {
-              type: 'error',
-              error: { type: 'api_error', code: 'invalid_kernel_response', message: text.slice(0, 300) },
-            }
+            const parsed = parseJsonSafe(text)
             if (status >= 200 && status < 300) {
-              const rawResult =
-                parsed?.result && typeof parsed.result === 'object'
+              const rawResult = isAgentSessionResult(parsed)
+                ? parsed
+                : isAgentSessionResult(parsed?.result)
                   ? parsed.result
                   : Array.isArray(parsed?.events)
-                    ? [...parsed.events].reverse().find((ev) => ev?.type === 'result') || null
+                    ? [...parsed.events].reverse().find(isAgentSessionResult)
                     : null
-              if (rawResult) {
-                terminalUsage = extractAgentSessionTerminalUsage(rawResult, observedModel)
-                if (terminalUsage) onResultEvent?.(terminalUsage)
-              }
+              if (!rawResult) return finish(incomplete())
+              recordResult(rawResult)
               return finish({
                 ok: true,
                 status,
                 headers: res.headers,
-                body: parsed,
-                sessionId: parsed?.session_id || resSessionId,
+                body: publicAgentSessionResponse(parsed, publicSessionId),
+                sessionId,
                 requestId,
                 terminalUsage,
                 via: 'rust-kernel',
               })
             }
             return finish({
-              ok: false,
-              status: status || 502,
+              ...failure('invalid_kernel_response', text.slice(0, 300), status || 502),
               headers: res.headers,
-              body: parsed,
-              sessionId: resSessionId,
-              requestId,
-              terminalUsage: null,
-              via: 'rust-kernel',
+              ...(parsed ? { body: publicAgentSessionResponse(parsed, publicSessionId) } : {}),
             })
           })
           res.on('error', (error) => {
@@ -544,36 +565,85 @@ export async function dispatchRustAgentSession(opts = {}) {
           return
         }
 
-        clearTimer()
-        onHeaders?.(status, res.headers, resSessionId)
+        // timeoutMs is the whole request deadline, including an already-started stream.
+        onHeaders?.(status, res.headers, publicSessionId || resSessionId)
+        const decoder = new StringDecoder('utf8')
+        const isSse = String(res.headers['content-type'] || '')
+          .toLowerCase()
+          .includes('text/event-stream')
         let lineBuf = ''
-        res.on('data', (chunk) => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          onChunk?.(buf)
-          lineBuf += buf.toString('utf8')
+        let sseLines = []
+        let frameBytes = 0
+        const failFrame = (code, message) => {
+          finish(failure(code, message))
+          triggerUpstreamCancel()
+          upstreamReq.destroy()
+        }
+        const emitJson = (raw, encode) => {
+          const frame = parseJsonSafe(raw)
+          if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+            failFrame('agent_session_invalid_frame', 'Agent session returned an invalid JSON frame')
+            return
+          }
+          recordResult(frame)
+          if (!settled) onChunk?.(Buffer.from(encode(publicAgentSessionResponse(frame, publicSessionId))))
+        }
+        const flushSse = () => {
+          const lines = sseLines
+          sseLines = []
+          frameBytes = 0
+          const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, ''))
+          const raw = data.join('\n')
+          if (raw.trim() === '[DONE]' && !terminalUsage) {
+            failFrame('agent_session_incomplete', 'Agent session ended without a terminal result')
+            return
+          }
+          if (!data.length || raw.trim() === '[DONE]') {
+            if (lines.length) onChunk?.(Buffer.from(lines.join('\n') + '\n\n'))
+            return
+          }
+          emitJson(raw, (frame) => {
+            const metadata = lines.filter((line) => !line.startsWith('data:'))
+            return [...metadata, `data: ${JSON.stringify(frame)}`].join('\n') + '\n\n'
+          })
+        }
+        const consume = (text, end = false) => {
+          lineBuf += text
+          if (Buffer.byteLength(lineBuf) + frameBytes > AGENT_SESSION_MAX_RESPONSE_BYTES) {
+            failFrame('agent_session_response_too_large', 'Agent session frame exceeds size limit')
+            return
+          }
           let nl = lineBuf.indexOf('\n')
-          while (nl !== -1) {
-            const line = lineBuf.slice(0, nl)
+          while (nl !== -1 && !settled) {
+            const line = lineBuf.slice(0, nl).replace(/\r$/, '')
             lineBuf = lineBuf.slice(nl + 1)
-            inspectFrameJson(line)
+            if (isSse) {
+              if (!line) flushSse()
+              else {
+                sseLines.push(line)
+                frameBytes += Buffer.byteLength(line) + 1
+              }
+            } else if (line.trim()) emitJson(line, (frame) => JSON.stringify(frame) + '\n')
             nl = lineBuf.indexOf('\n')
           }
+          if (end && !settled) {
+            if (isSse) {
+              // SSE dispatches only at a blank line. EOF must not complete a truncated result.
+              sseLines = []
+              frameBytes = 0
+            } else if (lineBuf.trim()) emitJson(lineBuf, (frame) => JSON.stringify(frame) + '\n')
+            lineBuf = ''
+          }
+        }
+        res.on('data', (chunk) => {
+          if (!settled) consume(decoder.write(chunk))
         })
         res.on('end', () => {
-          if (lineBuf.trim()) inspectFrameJson(lineBuf)
-          if (lastResultEvent) {
-            terminalUsage = extractAgentSessionTerminalUsage(lastResultEvent, observedModel)
-            if (terminalUsage) onResultEvent?.(terminalUsage)
-          }
-          finish({
-            ok: true,
-            status,
-            headers: res.headers,
-            sessionId: resSessionId,
-            requestId,
-            terminalUsage,
-            via: 'rust-kernel',
-          })
+          if (settled) return
+          consume(decoder.end(), true)
+          if (settled) return
+          if (!terminalUsage) return finish(incomplete())
+          finish({ ok: true, status, headers: res.headers, sessionId, requestId, terminalUsage, via: 'rust-kernel' })
         })
         res.on('error', (error) => {
           if (signal?.aborted) return onAbort()

@@ -466,6 +466,7 @@ export function createHandleAgentSessions(deps = {}) {
 
     const clientAbort = bindClientAbort(req, res)
     let streamingHeadersSent = false
+    let streamingContentType = ''
     const recordTerminalBilling = (terminalUsage) => {
       if (!terminalUsage) return
       const model = terminalUsage.model || logBag.model
@@ -498,23 +499,24 @@ export function createHandleAgentSessions(deps = {}) {
         signal: clientAbort.signal,
         requestId: logCtx.request_id,
         sessionId: kernelSessionId,
+        publicSessionId: sessionId,
         tenantId: tenantPrincipal,
         acceptHeader: req.headers?.accept || '',
         timeoutMs: cfg?.limits?.upstream_timeout_ms || 600_000,
         maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
         admitCragInference,
-        onHeaders: (status, upstreamHeaders, resSessionId) => {
+        onHeaders: (status, upstreamHeaders) => {
           if (streamingHeadersSent || responseClosed(res)) return
           streamingHeadersSent = true
           const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
-          const publicSessionId = resSessionId && resSessionId !== kernelSessionId ? resSessionId : sessionId
+          streamingContentType = contentType
           const headers = corsHeaders(
             {
               'content-type': contentType,
               'cache-control': 'no-cache, no-transform',
               connection: 'keep-alive',
               'x-accel-buffering': 'no',
-              'x-claude-code-session-id': publicSessionId,
+              'x-claude-code-session-id': sessionId,
               ...(res._kinRequestId ? { 'x-request-id': res._kinRequestId } : {}),
             },
             req,
@@ -528,20 +530,6 @@ export function createHandleAgentSessions(deps = {}) {
       })
 
       logBag.upstream_status = result?.status || null
-      const publicResultSessionId =
-        result?.sessionId && result.sessionId !== kernelSessionId ? result.sessionId : sessionId
-      if (publicResultSessionId !== sessionId) {
-        logBag.session_id = publicResultSessionId
-        if (stickyRouter?.bind) {
-          try {
-            stickyRouter.bind(`agent_sess:${keyScopeId}:${publicResultSessionId}`, {
-              accountId,
-              vmId: selectedVm.id,
-              sessionId: publicResultSessionId,
-            })
-          } catch {}
-        }
-      }
       if (result?.terminalUsage) {
         recordTerminalBilling(result.terminalUsage)
       }
@@ -553,35 +541,42 @@ export function createHandleAgentSessions(deps = {}) {
         return
       }
 
-      if (!result?.ok) {
+      if (!result?.ok || !result?.terminalUsage) {
         stats.errors++
         logBag.final_state = 'error'
-        logBag.error_code = result?.body?.error?.code || result?.body?.error?.type || 'agent_session_failed'
-        logBag.error_message = result?.body?.error?.message || 'Agent session request failed'
+        logBag.error_code = result?.body?.error?.code || result?.body?.error?.type || 'agent_session_incomplete'
+        logBag.error_message = result?.body?.error?.message || 'Agent session ended without a terminal result'
         clientAbort.settle()
         if (!res.headersSent) {
           return json(
             res,
-            result?.status || 502,
+            result?.ok ? 502 : result?.status || 502,
             result?.body || {
               type: 'error',
               error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
             },
           )
         }
-        if (!responseClosed(res)) res.end()
+        if (!responseClosed(res)) {
+          const errorFrame = JSON.stringify({
+            type: 'error',
+            error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
+          })
+          res.write(
+            streamingContentType.toLowerCase().includes('text/event-stream')
+              ? `event: error\ndata: ${errorFrame}\n\n`
+              : `${errorFrame}\n`,
+          )
+          res.end()
+        }
         return
       }
 
       logBag.final_state = result.terminalUsage?.isError ? 'error' : 'verified'
       clientAbort.settle()
       if (body.stream === false) {
-        res.setHeader?.('x-claude-code-session-id', publicResultSessionId)
-        const responseBody =
-          result.body && typeof result.body === 'object' && result.body.session_id === kernelSessionId
-            ? { ...result.body, session_id: publicResultSessionId }
-            : result.body
-        return json(res, result.status || 200, responseBody)
+        res.setHeader?.('x-claude-code-session-id', sessionId)
+        return json(res, result.status || 200, result.body)
       }
       if (!responseClosed(res)) res.end()
     } finally {
