@@ -47,6 +47,9 @@ def test_maintenance_remote_release_resolution_and_version_ordering():
     assert daemon.can_update("0.4.7", "1.5.9", "0.4.4", "1.5.9") is False
     assert daemon.can_update("0.5.0", "1.5.9", "0.5.0-rc.1", "1.5.9") is False
     assert daemon.can_update("0.5.0-rc.1", "1.5.9", "0.5.0", "1.5.9") is True
+    # Dynamic agy binding: host-upgraded agy (1.5.20 > 1.5.9) must not block CRAGGemini updates.
+    assert daemon.can_update("0.5.8", "1.5.20", "0.5.9", "1.5.9") is True
+    assert daemon.can_update("0.5.9", "1.5.20", "0.5.8", "1.5.9") is False
 
     for invalid in (
         "not-in-catalog",

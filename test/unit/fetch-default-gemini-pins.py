@@ -222,16 +222,71 @@ def test_prepare_remote_tag_rejects_missing_member_digest():
     raise AssertionError("prepare_remote_tag accepted manifest missing libagy_bridge.so digest")
 
 
-def test_prepare_remote_tag_rejects_mismatched_pubkey_or_agy():
-    """Mismatched crag-license-public.pem or agy digests in remote manifest must fail."""
-    bad_hex = "0" * 64
-    for key in ("crag-license-public.pem", "agy"):
-        try:
-            _run_remote_tag_case(lambda m, target=key: {**m, target: bad_hex})
-        except RuntimeError as error:
-            assert "pinned trust checks" in str(error), str(error)
-            continue
-        raise AssertionError(f"prepare_remote_tag accepted mismatched {key} digest")
+def test_prepare_remote_tag_rejects_mismatched_pubkey_or_invalid_agy():
+    """Mismatched crag-license-public.pem or malformed agy digest in remote manifest must fail."""
+    try:
+        _run_remote_tag_case(lambda m: {**m, "crag-license-public.pem": "0" * 64})
+    except RuntimeError as error:
+        assert "pinned trust checks" in str(error), str(error)
+    else:
+        raise AssertionError("prepare_remote_tag accepted mismatched crag-license-public.pem digest")
+
+    try:
+        _run_remote_tag_case(lambda m: {**m, "agy": "not-a-hex-digest"})
+    except RuntimeError as error:
+        assert "pinned trust checks" in str(error), str(error)
+    else:
+        raise AssertionError("prepare_remote_tag accepted malformed agy digest")
+
+    # Dynamic agy binding: a newer valid 64-hex agy digest in manifest (or omitted) is accepted.
+    version, files, _ = _run_remote_tag_case(lambda m: {**m, "agy": "a" * 64})
+    assert version == "0.4.7" and "agy" in files
+    version2, files2, _ = _run_remote_tag_case(lambda m: {k: v for k, v in m.items() if k != "agy"})
+    assert version2 == "0.4.7" and "agy" in files2
+
+
+def test_resolve_latest_agy_manifest_and_upgrade_in_place():
+    """Dynamic agy updater validates manifest URL/SHA-512 and atomically upgrades + patches agy."""
+    import tarfile
+
+    agy_bin = b"fake-agy-1.5.20-payload"
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="antigravity")
+        info.size = len(agy_bin)
+        tf.addfile(info, io.BytesIO(agy_bin))
+    tar_bytes = tar_buf.getvalue()
+    sha512_hex = hashlib.sha512(tar_bytes).hexdigest()
+    archive_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
+    manifest_bytes = json.dumps(
+        {"version": "1.5.20", "url": archive_url, "sha512": sha512_hex}
+    ).encode("utf-8")
+
+    # Untrusted host in manifest must fail closed.
+    bad_manifest = json.dumps(
+        {"version": "1.5.20", "url": "https://evil.example/cli_linux_x64.tar.gz", "sha512": sha512_hex}
+    ).encode("utf-8")
+    try:
+        impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: bad_manifest}))
+    except RuntimeError as error:
+        assert "untrusted agy archive URL" in str(error), str(error)
+    else:
+        raise AssertionError("resolve_latest_agy_manifest accepted untrusted host")
+
+    # Happy path: upgrade_agy_in_place downloads, verifies SHA-512, extracts, patches, and replaces atomically.
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "agy"
+        dest.write_bytes(b"old-agy-1.5.9")
+        patched_paths = []
+        opener = _FakeOpener({impl.AGY_MANIFEST_URL: manifest_bytes, archive_url: tar_bytes})
+        ver, changed = impl.upgrade_agy_in_place(
+            dest,
+            opener=opener,
+            patch_agy=lambda p: patched_paths.append(p.name) or {"changed": True, "state": "patched"},
+        )
+        assert ver == "1.5.20" and changed is True
+        assert dest.read_bytes() == agy_bin
+        assert patched_paths == ["agy"]
 
 
 def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
