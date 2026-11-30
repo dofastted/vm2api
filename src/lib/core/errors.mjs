@@ -147,6 +147,68 @@ export const CLIENT_POOL_UNAVAILABLE_MESSAGE = '号池当前没有可用账号'
 export const CLIENT_POOL_RATE_LIMITED_MESSAGE = '号池账号均被上游限流，稍后再试'
 export const CLIENT_POOL_FABLE_RATE_LIMITED_MESSAGE = '号池中暂无可用 Fable 额度，请等待额度重置'
 export const CLIENT_OVERLOAD_429_MESSAGE = '负载过高稍后重试'
+export const CRAG_LICENSE_INVALID_RETRY_DELAY_MS = 5_000
+
+const CRAG_LICENSE_CODE_RE =
+  /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified|crag_kvm_sync_failed|crag_slot_sync_failed)$/
+const CRAG_LICENSE_INVALID_MESSAGE_RE = /the license or encrypted package is invalid/i
+
+/**
+ * Extract a CRAG license error code from either `error.code`, `error.type` (CRAG wire format),
+ * or the canonical `LicenseError::Invalid` message.
+ */
+export function extractCragLicenseCode(body) {
+  if (!body || typeof body !== 'object') return null
+  const err = body.error && typeof body.error === 'object' ? body.error : null
+  for (const candidate of [err?.code, err?.type, body.code]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim()
+      if (CRAG_LICENSE_CODE_RE.test(trimmed)) return trimmed
+    }
+  }
+  const msg =
+    (typeof err?.message === 'string' && err.message) ||
+    (typeof body.error === 'string' && body.error) ||
+    (typeof body.message === 'string' && body.message) ||
+    (typeof body.raw === 'string' && body.raw) ||
+    ''
+  if (CRAG_LICENSE_INVALID_MESSAGE_RE.test(msg)) return 'license_invalid'
+  return null
+}
+
+/** Whether a hop result failed with CRAG `license_invalid`. */
+export function isCragLicenseInvalidResult(result) {
+  if (!result || result.ok === true) return false
+  return extractCragLicenseCode(result.body) === 'license_invalid'
+}
+
+/** Resolve retry backoff (ms) after a `license_invalid` resync (default 5000ms, clamped to [0, 30000]). */
+export function resolveLicenseInvalidRetryDelayMs({ licenseInvalidRetryDelayMs, routing } = {}) {
+  const raw = licenseInvalidRetryDelayMs ?? routing?.inference?.license_invalid_retry_delay_ms
+  if (raw == null || raw === '') return CRAG_LICENSE_INVALID_RETRY_DELAY_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return CRAG_LICENSE_INVALID_RETRY_DELAY_MS
+  return Math.min(30_000, Math.round(n))
+}
+
+/** Abort-aware sleep helper returning `true` if the full delay elapsed and `false` if aborted. */
+export function sleepWithAbort(ms, signal = null) {
+  const delay = Math.max(0, Number(ms) || 0)
+  if (signal?.aborted) return Promise.resolve(false)
+  if (delay <= 0) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve(true)
+    }, delay)
+    timer.unref?.()
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
 
 /**
  * Capacity: every eligible seat stayed busy until the bounded wait ran out, the
@@ -897,6 +959,25 @@ export function rewriteClient503To429(mapped, { panelDiagnostics = false } = {})
   })
 }
 
+/**
+ * Mask internal CRAG `license_invalid` errors before responding to non-diagnostic end users.
+ * Exact license failure details stay in local server logs and `usage_logs`, never on client responses.
+ */
+export function sanitizeClientLicenseInvalidError(
+  mapped,
+  { panelDiagnostics = false, originalBody = null, retryAfterSec = 5 } = {},
+) {
+  if (panelDiagnostics || !mapped) return mapped
+  const code = extractCragLicenseCode(mapped.body) || extractCragLicenseCode(originalBody)
+  if (code !== 'license_invalid') return mapped
+  const retry = Math.max(5, Number(mapped.retryAfterSec) || Number(retryAfterSec) || 5)
+  return makeClientOverload429Error({
+    requestId: mapped.body?.error?.request_id ?? null,
+    retryAfterSec: retry,
+    code: ErrorCode.UPSTREAM_OVERLOADED,
+  })
+}
+
 function sanitizeInterruptedAt(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value)
   if (typeof value === 'string') {
@@ -1190,14 +1271,11 @@ export function mapUpstreamError(status, body, headers = {}) {
     (upType ? body?.message : null) ||
     body?.raw ||
     null
-  if (
-    /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
-      inboundCode,
-    )
-  ) {
+  const licenseCode = extractCragLicenseCode(body)
+  if (licenseCode) {
     return makeError({
       type: ErrorType.PERMISSION,
-      code: inboundCode,
+      code: licenseCode,
       message: String(msg || 'CRAG registration is required.'),
       status: 403,
     })
@@ -1608,9 +1686,7 @@ export function passthroughUpstreamError(status, body, headers = {}) {
     null
   const inboundType = String(body?.error?.type || '')
   if (
-    /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
-      inboundCode,
-    ) ||
+    extractCragLicenseCode(body) ||
     STRICT_LOCAL_GATEWAY_CODES.has(inboundCode) ||
     inboundType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     inboundType === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||

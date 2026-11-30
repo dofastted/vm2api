@@ -22,6 +22,9 @@ import {
   sanitizeErrorDetailsForLog,
   resolveLoggedErrorCode,
   extractErrorLogFields,
+  extractCragLicenseCode,
+  isCragLicenseInvalidResult,
+  sanitizeClientLicenseInvalidError,
   CLIENT_OVERLOAD_429_MESSAGE,
   CLIENT_POOL_BUSY_MESSAGE,
   CLIENT_POOL_UNAVAILABLE_MESSAGE,
@@ -1102,4 +1105,72 @@ test('Requirement 4: 503 sub-categorization, log field sanitization, and client 
     }),
     'tool_grant_storage_error',
   )
+})
+
+test('CRAG license_invalid is recognized from error.type/message, preserved locally, and masked for end users (including strictPassthrough and SSE)', async () => {
+  const { createAnthropicSseErrorRemapper } = await import('../../src/lib/protocol/stream-truncation.mjs')
+  const rawBody = {
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  }
+  assert.equal(extractCragLicenseCode(rawBody), 'license_invalid')
+  assert.equal(isCragLicenseInvalidResult({ ok: false, status: 403, body: rawBody }), true)
+  assert.equal(isCragLicenseInvalidResult({ ok: true, status: 200, body: rawBody }), false)
+  assert.equal(
+    extractCragLicenseCode({
+      error: {
+        type: 'api_error',
+        message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+      },
+    }),
+    'license_invalid',
+  )
+
+  // Internal mapping preserves license_invalid (403) so local logs/usage_logs record the exact cause.
+  const mapped = mapUpstreamError(403, rawBody)
+  assert.equal(mapped.status, 403)
+  assert.equal(mapped.body.error.code, 'license_invalid')
+  assert.match(mapped.body.error.message, /license or encrypted package is invalid/i)
+
+  const strictMapped = passthroughUpstreamError(403, rawBody)
+  assert.equal(strictMapped.status, 403)
+  assert.equal(strictMapped.body.error.code, 'license_invalid')
+
+  // Client boundary masks license_invalid to a generic retryable 429 without leaking raw license text.
+  const masked = sanitizeClientLicenseInvalidError(mapped, { panelDiagnostics: false, originalBody: rawBody })
+  assert.equal(masked.status, 429)
+  assert.equal(masked.body.error.type, 'overloaded_error')
+  assert.equal(masked.body.error.code, 'upstream_overloaded')
+  assert.equal(masked.body.error.message, CLIENT_OVERLOAD_429_MESSAGE)
+  assert.ok(masked.retryAfterSec >= 5)
+  assert.doesNotMatch(JSON.stringify(masked.body), /license|encrypted package|authentic replacement/i)
+
+  // Admin panelDiagnostics retains the real 403 diagnostic error.
+  const diag = sanitizeClientLicenseInvalidError(mapped, { panelDiagnostics: true, originalBody: rawBody })
+  assert.equal(diag.status, 403)
+  assert.equal(diag.body.error.code, 'license_invalid')
+
+  // Non-license_invalid permission errors remain untouched.
+  const quotaErr = mapUpstreamError(403, {
+    error: { type: 'permission_error', code: 'license_crag_host_over_quota', message: 'over quota' },
+  })
+  assert.equal(sanitizeClientLicenseInvalidError(quotaErr, { panelDiagnostics: false }), quotaErr)
+
+  // SSE error remapper masks license_invalid even under strictPassthrough while invoking callback for local logs.
+  let loggedPayload = null
+  const remapper = createAnthropicSseErrorRemapper({
+    strictPassthrough: true,
+    panelDiagnostics: false,
+    onRetryableTruncation: (payload) => {
+      loggedPayload = payload
+    },
+  })
+  assert.equal(remapper.remapLine('event: error\n'), 'event: error\n')
+  const outLine = remapper.remapLine(`data: ${JSON.stringify(rawBody)}\n`)
+  assert.equal(loggedPayload?.error?.type, 'license_invalid')
+  assert.doesNotMatch(outLine, /license|encrypted package|authentic replacement/i)
+  assert.match(outLine, new RegExp(CLIENT_OVERLOAD_429_MESSAGE))
 })

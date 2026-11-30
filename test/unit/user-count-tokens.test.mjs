@@ -840,3 +840,95 @@ test('V7: claude_code_only on /v1/messages/count_tokens rejects bare UA spoof an
   assert.equal(inlineSanitized.messages[0].content[0].tool.definition.name, 'mcp__inline_fn')
   assert.ok(JSON.stringify(inlineSanitized.messages[1]).includes('Hidden prompt'))
 })
+
+test('count_tokens resyncs and retries once on CRAG license_invalid, and masks persistent license_invalid for end users', async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const licenseInvalidHop = {
+    ok: false,
+    status: 403,
+    body: {
+      type: 'error',
+      error: {
+        type: 'license_invalid',
+        message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+      },
+    },
+  }
+  const makeDeps = (cap, { hopImpl, resync }) => ({
+    json: cap.json,
+    requireAuth: () => true,
+    readBody: async () => ({
+      model: 'claude-sonnet-5-5',
+      messages: [{ role: 'user', content: 'hi' }],
+    }),
+    cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+    getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
+    stickyRouter: { extractPoolKey: () => null },
+    getPoolScheduler: () => ({
+      peekAccount: async () => ({
+        ok: true,
+        vmId: 'vm-crag-ct',
+        accountId: 'acc-ct',
+        vm: { id: 'vm-crag-ct', credential_mode: 'oauth', dataplane: 'crag' },
+        workerStatus: { capabilities: ['count_tokens_v1'] },
+        exec: { vmId: 'vm-crag-ct' },
+      }),
+    }),
+    countTokensViaKernel: hopImpl,
+    resyncCragLicense: resync,
+    licenseInvalidRetryDelayMs: 25,
+  })
+
+  // 1. Transient license_invalid -> resync + retry succeeds cleanly.
+  const capOk = jsonCapture()
+  let calls = 0
+  let resyncs = 0
+  await handleUserCountTokens(
+    { headers: {} },
+    { setHeader() {} },
+    makeDeps(capOk, {
+      hopImpl: async () => (++calls === 1 ? licenseInvalidHop : { ok: true, status: 200, body: { input_tokens: 42 } }),
+      resync: async () => {
+        resyncs++
+        return { ok: true }
+      },
+    }),
+  )
+  assert.equal(calls, 2)
+  assert.equal(resyncs, 1)
+  assert.equal(capOk.calls[0].status, 200)
+  assert.equal(capOk.calls[0].body.input_tokens, 42)
+
+  // 2. Persistent license_invalid -> masked as retryable 429 for regular users, never leaks raw license text.
+  const capMasked = jsonCapture()
+  const headersSet = {}
+  await handleUserCountTokens(
+    { headers: {} },
+    {
+      setHeader(k, v) {
+        headersSet[k.toLowerCase()] = v
+      },
+    },
+    makeDeps(capMasked, {
+      hopImpl: async () => licenseInvalidHop,
+      resync: async () => ({ ok: false }),
+    }),
+  )
+  assert.equal(capMasked.calls[0].status, 429)
+  assert.equal(capMasked.calls[0].body.error.type, 'overloaded_error')
+  assert.ok(Number(headersSet['retry-after']) >= 5)
+  assert.doesNotMatch(JSON.stringify(capMasked.calls[0].body), /license|encrypted package|authentic replacement/i)
+
+  // 3. Master pinned diagnostic request retains raw diagnostic 403.
+  const capDiag = jsonCapture()
+  await handleUserCountTokens(
+    { apiKeyKind: 'master', headers: { 'x-kin-pin-vm': 'vm-crag-ct' } },
+    { setHeader() {} },
+    makeDeps(capDiag, {
+      hopImpl: async () => licenseInvalidHop,
+      resync: async () => ({ ok: false }),
+    }),
+  )
+  assert.equal(capDiag.calls[0].status, 403)
+  assert.equal(capDiag.calls[0].body.error.type, 'license_invalid')
+})
