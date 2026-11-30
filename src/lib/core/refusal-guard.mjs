@@ -404,6 +404,8 @@ const UPSTREAM_400_STATE_REF_CODES = new Set([
 ])
 const UPSTREAM_400_STATE_REF_RE =
   /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
+const UPSTREAM_400_BETA_EXTRA_INPUT_RE =
+  /(?:^|[\s"'`:,{(])(?:body\.)?(?:safeguards|speed|thread(?:_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers)(?:\.\d+)?[`'"]?\s*:\s*extra inputs are not permitted\b/i
 const UPSTREAM_400_BETA_OR_HEADER_RE =
   /anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)/i
 
@@ -521,6 +523,9 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
     UPSTREAM_400_MESSAGE_STRUCTURE_RE.test(text)
   ) {
     return makeUpstream400Verdict('message_structure_invalid', status)
+  }
+  if (UPSTREAM_400_BETA_EXTRA_INPUT_RE.test(text)) {
+    return makeUpstream400Verdict('beta_or_header_invalid', status)
   }
   if (codes.some((code) => UPSTREAM_400_TOOL_SCHEMA_CODES.has(code)) || UPSTREAM_400_TOOL_SCHEMA_RE.test(text)) {
     return makeUpstream400Verdict('tool_schema_invalid', status)
