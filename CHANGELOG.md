@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.314 — 2026-11-30 · 双仓统一 Claude Code `2.1.321` 协议规范 SSOT、未知超版本字段静默剥离与可观测响应头、原子 Feature↔Beta 配对并钉选 CRAG `4.0.4`（#2313）
+
+- **Claude Code `2.1.321` 权威协议规范 SSOT、严格上限清理与 CRAG `4.0.4` 钉选（#2313，关联内核 PR `dofastted/crag#51`）**：
+  - **权威规范与一键同步**：新增 `src/config/claude-code-spec.json`（version `2.1.321`、24 模型、48 已知 beta、SHA-256 `abc128aed53d8f90`）与 `scripts/sync-claude-code-spec.mjs`，支持从抓包样本直接生成、同步至 CRAG 内嵌副本 `src/v2/protocol_spec.json` 并用 `--check` 校验 SHA-256 字节一致（含 CRLF 归一化）；运行时支持 `KIN_CLAUDE_CODE_SPEC_PATH` / `CRAG_PROTOCOL_SPEC_PATH` 覆盖。
+  - **统一 `2.1.321` 上限与可观测性**：`src/lib/protocol/claude-code-spec.mjs`、`crag-whitelist.mjs`、`kernel-request.mjs` 去除多套硬编码模型/字段集合，在普通流量与 `strictPassthrough` 两条路径统一静默剥离超规范未知顶层字段（语义不可表示字段如 `n > 1`/`seed`/`logprobs`/`logit_bias`/`presence_penalty`/`frequency_penalty`/`audio`/`prediction` 仍 fail-closed 返回 `400`）；`go-worker-client.mjs`、`handle-protocol.mjs` 与 `respond.mjs` 记录 `logBag.spec_stripped_fields` / `logBag.spec_version`（可选 `KIN_DEBUG_SPEC_STRIP=1`），并在非空时向 JSON / SSE 响应输出网关保留头 `x-kin-spec-stripped`。
+  - **原子 Feature ↔ Beta 配对**：`claude-code-betas.mjs` 与 `go-worker-client.mjs` 由规范驱动默认 beta 与模型分组，补齐 `request_tags` → `request-tags-2026-08-21`、`mcp_servers`、`thread_id`、`compaction`、`safeguards` 合成，并在所需 beta 缺失/被禁/对旧版 Haiku 不可用时原子剥离对应条件字段，防止未配对字段直穿上游触发 400。
+  - **钉选 CRAG `4.0.4` 载荷与目录**：`deploy/payload.json` 升级 `crag_release` 至公开 prerelease `payload-2026.11.30-crag-4.0.4`（12 项资产，归档 `crag-v2-licensed-amd64.tar.gz` `170015568` B，SHA-256 `8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445`，`manifest.json` SHA-256 `322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67`，零密钥轮换，保留 `issuer_public_key_id: 9dbb4bc2…` 与 `payload_key_id: 835451e2…`）；`src/lib/admin/kernel-catalog.mjs` 将 `4.0.4` 置顶推荐、`4.0.3` 标为历史。CRAG `4.0.4` 在 V4 `wire.rs` 与 V5 Mode B `graft_native_envelope` 同步内嵌 `2.1.321` 规范、实施上限剥离与原子配对，并在 `/internal/health` 暴露 `protocol_spec_version` 与 `protocol_spec_sha256`。
+  - **验证与已知边界**：#2313 合并前通过 `sync-claude-code-spec.mjs --check`（`vm2api == crag`）、Biome、`node --check`、18 组关联单测（326/326，含生产入口 `handleProtocol`、`kernel-catalog`、`payload-install`）与 `npm run test:ci`（13/13）；双仓手破验证（`respond.mjs` 响应头与 `native_shm_supervisor.rs` 原子配对）均真实复现 FAIL 并还原 PASS；GitHub Actions `ci`（run `46413076871`）与 Cursor Approval / Security Agent 全绿；CRAG `4.0.4` 通过 `cargo test --lib --locked`（231/231）、固定 `rust:1-bookworm` 容器编译（`GLIBC <= 2.34`）与 `verifyCragV2Tree ok: true`。**未在发版前验证**：全量 553 后端单测、ARM64 构建与 `ph24` 生产部署（将在本版镜像发布后立即滚动部署并做单次线上实测）。
+- 部署说明：包含控制面（Node）源码改动、规范文件 `src/config/claude-code-spec.json` 与 `deploy/payload.json` CRAG `4.0.4` 钉选；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.313 — 2026-11-30 · 新增运维开关 `VM2API_CRAG_STRIP_SAFEGUARDS`：在 CRAG 边界丢弃调用方 `safeguards`，规避个别上游账号的 400（#2311，取代 #2302）
 
 - **`VM2API_CRAG_STRIP_SAFEGUARDS` 运维开关（#2311，作者 panjinhe 的 #2302 加维护者格式修正）**：
