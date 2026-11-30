@@ -3054,7 +3054,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
 })
 
-function publicError(error, { panelDiagnostics = true } = {}) {
+function publicError(error, { panelDiagnostics = true, diagnosticDetail = false } = {}) {
   if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
     const rawMsg = error?.message || 'Rust scheduler sidecar is unavailable'
     const raw = {
@@ -3149,18 +3149,33 @@ function publicError(error, { panelDiagnostics = true } = {}) {
   if (PUBLIC_CLIENT_PASSTHROUGH_CODES.has(code) || code.startsWith('license_')) {
     const def = PUBLIC_CLIENT_ENGLISH_DEFAULT(code)
     const status = Number.isInteger(error?.status) ? error.status : def[0]
-    const message = PUBLIC_FIXED_MESSAGE_CODES.has(code)
-      ? def[1]
-      : typeof error?.message === 'string' && error.message.trim()
-        ? error.message.trim()
-        : def[1] || 'Gemini request failed.'
+    const rawDetail = diagnosticDetail ? sanitizeUpstreamDetail(error?.message) : null
+    const message =
+      PUBLIC_FIXED_MESSAGE_CODES.has(code) && !diagnosticDetail
+        ? def[1]
+        : diagnosticDetail && rawDetail && rawDetail !== code
+          ? rawDetail
+          : typeof error?.message === 'string' && error.message.trim()
+            ? error.message.trim()
+            : def[1] || 'Gemini request failed.'
     const nonRetryable = PUBLIC_CLIENT_NON_RETRYABLE_CODES.has(code) || code.startsWith('license_')
-    const details =
+    const baseDetails =
       error?.details && typeof error.details === 'object'
         ? { ...error.details, ...(nonRetryable && error.details.retryable === undefined ? { retryable: false } : {}) }
         : nonRetryable
           ? { retryable: false }
-          : undefined
+          : {}
+    if (diagnosticDetail) {
+      const upstreamReason = normalizeUpstreamReason(error?.upstreamReason || error?.details?.upstream_reason)
+      const rawValidationUrl = error?.validationUrl || error?.details?.validation_url
+      const rawAppealUrl = error?.appealUrl || error?.details?.appeal_url || rawValidationUrl
+      const validationUrl = safeGoogleValidationUrl(rawValidationUrl)
+      const appealUrl = safeGoogleAppealUrl(rawAppealUrl)
+      if (upstreamReason) baseDetails.upstream_reason = upstreamReason
+      if (validationUrl) baseDetails.validation_url = validationUrl
+      if (appealUrl) baseDetails.appeal_url = appealUrl
+    }
+    const details = Object.keys(baseDetails).length ? baseDetails : undefined
     return {
       status,
       details,
@@ -4403,7 +4418,7 @@ export function createGeminiPublicHandler({
           return
         }
         observeGeminiError(error)
-        const mapped = publicError(error, { panelDiagnostics })
+        const mapped = publicError(error, { panelDiagnostics, diagnosticDetail: panelDiagnostics })
         logBag.error_code = mapped.loggedCode || mapped.body.error.code
         logBag.error_message = mapped.logMessage || mapped.body.error.message
         if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
@@ -4739,7 +4754,7 @@ export function createGeminiPublicHandler({
         return
       }
       observeGeminiError(error)
-      const mapped = publicError(error, { panelDiagnostics })
+      const mapped = publicError(error, { panelDiagnostics, diagnosticDetail: panelDiagnostics })
       logBag.error_code = mapped.loggedCode || mapped.body.error.code
       logBag.error_message = mapped.logMessage || mapped.body.error.message
       if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type

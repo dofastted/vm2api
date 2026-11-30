@@ -2405,11 +2405,14 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
         sessionEphemeral: opts.sessionEphemeral,
       })
       if (nextDirectBehavior === 'fail403') {
-        const err = new Error('This service has been disabled in this account for violation of Terms of Service.')
+        const err = new Error(
+          'This service has been disabled in this account for violation of Terms of Service. Bearer ya29.secret-tok',
+        )
         err.code = 'gemini_account_ineligible'
         err.status = 403
         err.upstreamStatus = 403
         err.upstreamReason = 'TOS_VIOLATION'
+        err.appealUrl = 'https://forms.gle/hGzM9MEUv2azZsrb9'
         err.retryable = false
         err.failoverable = true
         return { ok: false, error: err, statusCode: 403 }
@@ -2460,6 +2463,15 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
     ],
   })
 
+  // Production-shaped ApiKeyStore: rejects acquire(undefined) for master keys when caller forgets to guard apiKeyRecord.
+  const apiKeyStore = {
+    acquire(rec) {
+      if (!rec) return { ok: false, code: 'invalid_api_key', message: 'Invalid credentials', status: 401 }
+      return { ok: true }
+    },
+    release() {},
+  }
+
   const geminiScheduler = createGeminiScheduler({
     callHost,
     callHostStream: async () => {
@@ -2467,6 +2479,7 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
     },
     directClient,
     slotPrefs,
+    apiKeyStore,
     schedulerRuntime,
     resolveProxy: () => proxyUrl,
   })
@@ -2592,6 +2605,11 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   const done2 = await pollUntilDone('gemini-off', start2.body.data.run_id)
   assert.equal(done2.state, 'failed')
   assert.equal(done2.error?.code, 'gemini_account_ineligible')
+  assert.equal(done2.error?.upstream_reason, 'TOS_VIOLATION')
+  assert.equal(done2.error?.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.match(done2.error?.message || '', /TOS_VIOLATION/)
+  assert.match(done2.error?.detail || '', /violation of Terms of Service/)
+  assert.doesNotMatch(done2.error?.detail || '', /ya29\.secret-tok/)
   // Only gemini-off was attempted — never drifted to gemini-ok!
   assert.deepEqual(
     directCalls.map((c) => c.envId),
@@ -2603,6 +2621,22 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.equal(logs2[0].vm_id, 'gemini:gemini-off')
   assert.equal(logs2[0].error_code, 'gemini_account_ineligible')
   assert.equal(logs2[0].final_state, 'failed')
+
+  // Non-diagnostic public call without pin must still receive generic fixed English message and no appeal_url.
+  const pubRes = await fetch(`${baseUrl}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer test-master-key',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'public ban check' }] }] }),
+  })
+  assert.equal(pubRes.status, 403)
+  const pubErr = await pubRes.json()
+  assert.equal(pubErr.error?.message, 'The selected upstream account is not eligible for this service.')
+  const pubMeta = pubErr.error?.details?.[0]?.metadata || {}
+  assert.equal(pubMeta.appeal_url, undefined)
+  assert.equal(pubMeta.upstream_reason, undefined)
 
   // 3) Cancellation via DELETE aborts loopback stream cleanly.
   nextDirectBehavior = 'hang'
