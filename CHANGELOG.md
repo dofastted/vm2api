@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.326 — 2026-12-01 · 指纹重置不再破坏 CRAGM1 许可绑定，`installation_id` 写 36 字节，并钉选 CRAGGemini 0.5.11
+
+- **`fingerprint/reset` 保留顶层 `machine-id`，`installation_id` 不再带换行，钉选 `payload-2026.11.30-gemini-0.5.11`（#2353，作者 dofastted）**：
+  - **问题**（作者在 `ph24` 上做 `fingerprint/reset` 端到端验证时捕获，我没有复现）：（1）`scripts/gemini-host.py` 的 `_persist_computer_files()` 在重置指纹时除了写 `computer/system/etc/machine-id`，还覆写了顶层 `env_dir/machine-id`；外层 `bwrap`（运行 `craggemini` 主进程）又把 `computer/system/etc/machine-id` 挂到 `/etc/machine-id`，两者一起让 CRAGM1 许可绑定漂移，报 `license_binding_mismatch`；（2）`_write_agy_installation_ids()` 在 UUID 后多写了 `\n`（37 字节），按作者描述 AGY 1.5.20 会丢弃它并重写随机 UUID。
+  - **改动**（读自合并后的代码）：`_persist_computer_files()` 只写 `computer/system/etc/machine-id`，不再碰顶层 `env_dir/machine-id`；`Agy.start()` 外层 `bwrap` 的 `/etc/machine-id` 只挂 `ensure_env_machine_id(env)`，`/etc/timezone`、`/etc/localtime`、`--hostname`、`/etc/kin-dmi`、`/etc/kin-hardware`、`/etc/kin-computer` 等电脑特征挂载保留；`_write_agy_installation_ids()` 改为写严格 36 字节、无换行的 ASCII UUID。`deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 从 `0.5.10` 钉到 `payload-2026.11.30-gemini-0.5.11`（5 项资产，零密钥轮换）。
+  - **验证**：钉选的 5 项资产与 release 的 size、sha256 逐字节相等，release 没有多余资产（prerelease），`crag-license-public.pem` 与 0.5.10 相同；合并最新 `dev` 后 7 个 Python 测试脚本、5 个 Node 测试文件通过，Node 22 容器里 `install-payload`、`kernel-catalog`、`gemini-crag-subscription` 通过；3 处手破（加回换行、又覆写顶层 `machine-id`、外层 bwrap 又挂 per-computer `machine-id`）各被测试拦下；我直接对真实函数核对：`origin/dev` 写 37 字节带换行，本次写 36 字节无换行；我复跑了上一轮对 #2330 的符号链接攻击探针，所有路径仍以 `ELOOP` 拒绝，哨兵目录无写入，说明这次改动没有削弱那里的防护。
+  - **已知边界**：
+    - **这个修复只是「停止再覆写」，没有任何自愈或迁移**：已经被旧版本（v1.4.320 起的 `fingerprint/reset`）覆写过顶层 `env_dir/machine-id` 的账号不会被改回来，那些账号的 CRAGM1 许可绑定是否已经漂移、怎么恢复，我没有验证，需要维护者在 `ph24` 上核对。
+    - 同样，已经按旧写法落盘的 37 字节 `installation_id` 不会被改写，要等下一次写入才会变成 36 字节。
+    - 我没有用真实 CRAGGemini 0.5.11 载荷启动；Docker 槽、KVM 客机、custom-os 客机上的运行证据都没有，`ph24` 上的记录来自作者。是否所有 AGY 版本都要求 36 字节无换行，我没有验证（只按作者描述）。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `geminiDefaultLinuxAmd64` 一处）；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。**`install.sh` 的 `SYNC_WRAP` 只影响 CRAG（Anthropic）内核，不是 Gemini 载荷；Gemini 新钉选是否会在普通升级里自动生效我没有验证**（需要 `prepare-gemini` 之类的步骤，具体以维护者的部署流程为准）。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.325 — 2026-12-01 · Gemini 原生直通：流没有终态证据时不再记成功，改为 502 `gemini_inference_invalid_output`
 
 - **Gemini 流在成功结算前验证终态，裸 EOF 与畸形尾帧不再被当成成功（#2325，作者 DNAlec）**：
