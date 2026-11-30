@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import os from 'node:os'
 import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -82,6 +84,83 @@ test('only a managed key explicitly marked api uses the Anthropic address path',
   assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', headers: { 'x-kin-backend': 'api' } }), 'oauth')
   assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', apiKeyRecord: { category: 'api' } }), 'oauth')
   assert.equal(resolveInferenceBackend({ headers: { 'x-kin-backend': 'api' } }), 'oauth')
+})
+
+test('Gemini API declared tool responses expose no rawName in JSON or SSE', async (t) => {
+  let calls = 0
+  t.mock.method(http, 'request', (options, onResponse) => {
+    assert.equal(options.path, '/internal/forward')
+    calls++
+    const req = new EventEmitter()
+    req.write = (payload) => {
+      const body = JSON.parse(JSON.parse(payload).body)
+      assert.equal(body.tools[0].functionDeclarations[0].name, 'known')
+    }
+    req.end = () => {
+      const response = Readable.from([
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ functionCall: { id: 'call_known', name: 'mcp_crag_known', args: {} } }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        })}\n\n`,
+      ])
+      response.statusCode = 200
+      response.headers = { 'content-type': 'text/event-stream' }
+      onResponse(response)
+      req.emit('close')
+    }
+    return req
+  })
+  for (const clientStream of [false, true]) {
+    let wire = ''
+    const result = await runApiInference({
+      cfg: { paths: { data: os.tmpdir() } },
+      res: { headersSent: false, write: (chunk) => (wire += chunk) },
+      protocol: 'openai.responses',
+      clientStream,
+      deliveryMode: 'verified',
+      inbound: {
+        model: 'gemini-2.5-pro',
+        input: 'check',
+        tools: [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }],
+      },
+      converters: { writeSSEHeaders: () => {} },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'gemini-2.5-pro',
+        }),
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.outboundBodySource, 'gemini_api', 'exercise the decoder path without restore')
+    const outputs = clientStream
+      ? wire
+          .split('\n')
+          .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+          .map((line) => JSON.parse(line.slice(6)))
+      : [result.body]
+    const items = clientStream
+      ? outputs.filter((event) => event.type === 'response.output_item.done').map((event) => event.item)
+      : result.body.output
+    assert.equal(items.filter((item) => item.type === 'function_call' && item.name === 'known').length, 1)
+    const checkKeys = (value) => {
+      if (!value || typeof value !== 'object') return
+      assert.equal(Object.hasOwn(value, 'rawName'), false)
+      for (const child of Object.values(value)) checkKeys(child)
+    }
+    checkKeys(result)
+    checkKeys(outputs)
+  }
+  assert.equal(calls, 2)
 })
 
 test('tenant api-category keys cannot reach platform API endpoints', async () => {
