@@ -418,7 +418,9 @@ def fetch_latest_agy(active_opener, stage_agy):
     archive = stage_agy.parent / "cli_linux_x64.tar.gz"
     download_agy_archive(active_opener, manifest, archive)
     extract_agy(archive, stage_agy)
-    os.chmod(stage_agy, 0o755)
+    # Cached members must satisfy check_cached's private-file policy on reuse.
+    # The payload installer assigns the final executable's public 0755 mode.
+    os.chmod(stage_agy, 0o700)
     return manifest["version"]
 
 

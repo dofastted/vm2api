@@ -392,6 +392,66 @@ def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
         impl.AGY_BINARY_SHA256 = orig_agy_sha
 
 
+def test_prepare_downloaded_agy_cache_can_be_reused_offline():
+    """A fresh default cache must pass the next prepare without any downloads."""
+    import tarfile
+
+    agy_bytes = b"downloaded-agy-fixture"
+    archive_buffer = io.BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
+        member = tarfile.TarInfo("antigravity")
+        member.size = len(agy_bytes)
+        archive.addfile(member, io.BytesIO(agy_bytes))
+    archive_bytes = archive_buffer.getvalue()
+    archive_url = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+    release_url = RELEASE_PREFIX + "payload-2026.11.30-gemini-0.5.7"
+    native_bytes = {name: name.encode("ascii") for name in impl.NATIVE_ASSETS}
+    pins = {
+        "version": "0.5.7",
+        "release": release_url,
+        "assets": {
+            name: {"size": len(raw), "sha256": _sha256_hex(raw)}
+            for name, raw in native_bytes.items()
+        },
+    }
+    assets_by_url = {f"{release_url}/{name}": raw for name, raw in native_bytes.items()}
+    assets_by_url[archive_url] = archive_bytes
+    assets_by_url[impl.AGY_MANIFEST_URL] = json.dumps({
+        "version": "1.5.20",
+        "url": archive_url,
+        "sha512": hashlib.sha512(archive_bytes).hexdigest(),
+    }).encode("utf-8")
+    verified = []
+
+    def verify(stage, version):
+        assert (stage / "agy").read_bytes() == agy_bytes
+        verified.append(version)
+
+    # Match the CLI's private creation mask. Signature validation is stubbed;
+    # download digests, extraction, permissions and cached validation are real.
+    old_umask = os.umask(0o077)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "cache"
+            impl.prepare(dest, pins, opener=_FakeOpener(assets_by_url), verify=verify)
+            assert os.access(dest / "agy", os.X_OK)
+            impl.prepare(dest, pins, opener=_FakeOpener({}), verify=verify)
+            assert verified == ["0.5.7", "0.5.7"]
+            # Reusing a cache must still reject newly granted group write access.
+            os.chmod(dest / "agy", 0o720)
+            try:
+                impl.prepare(dest, pins, opener=_FakeOpener({}), verify=verify)
+            except RuntimeError as error:
+                assert "have no group/other access" in str(error)
+            else:
+                raise AssertionError("prepare accepted a group-writable cached agy")
+    finally:
+        os.umask(old_umask)
+
+
 def test_download_retries_transient_error_but_not_digest_mismatch():
     """Transient network drops retry and succeed; deterministic SHA-256 mismatch fails once."""
     payload = b"reliable-asset-bytes"
