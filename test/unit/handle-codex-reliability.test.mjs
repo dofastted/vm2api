@@ -597,9 +597,11 @@ test('Codex 401 revoked does not rotate or retry', async (t) => {
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 401)
-  assert.equal(hops, 1)
-  assert.equal(refreshCalls, 0)
+  // 两跳是既有跨槽 failover（revoked 号被排除后换 gpt-b 再试）——不是自愈轮换
+  assert.equal(hops, 2)
   assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+  // 两个槽都没碰 token 端点
+  assert.equal(refreshCalls, 0)
 })
 
 test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
@@ -613,11 +615,12 @@ test('Codex 401 token-expired passes through when the rotation fails', async (t)
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 401)
-  assert.equal(hops, 1)
+  // 第一槽自愈失败后 401 属可 failover：换号再试一轮=既有行为，共两跳两槽
+  assert.equal(hops, 2)
   assert.equal(fx.args.logBag.codex_access_rotated, undefined)
 })
 
-test('Codex token-expired retry happens once even when the retry is still 401', async (t) => {
+test('Codex token-expired rotates once per slot and stops after failover', async (t) => {
   let hops = 0
   let refreshCalls = 0
   const fx = fixture(t, {
@@ -632,6 +635,7 @@ test('Codex token-expired retry happens once even when the retry is still 401', 
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 401)
-  assert.equal(hops, 2)
-  assert.equal(refreshCalls, 1)
+  // gpt-a 自愈重试一次后仍 401 → 换 gpt-b 又自愈一次（两槽各一轮=上限）→ 终止透传
+  assert.equal(hops, 4)
+  assert.equal(refreshCalls, 2)
 })
