@@ -1139,11 +1139,31 @@ const STRIPPED_COSMETIC_KEYS = new Set([
   'safety_identifier',
 ])
 
-function stripCacheControlDeep(node, stats) {
+// Traverse protocol envelopes only. Schemas, tool arguments/results, and other
+// caller-owned JSON may legitimately contain a property named cache_control.
+const CACHE_CONTROL_ENVELOPES = {
+  request: {
+    system: 'block',
+    systemInstruction: 'message',
+    system_instruction: 'message',
+    messages: 'message',
+    contents: 'message',
+    input: 'message',
+    tools: 'tool',
+    functions: 'tool',
+    tool_addition: 'tool',
+  },
+  message: { content: 'block', parts: 'block', output: 'block' },
+  tool: { function: 'tool', functionDeclarations: 'tool', function_declarations: 'tool' },
+  block: {},
+  source: { content: 'block' },
+}
+
+function stripCacheControlDeep(node, stats, envelope = 'request') {
   if (Array.isArray(node)) {
     let changed = false
     const next = node.map((item) => {
-      const cleaned = stripCacheControlDeep(item, stats)
+      const cleaned = stripCacheControlDeep(item, stats, envelope)
       if (cleaned !== item) changed = true
       return cleaned
     })
@@ -1151,14 +1171,23 @@ function stripCacheControlDeep(node, stats) {
   }
   if (!isPlainObj(node)) return node
   let changed = false
-  const out = {}
+  const out = { ...node }
   for (const [k, v] of Object.entries(node)) {
     if (k === 'cache_control') {
       stats.count += 1
       changed = true
+      delete out[k]
       continue
     }
-    const cleaned = stripCacheControlDeep(v, stats)
+    const children = CACHE_CONTROL_ENVELOPES[envelope]
+    let child = Object.hasOwn(children, k) ? children[k] : null
+    if (envelope === 'message' && k === 'output' && !Array.isArray(v)) child = null
+    if (envelope === 'block') {
+      if (node.type === 'tool_result' && k === 'content' && Array.isArray(v)) child = 'block'
+      if (node.type === 'document' && k === 'source') child = 'source'
+      if (node.type === 'tool_addition' && (k === 'tool_definition' || k === 'tool')) child = 'tool'
+    }
+    const cleaned = child ? stripCacheControlDeep(v, stats, child) : v
     if (cleaned !== v) changed = true
     out[k] = cleaned
   }
