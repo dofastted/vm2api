@@ -956,3 +956,187 @@ test('vm-maintain CLI and fleet-services --maintain enforce flags, exit codes, a
   ])
   assert.equal(cleanStrict.code, 0, cleanStrict.stdout)
 })
+
+test('maintainFleet ignores disk_gb on docker VMs and fixes legacy custom-erofs disk_gb=10 drift without bloating 1G/2G images', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-maintain-legacy10-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const id of ['vm-01', 'vm-31', 'vm-33', 'vm-34', 'vm-39', 'vm-40']) {
+    fs.mkdirSync(path.join(root, 'vms', id, 'kvm'), { recursive: true })
+  }
+
+  // Docker slot with smbios only + stale routing.vm.disk_gb=10 -> must NOT trigger disk_gb_drift
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({
+      id: 'vm-01',
+      status: 'running',
+      kernel: 'ubuntu-24.04',
+      runtime: { type: 'docker' },
+      machine: { smbios: { manufacturer: 'Dell Inc.', product: 'Latitude 5440', family: 'Latitude' } },
+      proxy_cli_enabled: false,
+    }),
+  )
+
+  const writeSparse = (p, bytes) => {
+    fs.writeFileSync(p, '')
+    fs.truncateSync(p, bytes)
+  }
+
+  // Hotfixed custom-erofs pro VM (1 GiB ext4 + legacy disk_gb=10) -> fixes config 10->1, no resize
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-31.json'),
+    JSON.stringify({
+      id: 'vm-31',
+      status: 'running',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm' },
+      claude: { account_tier: 'pro' },
+      machine: {
+        memory: '1g',
+        vcpus: 2,
+        disk_gb: 10,
+        mac: '52:54:00:aa:bb:01',
+        disk_serial: 'KIN01',
+        smbios: { manufacturer: 'Acer', product: 'Veriton', family: 'Veriton' },
+      },
+      proxy_cli_enabled: false,
+    }),
+  )
+  writeSparse(path.join(root, 'vms', 'vm-31', 'kvm', 'slot-state.ext4'), 1024 ** 3)
+
+  // Hotfixed custom-erofs max VM (2 GiB ext4 + legacy disk_gb=10) -> fixes config 10->2, no resize
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-33.json'),
+    JSON.stringify({
+      id: 'vm-33',
+      status: 'running',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm' },
+      claude: { account_tier: 'max' },
+      machine: {
+        memory: '1g',
+        vcpus: 2,
+        disk_gb: 10,
+        mac: '52:54:00:aa:bb:03',
+        disk_serial: 'KIN03',
+        smbios: { manufacturer: 'HP', product: 'EliteDesk', family: 'HP' },
+      },
+      proxy_cli_enabled: false,
+    }),
+  )
+  writeSparse(path.join(root, 'vms', 'vm-33', 'kvm', 'slot-state.ext4'), 2 * 1024 ** 3)
+
+  // Unfixed custom-erofs pro VM (32 MiB ext4 + legacy disk_gb=10) -> fixes config 10->1 and resizes 32M->1G (NOT 10G)
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-34.json'),
+    JSON.stringify({
+      id: 'vm-34',
+      status: 'stopped',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm' },
+      claude: { account_tier: 'pro' },
+      machine: {
+        memory: '1g',
+        vcpus: 2,
+        disk_gb: 10,
+        mac: '52:54:00:aa:bb:04',
+        disk_serial: 'KIN04',
+        smbios: { manufacturer: 'Dell Inc.', product: 'XPS', family: 'XPS' },
+      },
+      proxy_cli_enabled: false,
+    }),
+  )
+  const ext4Path34 = path.join(root, 'vms', 'vm-34', 'kvm', 'slot-state.ext4')
+  writeSparse(ext4Path34, 32 * 1024 * 1024)
+
+  // Deliberate 10 GiB custom-erofs VM (10 GiB ext4 + disk_gb=10) -> preserved healthy at 10G
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-39.json'),
+    JSON.stringify({
+      id: 'vm-39',
+      status: 'stopped',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm' },
+      machine: {
+        memory: '1g',
+        vcpus: 2,
+        disk_gb: 10,
+        mac: '52:54:00:aa:bb:39',
+        disk_serial: 'KIN39',
+        smbios: { manufacturer: 'Dell Inc.', product: 'OptiPlex', family: 'OptiPlex' },
+      },
+      proxy_cli_enabled: false,
+    }),
+  )
+  writeSparse(path.join(root, 'vms', 'vm-39', 'kvm', 'slot-state.ext4'), 10 * 1024 ** 3)
+
+  // Legacy qcow2 VM (10 GiB qcow2 + disk_gb=10) -> preserved healthy at 10G
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-40.json'),
+    JSON.stringify({
+      id: 'vm-40',
+      status: 'stopped',
+      kernel: 'debian-12',
+      runtime: { type: 'kvm' },
+      machine: {
+        memory: '1g',
+        vcpus: 2,
+        disk_gb: 10,
+        mac: '52:54:00:aa:bb:40',
+        disk_serial: 'KIN40',
+        smbios: { manufacturer: 'Dell Inc.', product: 'OptiPlex', family: 'OptiPlex' },
+      },
+      proxy_cli_enabled: false,
+    }),
+  )
+  fs.writeFileSync(path.join(root, 'vms', 'vm-40', 'kvm', 'disk.qcow2'), Buffer.alloc(1024))
+
+  const resized = []
+  const ops = {
+    inspectContainerOutcome: (name) =>
+      name === 'kin-31' || name === 'kin-33' || name === 'kin-01'
+        ? { status: 'found', container: { name, running: true, restarting: false, image: 'img:1', imageId: 'sha:1' } }
+        : { status: 'missing' },
+    readDockerContainerEnv: (name) =>
+      name === 'kin-31'
+        ? { KIN_KVM_MAC: '52:54:00:aa:bb:01', KIN_KVM_DISK_SERIAL: 'KIN01', KIN_KVM_DISK_GB: '10' }
+        : { KIN_KVM_MAC: '52:54:00:aa:bb:03', KIN_KVM_DISK_SERIAL: 'KIN03', KIN_KVM_DISK_GB: '10' },
+    slotContainerImageMismatch: () => false,
+    inspectQcow2: () => ({ virtualBytes: 10 * 1024 ** 3, actualBytes: 1024 }),
+    execGuestDf: () => ({
+      mount: '/var/lib/kin-slot',
+      total_kb: 1000000,
+      used_kb: 20000,
+      avail_kb: 980000,
+      used_pct: 2,
+    }),
+    stopSlot: async () => ({ ok: true }),
+    startSlotReady: async () => ({ ok: true }),
+    resizeSlotStateExt4: ({ stateImg, targetBytes }) => {
+      resized.push({ stateImg, targetBytes })
+      fs.truncateSync(stateImg, targetBytes)
+      return { ok: true, changed: true }
+    },
+  }
+
+  const report = await maintainFleet(root, {
+    dryRun: false,
+    routing: { vm: { disk_gb: 10 } },
+    components: ['config', 'disk', 'runtime'],
+    ops,
+  })
+  assert.equal(report.ok, true)
+
+  const byId = new Map(report.items.map((item) => [item.id, item]))
+  assert.equal(byId.get('vm-01').outcome, 'healthy')
+  assert.equal(byId.get('vm-01').disk.target_gb, null)
+  assert.equal(byId.get('vm-39').outcome, 'healthy')
+  assert.equal(byId.get('vm-40').outcome, 'healthy')
+
+  // Only vm-34 (32M -> 1G) should be resized; vm-31 (1G) and vm-33 (2G) must NOT bloat to 10G
+  assert.deepEqual(resized, [{ stateImg: ext4Path34, targetBytes: 1024 ** 3 }])
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-31.json'), 'utf8')).machine.disk_gb, 1)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-33.json'), 'utf8')).machine.disk_gb, 2)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-34.json'), 'utf8')).machine.disk_gb, 1)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-39.json'), 'utf8')).machine.disk_gb, 10)
+})

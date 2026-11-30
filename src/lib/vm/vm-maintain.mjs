@@ -397,36 +397,62 @@ export function resizeLegacyQcow2({
   return { ok: true, changed: true, targetGb }
 }
 
-function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv }) {
+function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDisk = null } = {}) {
   const findings = []
   const plannedActions = []
   const kvm = isKvmRuntime(vm)
-  const floorGb = targetDiskFloorGb(vm)
+  const customKvm = kvm && isCustomKvmMode({ vm })
+  const floorGb = kvm ? targetDiskFloorGb(vm) : 0
   const hasMachine = vm.machine && typeof vm.machine === 'object'
   const rawDiskGb = vm.machine?.disk_gb
   const currentDiskGb = Number.isInteger(rawDiskGb) ? rawDiskGb : 0
 
-  let targetDiskGb = slotDiskGb(vm, routing)
-  if (kvm && !isCustomKvmMode({ vm })) {
-    targetDiskGb = Math.max(LEGACY_KVM_QCOW2_FLOOR_GB, targetDiskGb)
-  }
+  let targetDiskGb = null
+  if (kvm) {
+    const routingDiskGb = slotDiskGb(vm, routing)
+    const hostUnderTen =
+      !hostDisk ||
+      hostDisk.missing ||
+      hostDisk.host_bytes === null ||
+      hostDisk.host_bytes < LEGACY_KVM_QCOW2_FLOOR_GB * GIB
+    const legacyPhantomTen = customKvm && rawDiskGb === LEGACY_KVM_QCOW2_FLOOR_GB && hostUnderTen
+    const customUnsetWithTenDefault =
+      customKvm && !Number.isInteger(rawDiskGb) && routingDiskGb === LEGACY_KVM_QCOW2_FLOOR_GB
 
-  if ((kvm || hasMachine) && (!Number.isInteger(rawDiskGb) || currentDiskGb < floorGb || rawDiskGb > VM_DISK_GB_MAX)) {
-    const code =
-      kvm && !isCustomKvmMode({ vm }) && currentDiskGb < LEGACY_KVM_QCOW2_FLOOR_GB
-        ? 'disk_gb_below_legacy_floor'
-        : isMaxTierVm(vm) && currentDiskGb < floorGb
-          ? 'disk_gb_below_tier_floor'
-          : 'disk_gb_drift'
-    findings.push({
-      code,
-      severity: 'fixable',
-      detail:
-        rawDiskGb > VM_DISK_GB_MAX
-          ? `machine.disk_gb=${rawDiskGb} > max ${VM_DISK_GB_MAX}G`
-          : `machine.disk_gb=${rawDiskGb ?? 'unset'} < floor ${floorGb}G`,
-    })
-    plannedActions.push('fix_disk_gb_config')
+    if (legacyPhantomTen || customUnsetWithTenDefault) {
+      const hostCeilingGb =
+        hostDisk && !hostDisk.missing && Number.isFinite(hostDisk.host_bytes) && hostDisk.host_bytes >= GIB
+          ? Math.ceil(hostDisk.host_bytes / GIB)
+          : 0
+      targetDiskGb = Math.max(floorGb, hostCeilingGb)
+    } else {
+      targetDiskGb = customKvm ? routingDiskGb : Math.max(LEGACY_KVM_QCOW2_FLOOR_GB, routingDiskGb)
+    }
+
+    if (legacyPhantomTen) {
+      findings.push({
+        code: 'legacy_default_disk_gb_drift',
+        severity: 'fixable',
+        detail: `machine.disk_gb=${rawDiskGb} legacy default != ${targetDiskGb}G`,
+      })
+      plannedActions.push('fix_disk_gb_config')
+    } else if (!Number.isInteger(rawDiskGb) || currentDiskGb < floorGb || rawDiskGb > VM_DISK_GB_MAX) {
+      const code =
+        !customKvm && currentDiskGb < LEGACY_KVM_QCOW2_FLOOR_GB
+          ? 'disk_gb_below_legacy_floor'
+          : isMaxTierVm(vm) && currentDiskGb < floorGb
+            ? 'disk_gb_below_tier_floor'
+            : 'disk_gb_drift'
+      findings.push({
+        code,
+        severity: 'fixable',
+        detail:
+          rawDiskGb > VM_DISK_GB_MAX
+            ? `machine.disk_gb=${rawDiskGb} > max ${VM_DISK_GB_MAX}G`
+            : `machine.disk_gb=${rawDiskGb ?? 'unset'} < floor ${floorGb}G`,
+      })
+      plannedActions.push('fix_disk_gb_config')
+    }
   }
 
   const wantProxyCli = hasBoundExit(vm.proxy)
@@ -499,7 +525,11 @@ function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv }) {
   return { findings, plannedActions, targetDiskGb, floorGb }
 }
 
-function applyVmLogicalFixes(projectRoot, vm, { targetDiskGb, containerEnv, clearRestartPending = false } = {}) {
+function applyVmLogicalFixes(
+  projectRoot,
+  vm,
+  { targetDiskGb, containerEnv, clearRestartPending = false, allowLegacyLower = false } = {},
+) {
   const applied = []
   const slotDir = path.join(projectRoot, 'vms', vm.id)
   if (!vm.kernel_operation && fs.existsSync(slotDir)) {
@@ -513,11 +543,13 @@ function applyVmLogicalFixes(projectRoot, vm, { targetDiskGb, containerEnv, clea
   patchVmRecord(projectRoot, vm.id, (record) => {
     const kvm = isKvmRuntime(record)
     const hasMachine = record.machine && typeof record.machine === 'object'
-    if ((kvm || hasMachine) && targetDiskGb >= VM_DISK_GB_MIN && targetDiskGb <= VM_DISK_GB_MAX) {
+    if (kvm && Number.isInteger(targetDiskGb) && targetDiskGb >= VM_DISK_GB_MIN && targetDiskGb <= VM_DISK_GB_MAX) {
+      const curDiskGb = record.machine?.disk_gb
       if (
-        !Number.isInteger(record.machine?.disk_gb) ||
-        record.machine.disk_gb < targetDiskGb ||
-        record.machine.disk_gb > VM_DISK_GB_MAX
+        !Number.isInteger(curDiskGb) ||
+        curDiskGb < targetDiskGb ||
+        curDiskGb > VM_DISK_GB_MAX ||
+        (allowLegacyLower && curDiskGb !== targetDiskGb)
       ) {
         record.machine = { ...(hasMachine ? record.machine : {}), disk_gb: targetDiskGb }
         applied.push('fix_disk_gb_config')
@@ -829,8 +861,8 @@ export async function maintainFleet(
     const containerEnv = isLocal && container ? readEnvFn(name) : null
 
     const disk = {
-      config_gb: Number.isInteger(vm.machine?.disk_gb) ? vm.machine.disk_gb : null,
-      target_gb: slotDiskGb(vm, routing),
+      config_gb: kvm && Number.isInteger(vm.machine?.disk_gb) ? vm.machine.disk_gb : null,
+      target_gb: kvm ? slotDiskGb(vm, routing) : null,
       host_path: null,
       host_bytes: null,
       host_target_bytes: null,
@@ -841,22 +873,31 @@ export async function maintainFleet(
       guest_used_pct: null,
     }
 
+    const hostDisk =
+      isLocal && kvm && (has('disk') || customKvm)
+        ? (ops.inspectLocalHostDisk || inspectLocalHostDisk)(vm, projectRoot, routing, { ...ops, run })
+        : { kind: 'none', host_path: null, host_bytes: null, host_target_bytes: null, undersized: false }
+
     // 1. Config & logical drift
     const logical = has('config')
-      ? inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv })
-      : { findings: [], plannedActions: [], targetDiskGb: disk.target_gb, floorGb: targetDiskFloorGb(vm) }
+      ? inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDisk })
+      : {
+          findings: [],
+          plannedActions: [],
+          targetDiskGb: disk.target_gb,
+          floorGb: kvm ? targetDiskFloorGb(vm) : 0,
+        }
     findings.push(...logical.findings)
     planned.push(...logical.plannedActions)
     disk.target_gb = logical.targetDiskGb
+    const allowLegacyLower = logical.findings.some((f) => f.code === 'legacy_default_disk_gb_drift')
 
     // 2. Host disk size + guest df inspection
-    let hostDisk = { kind: 'none', host_path: null, host_bytes: null, host_target_bytes: null, undersized: false }
     let resizeKind = null
     if (has('disk') && isLocal) {
-      hostDisk = (ops.inspectLocalHostDisk || inspectLocalHostDisk)(vm, projectRoot, routing, { ...ops, run })
       disk.host_path = hostDisk.host_path
       disk.host_bytes = hostDisk.host_bytes
-      disk.host_target_bytes = hostDisk.host_target_bytes
+      disk.host_target_bytes = disk.target_gb ? disk.target_gb * GIB : null
 
       if (container?.running) {
         const df = (ops.inspectGuestDiskUsage || inspectGuestDiskUsage)(vm, { run, execGuestDf: ops.execGuestDf })
@@ -1001,12 +1042,13 @@ export async function maintainFleet(
       const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
       const runWithVmLock = (fn) => withVmLock(vmPath, fn)
 
-      if (has('config') || (has('disk') && disk.target_gb > (disk.config_gb || 0))) {
+      if (has('config') || (has('disk') && kvm && disk.target_gb && disk.target_gb > (disk.config_gb || 0))) {
         const appliedConfig = await runWithVmLock(async () =>
           applyVmLogicalFixes(projectRoot, vm, {
             targetDiskGb: disk.target_gb,
             containerEnv,
             clearRestartPending: true,
+            allowLegacyLower,
           }),
         )
         applied.push(...appliedConfig)
@@ -1286,7 +1328,9 @@ export function formatMaintainTable(report) {
   const rows = report.items.map((item) => {
     const rt = item.kvm_mode ? `${item.runtime}:${item.kvm_mode}` : item.runtime || '-'
     const hostMiB = item.disk?.host_bytes != null ? `${Math.round(item.disk.host_bytes / MIB)}M` : '-'
-    const diskCol = `${item.disk?.config_gb ?? '-'}G/${item.disk?.target_gb ?? '-'}G/${hostMiB}`
+    const cfgCol = item.disk?.config_gb != null ? `${item.disk.config_gb}G` : '-'
+    const tgtCol = item.disk?.target_gb != null ? `${item.disk.target_gb}G` : '-'
+    const diskCol = `${cfgCol}/${tgtCol}/${hostMiB}`
     const dfCol = item.disk?.guest_used_pct != null ? `${item.disk.guest_used_pct}%` : '-'
     const detail =
       item.error ||
