@@ -11,6 +11,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import pty
@@ -9064,7 +9065,7 @@ class Host:
         raise Failure(404)
 
     @staticmethod
-    def _extract_native_turn_body(model, body_obj, *, preserve_thought=False):
+    def _extract_native_turn_body(model, body_obj, *, preserve_thought=False, preserve_generation_config=False):
         if not isinstance(body_obj, dict):
             return None
         if not _NATIVE_ALLOWED_TOP.issuperset(body_obj):
@@ -9170,8 +9171,29 @@ class Host:
         raw_gen = body_obj.get("generationConfig")
         if raw_gen is None:
             raw_gen = body_obj.get("generation_config")
+        if raw_gen is not None and not isinstance(raw_gen, dict):
+            raise Failure(400, "gemini_invalid_request")
         if isinstance(raw_gen, dict):
             cleaned_gen = {}
+            controls = {}
+            for key, snake in (
+                ("maxOutputTokens", "max_output_tokens"), ("temperature", "temperature"),
+                ("topP", "top_p"), ("topK", "top_k"), ("stopSequences", "stop_sequences"),
+            ):
+                if key not in raw_gen and snake not in raw_gen:
+                    continue
+                value = raw_gen[key] if key in raw_gen else raw_gen[snake]
+                if key in ("maxOutputTokens", "topK"):
+                    valid = isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 9007199254740991
+                elif key == "stopSequences":
+                    valid = isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+                else:
+                    valid = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= (2 if key == "temperature" else 1) and math.isfinite(value)
+                if not valid:
+                    raise Failure(400, "gemini_invalid_request")
+                controls[key] = list(value) if isinstance(value, list) else value
+            if preserve_generation_config:
+                cleaned_gen.update(controls)
             raw_mods = raw_gen.get("responseModalities")
             if raw_mods is None:
                 raw_mods = raw_gen.get("response_modalities")
@@ -9322,7 +9344,8 @@ class Host:
                 native_body["model"] = model
             else:
                 native_body = self._extract_native_turn_body(
-                    model, infer_body, preserve_thought=(wire_protocol == "gemini")
+                    model, infer_body, preserve_thought=(wire_protocol == "gemini"),
+                    preserve_generation_config=(wire_protocol == "gemini")
                 )
                 if native_body is None:
                     raise Failure(400, "gemini_unsupported_turn")

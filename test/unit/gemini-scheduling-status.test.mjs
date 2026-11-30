@@ -1017,7 +1017,7 @@ test('account-level 403s (ToS disabled / suspended / location / auth_failed / pr
   const resLoc = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:loc' })
   assert.equal(resLoc.account_id, 'env-s2')
   assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
-  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
   assert.deepEqual(switchExcludes.at(-1)?.sort(), ['gemini_env:env-s0', 'gemini_env:env-s1'])
 
   // Case D: s1 returns gemini_auth_failed -> reports auth_error, switches to s0 (200)
@@ -1291,4 +1291,19 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     ['env-g1', 'env-g2'],
     'retryable:false 429 must switch directly without same-account retry',
   )
+})
+
+test('generic scheduler attribution distinguishes recoverable qualification from permanent refusal', async () => {
+  const { classifyErrorClass } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
+  for (const errorCode of ['gemini_account_verification_required', 'gemini_location_unsupported']) {
+    assert.equal(classifyErrorClass({ status: 403, errorCode }), 'auth_error')
+  }
+  for (const reason of ['SUBSCRIPTION_REQUIRED', 'INSUFFICIENT_TIER']) {
+    assert.equal(classifyErrorClass({ status: 403, errorCode: 'gemini_account_ineligible', reason }), 'auth_error')
+  }
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'gemini_account_ineligible', reason: 'TOS_VIOLATION' }),
+    'permanent_ban',
+  )
+  assert.equal(classifyErrorClass({ status: 403, errorCode: 'gemini_account_ineligible' }), 'permanent_ban')
 })

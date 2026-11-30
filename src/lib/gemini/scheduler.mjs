@@ -331,6 +331,8 @@ function resolveInferFailureCode(errBody, statusCode) {
   const extracted = extractCragErrorFields(errBody)
   const rawCode = extracted.code
   const effectiveStatus = extracted.upstreamStatus ?? statusCode
+  const mapped = mapCragWorkerError(effectiveStatus, errBody)
+  if (mapped.requestSchemaError) return mapped.code
   if (rawCode && Object.hasOwn(FAILURES, rawCode)) {
     if (
       rawCode === 'gemini_quota_exhausted' &&
@@ -340,7 +342,6 @@ function resolveInferFailureCode(errBody, statusCode) {
     }
     return rawCode
   }
-  const mapped = mapCragWorkerError(effectiveStatus, errBody)
   if (mapped.code === 'gemini_quota_exhausted' && parseUpstreamQuotaMeta(errBody).contentRejected) {
     return 'gemini_content_rejected'
   }
@@ -370,6 +371,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
+  if (mapped.requestSchemaError === true) err.requestSchemaError = true
   if (mapped.proxyEdgeForbidden || (errCode === 'gemini_proxy_error' && effectiveErrStatus === 403)) {
     err.proxyEdgeForbidden = true
   }
@@ -542,6 +544,7 @@ function known(error) {
     if (typeof error.upstreamReason === 'string' && error.upstreamReason) out.upstreamReason = error.upstreamReason
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
+    if (error.requestSchemaError === true) out.requestSchemaError = true
     if (error.contentRejected === true) out.contentRejected = true
     if (typeof error.workerCode === 'string' && error.workerCode) out.workerCode = error.workerCode
     if (typeof error.upstreamCode === 'string' && error.upstreamCode) out.upstreamCode = error.upstreamCode
@@ -565,12 +568,14 @@ function accountCapabilities(environment) {
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
 }
 
-// Only local tool validators can exempt a failure from node health penalties.
+// Local request validators can exempt a failure from node health penalties.
 // An upstream error with the same code/reason must retain normal attribution.
-function isLocalToolContractFailure(failure) {
+function isLocalRequestFailure(failure) {
   return (
     failure?.localError === true &&
-    (failure.code === 'gemini_tool_call_required' ||
+    (failure.code === 'gemini_invalid_request' ||
+      failure.code === 'gemini_unsupported_turn' ||
+      failure.code === 'gemini_tool_call_required' ||
       (failure.code === 'gemini_inference_invalid_output' &&
         ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
   )
@@ -795,7 +800,7 @@ function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null)
   const code = String(failure?.code || 'gemini_inference_failed')
   const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
   let errorClass
-  if (isLocalToolContractFailure(failure)) {
+  if (isLocalRequestFailure(failure) || failure?.requestSchemaError === true) {
     errorClass = 'request_protocol'
   } else if (
     code === 'gemini_content_rejected' ||
@@ -823,8 +828,17 @@ function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null)
     errorClass = 'transport'
   } else if (code === 'gemini_oauth_required' || code === 'gemini_auth_failed' || httpStatus === 401) {
     errorClass = 'auth_error'
-  } else if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code) || httpStatus === 403) {
+  } else if (
+    code === 'gemini_account_ineligible' &&
+    ['SUBSCRIPTION_REQUIRED', 'INSUFFICIENT_TIER'].includes(String(failure?.upstreamReason || '').toUpperCase())
+  ) {
+    errorClass = 'auth_error'
+  } else if (code === 'gemini_account_ineligible' || code === 'gemini_account_suspended') {
     errorClass = 'permanent_ban'
+  } else if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code) || httpStatus === 403) {
+    // Verification, location and generic permission failures can recover. Keep
+    // a finite auth cooldown; readiness alone does not clear existing bans.
+    errorClass = 'auth_error'
   } else if (
     code === 'gemini_inference_timeout' ||
     policy?.reason === 'provider_timeout' ||
@@ -4307,6 +4321,21 @@ export function createGeminiScheduler({
             const effectiveSessionEphemeral =
               supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
 
+            if (
+              target === 'antigravity' &&
+              inboundProtocol === 'gemini' &&
+              !supportsGeminiWire &&
+              ['temperature', 'topP', 'topK'].some((key) => parsedIr?.generationConfig?.[key] !== undefined)
+            ) {
+              const error = fail(
+                400,
+                'gemini_invalid_request',
+                'Gemini sampling controls require a native Gemini wire-capable worker.',
+              )
+              error.localError = true
+              throw error
+            }
+
             let canonicalized = null
             if (
               target === 'antigravity' &&
@@ -4413,6 +4442,7 @@ export function createGeminiScheduler({
               }
               const preparedGemini = prepareDirectNativeTurnBody(resolved.upstreamModel, candidateBody, {
                 preserveThought: true,
+                preserveGenerationConfig: supportsGeminiWire,
               })
               if (preparedGemini) {
                 if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
@@ -4440,6 +4470,7 @@ export function createGeminiScheduler({
                     switchedAccount,
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
+                    preserveGenerationConfig: supportsGeminiWire,
                   })
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
@@ -4954,7 +4985,7 @@ export function createGeminiScheduler({
               throw attachAttemptMeta(failure)
             }
 
-            const isLocalToolFailure = isLocalToolContractFailure(failure)
+            const isLocalRequestError = isLocalRequestFailure(failure)
             const isUpstream503 =
               failureCode === 'gemini_upstream_unavailable' ||
               ((attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) &&
@@ -4974,7 +5005,7 @@ export function createGeminiScheduler({
             // Inherit Anthropic circuit policy: never park an account into persistent
             // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
             if (
-              isLocalToolFailure ||
+              isLocalRequestError ||
               failure?.tripCircuit === false ||
               failure?.failoverable === false ||
               failure?.workerCode === 'acp_builtin_tool_denied' ||
@@ -5160,7 +5191,7 @@ export function createGeminiScheduler({
             const canSameAccountTransient =
               continueAllowed &&
               failure?.retryable !== false &&
-              !isLocalToolFailure &&
+              !isLocalRequestError &&
               !isLocalBridgeDisconnect &&
               maxAccountSwitches > 0 &&
               isTransientSameAccountRetryable(classifiedPolicy, failureCode, attemptUpstreamStatus) &&
@@ -5174,7 +5205,7 @@ export function createGeminiScheduler({
             const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
             const errorScope = ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)
               ? 'account'
-              : isLocalToolFailure || failureCode === 'gemini_content_rejected'
+              : isLocalRequestError || failureCode === 'gemini_content_rejected'
                 ? 'request'
                 : failureCode === 'gemini_quota_exhausted'
                   ? 'quota'

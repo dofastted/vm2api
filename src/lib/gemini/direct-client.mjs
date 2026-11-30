@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { nativeGeminiGenerationControls } from './generation-config.mjs'
 import path from 'node:path'
 import { GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 
@@ -120,7 +121,11 @@ const TRANSPORT_FALLBACK_CODES = new Set([
  * `/internal/v1/accounts/{id}/messages` or `/internal/v1/messages` Unix socket,
  * matching `scripts/gemini-host.py::_extract_native_turn_body` semantics.
  */
-export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = false } = {}) {
+export function prepareDirectNativeTurnBody(
+  model,
+  bodyObj,
+  { preserveThought = false, preserveGenerationConfig = false } = {},
+) {
   if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return null
   for (const key of Object.keys(bodyObj)) {
     if (!ALLOWED_TOP_KEYS.has(key)) return null
@@ -247,8 +252,9 @@ export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = 
   }
 
   const rawGen = bodyObj.generationConfig !== undefined ? bodyObj.generationConfig : bodyObj.generation_config
+  const generationControls = nativeGeminiGenerationControls(rawGen)
   if (rawGen && typeof rawGen === 'object' && !Array.isArray(rawGen)) {
-    const cleanedGen = {}
+    const cleanedGen = preserveGenerationConfig ? { ...generationControls } : {}
     const rawMods = rawGen.responseModalities !== undefined ? rawGen.responseModalities : rawGen.response_modalities
     if (Array.isArray(rawMods)) {
       const mods = rawMods
@@ -360,6 +366,7 @@ export function buildDirectEnvelope({
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
+      preserveGenerationConfig: wireProtocol === 'gemini',
     })
     if (!nativeBody) return null
     wireBody = nativeBody
@@ -826,6 +833,24 @@ export function mapCragWorkerError(httpStatus, payload) {
     return makeErr(503, code, message || GEMINI_LICENSE_MESSAGES[code] || code)
   }
   const effectiveStatus = upstream ?? httpStatus
+  // Parse the known downstream JSON-schema diagnostic, never trust a caller-supplied
+  // code such as request_protocol to exempt a failure from account health penalties.
+  if (
+    (effectiveStatus == null || effectiveStatus === 502 || effectiveStatus === 400) &&
+    typeof message === 'string' &&
+    message.length <= MAX_ERROR_BODY_BYTES &&
+    /invalid parameter schema/i.test(message) &&
+    /(?:draft.?2020.?12|metaschema)/i.test(message) &&
+    /\/required\s*:/i.test(message) &&
+    /items at\s*\d+\s+and\s*\d+\s+are equal/i.test(message)
+  ) {
+    const err = makeErr(400, 'gemini_invalid_request', message)
+    err.requestSchemaError = true
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return err
+  }
   if (code === 'unsupported_turn' || code === 'gemini_unsupported_turn') {
     return markNonRetryableRequestError(makeErr(400, 'gemini_unsupported_turn', message))
   }

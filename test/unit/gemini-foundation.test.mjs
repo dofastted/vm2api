@@ -1325,7 +1325,7 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
       '/v1beta/models/gemini-4-neon:generateContent',
       {
         contents: [{ role: 'user', parts: [{ text: 'Return Tokyo temp as JSON' }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 128, responseMimeType: 'application/json' },
+        generationConfig: { maxOutputTokens: 128, responseMimeType: 'application/json' },
       },
       (body) => body.candidates[0].content.parts[0].text,
     ],
@@ -5565,77 +5565,127 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
     `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', title: 'Doc', url: 'https://example.com' }] } })}\n\n`,
     `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
     `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'tu_dyn_1', name: 'DynamicTool', input: {} } })}\n\n`,
-    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":"ok"}' } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":"ok","_client_toolSummary":"client summary","toolSummary":"bridge noise"}' } })}\n\n`,
     `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 2 })}\n\n`,
     `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } })}\n\n`,
     `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
     `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: 'cs_p1', visible_output: true, provider_complete: true, finish_reason: 'tool_use', usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 20 } })}\n\n`,
   ]
 
-  const res = ccMakeRes()
-  await handler(
-    ccMakeReq({
-      url: '/v1/messages',
-      body: {
-        model: 'gemini-4-hydrogen-high',
-        max_tokens: 1024,
-        stream: false,
-        output_config: {
-          effort: 'high',
-          format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
-        },
-        tools: [
-          { type: 'advisor_20260301', name: 'advisor' },
-          { type: 'web_search_20250305', name: 'web_search' },
-          { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
-        ],
-        messages: [
-          {
-            role: 'system',
-            content: [
-              {
-                type: 'tool_addition',
-                tool_definition: {
+  for (const stream of [false, true]) {
+    const res = ccMakeRes()
+    await handler(
+      ccMakeReq({
+        url: '/v1/messages',
+        body: {
+          model: 'gemini-4-hydrogen-high',
+          max_tokens: 1024,
+          stream,
+          output_config: {
+            effort: 'high',
+            format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+          },
+          tools: [
+            {
+              name: 'DynamicTool',
+              input_schema: {
+                type: 'object',
+                properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
+                required: ['toolSummary', '_client_toolSummary'],
+              },
+            },
+            { type: 'advisor_20260301', name: 'advisor' },
+            { type: 'web_search_20250305', name: 'web_search' },
+            { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
+          ],
+          messages: [
+            { role: 'user', content: 'Run the old tool.' },
+            {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'tool_use',
+                  id: 'old1',
                   name: 'DynamicTool',
-                  input_schema: { type: 'object', properties: { q: { type: 'string' } } },
+                  input: { toolSummary: 'old summary', _client_toolSummary: 'customer field' },
                 },
-              },
-              { type: 'tool_removal', tool_name: 'RemovedTool' },
-            ],
-          },
-          {
-            role: 'assistant',
-            content: [
-              { type: 'server_tool_use', id: 'srv_old', name: 'advisor', input: {} },
-              {
-                type: 'advisor_tool_result',
-                tool_use_id: 'srv_old',
-                content: { type: 'advisor_result', text: 'advice' },
-              },
-            ],
-          },
-          { role: 'user', content: 'Run dynamic tool.' },
-        ],
-      },
-    }),
-    res,
-  )
+              ],
+            },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old1', content: 'done' }] },
+            {
+              role: 'system',
+              content: [
+                {
+                  type: 'tool_addition',
+                  tool_definition: {
+                    name: 'DynamicTool',
+                    input_schema: {
+                      type: 'object',
+                      properties: { q: { type: 'string' }, toolSummary: { type: 'string' } },
+                      required: ['toolSummary'],
+                    },
+                  },
+                },
+                { type: 'tool_removal', tool_name: 'RemovedTool' },
+              ],
+            },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'server_tool_use', id: 'srv_old', name: 'advisor', input: {} },
+                {
+                  type: 'advisor_tool_result',
+                  tool_use_id: 'srv_old',
+                  content: { type: 'advisor_result', text: 'advice' },
+                },
+              ],
+            },
+            { role: 'user', content: 'Run dynamic tool.' },
+          ],
+        },
+      }),
+      res,
+    )
 
-  assert.equal(res.statusCode, 200)
-  assert.equal(sent[0].wireProtocol, 'anthropic')
-  // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
-  assert.equal(sent[0].bodyObj.messages[0].role, 'system')
-  assert.equal(sent[0].bodyObj.messages[0].content[0].type, 'tool_addition')
-  assert.equal(sent[0].bodyObj.output_config.format.type, 'json_schema')
-  assert.equal(sent[0].bodyObj.output_config.effort, 'high')
-  // Non-streaming response preserves server_tool_use, web_search_tool_result, and DynamicTool tool_use
-  const outJson = res.jsonBody()
-  assert.equal(outJson.content[0].type, 'server_tool_use')
-  assert.deepEqual(outJson.content[0].input, { query: 'p1' })
-  assert.equal(outJson.content[1].type, 'web_search_tool_result')
-  assert.equal(outJson.content[2].type, 'tool_use')
-  assert.equal(outJson.content[2].name, 'DynamicTool')
-  assert.deepEqual(outJson.content[2].input, { q: 'ok' })
+    assert.equal(res.statusCode, 200)
+    assert.equal(sent.at(-1).wireProtocol, 'anthropic')
+    // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
+    const forwardedBlocks = sent.at(-1).bodyObj.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    assert.deepEqual(forwardedBlocks.find((block) => block.type === 'tool_use').input, {
+      _client_toolSummary_2: 'old summary',
+      _client_toolSummary: 'customer field',
+    })
+    assert.ok(
+      sent.at(-1).bodyObj.tools.find((tool) => tool.name === 'DynamicTool').input_schema.properties
+        ._client_toolSummary_2,
+    )
+    assert.equal(sent.at(-1).bodyObj.output_config.format.type, 'json_schema')
+    assert.equal(sent.at(-1).bodyObj.output_config.effort, 'high')
+    const forwardedSchema = forwardedBlocks.find((block) => block.type === 'tool_addition').tool_definition.input_schema
+    assert.ok(forwardedSchema.properties._client_toolSummary)
+    assert.equal(forwardedSchema.properties.toolSummary, undefined)
+    if (stream) {
+      const events = res
+        .bodyText()
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)))
+      const argsJson = events
+        .filter((ev) => ev.type === 'content_block_delta' && ev.index === 2)
+        .map((ev) => ev.delta.partial_json || '')
+        .join('')
+      assert.deepEqual(JSON.parse(argsJson), { q: 'ok', toolSummary: 'client summary' })
+      continue
+    }
+    // Non-streaming response preserves server_tool_use, web_search_tool_result, and DynamicTool tool_use
+    const outJson = res.jsonBody()
+    assert.equal(outJson.content[0].type, 'server_tool_use')
+    assert.deepEqual(outJson.content[0].input, { query: 'p1' })
+    assert.equal(outJson.content[1].type, 'web_search_tool_result')
+    assert.equal(outJson.content[2].type, 'tool_use')
+    assert.equal(outJson.content[2].name, 'DynamicTool')
+    assert.deepEqual(outJson.content[2].input, { q: 'ok', toolSummary: 'client summary' })
+  }
 })
 
 test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gemini 409 non-conflict unwrapping', async () => {
@@ -5762,4 +5812,45 @@ test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gem
   )
   assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
   assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
+})
+
+test('native Gemini wire preserves validated generation controls and rejects invalid values', () => {
+  const controls = { maxOutputTokens: 1234, temperature: 0.25, topP: 0.8, topK: 20, stopSequences: ['STOP_SYNTH'] }
+  assert.deepEqual(
+    prepareDirectNativeTurnBody(
+      'gemini-4-neon',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }],
+        generation_config: {
+          max_output_tokens: 1234,
+          temperature: 0.25,
+          top_p: 0.8,
+          top_k: 20,
+          stop_sequences: ['STOP_SYNTH'],
+        },
+      },
+      { preserveGenerationConfig: true },
+    ).generationConfig,
+    controls,
+  )
+  for (const key of ['generationConfig', 'generation_config']) {
+    const body = { contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }], [key]: controls }
+    const native = prepareDirectNativeTurnBody('gemini-4-neon', body, { preserveGenerationConfig: true })
+    assert.deepEqual(native.generationConfig, controls)
+    assert.deepEqual(body[key], controls)
+    for (const invalid of [
+      { temperature: -1 },
+      { temperature: '0.5' },
+      { topP: 2 },
+      { maxOutputTokens: 0 },
+      { maxOutputTokens: 1.5 },
+      { stopSequences: [42] },
+    ]) {
+      assert.throws(
+        () =>
+          prepareDirectNativeTurnBody('gemini-4-neon', { ...body, [key]: invalid }, { preserveGenerationConfig: true }),
+        { code: 'gemini_invalid_request' },
+      )
+    }
+  }
 })

@@ -959,6 +959,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   const sockPath = path.join(sockDir, 'kernel.sock')
   const udsRequests = []
   let udsScenario = 'default'
+  let toolSummaryArgs = { _client_toolSummary: 'user-kept', toolSummary: 'bridge-noise', cmd: 'pwd' }
 
   const udsServer = http.createServer((req, res) => {
     const chunks = []
@@ -972,9 +973,15 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
 
       if (udsScenario === 'tool_summary') {
+        if (wire === 'gemini') {
+          res.end(
+            `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'exec_cmd', args: toolSummaryArgs } }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 } })}\n\n`,
+          )
+          return
+        }
         if (wire === 'openai-chat') {
           res.end(
-            `data: ${JSON.stringify({ id: 'cmpl_ts', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_ts', type: 'function', function: { name: 'exec_cmd', arguments: JSON.stringify({ _client_toolSummary: 'user-kept', toolSummary: 'bridge-noise', cmd: 'pwd' }) } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\nevent: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'tool_calls', usage: { input_tokens: 10, output_tokens: 5 } })}\n\n`,
+            `data: ${JSON.stringify({ id: 'cmpl_ts', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_ts', type: 'function', function: { name: 'exec_cmd', arguments: JSON.stringify(toolSummaryArgs) } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\nevent: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'tool_calls', usage: { input_tokens: 10, output_tokens: 5 } })}\n\n`,
           )
           return
         }
@@ -1067,6 +1074,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   })
 
   let useDirect = true
+  let forceNativeHostFallback = false
   let forceAccountB = false
   const fallbackBodies = []
   const releasedPayloads = []
@@ -1124,6 +1132,10 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     },
   })
 
+  const originalOpenDirectStream = realDirectClient.openDirectStream.bind(realDirectClient)
+  realDirectClient.openDirectStream = (...args) =>
+    forceNativeHostFallback ? Promise.resolve({ ok: false, fallback: true }) : originalOpenDirectStream(...args)
+
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
     directClient: realDirectClient,
@@ -1151,7 +1163,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
       const frames =
         udsScenario === 'tool_summary'
           ? [
-              `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_ts', name: 'exec_cmd', args: { _client_toolSummary: 'user-kept', toolSummary: 'bridge-noise', cmd: 'pwd' } } }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 } })}\n\n`,
+              `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_ts', name: 'exec_cmd', args: toolSummaryArgs } }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 } })}\n\n`,
             ]
           : udsScenario === 'parallel_tools'
             ? [
@@ -1310,6 +1322,118 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     cmd: 'pwd',
   })
 
+  const collisionSchema = {
+    type: 'object',
+    properties: {
+      toolSummary: { type: 'string' },
+      _client_toolSummary: { type: 'string' },
+      _client_toolSummary_2: { type: 'string' },
+      cmd: { type: 'string' },
+    },
+    required: ['toolSummary', '_client_toolSummary', '_client_toolSummary_2'],
+  }
+  toolSummaryArgs = {
+    toolSummary: 'bridge-noise',
+    _client_toolSummary_3: 'user-kept',
+    _client_toolSummary: 'customer one',
+    _client_toolSummary_2: 'customer two',
+    cmd: 'pwd',
+  }
+  const expectedArgs = {
+    toolSummary: 'user-kept',
+    _client_toolSummary: 'customer one',
+    _client_toolSummary_2: 'customer two',
+    cmd: 'pwd',
+  }
+  for (const direct of [true, false]) {
+    useDirect = direct
+    realDirectClient.invalidate('env-p-a')
+    const chat = await send('/v1/chat/completions', {
+      ...toolChatBody,
+      tools: [{ type: 'function', function: { name: 'exec_cmd', parameters: collisionSchema } }],
+    })
+    assert.equal(chat.status, 200)
+    assert.deepEqual(JSON.parse(chat.json().choices[0].message.tool_calls[0].function.arguments), expectedArgs)
+    const gemini = await send('/v1beta/models/gemini-4-neon:generateContent', {
+      contents: [{ role: 'user', parts: [{ text: 'synthetic tool call' }] }],
+      tools: [{ function_declarations: [{ name: 'exec_cmd', parameters: collisionSchema }] }],
+    })
+    assert.equal(gemini.status, 200)
+    assert.deepEqual(gemini.json().candidates[0].content.parts[0].functionCall.args, expectedArgs)
+    const outbound = direct ? udsRequests.at(-1).bodyObj : fallbackBodies.at(-1)
+    const declarations = outbound.tools[0].function_declarations || outbound.tools[0].functionDeclarations
+    assert.equal(declarations[0].parameters.properties.toolSummary, undefined)
+    assert.ok(declarations[0].parameters.properties._client_toolSummary_3)
+  }
+
+  // Lowering drops boolean-false properties, but must not recycle their aliases.
+  const forbiddenAliasSchema = {
+    type: 'object',
+    properties: { toolSummary: { type: 'string' }, _client_toolSummary: false },
+    required: ['toolSummary'],
+  }
+  toolSummaryArgs = { toolSummary: 'bridge-noise', _client_toolSummary_2: 'user-kept' }
+  for (const direct of [true, false]) {
+    useDirect = direct
+    realDirectClient.invalidate('env-p-a')
+    const response = await send('/v1/chat/completions', {
+      ...toolChatBody,
+      tools: [{ type: 'function', function: { name: 'exec_cmd', parameters: forbiddenAliasSchema } }],
+      messages: [
+        { role: 'user', content: 'run' },
+        {
+          role: 'assistant',
+          tool_calls: [
+            { id: 'c1', type: 'function', function: { name: 'exec_cmd', arguments: '{"toolSummary":"history"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'done' },
+      ],
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(JSON.parse(response.json().choices[0].message.tool_calls[0].function.arguments), {
+      toolSummary: 'user-kept',
+    })
+    const sent = direct ? udsRequests.at(-1).bodyObj : fallbackBodies.at(-1)
+    const sentSchema = direct ? sent.tools[0].function.parameters : sent.tools[0].functionDeclarations[0].parameters
+    assert.ok(sentSchema.properties._client_toolSummary_2)
+    assert.ok(sentSchema.required.includes('_client_toolSummary_2'))
+    const history = direct
+      ? JSON.parse(sent.messages.find((m) => m.tool_calls)?.tool_calls[0].function.arguments)
+      : sent.contents.flatMap((m) => m.parts).find((p) => p.functionCall)?.functionCall.args
+    assert.deepEqual(history, { _client_toolSummary_2: 'history' })
+  }
+
+  // Native generation controls survive both UDS and host transport fallback;
+  // the fallback retains wire capabilities, unlike a legacy SHM-only worker.
+  udsScenario = 'default'
+  useDirect = true
+  const gen = { maxOutputTokens: 1234, temperature: 0.25, topP: 0.8, topK: 20, stopSequences: ['STOP_SYNTH'] }
+  for (const hostFallback of [false, true]) {
+    forceNativeHostFallback = hostFallback
+    realDirectClient.invalidate('env-p-a')
+    for (const key of ['generationConfig', 'generation_config']) {
+      const response = await send('/v1beta/models/gemini-4-neon:generateContent', {
+        contents: [{ role: 'user', parts: [{ text: 'synthetic controls' }] }],
+        [key]: gen,
+      })
+      assert.equal(response.status, 200)
+      const sent = hostFallback ? fallbackBodies.at(-1) : udsRequests.at(-1).bodyObj
+      assert.deepEqual(sent.generationConfig, gen)
+    }
+  }
+  forceNativeHostFallback = false
+  useDirect = false
+  realDirectClient.invalidate('env-p-a')
+  const beforeLegacy = fallbackBodies.length
+  const legacyControls = await send('/v1beta/models/gemini-4-neon:generateContent', {
+    contents: [{ role: 'user', parts: [{ text: 'synthetic legacy controls' }] }],
+    generationConfig: gen,
+  })
+  assert.equal(legacyControls.status, 400, 'legacy SHM cannot honor explicit native sampling controls')
+  assert.equal(fallbackBodies.length, beforeLegacy, 'unsupported sampling must not silently invoke legacy worker')
+  assert.equal(releasedPayloads.at(-1).error_class, 'request_protocol')
+
   // P-03: openai-chat stream_options.include_usage (false vs true)
   udsScenario = 'default'
   useDirect = true
@@ -1430,4 +1554,32 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   assert.equal(rTurn3Full.status, 200)
   assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-conversation-id'], `${baseConvId}_r1`)
   assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-session-reset'], '1')
+})
+
+test('Gemini canonicalization pairs snake case declarations and historical arguments', async () => {
+  const { canonicalizeInboundForAntigravity, restoreAgyBridgeToolArgs } = await import(
+    '../../src/lib/gemini/prompt-normalizer.mjs'
+  )
+  for (const declarationsKey of ['functionDeclarations', 'function_declarations']) {
+    for (const callKey of ['functionCall', 'function_call']) {
+      for (const schemaKey of ['parameters', 'parametersJsonSchema', 'parameters_json_schema']) {
+        const schema = {
+          type: 'object',
+          properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
+          required: ['toolSummary', '_client_toolSummary'],
+        }
+        const args = { toolSummary: 'summary', _client_toolSummary: 'business value' }
+        const raw = {
+          tools: [{ [declarationsKey]: [{ name: 'run', [schemaKey]: schema }] }],
+          contents: [{ role: 'model', parts: [{ [callKey]: { name: 'run', args } }] }],
+        }
+        const result = canonicalizeInboundForAntigravity('gemini', raw, { policy: { normalization: 'off' } })
+        assert.equal(result.body.tools[0][declarationsKey][0][schemaKey].properties.toolSummary, undefined)
+        const forwarded = result.body.contents[0].parts[0][callKey].args
+        assert.equal(forwarded.toolSummary, undefined)
+        assert.deepEqual(restoreAgyBridgeToolArgs(forwarded, result.toolSchemasByName.get('run')), args)
+        assert.deepEqual(raw.contents[0].parts[0][callKey].args, args)
+      }
+    }
+  }
 })

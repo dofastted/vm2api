@@ -243,7 +243,12 @@ export function classifyErrorClass({
     return 'transport'
   }
   if (
-    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|verification_required|location_unsupported/.test(
+    /^(?:gemini_)?account_ineligible$/i.test(String(errorCode)) &&
+    /^(?:subscription_required|insufficient_tier)$/i.test(String(reason))
+  )
+    return 'auth_error'
+  if (
+    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible/.test(
       sig,
     )
   ) {
@@ -263,7 +268,13 @@ export function classifyErrorClass({
   }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
-  if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
+  if (
+    st === 401 ||
+    st === 403 ||
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|verification_required|location_unsupported/.test(
+      sig,
+    )
+  ) {
     return 'auth_error'
   }
   if (st >= 500 && st <= 599) return 'server5xx'

@@ -4070,7 +4070,8 @@ export function createGeminiPublicHandler({
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
           const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}`
+          const preserveGenerationConfig = Boolean(meta?.preserveGenerationConfig)
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}\0${preserveGenerationConfig ? 1 : 0}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
@@ -4085,6 +4086,7 @@ export function createGeminiPublicHandler({
               includeThinkingConfig:
                 target === 'antigravity' && Boolean(requestedEffort || parsed?.thinking || parsed?.hideThinking),
               escapeSlashes,
+              preserveGenerationConfig,
             })
             const normalized = normalizeGeminiOutboundPrompt(reqBody, {
               target,

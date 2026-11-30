@@ -280,3 +280,10 @@ Go worker 用 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传
 - **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
 
+### Gemini 原生生成参数与错误归因
+
+支持 `internal_gemini_wire_v1` 的 worker 通过原生 Gemini wire 接收显式的 `maxOutputTokens`、`temperature`、`topP`、`topK`、`stopSequences`，直连和宿主 `/infer` 转发均保留。驼峰与 proto-JSON 下划线命名等价；类型/范围非法时返回 400。不添加默认大输出预算，网关既有输出截断仍保留。旧 SHM 路径不支持原生采样，Gemini 请求显式指定温度/topP/topK 时返回 400；长度和停止序列仍由网关本地约束。透传到 worker 不代表已验证所有闭源内核版本的实际采样行为。
+
+工具声明及历史调用的两种命名均执行 `toolSummary` 防碰撞。客户占用 `_client_toolSummary` 时选择未占用的带数字后缀别名，响应按原 schema 还原；历史参数包含与选定别名冲突的未声明字段时明确拒绝，避免覆盖数据。已解析的 `invalid parameter schema` / metaschema / required 重复诊断按请求错误停止重试，不惩罚账号；普通 502 保留原重试与健康处理。
+
+账号待验证、地区不支持、明确的订阅/套餐不足及一般权限错误采用有限认证冷却；TOS、暂停及未明确为可恢复原因的账号资格拒绝仍保留阻断。有限冷却遵循调度器现有单探测机制，冷却到期后可重新参与选择；ready 遥测不能解除已有永久惩罚。本次不迁移或自动清除历史永久惩罚记录。

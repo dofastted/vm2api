@@ -408,3 +408,144 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+for (const kind of ['schema', 'verification', 'location', 'subscription', 'tier', 'tos']) {
+  test(`real Rust scheduler applies ${kind} attribution without conflating request and account failures`, async (t) => {
+    const errors = {
+      schema: {
+        code: 'gemini_inference_failed',
+        message:
+          'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
+      },
+      verification: { code: 'gemini_account_verification_required', message: 'Account verification required' },
+      location: { code: 'gemini_location_unsupported', message: 'Location unsupported' },
+      subscription: {
+        code: 'gemini_account_ineligible',
+        message: 'Subscription required',
+        upstream_reason: 'SUBSCRIPTION_REQUIRED',
+      },
+      tier: { code: 'gemini_account_ineligible', message: 'Insufficient tier', upstream_reason: 'INSUFFICIENT_TIER' },
+      tos: { code: 'gemini_account_ineligible', message: 'TOS_VIOLATION', upstream_reason: 'TOS_VIOLATION' },
+    }
+    const { scheduler, runtime, params, calls, refresh } = await setup(t, () =>
+      Object.assign(
+        Readable.from([
+          Buffer.from(
+            JSON.stringify({
+              error: errors[kind],
+              ...(['verification', 'location', 'subscription', 'tier'].includes(kind) ? { retry_after_ms: 1000 } : {}),
+            }),
+          ),
+        ]),
+        { statusCode: kind === 'schema' ? 502 : 403, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    await assert.rejects(
+      scheduler.stream({
+        model: 'gemini-4-hydrogen',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'synthetic classification' }] }] },
+      }),
+      (error) => {
+        assert.equal(error.code, kind === 'schema' ? 'gemini_invalid_request' : errors[kind].code)
+        return true
+      },
+    )
+    assert.equal(calls(), 1)
+    const batch = await runtime.client.drainPersistence({ max_items: 500 })
+    const penalties = batch.penalty_upserts || []
+    if (kind === 'schema') {
+      assert.equal(penalties.length, 0)
+      const lease = await runtime.acquireNode(params({ noQueue: true }))
+      await runtime.releaseLease(lease.lease_id, 'ok')
+    } else {
+      if (kind === 'tos') {
+        assert.ok(
+          penalties.some((p) => p.permanent),
+          JSON.stringify(batch),
+        )
+      } else {
+        assert.ok(
+          penalties.every((p) => !p.permanent),
+          JSON.stringify(batch),
+        )
+      }
+      // A healthy/ready catalog refresh must not undo account qualification blocks.
+      await refresh()
+      await runtime.pushTelemetryNow()
+      const explain = await runtime.explainDispatch(params({ noQueue: true }))
+      if (kind === 'tos') {
+        assert.ok(explain.explain.excluded.some((e) => e.reason === 'permanent_unschedulable'))
+        await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+      } else {
+        // An all-cooled pool can offer a single probe, but the finite cooldown
+        // must remain recorded; telemetry readiness alone must not clear it.
+        assert.ok(explain.explain.excluded.some((e) => e.reason === 'node_cooldown'))
+        assert.ok(!explain.explain.excluded.some((e) => e.reason === 'permanent_unschedulable'))
+        await sleep(1100)
+        const recovered = await runtime.acquireNode(params({ noQueue: true }))
+        assert.notEqual(recovered.explain.affinity.why, 'probe_one')
+        await runtime.releaseLease(recovered.lease_id, 'ok')
+      }
+    }
+  })
+}
+
+test('SSE parameter schema rejection stops without penalizing the real scheduler account', async (t) => {
+  const { scheduler, runtime, params, calls } = await setup(t, () =>
+    Object.assign(
+      Readable.from([
+        `event: error\ndata: ${JSON.stringify({
+          error: {
+            code: 'gemini_inference_failed',
+            message:
+              'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
+          },
+        })}\n\n`,
+      ]),
+      { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+    ),
+  )
+  await assert.rejects(
+    scheduler.stream({
+      model: 'gemini-4-hydrogen',
+      apiKeyKind: 'master',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'synthetic schema error' }] }] },
+    }),
+    { code: 'gemini_invalid_request', status: 400 },
+  )
+  assert.equal(calls(), 1)
+  const batch = await runtime.client.drainPersistence({ max_items: 500 })
+  assert.equal((batch.penalty_upserts || []).length, 0)
+  const lease = await runtime.acquireNode(params({ noQueue: true }))
+  await runtime.releaseLease(lease.lease_id, 'ok')
+})
+
+test('ordinary upstream 502 still retries and cools down through the real scheduler', async (t) => {
+  const { scheduler, runtime, params, calls } = await setup(t, () =>
+    Object.assign(
+      Readable.from([
+        Buffer.from(
+          JSON.stringify({ error: { code: 'request_protocol', requestSchemaError: true, message: 'UNAVAILABLE' } }),
+        ),
+      ]),
+      { statusCode: 502, headers: { 'content-type': 'application/json' } },
+    ),
+  )
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(
+      scheduler.stream({
+        model: 'gemini-4-hydrogen',
+        apiKeyKind: 'master',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'synthetic server failure' }] }] },
+      }),
+      { code: 'gemini_inference_failed' },
+    )
+  }
+  assert.ok(calls() > 3, 'real 502s retain retry eligibility despite spoofed request-side metadata')
+  const explain = await runtime.explainDispatch(params({ noQueue: true }))
+  assert.ok(
+    explain.explain.excluded.some((e) => e.reason === 'node_cooldown'),
+    JSON.stringify(explain),
+  )
+})

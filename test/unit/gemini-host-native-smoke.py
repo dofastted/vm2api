@@ -520,10 +520,18 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
                     "proxy_sha256": mp_sha,
                     "model": "gemini-test",
                     "request_id": f"req-slot-{idx}",
-                    "body": {"model": "gemini-test", "contents": [{"role": "user", "parts": [{"text": f"hi {idx}"}]}]},
+                    "wire_protocol": "gemini",
+                    "body": {
+                        "model": "gemini-test",
+                        "contents": [{"role": "user", "parts": [{"text": f"hi {idx}"}]}],
+                        "generation_config": {"max_output_tokens": 1234, "temperature": 0.25, "top_p": 0.8, "stop_sequences": ["STOP_SYNTH"]},
+                    },
                 }
             )
             assert ctx["request_id"] == f"req-slot-{idx}"
+            assert ctx["native_body"]["generationConfig"] == {
+                "maxOutputTokens": 1234, "temperature": 0.25, "topP": 0.8, "stopSequences": ["STOP_SYNTH"],
+            }
         assert mp_host.view(mp_host.environments[mp_env_id])["active_slots"] == 10
 
         # 11th concurrent infer on acc1 MUST fail with 409 gemini_operation_busy
@@ -604,6 +612,19 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         assert cleaned["tools"] == [{"functionDeclarations": [{"name": "get_weather"}]}, {"googleSearch": {}}]
         assert cleaned["contents"][0]["parts"][1] == {"text": "[Attached application/pdf: https://example.test/a.pdf]"}
         assert cleaned["contents"][1]["parts"] == [{"text": "ok"}]
+
+        controls = {"maxOutputTokens": 1234, "temperature": 0.25, "topP": 0.8, "topK": 20, "stopSequences": ["STOP_SYNTH"]}
+        for key in ("generationConfig", "generation_config"):
+            sample = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: controls}
+            native_cleaned = host_mod.Host._extract_native_turn_body("gemini-test", sample, preserve_generation_config=True)
+            assert native_cleaned["generationConfig"] == controls
+            for invalid in ({"temperature": -1}, {"temperature": "0.5"}, {"topP": 2}, {"maxOutputTokens": True}, {"stopSequences": [42]}):
+                try:
+                    host_mod.Host._extract_native_turn_body("gemini-test", {**sample, key: invalid}, preserve_generation_config=True)
+                except host_mod.Failure as err:
+                    assert (err.status, err.code) == (400, "gemini_invalid_request")
+                else:
+                    raise AssertionError("invalid generation controls accepted")
 
         # Valid image generationConfig is preserved while non-image params are stripped
         img_cleaned = host_mod.Host._extract_native_turn_body(
