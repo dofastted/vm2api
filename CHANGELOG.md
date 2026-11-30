@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.306 — 2026-11-30 · VM 磁盘默认值与统一 VM 维护（`vm-maintain`）、客户端 503→429 改写、`/v1/agent/sessions` 公开会话 ID 与流生命周期
+
+- **VM 磁盘默认值对齐、统一 VM 维护入口 `vm-maintain`、客户端 503→429 改写（#2275）**：
+  - **磁盘默认值**：`src/lib/vm/machine-spec.mjs`、`kvm-machine.mjs`、`src/config/routing.json` 与前端 `machine-spec.ts` / `create-vm-form.tsx` 把新建 VM 默认可写盘 `disk_gb` 从 20 改为 `1 GB`（`max` 档不低于 `2 GB`），合法范围由 10–200 放宽为 1–200；`docker/kin-kvm/kin-kvm-entry` 把 `slot-state.ext4` 与 `KIN_KVM_DISK_GB` 对齐并支持启动时只扩不缩，legacy `qcow2` 保底 `10 GB`。起因是旧入口只初始化 `32M` 的 `slot-state.ext4`，写 `tool-grants.wal` / `crag-v3-continuations` 时 `ENOSPC`，账号被误熔断。
+  - **统一 VM 维护**：新增 `src/lib/vm/vm-maintain.mjs` 与 `scripts/vm-maintain.mjs`（默认 `--dry-run`，支持 `--apply` / `--strict` / `--json` / `--offline` / `--ids` / `--components` / `--no-resize` 等），检查盘点与库同步、配置漂移、离线磁盘扩容、运行态对齐、熔断与冷却清理；`deploy/install.sh` 新增 `vm-maintain` / `maintain` 子命令。
+  - **客户端 503 改写为 429**：`src/lib/core/errors.mjs` 的 `rewriteClient503To429` 让非诊断客户端推理入口（`handle-protocol` / `handle-codex` / `user-count-tokens` / `handle-agent-sessions` / Gemini 路由）把内部 503 返回为 HTTP `429`（`overloaded_error`，`负载过高稍后重试`，带 `Retry-After`）；面板诊断请求保留 503（`/v1/agent/sessions` 的判定是 `master` 密钥加 `x-kin-pin-vm` / `x-kin-vm-id` 头，其余入口各自判定，本版未逐一核对）。同时给槽位/存储类 503 细分子类（如 `continuation_storage_error`）并脱敏写入 `request_attempts` / `usage_logs`。**行为变化**：依赖这些入口返回 503 的客户端或监控现在会看到 429。
+  - **升级流程变化（务必注意）**：`deploy/install.sh upgrade` / `update` 与 `scripts/panel-upgrade.sh` 在升级后自动执行 `vm-maintain --apply --components=inventory,config,disk,runtime,circuit`；该步骤失败时 `install.sh` 以退出码 1 结束。蓝绿部署在切换运行容器前跳过该步骤。运行中容器的重建仍是保守的 `deferred`，只有显式传 `--recreate-outdated` 才会重建。
+  - **验证与已知边界**：PR 自述 `test:ci` 13/13、相关单测 106/106、`test/deploy` 112/112、前端 100/100 与构建通过，并在 `ph24` 对 12 台 VM 做过只读 `--dry-run --strict`（12/12 与实际物理状态一致）。**未验证**：全量 553 个后端单测文件、`ph24` 上真实执行 `install.sh upgrade` 与 `--apply`、ARM64 宿主构建。
+- **`/v1/agent/sessions` 保持公开会话 ID、按帧解码并要求终态 `result`（#2279，作者 DNAlec 的 #2278 加维护者修正）**：
+  - **公开会话 ID**：流内返回的内部 `ks_…` ID 不再被客户端续接时再次散列而切换会话；协议字段与响应头统一返回公开会话 ID，只改写协议 `session_id`，助手正文与工具参数不动；认证主体分域的内部 ID 派生保持不变。
+  - **帧级处理**：按 NDJSON / SSE 帧解码，`StringDecoder` 处理 UTF-8 跨块，支持多行 SSE、CRLF 与末行无 LF；缺少终态 `result`（含 SSE 提前 `[DONE]`、EOF 处的半帧）返回 `agent_session_incomplete` 并按格式补发错误帧，不再记为 verified；终态 usage 在帧送达前捕获，紧接着的取消仍按实际用量计费一次；`error_*` 终态记为失败；超大响应显式失败并取消上游。
+  - **超时语义**：`upstream_timeout_ms` 在响应头之前是首包等待，流开始后改为“连续静默上限”，每收到一个数据块重置，停滞流会被取消并返回 504 `worker_timeout`，持续有输出的长会话不被截断（作者原版是整次请求总时长，会截断活跃长流；维护者在真实时钟下复现后改为静默语义）。
+  - **验证与已知边界**：合并后的树上 `test:ci` 229/229，`rust-kernel-health` 回归含两个手破用例；用带 chunked trailers 的模拟内核（帧格式对照 `crag-standalone` 的 `src/v2/server.rs`）做过端到端探针。**未验证**：真实 CRAG 内核上的 agent 会话（含 SSE）、`ph24`；静默阈值沿用 600s 默认值，未用真实长会话验证。
+- **测试对齐（#2280）**：`rust-kernel-health` 里“所有槽位不可用”的用例由断言 503 改为 429，与 #2275 的客户端改写一致；仅测试改动，该文件不在 `test:ci`，此前在 `dev` 上一直为红。
+- 部署说明：包含控制面（Node）源码、`docker/kin-kvm/kin-kvm-entry`、`deploy/install.sh`、`scripts/panel-upgrade.sh` 与前端默认值改动；零数据库迁移、零 Rust / Go 改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。`ph24` 上的升级与 `vm-maintain --apply` 由部署方决定，本次发版不包含部署。
+
 ## 1.4.305 — 2026-11-30 · 统一 Antigravity V2 预准入与双路径对等；默认开放 `/v1/agent/sessions`、默认启用 CRAG `native_multisession` 并钉选 CRAG 4.0.2
 
 - **Antigravity / Gemini 四协议统一预准入、双路径对等与 Responses 断链保护（#2273，联动已钉选 CRAGGemini `0.5.8`）**：
