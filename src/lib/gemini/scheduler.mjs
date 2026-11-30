@@ -75,6 +75,7 @@ const POLL_MS = 250
 const TURN_MS = 300_000
 const STREAM_TURN_MS = 300_000
 const THINKING_COMMIT_GRACE_MS = 15_000
+const STREAM_SILENCE_GRACE_MS = 15_000
 const TOOL_CONTINUATION_TTL_MS = 10 * 60_000
 const TOOL_CONTINUATION_MAX = 2048
 const MAX_TRACKED_CONVERSATION_IDS = 32
@@ -443,6 +444,32 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
   if (!err.upstreamReason && streamError?.reason) err.upstreamReason = streamError.reason
   if (streamError?.code) err.upstreamCode = streamError.code
   return err
+}
+
+function createStreamSilenceWatchdog(response, pool = DEFAULT_GEMINI_ROUTING.pool, graceMs = STREAM_SILENCE_GRACE_MS) {
+  const firstByteMs = pool?.first_byte_timeout_ms ?? DEFAULT_GEMINI_ROUTING.pool.first_byte_timeout_ms
+  const idleMs = pool?.idle_timeout_ms ?? DEFAULT_GEMINI_ROUTING.pool.idle_timeout_ms
+  let timer
+  const arm = (timeoutMs) => {
+    clearTimeout(timer)
+    // Leave time for the payload to report its own deadline through the same
+    // error mapper. Only silence is bounded; active streams have no time limit.
+    timer = setTimeout(() => {
+      response.destroy(
+        mapStreamFailure({
+          status: 504,
+          code: 'idle_timeout',
+          reason: 'idle_timeout',
+          message: FAILURES.gemini_inference_timeout[1],
+        }),
+      )
+    }, timeoutMs + graceMs)
+  }
+  arm(Math.max(firstByteMs, idleMs))
+  return {
+    activity: () => arm(idleMs),
+    clear: () => clearTimeout(timer),
+  }
 }
 
 function parseGoDurationMs(raw) {
@@ -1238,6 +1265,8 @@ async function consumePassthroughStreamResponse(
     startedAt = null,
     now = () => Date.now(),
     thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
+    streamPoolPolicy,
+    streamSilenceGraceMs,
   },
 ) {
   const timing = createStreamTiming(Number.isFinite(startedAt) ? startedAt : now())
@@ -2641,8 +2670,10 @@ async function consumePassthroughStreamResponse(
     } catch {}
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
     for await (const chunk of response) {
+      silenceWatchdog.activity()
       signal?.throwIfAborted()
       if (!sawChunk) {
         sawChunk = true
@@ -2666,6 +2697,7 @@ async function consumePassthroughStreamResponse(
       throw err
     }
   } finally {
+    silenceWatchdog.clear()
     signal?.removeEventListener('abort', onAbort)
   }
 
@@ -3136,6 +3168,8 @@ async function consumeStreamResponse(
     onEarlyStop = null,
     startedAt = null,
     now = () => Date.now(),
+    streamPoolPolicy,
+    streamSilenceGraceMs,
   },
 ) {
   const decoder = createGeminiEventDecoder({ fallbackModel: model })
@@ -3202,8 +3236,10 @@ async function consumeStreamResponse(
     } catch {}
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
     for await (const chunk of response) {
+      silenceWatchdog.activity()
       if (earlyStopped) break
       signal?.throwIfAborted()
       if (!sawChunk) {
@@ -3229,6 +3265,7 @@ async function consumeStreamResponse(
       throw err
     }
   } finally {
+    silenceWatchdog.clear()
     signal?.removeEventListener('abort', onAbort)
   }
   const result = collector.result()
@@ -3364,6 +3401,7 @@ export function createGeminiScheduler({
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
+  streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
   directClient = undefined,
   initialEnvironments = null,
@@ -4987,6 +5025,8 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 thinkingCommitGraceMs,
+                streamPoolPolicy: policy.pool,
+                streamSilenceGraceMs,
               })
               activeInfer = null
             } else if (streamResponse) {
@@ -4998,6 +5038,8 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                streamPoolPolicy: policy.pool,
+                streamSilenceGraceMs,
                 onEvent: (event) => {
                   const committed = onEvent?.(event)
                   if (typeof committed === 'boolean') {
