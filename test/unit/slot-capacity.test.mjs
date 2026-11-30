@@ -129,29 +129,36 @@ test('without a VM override the global seat setting caps the plan target', () =>
   assert.equal(planSlots(following, routing), 3)
 })
 
-test('co_located_256m remains default while explicit native_multisession adapts 1g/2g/3g tiers and soft memory.high', () => {
-  const stdPro = {
+test('CRAG v2 defaults to native_multisession 1g/2g/3g tiers with soft memory.high while explicit co_located_256m opts back into 256m', () => {
+  // Default CRAG v2 slots start in native_multisession with plan-tiered 1g/2g/3g ceilings.
+  const msPro = {
     ...pro({ memory: '256m', pids_limit: 256 }),
+    dataplane: 'crag',
     runtime: { capabilities: ['headless_claude_bridge_v1'], transport: 'native_shm' },
   }
-  assert.equal(resolveSlotShmProfile(stdPro), 'co_located_256m')
-  assert.equal(isNativeMultisessionSlot(stdPro), false)
-  assert.deepEqual(slotCreationLimits(stdPro), { memory: '256m', pids: 256 })
-  assert.deepEqual(cragSlotProfileEnvArgs(stdPro), [])
-  assert.equal(dockerSlotResourceArgs(stdPro).includes('--memory-reservation'), false)
-
-  const msPro = { ...pro({ memory: '256m' }), shm_profile: 'native_multisession' }
-  const msMax5 = { ...max5({ memory: '512m' }), native_multisession: true }
-  const msMax20 = { ...max20({ memory: '512m' }), policy: { shm_profile: 'native_multisession' } }
+  const msMax5 = { ...max5({ memory: '512m' }), dataplane: 'crag' }
+  const msMax20 = { ...max20({ memory: '512m' }), dataplane: 'crag' }
   const msOverride = {
     ...pro({ memory: '512m' }),
-    shm_profile: 'native_multisession',
+    dataplane: 'crag',
     native_multisession_memory: '2g',
   }
 
   assert.equal(resolveSlotShmProfile(msPro), 'native_multisession')
+  assert.equal(isNativeMultisessionSlot(msPro), true)
   assert.equal(resolveSlotShmProfile(msMax5), 'native_multisession')
   assert.equal(resolveSlotShmProfile(msMax20), 'native_multisession')
+
+  // Explicit co_located_256m / native_multisession: false opts cleanly back into 256m.
+  const optOutProfile = { ...msPro, shm_profile: 'co_located_256m' }
+  const optOutFlag = { ...msPro, native_multisession: false }
+  for (const optedOut of [optOutProfile, optOutFlag]) {
+    assert.equal(resolveSlotShmProfile(optedOut), 'co_located_256m')
+    assert.equal(isNativeMultisessionSlot(optedOut), false)
+    assert.deepEqual(slotCreationLimits(optedOut), { memory: '256m', pids: 256 })
+    assert.deepEqual(cragSlotProfileEnvArgs(optedOut), [])
+    assert.equal(dockerSlotResourceArgs(optedOut).includes('--memory-reservation'), false)
+  }
 
   assert.deepEqual(resolveNativeMultisessionCapacity(msPro), {
     shmProfile: 'native_multisession',
@@ -200,6 +207,8 @@ test('co_located_256m remains default while explicit native_multisession adapts 
     shmProfile: 'native_multisession',
   })
   assert.equal(effectiveSlotCount({ ...msMax20, machine: { memory: '3g', pids_limit: 1536 } }), 20)
+  assert.equal(effectiveSlotCount(msMax5), 12)
+  assert.equal(effectiveSlotCount(msPro), 5)
 
   assert.deepEqual(dockerSlotResourceArgs(msMax20), [
     '--memory',

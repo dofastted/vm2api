@@ -1111,10 +1111,19 @@ function configuredAgentSessionAllowlist(routing, env) {
   return new Set([...fromRouting, ...fromEnv])
 }
 
+function agentSessionsGloballyDisabled(routing, env) {
+  if (routing?.agent_sessions?.enabled === false) return true
+  const raw = String(env?.KIN_AGENT_SESSIONS_ENABLED ?? '')
+    .trim()
+    .toLowerCase()
+  return raw === '0' || raw === 'false'
+}
+
 /**
- * Strict fail-closed authorization for `POST /v1/agent/sessions`.
- * Ordinary API keys (and un-allowlisted master/panel callers) are DENIED (403)
- * unless explicitly granted by per-key scope/flag or allowlist config.
+ * Default-open authorization for `POST /v1/agent/sessions` for authenticated
+ * Claude-eligible callers (managed `all|anthropic` non-API keys, `master`, and
+ * `panelRole === 'admin'`), while preserving strict platform/category isolation
+ * and explicit per-key / global opt-out controls.
  */
 export function keyAllowsAgentSessions(req, { routing = null, env = process.env } = {}) {
   const denied = (code = 'agent_sessions_forbidden', message = 'API key is not authorized for /v1/agent/sessions') => ({
@@ -1123,6 +1132,8 @@ export function keyAllowsAgentSessions(req, { routing = null, env = process.env 
     message,
   })
   if (!req || typeof req !== 'object') return denied()
+
+  const globallyDisabled = agentSessionsGloballyDisabled(routing, env)
 
   if (req.apiKeyKind === 'managed' || req.apiKeyRecord) {
     const rec = req.apiKeyRecord
@@ -1135,7 +1146,13 @@ export function keyAllowsAgentSessions(req, { routing = null, env = process.env 
     if (category === 'api') {
       return denied('agent_sessions_forbidden', 'API-only key is not authorized for CRAG agent sessions')
     }
-    if (rec.allow_agent_sessions === false || rec.agent_sessions === false) {
+    if (
+      globallyDisabled ||
+      rec.allow_agent_sessions === false ||
+      rec.allow_agent_sessions === 0 ||
+      rec.agent_sessions === false ||
+      rec.agent_sessions === 0
+    ) {
       return denied()
     }
     if (
@@ -1154,11 +1171,17 @@ export function keyAllowsAgentSessions(req, { routing = null, env = process.env 
     if (rec.id && allowlist.has(String(rec.id).trim())) {
       return { allowed: true, reason: 'key_allowlist' }
     }
-    return denied()
+    return { allowed: true, reason: 'default_open' }
   }
 
   if (req.apiKeyKind === 'master') {
-    if (routing?.agent_sessions?.allow_master === false) return denied()
+    if (
+      globallyDisabled ||
+      routing?.agent_sessions?.allow_master === false ||
+      String(env?.KIN_AGENT_SESSIONS_ALLOW_MASTER ?? '').trim() === '0'
+    ) {
+      return denied()
+    }
     if (
       routing?.agent_sessions?.allow_master === true ||
       env?.KIN_AGENT_SESSIONS_ALLOW_MASTER === '1' ||
@@ -1166,14 +1189,21 @@ export function keyAllowsAgentSessions(req, { routing = null, env = process.env 
     ) {
       return { allowed: true, reason: 'master_allowlisted' }
     }
-    return denied()
+    return { allowed: true, reason: 'master_default' }
   }
 
   if (req.panelRole === 'admin') {
+    if (
+      globallyDisabled ||
+      routing?.agent_sessions?.allow_panel_admin === false ||
+      String(env?.KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN ?? '').trim() === '0'
+    ) {
+      return denied()
+    }
     if (routing?.agent_sessions?.allow_panel_admin === true || env?.KIN_AGENT_SESSIONS_ALLOW_PANEL_ADMIN === '1') {
       return { allowed: true, reason: 'panel_admin_allowlisted' }
     }
-    return denied()
+    return { allowed: true, reason: 'panel_admin_default' }
   }
 
   return denied()

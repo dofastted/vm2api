@@ -101,7 +101,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     dataplane: vm.dataplane || null,
     crag_kernel_version: vm.crag_kernel_version || null,
     ...(vm.shm_profile ? { shm_profile: vm.shm_profile } : {}),
-    ...(vm.native_multisession === true ? { native_multisession: true } : {}),
+    ...(typeof vm.native_multisession === 'boolean' ? { native_multisession: vm.native_multisession } : {}),
     ...(vm.native_multisession_memory ? { native_multisession_memory: vm.native_multisession_memory } : {}),
     kernel_installation: vm.kernel_installation
       ? {

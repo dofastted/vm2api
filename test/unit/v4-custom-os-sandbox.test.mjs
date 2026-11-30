@@ -392,9 +392,19 @@ test('V4 + custom-os unloads Docker crag-v2-seccomp and AppArmor overrides local
     capabilities: ['linux_tui_native_queue', 'generation_controls_v3'],
   }
 
-  // Local Docker sandbox args: V4 + custom-os drops seccomp & apparmor overrides
-  const v4Args = cragDockerSandboxArgs(
+  // Default CRAG v2 Docker slot runs native_multisession and keeps crag-v2-seccomp.json + AppArmor so unshare(0x50020000) works;
+  // explicit co_located_256m opt-out on V4 + custom-os drops seccomp & apparmor overrides.
+  const v4DefaultArgs = cragDockerSandboxArgs(
     v4Vm,
+    {},
+    { runtimeMode: 'custom-os', appArmorEnabled: true, userNamespaceRestricted: true },
+  )
+  assert.ok(v4DefaultArgs.some((a) => a.startsWith('seccomp=')))
+  assert.ok(v4DefaultArgs.includes('apparmor=vm2api-crag-docker'))
+
+  const v4CoLocatedVm = { ...v4Vm, shm_profile: 'co_located_256m' }
+  const v4Args = cragDockerSandboxArgs(
+    v4CoLocatedVm,
     {},
     { runtimeMode: 'custom-os', appArmorEnabled: true, userNamespaceRestricted: true },
   )
@@ -439,11 +449,11 @@ test('V4 + custom-os unloads Docker crag-v2-seccomp and AppArmor overrides local
   assert.ok(v3CustomArgs.some((a) => a.startsWith('seccomp=')))
   assert.ok(v3CustomArgs.includes('apparmor=unconfined'))
 
-  // nativeSlotSandboxNeedsRecreate migrates legacy overrides off V4 + custom-os containers
+  // nativeSlotSandboxNeedsRecreate migrates legacy overrides off co_located_256m V4 + custom-os containers
   assert.equal(
     nativeSlotSandboxNeedsRecreate(
       { securityOpts: ['no-new-privileges'], init: true },
-      v4Vm,
+      v4CoLocatedVm,
       {},
       { runtimeMode: 'custom-os' },
     ),
@@ -452,7 +462,7 @@ test('V4 + custom-os unloads Docker crag-v2-seccomp and AppArmor overrides local
   assert.equal(
     nativeSlotSandboxNeedsRecreate(
       { securityOpts: ['no-new-privileges', 'seccomp=/x', 'apparmor=unconfined'], init: true },
-      v4Vm,
+      v4CoLocatedVm,
       {},
       { runtimeMode: 'custom-os' },
     ),

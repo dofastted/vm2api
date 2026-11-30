@@ -1,10 +1,11 @@
 /**
- * Allowlisted `POST /v1/agent/sessions` gateway handler for CRAG V5.1 `native_multisession`.
+ * Default-open `POST /v1/agent/sessions` gateway handler for CRAG V5.1 `native_multisession`.
  *
  * Security & routing invariants:
- * - Default DENIED (403) for ordinary API keys; requires explicit allowlist/scope grant
- *   via `keyAllowsAgentSessions` AND at least one `native_multisession`-authorized CRAG v2 slot
- *   within the key's VM/owner/pool scope.
+ * - Default ALLOWED for authenticated Claude-eligible callers via `keyAllowsAgentSessions`
+ *   (unless explicitly opted out per-key or globally) and any ready CRAG v2 slot where
+ *   `isNativeMultisessionSlot` is true (default true unless explicitly opted out to
+ *   `co_located_256m`) within the key's VM/owner/pool scope.
  * - Sticky `session_id` routing keeps multi-turn agent sessions pinned to the same slot
  *   (where `/crag/sessions/<sid>/` transcript & `--resume` state live).
  * - Client disconnect / `AbortSignal` destroys the upstream socket stream and fires

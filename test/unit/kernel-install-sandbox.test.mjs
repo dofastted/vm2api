@@ -202,12 +202,12 @@ test('crag-v2-seccomp.json keeps 0x10020000 and allows 0x50020000 NetNS+MountNS 
   assert.equal(mountFlags.has(4096), true, 'MS_BIND required')
   assert.equal(mountFlags.has(4129), true, 'MS_BIND|MS_REMOUNT|MS_RDONLY required')
 
-  // Opt-in native_multisession keeps crag-v2-seccomp.json even on V4 custom-os so unshare(0x50020000) is permitted.
+  // Default CRAG v2 native_multisession keeps crag-v2-seccomp.json even on V4 custom-os so unshare(0x50020000) is permitted;
+  // explicit co_located_256m opt-out drops seccomp override on V4 custom-os.
   const multiVm = {
     ...native,
     kernel: 'debian-13',
     capabilities: ['headless_claude_bridge_v1', 'generation_controls_v3'],
-    shm_profile: 'native_multisession',
   }
   const args = cragDockerSandboxArgs(
     multiVm,
@@ -217,5 +217,14 @@ test('crag-v2-seccomp.json keeps 0x10020000 and allows 0x50020000 NetNS+MountNS 
   assert.equal(
     args.some((a) => a.startsWith('seccomp=')),
     true,
+  )
+  const coLocatedArgs = cragDockerSandboxArgs(
+    { ...multiVm, shm_profile: 'co_located_256m' },
+    {},
+    { runtimeMode: 'custom-os', appArmorEnabled: false, userNamespaceRestricted: false },
+  )
+  assert.equal(
+    coLocatedArgs.some((a) => a.startsWith('seccomp=')),
+    false,
   )
 })
