@@ -273,3 +273,28 @@ test('deleting a user clears its 2FA state while rejected deletions preserve it'
   assert.equal(settings.get(twoFactorKey(bob.username), null), null)
   assert.ok(settings.get(twoFactorKey(admin.username), null))
 })
+
+test('a failed slot reclaim keeps the user and its 2FA so the deletion can be retried', (t) => {
+  const { dir, db, store } = tmpStore()
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const settings = new SettingsRepo(db)
+  const user = store.create({ username: 'tenant', password: 'tenant-pass' })
+  settings.set(twoFactorKey(user.username), { enabled: true, secret: 'TENANTSECRET' })
+  // A corrupt slot record makes the reclaim step throw before the user row is touched.
+  fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
+  const broken = path.join(dir, 'vms', 'aaa-broken.json')
+  fs.writeFileSync(broken, '{')
+
+  assert.throws(() => store.remove(user.id), SyntaxError)
+  assert.ok(store.getById(user.id))
+  assert.ok(settings.get(twoFactorKey(user.username), null))
+
+  // Once the slot record is readable again, the same deletion succeeds and clears 2FA.
+  fs.rmSync(broken)
+  assert.equal(store.remove(user.id), true)
+  assert.equal(store.getById(user.id), null)
+  assert.equal(settings.get(twoFactorKey(user.username), null), null)
+})
