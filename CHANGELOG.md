@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.312 — 2026-11-30 · Gemini 真实 403 原因与申诉链接透传展示；测试对话改走完整单次调用入口并落库日志，统一放行未开启调度的管理员测试钉槽
+
+- **Gemini 上游真实 403 错误详情与申诉链接透传展示（#2300）**：
+  - **问题**：Python host（`scripts/gemini_host_native.py` / `scripts/gemini_host_account.py` / `scripts/gemini-host.py`）在推理失败时只回传错误码并清空 403 文本，遇到 Google 返回 ToS 禁用（`TOS_VIOLATION`）与 `https://forms.gle/...` 申诉链接时，会沿用 `craggemini 0.5.8` 误标的 `gemini_account_verification_required`；Node（`src/lib/gemini/direct-client.mjs` / `src/lib/gemini/routes.mjs`）丢弃上游 `error.message` 仅返回硬编码文案；Web 面板缺少 `gemini_account_suspended` / `gemini_auth_failed` 标签映射，未按真实原因展示脱敏详情与申诉链接。
+  - **修复**：Python 与 Node 统一 403 分类优先级，命中 `TOS_VIOLATION` / ToS 禁用文本或 `ACCOUNT_SUSPENDED` 时不再被 `validation_url` 覆盖，并严格拆分 `validation_url`（仅 `https://accounts.google.com/...`）与 `appeal_url`（仅 `https://forms.gle/<6..64>` / `https://support.google.com/...`，禁止 query/hash/userinfo），对透传文本做凭据脱敏（Bearer/`ya29.`/`AIza`/`1//`）；持久化并在推理恢复成功后清理 `error_detail`/`detail`、`upstream_reason`、`validation_url`、`appeal_url`；Web 面板（`gemini-account-status.ts` / `gemini-test-panel.tsx` / `gemini-environments.tsx` / `vm-list-table.tsx` / `vm-rack-blade.tsx`）按真实原因展示脱敏上游报错与安全的“打开 Google 申诉页 / 复制申诉链接”或“打开 Google 验证页”。
+  - **验证与已知边界**：基于 `ph24` 实测抓到的真实 403 载荷做三层端到端回归；Python 6 个关联单测、Node 9 个关联单测（77/77 + 14/14）、Web 10 个关联单测（56/56 + 146/146）、`pnpm -C web test:ci`（100/100）、`typecheck`、`vite build`、`eslint`、`biome` 全部通过；3 处手破验证均被用例拦下并还原通过；GitHub Actions `ci` 与 Cursor Approval / Security Agent 全绿。闭源 `craggemini 0.5.8` 将 `appeal_url` 误判为 `validation_required: true` 写入 `cooldowns.v1.json` 的同源问题尚未在闭源仓续发，当前由 `vm2api` Python + Node 双层文本纠偏兜底。
+- **Gemini 面板测试对话改走完整单次调用入口并落库日志，统一放行未开启调度槽位的管理员测试钉槽（#2308）**：
+  - **问题**：Gemini 面板测试对话（`POST /api/panel/gemini/environments/:id/test-chat`）原路径直调 `callHost('test-chat')`，完全绕过公开单次调用入口、`requestLog`（`request_logs` / `usage_logs`）落库与 Antigravity V2 预准入及请求清洗；同时 `scheduler-core` 的 `try_reserve_node` 对 `is_admin_diagnostic=true + pin_node_key` 仍拦截 `!st.schedulable` / `!st.active_hours_ok`，导致 Claude/Codex/Gemini 未开启调度的槽位无法发起管理员测试对话。
+  - **修复**：
+    - `scheduler/crates/scheduler-core/src/engine.rs`：管理员诊断钉槽（`is_admin_diagnostic=true && pin_node_key`）统一放行 Claude/Codex/Gemini 的未开启调度与非工作时段槽位，对 `GeminiEnv` 同时放行冷却状态以回显实时上游结果；`max_concurrency` 并发上限与普通流量排除语义不变。
+    - `src/lib/scheduler/scheduler-runtime.mjs`、`src/lib/gemini/scheduler.mjs`：管理员诊断钉槽跳过本地过期 Gemini 额度裁减；`catalog()` 支持 `includeUnschedulable`；`stream()` 新增 `strictPin` 模式，锁定目标环境、禁止静默降级或跨账号 failover、标记 `isEphemeralProbe: true`、诊断失败不触发熔断或污染号池冷却状态。
+    - `src/lib/gemini/routes.mjs`、`src/lib/admin/panel-routes.mjs`、`src/server.mjs`：导出 `parseMasterPinnedGeminiEnvId`（SSOT），公开入口完整支持 master 严格钉槽（跳过 `ag-` 前缀门控与健康缓存回放，完整执行 `requestLog` 落库与 Antigravity V2 清洗/准入）；面板 `POST/GET/DELETE /environments/:id/test-chat[/:run_id]` 改为经 self-loopback 命中 `POST /v1beta/models/<model>:streamGenerateContent?alt=sse`，前端与 AFO 轮询/取消契约保持不变。
+  - **验证与已知边界**：Rust 1.86.0 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked` 与 `npm run build:scheduler` 全通过；Node `npm run test:ci`（13/13 含真实 `kin-scheduler`）、`gemini-host`（46/46）、`scheduler-m3-cutover`（8/8）、`gemini-foundation`、`vm-test-chat-billing`、`vm-test-chat-codex`、`panel-node-cooldown`、`afo-runway` 及 6 个路由/协议关联单测（90/90）全通过；`node scripts/verify-craggemini-sessions.mjs` 178/178 样本、14/14 resume/switch、234/234 `gemini-host.py` 0 失败；2 处手破验证（禁用 loopback 分支、移除 `engine.rs` 放行）均失败并还原通过；GitHub Actions `ci`（run `46408510495`）与 Cursor Approval / Security Agent 全绿；0 新增测试文件。**未验证**：全量 `npm run test:unit`、ARM64 交叉编译与 `ph24` 生产实机部署。
+- 部署说明：包含控制面（Node）、Python host（`scripts/gemini*.py`）、Web 前端（`web/`）及 Rust 调度器（`scheduler/` → 需随镜像重编 `bin/kin-scheduler`）改动；零数据库迁移、零 Go 改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.311 — 2026-11-30 · 离线扩容失败后不再截短镜像，改为标记待恢复并校验；配置巡检不再清除 `kernel_restart_pending`（更正 1.4.307 的失败重启说明）
 
 - **`vm-maintain` 离线扩容失败后保留镜像并强制恢复校验，配置巡检保留待重启标记（#2298，作者 DNAlec）**：
