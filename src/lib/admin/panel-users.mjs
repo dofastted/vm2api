@@ -11,6 +11,7 @@ import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
+import { disableTwoFactor } from '../core/panel-2fa.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -285,6 +286,8 @@ export class PanelUserStore {
     }
     // Validate deletion first; a failed slot write must leave the user available for retry.
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
-    return this.repo.remove(id)
+    const removed = this.repo.remove(id)
+    if (removed) disableTwoFactor(rec.username, { db: this.db })
+    return removed
   }
 }

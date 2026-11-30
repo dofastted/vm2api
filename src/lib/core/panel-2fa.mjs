@@ -50,8 +50,8 @@ export function twoFactorKey(username) {
   )
 }
 
-function settings() {
-  return new SettingsRepo()
+function settings(db) {
+  return new SettingsRepo(db)
 }
 
 function nowIso() {
@@ -223,9 +223,9 @@ export function confirmTwoFactorSetup(username, code) {
 }
 
 /** Turns 2FA off and drops the secret and recovery codes. */
-export function disableTwoFactor(username) {
+export function disableTwoFactor(username, { db } = {}) {
   const name = String(username || '').trim()
-  const repo = settings()
+  const repo = settings(db)
   if (!loadRecord(name, repo)) return false
   repo.remove(twoFactorKey(name))
   clearAttempts(name)
