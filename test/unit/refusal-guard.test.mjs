@@ -10,6 +10,7 @@ import { observeUpstreamRisk, runProtocolIntercept, systemRewrite } from '../../
 import {
   REFUSAL_GUARD_MESSAGE,
   REFUSAL_GUARD_SETTING,
+  classifyUpstream400,
   classifyUpstreamError,
   isRefusalGuardEnabled,
   isUpstreamRefusal,
@@ -853,5 +854,47 @@ test('observeUpstreamRisk promotes gate-miss JEV evidence and guards MinHash aga
     assert.equal(devices.findBan({ deviceId: 'dev-auth-check-01', principal: 'user:b' }), null)
   } finally {
     db.close()
+  }
+})
+
+test('classifyUpstream400 classifies top-level beta-gated Extra inputs under beta_or_header_invalid while keeping tool_schema_invalid for tools/input_schema', () => {
+  const mk400 = (message, extra = {}) => ({
+    ok: false,
+    status: 400,
+    upstreamStatus: 400,
+    body: { error: { type: 'invalid_request_error', message } },
+    ...extra,
+  })
+
+  const betaGatedMessages = [
+    'safeguards: Extra inputs are not permitted',
+    'HTTP 400: safeguards: Extra inputs are not permitted',
+    '`safeguards`: Extra inputs are not permitted',
+    'speed: Extra inputs are not permitted',
+    'thread: Extra inputs are not permitted',
+    'thread_id: Extra inputs are not permitted',
+    'diagnostics: Extra inputs are not permitted',
+    'fallbacks: Extra inputs are not permitted',
+    'context_management: Extra inputs are not permitted',
+    'mcp_servers: Extra inputs are not permitted',
+  ]
+  for (const msg of betaGatedMessages) {
+    const verdict = classifyUpstream400(mk400(msg))
+    assert.equal(verdict.category, 'beta_or_header_invalid', `expected beta_or_header_invalid for: ${msg}`)
+    assert.equal(verdict.reason, 'upstream_400:beta_or_header_invalid')
+    assert.equal(verdict.blockSession, true)
+  }
+
+  const toolSchemaMessages = [
+    'tools.0.input_schema: extra inputs are not permitted',
+    'tools.0.safeguards: Extra inputs are not permitted',
+    "Invalid schema for 'tools[0].parameters': Unsatisfiable schema",
+    'tools.1.custom: Extra inputs are not permitted',
+  ]
+  for (const msg of toolSchemaMessages) {
+    const verdict = classifyUpstream400(mk400(msg))
+    assert.equal(verdict.category, 'tool_schema_invalid', `expected tool_schema_invalid for: ${msg}`)
+    assert.equal(verdict.reason, 'upstream_400:tool_schema_invalid')
+    assert.equal(verdict.blockSession, true)
   }
 })
