@@ -1,10 +1,12 @@
 import { createGeminiInferenceEvidence } from '../../src/lib/gemini/inference-evidence.mjs'
 import assert from 'node:assert/strict'
+import { createHook } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { setImmediate as immediate } from 'node:timers/promises'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
@@ -25,6 +27,227 @@ import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 const model = 'gemini-4-neon-xhigh'
 const frame = (body) => `data: ${JSON.stringify(body)}\n\n`
+
+// Real timers and an open Readable model a bridge that sends headers, then
+// stays connected. The abort is only a test safety net for the unfixed baseline.
+function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = idle, grace = 20 } = {}) {
+  const controller = new AbortController()
+  const releases = []
+  const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) })
+  let openedAt
+  let lastByteAt
+  let transportDestroys = 0
+  let response
+  const f = fixture({
+    native,
+    runtime,
+    onCancel: () => response?.destroy(),
+    streamSilenceGraceMs: grace,
+    getRoutingConfig: () => ({
+      gemini: {
+        pool: { idle_timeout_ms: idle, first_byte_timeout_ms: firstByte },
+        failover: { max_account_switches: 0 },
+      },
+      failover: { max_same_account_retries: 0 },
+    }),
+    responseFactory: () => {
+      const timers = []
+      openedAt = Date.now()
+      response = new Readable({
+        read() {},
+        destroy(err, cb) {
+          transportDestroys++
+          for (const timer of timers) clearTimeout(timer)
+          cb(err)
+        },
+      })
+      for (const [delay, bytes] of plan) {
+        timers.push(
+          setTimeout(() => {
+            lastByteAt = Date.now()
+            response.push(bytes)
+          }, delay),
+        )
+      }
+      if (end) timers.push(setTimeout(() => response.push(null), (plan.at(-1)?.[0] || 0) + 5))
+      return response
+    },
+  })
+  const safety = setTimeout(() => controller.abort(new Error('test safety deadline: stream remained open')), 1800)
+  const schedulerTimers = new Map()
+  const recordedTimers = []
+  const hook = createHook({
+    init: function initSchedulerTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initSchedulerTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/scheduler.mjs:')) {
+        schedulerTimers.set(id, resource)
+        recordedTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      schedulerTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    clearTimeout(safety)
+    controller.abort()
+    for (const response of f.responses) response.destroy()
+    await immediate()
+    hook.disable()
+    assert.equal(schedulerTimers.size, 0, 'all scheduler timers must be cleared on reader exit')
+    assert.ok(
+      recordedTimers.every((timer) => timer.hasRef()),
+      'scheduler timers must stay ref-ed',
+    )
+  })
+  return {
+    ...f,
+    releases,
+    controller,
+    elapsed: () => Date.now() - openedAt,
+    silence: () => Date.now() - (lastByteAt || openedAt),
+    transportDestroys: () => transportDestroys,
+    run: (opts = {}) =>
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        wantStream: false,
+        signal: controller.signal,
+        ...opts,
+      }),
+    cancellations: () => f.cancellations,
+  }
+}
+
+const silenceText = frame({ candidates: [{ content: { parts: [{ text: 'x' }] } }] })
+const silenceDone = frame({
+  candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+  usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+})
+
+for (const native of [false, true]) {
+  test(`silence watchdog destroys stalled response and releases once (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[0, silenceText]], end: false })
+    await assert.rejects(f.run(), (err) => {
+      assert.equal(err.status, 504)
+      assert.equal(err.code, 'gemini_inference_timeout')
+      assert.equal(err.upstreamReason, 'idle_timeout')
+      assert.equal(err.upstreamStatus, 504)
+      assert.equal(err.workerCode, 'idle_timeout')
+      return true
+    })
+    assert.ok(f.silence() >= 220, `fired before idle + grace: ${f.silence()}ms`)
+    assert.ok(f.silence() < 700, `stalled for ${f.silence()}ms`)
+    assert.equal(f.responses[0].destroyed, true, 'stalled response must be destroyed')
+    assert.equal(f.transportDestroys(), 1)
+    assert.equal(f.cancellations(), 1)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'timeout')
+    assert.equal(f.releases[0].http_status, 504)
+    assert.equal(f.releases[0].error_class, 'timeout')
+    assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+  })
+
+  test(`silence watchdog allows active stream beyond three idle windows (native=${native})`, async (t) => {
+    const plan = Array.from({ length: 9 }, (_, i) => [i * 80, silenceText])
+    plan.push([720, silenceDone])
+    const f = silenceFixture(t, { native, plan })
+    const result = await f.run()
+    assert.equal(result.text, 'xxxxxxxxxdone')
+    assert.equal(result.usage.output_tokens, 5)
+    assert.ok(f.elapsed() > 600)
+    assert.equal(f.cancellations(), 0)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'ok')
+  })
+
+  test(`silence watchdog counts comment keepalives as activity (native=${native})`, async (t) => {
+    const plan = Array.from({ length: 8 }, (_, i) => [i * 80, ': keepalive\n\n'])
+    plan.push([640, silenceDone])
+    const f = silenceFixture(t, { native, plan })
+    const result = await f.run()
+    assert.equal(result.text, 'done')
+    assert.ok(f.elapsed() > 400)
+    assert.equal(f.cancellations(), 0)
+    assert.equal(f.releases.length, 1)
+  })
+
+  test(`silence watchdog includes first-byte policy before first chunk (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[280, silenceDone]], idle: 100, firstByte: 400 })
+    assert.equal((await f.run()).text, 'done')
+    assert.ok(f.elapsed() >= 280)
+  })
+
+  test(`silence watchdog bounds headers-only silence (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [], end: false, idle: 100, firstByte: 300 })
+    await assert.rejects(f.run(), { status: 504, code: 'gemini_inference_timeout', upstreamReason: 'idle_timeout' })
+    assert.ok(f.elapsed() >= 320)
+    assert.ok(f.elapsed() < 800)
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.releases.length, 1)
+  })
+
+  test(`silence watchdog yields to payload idle error during grace (native=${native})`, async (t) => {
+    const payloadError = frame({
+      error: {
+        code: 504,
+        status: 'idle_timeout',
+        message: 'payload idle deadline',
+        details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+      },
+    })
+    const f = silenceFixture(t, {
+      native,
+      plan: [
+        [0, silenceText],
+        [220, payloadError],
+      ],
+      grace: 80,
+    })
+    await assert.rejects(f.run(), {
+      status: 504,
+      code: 'gemini_inference_timeout',
+      message: 'payload idle deadline',
+      upstreamStatus: 504,
+      upstreamReason: 'idle_timeout',
+      workerCode: 'idle_timeout',
+    })
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].error_class, 'timeout')
+  })
+
+  test(`silence watchdog clears on client abort (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[0, silenceText]], end: false })
+    const abort = setTimeout(() => f.controller.abort(new Error('client cancelled')), 50)
+    try {
+      await assert.rejects(f.run(), { code: 'ERR_STREAM_PREMATURE_CLOSE' })
+    } finally {
+      clearTimeout(abort)
+    }
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'aborted')
+  })
+
+  test(`silence watchdog clears on intentional early stop (native=${native})`, async (t) => {
+    const f = silenceFixture(t, {
+      native,
+      plan: [[0, frame({ candidates: [{ content: { parts: [{ text: 'abcdefgh' }] } }] })]],
+      end: false,
+    })
+    const result = await f.run({ restoreContext: { maxOutputTokens: 1 } })
+    assert.equal(result.stopReason, 'length')
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.cancellations(), 1)
+    assert.equal(f.releases.length, 1)
+  })
+}
+
 function fixture({
   frames = [],
   runtime = createMockSchedulerRuntime(),
@@ -40,17 +263,24 @@ function fixture({
   inferenceEvidence,
   onDispatch,
   responseHeaders = {},
+  responseFactory = () => Readable.from(frames),
+  streamSilenceGraceMs,
+  onCancel,
 } = {}) {
   let calls = 0
+  let cancellations = 0
   const logs = []
   const directCalls = []
+  const responses = []
   const openStream = () => {
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
-    return Object.assign(Readable.from(frames), {
+    const response = Object.assign(responseFactory(), {
       statusCode: 200,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
+    responses.push(response)
+    return response
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
@@ -66,7 +296,10 @@ function fixture({
             directCalls.push(opts)
             return { ok: true, res: openStream() }
           },
-          cancelDirectTurn: async () => {},
+          cancelDirectTurn: async () => {
+            cancellations++
+            onCancel?.()
+          },
           invalidate() {},
         }
       : undefined,
@@ -75,6 +308,7 @@ function fixture({
     poolScheduler,
     attemptsRepo,
     getRoutingConfig,
+    streamSilenceGraceMs,
     callHost: async (op, args) => {
       const env = {
         id: args?.id || envIds[0],
@@ -88,16 +322,14 @@ function fixture({
       }
       if (op === 'list') return { payload_state: 'installed', environments: envIds.map((id) => ({ ...env, id })) }
       if (op === 'get') return env
+      if (op === 'infer-cancel') {
+        cancellations++
+        onCancel?.()
+        return { cancelled: true }
+      }
       throw new Error(`unexpected host operation: ${op}`)
     },
-    callHostStream: async () => {
-      calls++
-      onDispatch?.(scheduler.inflightOf(envIds[0]))
-      return Object.assign(Readable.from(frames), {
-        statusCode: 200,
-        headers: { 'content-type': 'text/event-stream', ...responseHeaders },
-      })
-    },
+    callHostStream: async () => openStream(),
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
   })
   const handler = createGeminiPublicHandler({
@@ -116,6 +348,10 @@ function fixture({
     logs,
     directCalls,
     scheduler,
+    responses,
+    get cancellations() {
+      return cancellations
+    },
     get calls() {
       return calls
     },
