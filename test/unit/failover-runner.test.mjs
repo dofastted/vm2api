@@ -3619,3 +3619,30 @@ test('terminal switchNode errors (422 poison_abort, 403 pool_forbidden, 429 sess
     assert.equal(result.body.error.code, tc.code, tc.code)
   }
 })
+
+test('a switch after a hop that never ran upstream logs its own attempt row', async () => {
+  // 11-28 37b58b24: slot_busy on the first account (nothing ran), the turn ran on a
+  // second account, but both attempts reused attempt_no 1 — request_attempts kept
+  // the first account while usage_logs recorded the second.
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const attempts = new Attempts()
+  const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts, config: { same_account_retry_delay_ms: 0 } })
+  const result = await runner.run({
+    requestId: 'req-slot-busy-switch',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    callAttempt: ({ candidate: selected }) =>
+      selected.accountId === 'account-1'
+        ? { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
+        : success(),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountId, 'account-2')
+  assert.deepEqual(
+    attempts.items.map((a) => [a.attemptNo, a.accountId, a.state]),
+    [
+      [1, 'account-1', 'completed'],
+      [2, 'account-2', 'completed'],
+    ],
+  )
+})

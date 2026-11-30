@@ -46,6 +46,13 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+/// One hour: the longest prompt-cache TTL a conversation can be holding.
+pub const DEFAULT_UNBOUND_IDLE_FIRST_WINDOW_SECONDS: u64 = 3_600;
+
+fn default_unbound_idle_first_window_seconds() -> u64 {
+    DEFAULT_UNBOUND_IDLE_FIRST_WINDOW_SECONDS
+}
+
 fn default_prompt_preset() -> CompactString {
     CompactString::const_new("official_full")
 }
@@ -191,6 +198,14 @@ pub struct PoolConfig {
     /// Locked D2 default: SpillImmediately.
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
+    /// Idle-first placement for unbound requests (new session first turn,
+    /// session-less request, batch member): while some admitted node has no
+    /// in-flight work and no other conversation's binding seen within this
+    /// window, such a request may not take a node another conversation is using.
+    /// Machine-home affinity then only orders idle nodes. `0` disables (legacy).
+    /// Not applied to `IntraTierStrategy::Fill` pools, which pack on purpose.
+    #[serde(default = "default_unbound_idle_first_window_seconds")]
+    pub unbound_idle_first_window_seconds: u64,
     #[serde(default = "default_pool_prompt_mode")]
     pub system_prompt_mode: SystemPromptMode,
     #[serde(default = "default_prompt_preset")]
@@ -234,6 +249,7 @@ impl Default for PoolConfig {
             session_ttl_seconds: default_session_ttl_seconds(),
             session_busy_wait_ms: 0,
             session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
             system_prompt_preset: default_prompt_preset(),
             system_prompt_text: String::new(),

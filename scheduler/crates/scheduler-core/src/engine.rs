@@ -10,6 +10,7 @@ use crate::affinity::{self, MachineStick, SessionStick};
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::{self, FailureVerdict, PoisonWindow};
+use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS, PoolQueueGuard};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
 use crate::now_ms;
@@ -24,9 +25,9 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BootstrapRequest, BootstrapResponse,
     CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DecisionExplain,
     DrainRequest, DrainResponse, ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, LeaseId, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
-    ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
-    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    HeartbeatResponse, IntraTierStrategy, LeaseId, NodeKey, PoolConfig, PoolId, Provider,
+    ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
+    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
     StickyListResponse, StickyQuery, StickyScopeKind, SwitchRequest, TelemetryBatchRequest,
     TelemetryBatchResponse, UnrestRequest, UnrestResponse,
@@ -724,6 +725,41 @@ impl SchedulerEngine {
                 let mut machine_home_node_key: Option<NodeKey> = None;
                 let mut borrow_session_pin = false;
 
+                // This request's own live binding (Stage 1 reads it below).
+                let own_stick = if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
+                    affinity::get_live_session_stick(&self.session_sticks, &s_key, now)
+                } else {
+                    None
+                };
+                // Idle-first: an unbound request (no own binding, or a batch member whose
+                // member-key stick is not a conversation) must not take a node another
+                // conversation is using while an idle node exists. See idle_first.rs.
+                // `Fill` pools pack sessions on purpose; idle-first would contradict it.
+                let occupancy = if !req.is_ephemeral_probe
+                    && cur_pool.unbound_idle_first_window_seconds > 0
+                    && cur_pool.intra_tier_strategy != IntraTierStrategy::Fill
+                    && (own_stick.is_none() || req.skip_session_gate)
+                {
+                    let parent_key = req
+                        .parent_session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|pid| ScopedSessionKey::new(&cur_pool.id, req.model_family, pid));
+                    idle_first::compute(
+                        &admitted,
+                        &self.nodes,
+                        &self.session_sticks,
+                        &s_key,
+                        parent_key.as_ref(),
+                        now,
+                        cur_pool
+                            .unbound_idle_first_window_seconds
+                            .saturating_mul(1000),
+                    )
+                } else {
+                    Occupancy::none()
+                };
+
                 // Ephemeral (summary fork, seatless probe): read-only follow of the
                 // session's pin, else the parent's. No stick, gate or session count.
                 if req.is_ephemeral_probe && cur_pool.session_sticky_enabled {
@@ -771,9 +807,19 @@ impl SchedulerEngine {
 
                 // Stage 1: L1 session_id 1:1 stickiness
                 if cur_pool.session_sticky_enabled && !req.is_ephemeral_probe {
-                    if let Some(stick) =
-                        affinity::get_live_session_stick(&self.session_sticks, &s_key, now)
-                    {
+                    // A batch member's stick is a shared member key, not a conversation:
+                    // it may not claim a node another conversation holds while idle ones exist.
+                    let stage1_stick = match own_stick.clone() {
+                        Some(stick)
+                            if req.skip_session_gate
+                                && occupancy.is_occupied(&stick.pinned_node) =>
+                        {
+                            explain.note(AffinityWhy::UnboundSkipOccupied, &stick.pinned_node);
+                            None
+                        }
+                        other => other,
+                    };
+                    if let Some(stick) = stage1_stick {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
@@ -918,6 +964,45 @@ impl SchedulerEngine {
                             borrow_session_pin = req.keep_pin_on_model_gate
                                 && pinned_node_model_gated(req, &explain, &stick.pinned_node);
                             explain.note(AffinityWhy::SessionNodeUnavailable, &stick.pinned_node);
+
+                            // Return to where the previous borrowed turn ran before
+                            // re-ranking: re-ranking every turn hops accounts and
+                            // rewrites the whole prompt cache each time.
+                            if let Some(cand) = stick
+                                .stand_in_node
+                                .as_ref()
+                                .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
+                            {
+                                if let Some(mut lease) = self.try_reserve_node(
+                                    cand,
+                                    cur_pool,
+                                    req,
+                                    &s_key,
+                                    true,
+                                    true,
+                                    &mut gate_guard,
+                                    dry_run,
+                                ) {
+                                    if borrow_session_pin {
+                                        self.mark_session_pin_borrowed(&mut lease, dry_run);
+                                    }
+                                    explain.set_affinity(
+                                        AffinityWhy::SessionStandInHit,
+                                        &cand.node_key,
+                                    );
+                                    return Ok(self.finalize_acquire(
+                                        lease,
+                                        cand,
+                                        snap,
+                                        cur_pool,
+                                        gate_wait_ms,
+                                        explain,
+                                        dry_run,
+                                        t_total,
+                                        event_kind,
+                                    ));
+                                }
+                            }
                         }
                     } else if let Some(parent_sid) =
                         req.parent_session_id.as_deref().filter(|s| !s.is_empty())
@@ -972,7 +1057,14 @@ impl SchedulerEngine {
                         {
                             explain.affinity.machine_home_node = Some(m_stick.home_node.clone());
                             machine_home_node_key = Some(m_stick.home_node.clone());
-                            if let Some(home_cand) =
+                            if occupancy.is_occupied(&m_stick.home_node) {
+                                // Machine home only orders idle nodes; it cannot claim one
+                                // another conversation holds. Same outcome as Scenario B
+                                // (home full): spill, keep the home binding untouched.
+                                preserve_machine_home = true;
+                                spill_exclude.push(m_stick.home_node.clone());
+                                explain.note(AffinityWhy::UnboundSkipOccupied, &m_stick.home_node);
+                            } else if let Some(home_cand) =
                                 admitted.iter().find(|c| c.node_key == m_stick.home_node)
                             {
                                 if let Some(lease) = self.try_reserve_node(
@@ -1030,12 +1122,29 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
-                let ranked = tier_rank::rank_candidates(
-                    cur_pool,
-                    &eligible,
-                    &self.swrr_states,
-                    &mut explain,
-                );
+                let ranked = if occupancy.idle_available() {
+                    // Idle nodes first, in normal rank order; occupied ones only if every
+                    // idle node refuses the reservation.
+                    let (idle, held): (Vec<_>, Vec<_>) = eligible
+                        .iter()
+                        .copied()
+                        .partition(|c| !occupancy.is_occupied(&c.node_key));
+                    let mut ranked = tier_rank::rank_candidates(
+                        cur_pool,
+                        &idle,
+                        &self.swrr_states,
+                        &mut explain,
+                    );
+                    ranked.extend(tier_rank::rank_candidates(
+                        cur_pool,
+                        &held,
+                        &self.swrr_states,
+                        &mut explain,
+                    ));
+                    ranked
+                } else {
+                    tier_rank::rank_candidates(cur_pool, &eligible, &self.swrr_states, &mut explain)
+                };
 
                 for cand in &ranked {
                     if let Some(mut lease) = self.try_reserve_node(
@@ -1057,6 +1166,10 @@ impl SchedulerEngine {
                             AffinityWhy::MachineHomeCapacitySpill
                         } else if !spill_exclude.is_empty() {
                             AffinityWhy::SessionSpillBusy
+                        } else if occupancy.idle_available()
+                            && !occupancy.is_occupied(&cand.node_key)
+                        {
+                            AffinityWhy::UnboundIdleFirst
                         } else {
                             AffinityWhy::TierRanked
                         };
@@ -1585,14 +1698,19 @@ impl SchedulerEngine {
                                 expires_at_ms: now.saturating_add(sess_ttl_ms),
                                 hits: 0,
                                 generation: 1,
+                                stand_in_node: None,
                             });
-                    if entry.pinned_node != lease_snapshot.node_key
-                        && !lease_snapshot.keep_session_pin
-                    {
-                        entry.pinned_node = lease_snapshot.node_key.clone();
-                        entry.node_type = lease_snapshot.node_type;
-                        entry.node_id = lease_snapshot.node_id.clone();
-                        entry.generation = entry.generation.saturating_add(1);
+                    if entry.pinned_node != lease_snapshot.node_key {
+                        if lease_snapshot.keep_session_pin {
+                            // Borrowed turn: pin stays, remember where it ran.
+                            entry.stand_in_node = Some(lease_snapshot.node_key.clone());
+                        } else {
+                            entry.pinned_node = lease_snapshot.node_key.clone();
+                            entry.node_type = lease_snapshot.node_type;
+                            entry.node_id = lease_snapshot.node_id.clone();
+                            entry.generation = entry.generation.saturating_add(1);
+                            entry.stand_in_node = None;
+                        }
                     }
                     if !lease_snapshot.keep_session_pin {
                         entry.machine_id = lease_snapshot.machine_id.clone();

@@ -108,6 +108,13 @@ export function normalizePoolRouting(pool = {}) {
   next.fable_requires_max = next.fable_requires_max === true
   next.family_affinity_first = next.family_affinity_first === true
   next.keep_pin_on_model_gate = next.keep_pin_on_model_gate === true
+  // Idle-first for unbound requests (Rust PoolConfig.unbound_idle_first_window_seconds).
+  // Absent = Rust default (3600s); 0 = off.
+  if (next.unbound_idle_first_window_seconds == null || next.unbound_idle_first_window_seconds === '') {
+    delete next.unbound_idle_first_window_seconds
+  } else {
+    next.unbound_idle_first_window_seconds = clampNumber(next.unbound_idle_first_window_seconds, 3600, 0, 86_400)
+  }
   next.reset_priority = next.reset_priority !== false
   next.kernel_lease = normalizeKernelLeaseMode(next.kernel_lease)
   next.queue_max = clampNumber(next.queue_max, DEFAULT_POOL_ROUTING.queue_max, QUEUE_MAX_MIN, QUEUE_MAX_MAX)

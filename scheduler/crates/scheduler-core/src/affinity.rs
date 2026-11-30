@@ -21,6 +21,12 @@ pub struct SessionStick {
     pub expires_at_ms: u64,
     pub hits: u64,
     pub generation: u64,
+    /// Node a borrowed turn last ran on while the pin stayed put
+    /// (`keep_pin_on_model_gate`). The next turn whose pinned node is still
+    /// unavailable returns here first instead of re-ranking the pool, so the
+    /// borrowed conversation keeps one cache instead of hopping accounts.
+    /// In-memory only: lost on restart, which falls back to re-ranking once.
+    pub stand_in_node: Option<NodeKey>,
 }
 
 impl SessionStick {
@@ -55,6 +61,7 @@ impl SessionStick {
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
+            stand_in_node: None,
         }
     }
 }

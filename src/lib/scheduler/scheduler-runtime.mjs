@@ -2042,6 +2042,9 @@ export class SchedulerRuntime {
         session_ttl_seconds: clampInt(p.session_ttl_seconds, 60, 604_800, 86_400),
         session_busy_wait_ms: clampInt(p.session_busy_wait_ms, 0, 30_000, 0),
         session_overflow_policy: p.session_overflow_policy || 'spill_immediately',
+        ...(Number.isFinite(routing.pool?.unbound_idle_first_window_seconds)
+          ? { unbound_idle_first_window_seconds: routing.pool.unbound_idle_first_window_seconds }
+          : {}),
         system_prompt_mode: p.system_prompt_mode || defaultSystemPromptModeForProvider(providerScope),
         system_prompt_preset: p.system_prompt_preset || 'official_full',
         system_prompt_text: String(p.system_prompt_text || ''),

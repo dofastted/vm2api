@@ -933,6 +933,9 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
             config_version: 1,
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
+                // These scenarios build the squeeze on purpose (a new session placed onto a
+                // bound session's node), which idle-first placement prevents; test spill mechanics only.
+                unbound_idle_first_window_seconds: 0,
                 // D2 default: SpillImmediately + session_busy_wait_ms = 0
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
@@ -1062,6 +1065,9 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
             pools: vec![
                 PoolConfig {
                     id: CompactString::const_new("pool_wait"),
+                    // These scenarios build the squeeze on purpose (a new session placed onto a
+                    // bound session's node), which idle-first placement prevents; test spill mechanics only.
+                    unbound_idle_first_window_seconds: 0,
                     session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
                     session_busy_wait_ms: 250,
                     members: vec![
@@ -1072,6 +1078,9 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
                 },
                 PoolConfig {
                     id: CompactString::const_new("pool_strict"),
+                    // These scenarios build the squeeze on purpose (a new session placed onto a
+                    // bound session's node), which idle-first placement prevents; test spill mechanics only.
+                    unbound_idle_first_window_seconds: 0,
                     session_overflow_policy: SessionOverflowPolicy::Strict,
                     session_busy_wait_ms: 40,
                     members: vec![
