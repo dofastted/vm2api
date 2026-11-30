@@ -27,8 +27,9 @@ export const OFFICIAL_CC_INFERENCES = Object.freeze(['http', 'cli-hop'])
 export const KERNEL_DATAPLANES = Object.freeze(['wrap', 'cc', 'crag'])
 export const CRAG_KERNEL_VERSIONS = Object.freeze(['v2'])
 export const CRAG_SHM_PROFILES = Object.freeze(['co_located_256m', 'native_multisession'])
-export const DEFAULT_CRAG_SHM_PROFILE = 'co_located_256m'
+export const CO_LOCATED_SHM_PROFILE = 'co_located_256m'
 export const NATIVE_MULTISESSION_PROFILE = 'native_multisession'
+export const DEFAULT_CRAG_SHM_PROFILE = NATIVE_MULTISESSION_PROFILE
 export const CONTAINER_CLI_NODE_BIN = '/home/kincli/.kin/cli-node'
 export const CONTAINER_CC_NODE_BIN = '/home/kincli/.kin/cc-node'
 // Image copies under /opt/kin stay for old containers. New commands and the
@@ -353,7 +354,7 @@ export function normalizeCragShmProfile(value, { inherit = false } = {}) {
   if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default' || raw === 'auto') {
     return inherit ? '' : DEFAULT_CRAG_SHM_PROFILE
   }
-  if (raw === 'co_located_256m' || raw === 'co_located') return DEFAULT_CRAG_SHM_PROFILE
+  if (raw === 'co_located_256m' || raw === 'co_located') return CO_LOCATED_SHM_PROFILE
   if (raw === 'native_multisession' || raw === 'multisession') return NATIVE_MULTISESSION_PROFILE
   return null
 }
@@ -368,19 +369,41 @@ export function parseCragShmProfilePatch(value) {
   return { ok: true, value: parsed }
 }
 
+function hasExplicitCragRuntimeSignal(vm, options) {
+  if (
+    isNativeMultisessionCaps(options?.capabilities) ||
+    isNativeMultisessionCaps(vm?.capabilities) ||
+    isNativeMultisessionCaps(vm?.runtime?.capabilities) ||
+    isNativeMultisessionCaps(vm?.workerStatus?.capabilities) ||
+    isNativeMultisessionCaps(vm?.worker_status?.capabilities) ||
+    isNativeMultisessionCaps(vm?.kernel_installation?.capabilities)
+  ) {
+    return true
+  }
+  return (
+    vm?.runtime?.transport === 'native_shm' ||
+    vm?.workerStatus?.transport === 'native_shm' ||
+    vm?.kernel_installation?.transport === 'native_shm' ||
+    vm?.runtime?.runtime_variant === 'crag-v2' ||
+    vm?.kernel_installation?.kernel === 'crag'
+  )
+}
+
 /**
- * Resolve CRAG SHM profile for a slot. Standard API slots stay `co_located_256m`;
- * `native_multisession` is strictly explicit opt-in via slot/runtime/routing config.
+ * Resolve CRAG SHM profile for a slot. CRAG v2 slots default to
+ * `native_multisession` unless explicitly opted out to `co_located_256m`
+ * (`shm_profile: 'co_located_256m'` or `native_multisession: false`).
+ * Non-CRAG (`wrap`/`cc`) and Codex slots never activate `native_multisession`.
  */
 export function resolveSlotShmProfile(vm = null, routing = {}, options = null) {
   if (isCodexVm(vm)) return null
   const explicitPlane =
     normalizeKernelDataplane(vm?.dataplane, { inherit: true }) ||
     normalizeKernelDataplane(routing?.inference?.dataplane, { inherit: true })
-  if (explicitPlane && explicitPlane !== 'crag') return DEFAULT_CRAG_SHM_PROFILE
+  if (explicitPlane && explicitPlane !== 'crag') return CO_LOCATED_SHM_PROFILE
   if (options) {
     if (options.nativeMultisession === false || options.native_multisession === false) {
-      return DEFAULT_CRAG_SHM_PROFILE
+      return CO_LOCATED_SHM_PROFILE
     }
     const optProfile = normalizeCragShmProfile(options.shmProfile ?? options.shm_profile, { inherit: true })
     if (optProfile) return optProfile
@@ -393,7 +416,7 @@ export function resolveSlotShmProfile(vm = null, routing = {}, options = null) {
     vm?.policy?.native_multisession === false ||
     vm?.policy?.nativeMultisession === false ||
     vm?.runtime?.native_multisession === false
-  if (explicitDisable) return DEFAULT_CRAG_SHM_PROFILE
+  if (explicitDisable) return CO_LOCATED_SHM_PROFILE
 
   for (const candidate of [
     vm?.shm_profile,
@@ -413,8 +436,10 @@ export function resolveSlotShmProfile(vm = null, routing = {}, options = null) {
     return NATIVE_MULTISESSION_PROFILE
   }
   const fromRouting = normalizeCragShmProfile(routing?.inference?.shm_profile, { inherit: true })
-  if (fromRouting) return fromRouting
-  return DEFAULT_CRAG_SHM_PROFILE
+  if (fromRouting === CO_LOCATED_SHM_PROFILE) return CO_LOCATED_SHM_PROFILE
+  const isCragSlot = explicitPlane === 'crag' || hasExplicitCragRuntimeSignal(vm, options)
+  if (fromRouting && isCragSlot) return fromRouting
+  return isCragSlot ? DEFAULT_CRAG_SHM_PROFILE : CO_LOCATED_SHM_PROFILE
 }
 
 export function isNativeMultisessionSlot(vm = null, routing = {}, options = null) {

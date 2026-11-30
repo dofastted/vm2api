@@ -248,7 +248,7 @@ test('extractAgentSessionTerminalUsage parses top-level usage and modelUsage fal
   assert.equal(fromModelUsage.officialCost, 0.042)
 })
 
-test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot gate, session_id stickiness, cancel passthrough, and terminal billing', async (t) => {
+test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG v2 slots while enforcing opt-out 403, session_id stickiness, cancel passthrough, and terminal billing', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'k-ag-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
@@ -369,12 +369,11 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
   ])
   const vmInflight = new Map()
   let activeVms = [
-    { id: 'vm-a', platform: 'anthropic', dataplane: 'crag', status: 'running', shm_profile: 'native_multisession' },
-    { id: 'vm-b', platform: 'anthropic', dataplane: 'crag', status: 'running', shm_profile: 'native_multisession' },
+    { id: 'vm-a', platform: 'anthropic', dataplane: 'crag', status: 'running' },
+    { id: 'vm-b', platform: 'anthropic', dataplane: 'crag', status: 'running' },
   ]
   const routing = {
     inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
-    agent_sessions: { allowed_key_ids: ['key-allowed', 'key-other'] },
   }
 
   let nextBody = null
@@ -394,10 +393,12 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     env: {},
   })
 
-  // 1. Ordinary API key is DENIED 403 by default.
+  // 1. Explicitly opted-out API key (or globally disabled) is DENIED 403.
   {
     nextBody = { prompt: 'hello' }
-    const req = makeAgentReq({ apiKeyRecord: { id: 'key-ordinary', group_type: 'all' } })
+    const req = makeAgentReq({
+      apiKeyRecord: { id: 'key-opted-out', group_type: 'all', allow_agent_sessions: false },
+    })
     const res = makeAgentRes()
     await handleAgentSessions(req, res)
     assert.equal(res.statusCode, 403)
@@ -407,12 +408,15 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     assert.equal(slotB.requests.length, 0)
   }
 
-  // 2. Allowlisted key with ONLY default co_located_256m slots is DENIED 403.
+  // 2. Caller with ONLY explicitly opted-out co_located_256m slots is DENIED 403.
   {
     const saved = activeVms
-    activeVms = [{ id: 'vm-a', platform: 'anthropic', dataplane: 'crag', status: 'running' }]
+    activeVms = [
+      { id: 'vm-a', platform: 'anthropic', dataplane: 'crag', status: 'running', shm_profile: 'co_located_256m' },
+      { id: 'vm-b', platform: 'anthropic', dataplane: 'crag', status: 'running', native_multisession: false },
+    ]
     nextBody = { prompt: 'hello' }
-    const req = makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' } })
+    const req = makeAgentReq({ apiKeyRecord: { id: 'key-ordinary', group_type: 'all' } })
     const res = makeAgentRes()
     await handleAgentSessions(req, res)
     activeVms = saved
@@ -421,7 +425,7 @@ test('POST /v1/agent/sessions enforces allowlist 403, native_multisession slot g
     assert.equal(payload.error.code, 'native_multisession_required')
   }
 
-  // 3. Allowlisted key + native_multisession: Turn 1 streams, bills terminal result, and binds sticky session_id.
+  // 3. Ordinary key (no allowlist) + default CRAG v2 slot (no explicit shm_profile): Turn 1 streams, bills terminal result, and binds sticky session_id.
   let boundSlotId = null
   {
     nextBody = { session_id: 'sess-sticky-1', prompt: 'turn 1', stream: true }

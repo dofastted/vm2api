@@ -994,6 +994,18 @@ export function targetSupportsProviderResult(target) {
   return Array.isArray(target.capabilities) && target.capabilities.includes('provider_result_v2')
 }
 
+export function targetSupportsAcpAdmission(target) {
+  if (!target) return false
+  if (target.protocolCapabilities?.acp_admission_v1 === true) return true
+  return Array.isArray(target.capabilities) && target.capabilities.includes('acp_admission_v1')
+}
+
+export function targetSupportsErrorFailoverable(target) {
+  if (!target) return false
+  if (target.protocolCapabilities?.error_failoverable_v1 === true) return true
+  return Array.isArray(target.capabilities) && target.capabilities.includes('error_failoverable_v1')
+}
+
 export function targetSupportsCleanAcpText(target) {
   if (!target || typeof target !== 'object') return false
   const protoCaps = target.protocolCapabilities
@@ -1044,6 +1056,8 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
     ...(internalWireProtocols.length ? { internal_wire_protocols: internalWireProtocols } : {}),
     ...(pc.provider_result_v2 === true ? { provider_result_v2: true } : {}),
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
+    ...(pc.acp_admission_v1 === true ? { acp_admission_v1: true } : {}),
+    ...(pc.error_failoverable_v1 === true ? { error_failoverable_v1: true } : {}),
   }
   return { capabilities, protocolCapabilities }
 }
@@ -1175,12 +1189,14 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       wireProtocol = null,
       providerResult = false,
       sessionReset = false,
+      sessionEphemeral = false,
       conversationId = null,
       passthroughHeaders = null,
       signal,
       timeoutMs = 300_000,
     },
   ) => {
+    const effectiveConversationId = sessionEphemeral ? null : conversationId
     const envelope = buildDirectEnvelope({
       model,
       requestId,
@@ -1188,7 +1204,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       gatewayPolicy,
       restartResume,
       wireProtocol,
-      conversationId,
+      conversationId: effectiveConversationId,
     })
     if (!envelope) {
       const err = new Error('The selected Gemini environment does not support the requested turn.')
@@ -1218,6 +1234,11 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     }
     if (sessionReset === true) {
       headers['X-Craggemini-Session-Reset'] = '1'
+    }
+    if (sessionEphemeral === true) {
+      headers['X-Craggemini-Session-Ephemeral'] = '1'
+    } else if (typeof effectiveConversationId === 'string' && CONV_ID_RE.test(effectiveConversationId)) {
+      headers['X-Craggemini-Conversation-Id'] = effectiveConversationId
     }
     if (passthroughHeaders && typeof passthroughHeaders === 'object') {
       for (const name of PASSTHROUGH_CODEX_HEADERS) {

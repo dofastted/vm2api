@@ -5378,8 +5378,28 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
   assert.equal(directCalls[1].envId, 'env-p0-a')
   assert.equal(directCalls[1].conversationId, turn1ConvId)
 
-  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT sessionId & conversationId,
-  // AND forged previous_response_id / prompt_cache_key / conversation_id MUST NOT be forwarded in outbound body.
+  // Turn 2b (Tenant B forging Tenant A's previous_response_id):
+  // - Delta-only input fails closed immediately with 404 conversation_not_found (0 worker calls).
+  // - Full-history input succeeds with 200, NO pin, DIFFERENT sessionId & conversationId,
+  //   and forged previous_response_id / prompt_cache_key / conversation_id / session_id stripped from outbound body.
+  const rOtherDelta = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-b', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_1',
+        input: 'cross-tenant delta probe',
+      },
+    }),
+    rOtherDelta,
+  )
+  assert.equal(rOtherDelta.statusCode, 404)
+  assert.equal(JSON.parse(rOtherDelta.chunks.join('')).error.code, 'conversation_not_found')
+  assert.equal(directCalls.length, 2, 'forged delta-only previous_response_id must fail before worker dispatch')
+
   nextRespId = 'resp_turn_other'
   const rOther = ccMakeRes()
   await handler(
@@ -5393,7 +5413,11 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
         prompt_cache_key: 'forged_cache_key',
         conversation_id: 'cs_forged_conv_id',
         session_id: 'forged_session_id',
-        input: 'cross-tenant probe',
+        input: [
+          { role: 'user', content: 'turn 1' },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: 'cross-tenant probe' },
+        ],
       },
     }),
     rOther,
@@ -5419,8 +5443,28 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
   assert.equal(directCalls[2].bodyObj.conversation_id, undefined)
   assert.equal(directCalls[2].bodyObj.session_id, undefined)
 
-  // Turn 3 (Tenant A when sticky env-p0-a is unavailable): Rust degrades cleanly to env-p0-b + _r1 (zero colons)
+  // Turn 3 (Tenant A when sticky env-p0-a is unavailable):
+  // - Delta-only input fails closed with 404 conversation_not_found so prior context is never silently dropped.
+  // - Full-history input degrades cleanly to env-p0-b + _r1 (zero colons).
   blockEnvASticky = true
+  const r3Delta = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_2',
+        input: 'turn 3 delta without history',
+      },
+    }),
+    r3Delta,
+  )
+  assert.equal(r3Delta.statusCode, 404)
+  assert.equal(JSON.parse(r3Delta.chunks.join('')).error.code, 'conversation_not_found')
+  assert.equal(directCalls.length, 3, 'cross-account delta-only previous_response_id must not dispatch truncated turn')
+
   nextRespId = 'resp_turn_3'
   const r3 = ccMakeRes()
   await handler(
@@ -5431,14 +5475,18 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
         model: 'gemini-4-hydrogen-high',
         stream: false,
         previous_response_id: 'resp_turn_2',
-        input: 'turn 3 degraded',
+        input: [
+          { role: 'user', content: 'turn 1' },
+          { role: 'assistant', content: 'ok' },
+          { role: 'user', content: 'turn 3 degraded' },
+        ],
       },
     }),
     r3,
   )
   assert.equal(r3.statusCode, 200)
-  assert.equal(acquireLog[3].pinNodeKey, null)
-  assert.equal(acquireLog[3].sessionId, 'win-tenant-a')
+  assert.equal(acquireLog[4].pinNodeKey, null)
+  assert.equal(acquireLog[4].sessionId, 'win-tenant-a')
   assert.equal(directCalls[3].envId, 'env-p0-b')
   assert.equal(directCalls[3].conversationId, `${turn1ConvId}_r1`)
   assert.equal(directCalls[3].conversationId.includes(':'), false, 'recovery conversation_id must never contain ":"')
