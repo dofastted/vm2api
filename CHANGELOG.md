@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.328 — 2026-12-01 · Gemini 流在响应头之后长时间无字节时由 Node 取消，停滞的流不再无限占住会话门禁
+
+- **Gemini SSE 读流循环增加 Node 侧“静默”看门狗（#2361，Refs #2288；作者 dofastted，Codex 施工、我复核）**：
+  - **问题**：直连客户端的 `timeoutMs` 计时器在收到 200 + `text/event-stream` 响应头时就被清掉，`scheduler.mjs` 里两个读流循环（`consumePassthroughStreamResponse`、`consumeStreamResponse`）也没有任何 Node 侧计时；池策略 `first_byte_timeout_ms` / `idle_timeout_ms` 只作为 `gatewayPolicy` 下传给载荷，Node 自己不执行。载荷或桥在发完响应头后停滞（连接不关、不再出字节）时，Node 会一直等下去，而 Rust 同会话门禁的租约由 `scheduler-client.mjs` 每 30s 续租，门禁因此被一直占住，同会话的后续请求各等 `session_queue_timeout_ms`（默认 60s）后返回 429 `session_queue_timeout`。这是 #2288 里“一条 934 秒的工具调用占住门禁”的一个可证实的缺口；**那条请求是不是停滞流、是不是就因为这个缺口，我没有证实**。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：两个读流循环各接一个 `createStreamSilenceWatchdog`：收到任何 chunk（包括 `: keepalive` 注释帧）就重置；响应头之后、首个 chunk 之前用 `max(first_byte_timeout_ms, idle_timeout_ms)`，之后用 `idle_timeout_ms`，再加 `STREAM_SILENCE_GRACE_MS = 15s` 宽限，让载荷自己上报的超时（带正确的错误映射）总是先触发。触发时 `response.destroy(mapStreamFailure({ status: 504, code: 'idle_timeout', … }))`，与载荷上报的 idle 超时同一形态（504 `gemini_inference_timeout`，`upstreamReason=idle_timeout`），重试 / 换号 / 健康惩罚沿用既有分支，租约经既有 `finally` 路径释放。**只限制静默，不限制总时长**：持续有数据的长流不会被截断。宽限期可经 `createGeminiScheduler({ streamSilenceGraceMs })` 注入（测试用）。
+  - **没有改**：Rust 调度器、租约续租、`session_gate` 语义（同会话严格串行是调度器的架构不变量）、`direct-client.mjs`、正常结束 / 客户端中止 / 提前停止路径。
+  - **验证**：Node 22.23.5 容器 + 真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233；合并最新 `dev` 后 8 个相关测试文件 301/301；21 个关联测试文件里无 `python3` 的 4 个文件在本机重跑 64/64。新增 16 个用例（并入既有测试文件，`native=false/true` 各 8 个，全部用真实定时器）：停滞被取消且响应被销毁、租约只释放一次；每 80ms 一帧、总长超过 3 个 idle 窗口的长流完整结束；只有注释帧的长流不被取消；首字节前用 `max(first_byte, idle)`；仅响应头的静默被界定；载荷自己上报的超时先触发且错误不变；客户端中止与提前停止时定时器被清除，且所有定时器保持 ref。撤掉源码补丁后“停滞”“仅响应头静默”4 个用例变红，其余 12 个本来就绿，所以两侧都有覆盖；六处手破（活动不重置、首字节不计入、`clear` 不清定时器、状态改 502、不销毁响应、宽限不计入）各被拦下。
+  - **已知边界**：
+    - **行为变化**：载荷在响应头之后合法地静默超过 `idle_timeout_ms + 15s`（默认约 195s，池配置范围 100–600000ms）时，升级后会被 Node 以 504 `gemini_inference_timeout` 切断。CRAGGemini 0.5.x 自己是否强制 idle、思考期间是否发心跳，仓库里没有证据，我没有在真实载荷上验证；如果有载荷依赖更长的静默，需要调大池的 `idle_timeout_ms`。
+    - 这只补了“停滞流”的兜底：门禁本身仍没有总时长上限，续租也不检查推理进展；一条一直有字节的长请求仍可长时间占住门禁。
+    - **#2288 的主因（多个终端用户共用一个 key、首条消息相同被派生成同一个会话，再被同会话严格串行排队）没有改**，会话派生与门禁超时策略是调度器的架构取舍，仍在 issue 里由维护者决定；客户端带 `prompt_cache_key` / `conversation_id` 等显式会话标识可以规避。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.327 — 2026-12-01 · Gemini「未声明函数调用」的 502 错误里带上上游返回的函数名
 
 - **`undeclared_tool_call` 的错误信息追加 `rawName` / `cleanName`，有历史映射时再带 `wireName`（#2360，Refs #2289；作者 dofastted，Codex 施工、我复核并退回过一次）**：
