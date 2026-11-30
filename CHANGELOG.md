@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.315 — 2026-11-30 · Antigravity 请求清洗只剥协议元数据里的 `cache_control`，保留工具 schema、参数与结果里的同名业务属性（#2317，取代 #2297）
+
+- **`cache_control` 清除改为只遍历协议容器，并补上内联工具定义（#2317，作者 DNAlec 的 #2297 加维护者修正）**：
+  - **问题**：V2 canonicalizer（`src/lib/gemini/prompt-normalizer.mjs` 的 `stripCacheControlDeep`）原先对整个请求体递归删除所有 `cache_control`，会误删工具 schema 里的同名业务属性（例如 CDN 配置工具的 `cache_control` 字符串属性）以及历史工具调用的参数值，且 `required` 里仍保留该字段，schema 与参数因此不一致。
+  - **修复**：改为只遍历协议元数据容器（请求、消息、内容块、工具定义、文档来源），仍删除这些位置上的缓存标记；JSON Schema、工具参数、工具结果、结构化输出 schema 一律视为调用方数据，原样保留；保持 copy-on-write 与幂等。
+  - **维护者在合并前补的一处**：作者的容器表漏了 Anthropic 内联工具新增块 `tool_addition.tool = { type: 'tool_definition', definition }` 里的 `definition`，导致其上的协议标记没被剥（同一输入，旧实现剥 2 处、新版剥 0 处，Anthropic 透传不改写请求体，标记会原样发到上游；Codex 机器人在 #2297 上提的 P2 是同一点）。现在容器表 `tool` 项加了 `definition`，其 `input_schema` 仍保持不透明。
+  - **行为变化**：对带 `cache_control` 同名业务属性的工具，清洗后不再丢失该属性；缓存标记的清除范围缩小到协议容器，**如果有客户端把缓存标记放在这些容器之外的位置**，它们现在不会被清除（此前会被递归删掉），未列入容器表的内联形状是否还有，我没有穷举验证。
+  - **验证与已知边界**：在 `v1.4.314` 的 `dev` 上合入后：`npm run test:ci` 231/231，`convert-stream` 24/24（作者 23 例加维护者 1 例），引用 `prompt-normalizer` 的 4 个后端测试文件 71/71；对容器表的两处手破（去掉 `definition`、让 `input_schema` 全树递归）各被用例拦下。**未验证**：真实 CRAGGemini 或上游对残留 `cache_control` 的反应、其它协议里未列入容器表的内联形状、`ph24`。
+- 部署说明：仅控制面（Node）源码变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.314 — 2026-11-30 · 双仓统一 Claude Code `2.1.321` 协议规范 SSOT、未知超版本字段静默剥离与可观测响应头、原子 Feature↔Beta 配对并钉选 CRAG `4.0.4`（#2313）
 
 - **Claude Code `2.1.321` 权威协议规范 SSOT、严格上限清理与 CRAG `4.0.4` 钉选（#2313，关联内核 PR `dofastted/crag#51`）**：
