@@ -589,7 +589,8 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     const res2 = makeAgentRes()
     await handleAgentSessions(req2, res2)
     activeVms = saved
-    assert.equal(res2.statusCode, 503)
+    // Non-diagnostic client boundary: an internal 503 is rewritten to 429 (rewriteClient503To429, #2275).
+    assert.equal(res2.statusCode, 429)
     const payload2 = JSON.parse(Buffer.concat(res2.chunks).toString('utf8'))
     assert.equal(payload2.error.code, 'agent_session_slot_unavailable')
   }
