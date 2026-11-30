@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.321 — 2026-12-01 · 修复下载 agy 后缓存权限过宽，导致再次执行 `prepare-gemini` 被自己的缓存校验拒绝
+
+- **新下载的 agy 缓存改为 0700（#2336，作者 DNAlec，修复 v1.4.319 引入的回归）**：
+  - **问题**：v1.4.319（#2328 / #2333）把 agy 改为从官方清单下载后，`scripts/fetch-default-gemini.py` 的 `fetch_latest_agy()` 把缓存里的 agy 设成 `0o755`，而下一次 `prepare()` 的 `check_cached()` 要求缓存文件无组 / 其他人权限（`st_mode & 0o077`）。结果是第一次准备成功，之后重跑 `prepare-gemini` 会失败，报 `must be owned by the installer user and have no group/other access`。**我在 `origin/dev`（v1.4.320）上用真实 `prepare()` 复现**：首次 prepare 后缓存 agy 为 `0o755`，第二次 prepare 失败并给出上述错误。
+  - **修复**：缓存里的 agy 改为 `0o700`。最终安装出来的 agy 仍然是可执行的 `0o755`：载荷安装按清单给 agy 指定 `0o755`（`src/lib/gemini/payload.mjs`），`deploy/install.sh` 的 `--agy-only` 路径也有 `chmod 755`。
+  - **验证**：合并最新 `dev` 后 `fetch-default-gemini-pins.py`（含新增的离线回归）、`gemini-agy-patch.py`、`gemini-maintenance-remote.py` 全部通过；Node `gemini-maintenance` 7/7、`gemini-crag-subscription` 15/15、`gemini-host` 46/46；编译 `kin-scheduler` 后 `npm run test:ci` 13/13。手破：把 `0o700` 改回 `0o755` 复现原错误；把 `check_cached` 的权限判定放宽则被新用例拦下。
+  - **已知边界**：**不会自动修复已经存在的旧缓存**。在 v1.4.319 / v1.4.320 下已经缓存出 `0o755` agy 的机器，再次执行 `prepare-gemini` 仍会命中旧缓存并失败，需要手动移走（或删除）该缓存目录后重试；缓存目录位置以 `prepare-gemini` 报错信息里的路径为准。未在 `ph24`、ARM64 上验证，没有下载真实归档。
+- 部署说明：仅 Python 脚本与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。
+
 ## 1.4.320 — 2026-12-01 · Gemini 账号统一「虚拟电脑」身份、遥测开关，并钉选 CRAGGemini 0.5.10
 
 - **统一账号计算机身份、遥测三态与 CRAGGemini 0.5.10 钉选（#2330，作者 dofastted）**：
