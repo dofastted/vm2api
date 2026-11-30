@@ -2,7 +2,7 @@ import { useCallback, useDeferredValue, useMemo, useState } from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { VmProxySnap } from '@/types/panel-vm'
-import { Plus, Settings2 } from 'lucide-react'
+import { CheckSquare, Plus, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -20,6 +20,15 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { ProxyBatchBar } from './proxy-batch-bar'
+import { ProxyBatchDialog } from './proxy-batch-dialog'
+import {
+  canUseProxyBatch,
+  proxyBatchPermissions,
+  toggleProxyRangeSelection,
+  type ProxyBatchAction,
+  type ProxyBatchSelection,
+} from './proxy-batch-model'
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import { createProxyHover } from './proxy-hover'
@@ -130,6 +139,10 @@ export function ProxiesPage() {
     id: string
     vmId: string
   } | null>(null)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
+  const [batchAction, setBatchAction] = useState<ProxyBatchAction | null>(null)
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
@@ -170,6 +183,83 @@ export function ProxiesPage() {
     [region, matchesOthers]
   )
   const rows = useMemo(() => sorted.filter(matches), [sorted, matches])
+  const batchPerms = useMemo(
+    () => proxyBatchPermissions(me.data?.role),
+    [me.data?.role]
+  )
+  const canBatch = canUseProxyBatch(me.data?.role)
+  const proxyById = useMemo(
+    () =>
+      new Map(
+        list.filter((p) => Boolean(p.id)).map((p) => [p.id as string, p])
+      ),
+    [list]
+  )
+  const liveSelectedIds = useMemo(() => {
+    if (!selectedIds.size) return new Set<string>()
+    const next = new Set<string>()
+    for (const id of selectedIds) {
+      if (proxyById.has(id)) next.add(id)
+    }
+    return next
+  }, [selectedIds, proxyById])
+  const selectedProxies = useMemo(() => {
+    const out: VmProxySnap[] = []
+    for (const id of liveSelectedIds) {
+      const proxy = proxyById.get(id)
+      if (proxy) out.push(proxy)
+    }
+    return out
+  }, [liveSelectedIds, proxyById])
+  const orderedVisibleIds = useMemo(
+    () => rows.map((p) => p.id || '').filter(Boolean),
+    [rows]
+  )
+  const visibleIdSet = useMemo(
+    () => new Set(orderedVisibleIds),
+    [orderedVisibleIds]
+  )
+  const hiddenSelectedCount = useMemo(() => {
+    let n = 0
+    for (const id of liveSelectedIds) {
+      if (!visibleIdSet.has(id)) n += 1
+    }
+    return n
+  }, [liveSelectedIds, visibleIdSet])
+  const exitBatchMode = useCallback(() => {
+    setBatchMode(false)
+    setSelectedIds(new Set())
+    setSelectAnchor(null)
+    setBatchAction(null)
+  }, [])
+  const batchSelection: ProxyBatchSelection | undefined =
+    canBatch && batchMode
+      ? {
+          selectedIds: liveSelectedIds,
+          onToggle: (id, shiftKey = false) => {
+            setSelectedIds((prev) =>
+              toggleProxyRangeSelection(
+                orderedVisibleIds,
+                prev,
+                id,
+                selectAnchor,
+                shiftKey
+              )
+            )
+            setSelectAnchor(id)
+          },
+          onToggleMany: (ids, select) => {
+            setSelectedIds((prev) => {
+              const next = new Set(prev)
+              for (const id of ids) {
+                if (select) next.add(id)
+                else next.delete(id)
+              }
+              return next
+            })
+          },
+        }
+      : undefined
   const regions = useMemo(
     () => regionGroups(list, bindLimit, matchesOthers),
     [list, bindLimit, matchesOthers]
@@ -500,6 +590,60 @@ export function ProxiesPage() {
                 binding: bind.isPending || unbind.isPending,
               }}
               actions={actions}
+              toolbarAction={
+                canBatch ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant={batchMode ? 'default' : 'outline'}
+                    aria-pressed={batchMode}
+                    className='h-8 gap-1.5 text-xs'
+                    disabled={!list.length && !batchMode}
+                    onClick={() => {
+                      if (batchMode) exitBatchMode()
+                      else setBatchMode(true)
+                    }}
+                  >
+                    <CheckSquare className='size-3.5' aria-hidden='true' />
+                    批量操作
+                  </Button>
+                ) : undefined
+              }
+              batchBar={
+                canBatch && batchMode ? (
+                  <ProxyBatchBar
+                    visibleProxies={rows}
+                    selectedProxies={selectedProxies}
+                    hiddenSelectedCount={hiddenSelectedCount}
+                    perms={batchPerms}
+                    onSelectIds={(ids, mode) => {
+                      if (mode === 'replace') {
+                        setSelectedIds(new Set(ids))
+                        setSelectAnchor(ids[ids.length - 1] ?? null)
+                        return
+                      }
+                      const allIn =
+                        ids.length > 0 &&
+                        ids.every((id) => liveSelectedIds.has(id))
+                      setSelectedIds((prev) => {
+                        const next = new Set(prev)
+                        for (const id of ids) {
+                          if (allIn) next.delete(id)
+                          else next.add(id)
+                        }
+                        return next
+                      })
+                    }}
+                    onClear={() => {
+                      setSelectedIds(new Set())
+                      setSelectAnchor(null)
+                    }}
+                    onTrigger={(action) => setBatchAction(action)}
+                    onExit={exitBatchMode}
+                  />
+                ) : undefined
+              }
+              selection={batchSelection}
             />
           </div>
         </div>
@@ -605,6 +749,21 @@ export function ProxiesPage() {
         isLoading={setEnabled.isPending}
         handleConfirm={() => {
           if (disableId) setEnabled.mutate({ id: disableId, on: false })
+        }}
+      />
+      <ProxyBatchDialog
+        action={batchAction}
+        selectedProxies={selectedProxies}
+        onOpenChange={(open) => {
+          if (!open) setBatchAction(null)
+        }}
+        onFinished={(succeededIds) => {
+          if (!succeededIds.length) return
+          setSelectedIds((prev) => {
+            const next = new Set(prev)
+            for (const id of succeededIds) next.delete(id)
+            return next
+          })
         }}
       />
     </PageHeader>
