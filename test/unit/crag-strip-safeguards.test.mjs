@@ -43,7 +43,8 @@ function withEnv(value, fn) {
 }
 
 test('cragStripSafeguardsForced only turns on for explicit truthy values', () => {
-  for (const v of ['1', 'true', 'ON', ' yes ']) assert.equal(cragStripSafeguardsForced({ VM2API_CRAG_STRIP_SAFEGUARDS: v }), true, v)
+  for (const v of ['1', 'true', 'ON', ' yes '])
+    assert.equal(cragStripSafeguardsForced({ VM2API_CRAG_STRIP_SAFEGUARDS: v }), true, v)
   for (const v of [undefined, '', '0', 'false', 'off']) {
     assert.equal(cragStripSafeguardsForced({ VM2API_CRAG_STRIP_SAFEGUARDS: v }), false, String(v))
   }
@@ -53,7 +54,10 @@ test('safeguards still reach a request_safeguards kernel when the switch is off'
   withEnv(undefined, () => {
     assert.deepEqual(sanitizeSafeguardsForCrag(SAFEGUARDS, CAPS), { value: SAFEGUARDS, stripped: false })
     assert.deepEqual(prepareCragPrintBody(body(), { capabilities: CAPS }).safeguards, SAFEGUARDS)
-    assert.deepEqual(prepareCragPrintBody(body(), { capabilities: CAPS, strictPassthrough: true }).safeguards, SAFEGUARDS)
+    assert.deepEqual(
+      prepareCragPrintBody(body(), { capabilities: CAPS, strictPassthrough: true }).safeguards,
+      SAFEGUARDS,
+    )
   })
 })
 
