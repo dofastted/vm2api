@@ -423,6 +423,35 @@ export async function dispatchRustAgentSession(opts = {}) {
       }
     }
 
+    // timeoutMs bounds the wait for the response headers and, once streaming, the silence between
+    // chunks. A stream that keeps delivering data is never cut by total duration (same convention
+    // as KIN_UPSTREAM_TIMEOUT on the Codex path); a stalled one is cancelled so it cannot hold a slot.
+    const armTimer = () => {
+      if (settled || !(Number.isFinite(timeoutMs) && timeoutMs > 0)) return
+      clearTimer()
+      timer = setTimeout(() => {
+        triggerUpstreamCancel()
+        try {
+          upstreamReq.destroy(
+            Object.assign(new Error(`agent session timeout after ${timeoutMs}ms`), { code: 'worker_timeout' }),
+          )
+        } catch {}
+        finish({
+          ok: false,
+          status: 504,
+          sessionId,
+          requestId,
+          terminalUsage,
+          via: 'rust-kernel',
+          body: {
+            type: 'error',
+            error: { type: 'api_error', code: 'worker_timeout', message: `agent session timeout after ${timeoutMs}ms` },
+          },
+        })
+      }, timeoutMs)
+      timer.unref?.()
+    }
+
     const triggerUpstreamCancel = () => {
       if (cancelSent) return
       cancelSent = true
@@ -565,7 +594,7 @@ export async function dispatchRustAgentSession(opts = {}) {
           return
         }
 
-        // timeoutMs is the whole request deadline, including an already-started stream.
+        // The timer stays armed after the headers; every received chunk re-arms it (see armTimer).
         onHeaders?.(status, res.headers, publicSessionId || resSessionId)
         const decoder = new StringDecoder('utf8')
         const isSse = String(res.headers['content-type'] || '')
@@ -636,7 +665,9 @@ export async function dispatchRustAgentSession(opts = {}) {
           }
         }
         res.on('data', (chunk) => {
-          if (!settled) consume(decoder.write(chunk))
+          if (settled) return
+          armTimer()
+          consume(decoder.write(chunk))
         })
         res.on('end', () => {
           if (settled) return
@@ -667,29 +698,7 @@ export async function dispatchRustAgentSession(opts = {}) {
       },
     )
 
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        triggerUpstreamCancel()
-        try {
-          upstreamReq.destroy(
-            Object.assign(new Error(`agent session timeout after ${timeoutMs}ms`), { code: 'worker_timeout' }),
-          )
-        } catch {}
-        finish({
-          ok: false,
-          status: 504,
-          sessionId,
-          requestId,
-          terminalUsage,
-          via: 'rust-kernel',
-          body: {
-            type: 'error',
-            error: { type: 'api_error', code: 'worker_timeout', message: `agent session timeout after ${timeoutMs}ms` },
-          },
-        })
-      }, timeoutMs)
-      timer.unref?.()
-    }
+    armTimer()
 
     upstreamReq.once('error', (error) => {
       if (signal?.aborted) return onAbort()

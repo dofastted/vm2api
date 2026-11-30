@@ -697,6 +697,41 @@ test('configured upstream timeout should remain active after headers', async (t)
   assert.equal(completedByDeadline, true, 'response is still open after >4x configured deadline')
 })
 
+test('a stream that keeps delivering data is not cut by the configured deadline', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_q, r, b) {
+      r.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      let sent = 0
+      const timer = setInterval(() => {
+        sent += 1
+        if (sent < 12) {
+          r.write(JSON.stringify({ type: 'assistant', session_id: b.session_id, message: { content: [] } }) + '\n')
+          return
+        }
+        clearInterval(timer)
+        r.end(
+          JSON.stringify({
+            type: 'result',
+            subtype: 'success',
+            session_id: b.session_id,
+            usage: { input_tokens: 1, output_tokens: 1 },
+            total_cost_usd: 0.001,
+          }) + '\n',
+        )
+      }, 40)
+      r.on('close', () => clearInterval(timer))
+    },
+  })
+  // 12 frames at 40ms = ~480ms of streaming against a 300ms deadline: only silence may trip the deadline.
+  const h = makeHarness(root, slot, 300)
+  const res = await h.request({ prompt: 'long but alive' })
+  const lastFrame = JSON.parse(Buffer.concat(res.chunks).toString().trim().split('\n').at(-1))
+  assert.equal(lastFrame.type, 'result')
+  assert.equal(h.logs.at(-1)?.final_state, 'verified')
+  assert.equal(h.billing.length, 1)
+})
+
 test('EOF without a terminal result must not be marked verified', async (t) => {
   const root = temp(t)
   const slot = await startMockCragSlot(t, root, 'vm-a', {
