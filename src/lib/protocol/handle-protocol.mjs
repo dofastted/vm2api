@@ -130,6 +130,7 @@ import {
   passthroughUpstreamError,
   rewriteClient503To429,
   rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
   validateRequestBody,
   mapModelError,
   extractErrorLogFields,
@@ -775,8 +776,18 @@ export function createHandleProtocol(deps) {
     if (!policyRefusal && Number(result?.retryAfterSec) > 0) {
       mapped.retryAfterSec = Math.max(1, Math.ceil(Number(result.retryAfterSec)))
     }
-    const clientMapped = rewriteClient503To429(mapped, { panelDiagnostics })
-    if (!policyRefusal && result?.headers && typeof result.headers === 'object') {
+    const rewritten503 = rewriteClient503To429(mapped, { panelDiagnostics })
+    const clientMapped = sanitizeClientLicenseInvalidError(rewritten503, {
+      panelDiagnostics,
+      originalBody: result?.body,
+    })
+    const licenseMasked = clientMapped !== rewritten503
+    if (licenseMasked) {
+      console.warn(
+        `[crag-license] masked license_invalid for client request=${logBag.request_id || 'unknown'} vm=${logBag.vm_id || 'unknown'} raw=${String(originalMessage || mapped.body?.error?.message || '').slice(0, 200)}`,
+      )
+    }
+    if (!policyRefusal && !licenseMasked && result?.headers && typeof result.headers === 'object') {
       clientMapped.headers = result.headers
     }
     return clientMapped
@@ -1207,12 +1218,18 @@ export function createHandleProtocol(deps) {
     cancelSessionId = '',
     tenantId = '',
     gatewayRequestId = null,
+    licenseInvalidRetryState = null,
   }) {
     const assembler = createClaudeMessageAssembler()
     const skipResponseHeaders = createResponseHeadersSseFilter()
     const workerResult = await dispatchStreamInference({
       exec: candidate.exec,
       admitCragInference: deps.admitCragInference,
+      resyncCragLicense: deps.resyncCragLicense,
+      licenseInvalidRetryState,
+      ...(deps.licenseInvalidRetryDelayMs != null
+        ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+        : {}),
       body,
       reqHeaders,
       timeoutMs,
@@ -3479,6 +3496,7 @@ export function createHandleProtocol(deps) {
       clientStream && protocol === 'anthropic.messages'
         ? createAnthropicSseErrorRemapper({
             strictPassthrough: strictPassthroughAtIngress,
+            panelDiagnostics,
             isStarted: () => streamTracker?.hasStarted() === true,
             // The client is told to retry, so the real cause has to survive here or
             // it survives nowhere: this relay path sets no other logBag fields, and
@@ -3619,6 +3637,7 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const licenseInvalidRetryState = { retried: false }
     let result
     try {
       result = await getFailoverRunner().run({
@@ -4389,6 +4408,7 @@ export function createHandleProtocol(deps) {
               cancelSessionId: String(outboundReqHeaders?.['x-claude-code-session-id'] || ''),
               tenantId,
               gatewayRequestId: logCtx.request_id,
+              licenseInvalidRetryState,
             })
           }
           const publicStream = replayScope ? createIssuedToolStream() : null
@@ -4420,6 +4440,11 @@ export function createHandleProtocol(deps) {
             const streamed = await dispatchStreamInference({
               exec: candidate.exec,
               admitCragInference: deps.admitCragInference,
+              resyncCragLicense: deps.resyncCragLicense,
+              licenseInvalidRetryState,
+              ...(deps.licenseInvalidRetryDelayMs != null
+                ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+                : {}),
               cacheTtl,
               preserveCacheBreakpoints,
               cliHop: attemptMeta?.cliHop === true,

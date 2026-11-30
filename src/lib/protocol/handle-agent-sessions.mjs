@@ -15,7 +15,17 @@
  */
 import crypto from 'node:crypto'
 import { inboundBodyLimit } from '../core/config.mjs'
-import { ErrorCode, ErrorType, makeError, rewriteClient503To429 } from '../core/errors.mjs'
+import {
+  ErrorCode,
+  ErrorType,
+  extractCragLicenseCode,
+  isCragLicenseInvalidResult,
+  makeError,
+  resolveLicenseInvalidRetryDelayMs,
+  rewriteClient503To429,
+  sanitizeClientLicenseInvalidError,
+  sleepWithAbort,
+} from '../core/errors.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import {
@@ -130,6 +140,8 @@ export function createHandleAgentSessions(deps = {}) {
     getRoutingConfig = () => ({}),
     getPoolScheduler = () => null,
     admitCragInference = null,
+    resyncCragLicense = null,
+    licenseInvalidRetryDelayMs = undefined,
     geminiOwnerMap = () => new Map(),
     apiEndpointStore = null,
     listVms = defaultListVms,
@@ -493,42 +505,68 @@ export function createHandleAgentSessions(deps = {}) {
     try {
       const exec = slotExec(projectRoot, selectedVm)
       const { body: _nestedBody, ...sanitizedBody } = body
-      const result = await dispatchAgentSession({
-        exec,
-        body: { ...sanitizedBody, session_id: kernelSessionId },
-        routing,
-        signal: clientAbort.signal,
-        requestId: logCtx.request_id,
-        sessionId: kernelSessionId,
-        publicSessionId: sessionId,
-        tenantId: tenantPrincipal,
-        acceptHeader: req.headers?.accept || '',
-        timeoutMs: cfg?.limits?.upstream_timeout_ms || 600_000,
-        maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
-        admitCragInference,
-        onHeaders: (status, upstreamHeaders) => {
-          if (streamingHeadersSent || responseClosed(res)) return
-          streamingHeadersSent = true
-          const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
-          streamingContentType = contentType
-          const headers = corsHeaders(
-            {
-              'content-type': contentType,
-              'cache-control': 'no-cache, no-transform',
-              connection: 'keep-alive',
-              'x-accel-buffering': 'no',
-              'x-claude-code-session-id': sessionId,
-              ...(res._kinRequestId ? { 'x-request-id': res._kinRequestId } : {}),
-            },
-            req,
+      const callAgentHop = () =>
+        dispatchAgentSession({
+          exec,
+          body: { ...sanitizedBody, session_id: kernelSessionId },
+          routing,
+          signal: clientAbort.signal,
+          requestId: logCtx.request_id,
+          sessionId: kernelSessionId,
+          publicSessionId: sessionId,
+          tenantId: tenantPrincipal,
+          acceptHeader: req.headers?.accept || '',
+          timeoutMs: cfg?.limits?.upstream_timeout_ms || 600_000,
+          maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
+          admitCragInference,
+          onHeaders: (status, upstreamHeaders) => {
+            if (streamingHeadersSent || responseClosed(res)) return
+            streamingHeadersSent = true
+            const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
+            streamingContentType = contentType
+            const headers = corsHeaders(
+              {
+                'content-type': contentType,
+                'cache-control': 'no-cache, no-transform',
+                connection: 'keep-alive',
+                'x-accel-buffering': 'no',
+                'x-claude-code-session-id': sessionId,
+                ...(res._kinRequestId ? { 'x-request-id': res._kinRequestId } : {}),
+              },
+              req,
+            )
+            res.writeHead(status || 200, headers)
+            applySseSocketTuning(res, { tcpNodelay: routing?.inference?.tcp_nodelay !== false })
+          },
+          onChunk: (chunk) => {
+            if (!responseClosed(res)) res.write(chunk)
+          },
+        })
+
+      let result = await callAgentHop()
+      if (
+        !clientAbort.signal.aborted &&
+        !streamingHeadersSent &&
+        !res.headersSent &&
+        !result?.committed &&
+        isCragLicenseInvalidResult(result)
+      ) {
+        const retryDelayMs = resolveLicenseInvalidRetryDelayMs({ licenseInvalidRetryDelayMs, routing })
+        console.warn(
+          `[crag-license] agent_session vm=${selectedVm.id} returned license_invalid; resyncing and retrying once after ${retryDelayMs}ms`,
+        )
+        try {
+          await resyncCragLicense?.({ vm: selectedVm, routing })
+        } catch (err) {
+          console.warn(
+            `[crag-license] agent_session vm=${selectedVm.id} resync failed: ${err?.code || err?.message || err}`,
           )
-          res.writeHead(status || 200, headers)
-          applySseSocketTuning(res, { tcpNodelay: routing?.inference?.tcp_nodelay !== false })
-        },
-        onChunk: (chunk) => {
-          if (!responseClosed(res)) res.write(chunk)
-        },
-      })
+        }
+        const waited = await sleepWithAbort(retryDelayMs, clientAbort.signal)
+        if (waited && !clientAbort.signal.aborted && !responseClosed(res)) {
+          result = await callAgentHop()
+        }
+      }
 
       logBag.upstream_status = result?.status || null
       if (result?.terminalUsage) {
@@ -545,10 +583,28 @@ export function createHandleAgentSessions(deps = {}) {
       if (!result?.ok || !result?.terminalUsage) {
         stats.errors++
         logBag.final_state = 'error'
-        logBag.error_code = result?.body?.error?.code || result?.body?.error?.type || 'agent_session_incomplete'
+        const licenseCode = extractCragLicenseCode(result?.body)
+        logBag.error_code =
+          licenseCode || result?.body?.error?.code || result?.body?.error?.type || 'agent_session_incomplete'
         logBag.error_message = result?.body?.error?.message || 'Agent session ended without a terminal result'
+        const panelDiagnostics =
+          req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+        const maskLicense = !panelDiagnostics && isCragLicenseInvalidResult(result)
+        if (maskLicense) {
+          console.warn(
+            `[crag-license] masked agent_session license_invalid for client request=${logCtx.request_id || 'unknown'} vm=${selectedVm.id} raw=${String(logBag.error_message || '').slice(0, 200)}`,
+          )
+        }
         clientAbort.settle()
         if (!res.headersSent) {
+          if (maskLicense) {
+            const masked = sanitizeClientLicenseInvalidError(
+              { status: result?.status || 403, body: result?.body },
+              { panelDiagnostics: false, originalBody: result?.body },
+            )
+            if (masked.retryAfterSec) res.setHeader?.('retry-after', String(masked.retryAfterSec))
+            return json(res, masked.status, masked.body)
+          }
           return json(
             res,
             result?.ok ? 502 : result?.status || 502,
@@ -559,10 +615,13 @@ export function createHandleAgentSessions(deps = {}) {
           )
         }
         if (!responseClosed(res)) {
-          const errorFrame = JSON.stringify({
-            type: 'error',
-            error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
-          })
+          const errorObj = maskLicense
+            ? sanitizeClientLicenseInvalidError(
+                { status: 403, body: result?.body },
+                { panelDiagnostics: false, originalBody: result?.body },
+              ).body.error
+            : { type: 'api_error', code: logBag.error_code, message: logBag.error_message }
+          const errorFrame = JSON.stringify({ type: 'error', error: errorObj })
           res.write(
             streamingContentType.toLowerCase().includes('text/event-stream')
               ? `event: error\ndata: ${errorFrame}\n\n`

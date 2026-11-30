@@ -1451,6 +1451,7 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   },
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   admitCragInference: (input) => cragSubscription.admitInference(input),
+  resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
   json,
   writeSSEHeaders,
   readBody,
@@ -1502,6 +1503,7 @@ const { handleAgentSessions } = createHandleAgentSessions({
   apiEndpointStore,
   stats,
   admitCragInference: (input) => cragSubscription.admitInference(input),
+  resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   getRoutingConfig: () => routingConfig,
   getPoolScheduler: () => poolScheduler,
@@ -2517,6 +2519,7 @@ const server = http.createServer(async (req, res) => {
         getPoolScheduler: () => poolScheduler,
         geminiScheduler,
         getRoutingConfig: () => routingConfig,
+        resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
       })
     }
 

@@ -3,7 +3,14 @@
  * 公开仓只走 rust cli-hop（kernel → Claude Code）。Go HTTP 转发不再启用。
  * Credential import/ensure 仍可走 Go 客户端，但不参与推理 hop。
  */
-import { clientCancelledResult, ErrorCode, isClientCancelledResult } from '../core/errors.mjs'
+import {
+  clientCancelledResult,
+  ErrorCode,
+  isClientCancelledResult,
+  isCragLicenseInvalidResult,
+  resolveLicenseInvalidRetryDelayMs,
+  sleepWithAbort,
+} from '../core/errors.mjs'
 import { ensureWorkerCredential, repairLocalCredentialLink, slotOAuthUnavailable } from './go-worker-client.mjs'
 import { credentialModeOfVm, CREDENTIAL_OAUTH } from '../oauth/credential-mode.mjs'
 import { hasCredentialPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
@@ -202,9 +209,10 @@ function credentialEnsureFailure(result, ensured) {
   const rawError = ensured?.error
   const error = rawError && typeof rawError === 'object' ? rawError : {}
   const blob = `${error.code || ''} ${error.message || ''} ${typeof rawError === 'string' ? rawError : ''}`
-  const fatal = /invalid_grant|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token|refresh_token_missing/i.test(
-    blob,
-  )
+  const fatal =
+    /invalid_grant|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token|refresh_token_missing/i.test(
+      blob,
+    )
   const revoked = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i.test(blob)
   return {
     ...result,
@@ -494,6 +502,40 @@ async function runHop({ mode, opts }) {
       result = await send(sendOpts)
       result = { ...result, rust_transport_retried: true }
       noteWrapHop(opts.exec)
+    }
+    if (
+      !opts.signal?.aborted &&
+      !isClientCancelledResult(result) &&
+      result.committed !== true &&
+      result.clusterDeliveryUnconfirmed !== true &&
+      isCragLicenseInvalidResult(result) &&
+      !opts.licenseInvalidRetryState?.retried
+    ) {
+      if (opts.licenseInvalidRetryState) opts.licenseInvalidRetryState.retried = true
+      const vmId = opts.exec?.vm?.id || opts.exec?.vmId || 'unknown'
+      const retryDelayMs = resolveLicenseInvalidRetryDelayMs({
+        licenseInvalidRetryDelayMs: opts.licenseInvalidRetryDelayMs,
+        routing: opts.routing,
+      })
+      console.warn(
+        `[crag-license] vm=${vmId} returned license_invalid; verifying/resyncing slot license and retrying once after ${retryDelayMs}ms: ${String(result.body?.error?.message || '').slice(0, 200)}`,
+      )
+      try {
+        await opts.resyncCragLicense?.({
+          vm: opts.exec?.vm,
+          routing: opts.routing,
+          health: ready.health,
+          slotWaitDeadlineMs: sendOpts.slotWaitDeadlineMs,
+        })
+      } catch (err) {
+        console.warn(`[crag-license] vm=${vmId} resync failed before retry: ${err?.code || err?.message || err}`)
+      }
+      const waited = await sleepWithAbort(retryDelayMs, opts.signal)
+      if (waited && !opts.signal?.aborted) {
+        result = await send(sendOpts)
+        result = { ...result, license_retried: true }
+        noteWrapHop(opts.exec)
+      }
     }
     if (
       !opts.signal?.aborted &&
