@@ -2,7 +2,14 @@
  * User protocol: POST /v1/messages/count_tokens and GET /v1/usage.
  * Peek only — never bind/unbind sticky or bill tokens_in.
  */
-import { makeError, mapUpstreamError, rewritePoolErrorForClient, ErrorType, ErrorCode } from '../core/errors.mjs'
+import {
+  makeError,
+  mapUpstreamError,
+  rewriteClient503To429,
+  rewritePoolErrorForClient,
+  ErrorType,
+  ErrorCode,
+} from '../core/errors.mjs'
 import { refusalAuditIdentity, refusalGuardPolicy, riskPrincipal } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
@@ -147,8 +154,8 @@ export async function peekCurrentAccount({
   })
 }
 
-/** Same client contract as Messages: Fable gate 429, capacity 529 / pool-wide limit 429 with Retry-After, else 503. */
-function sendPoolFail(res, json, peeked) {
+/** Same client contract as Messages: Fable gate 429, capacity 529 / pool-wide limit 429 with Retry-After, else 503 (or 429 on non-diagnostic count_tokens). */
+function sendPoolFail(res, json, peeked, { panelDiagnostics = true } = {}) {
   const code = peeked?.code || 'no_eligible_accounts'
   if (code === ErrorCode.KEY_GROUP_MISMATCH) {
     const err = makeError({
@@ -172,7 +179,10 @@ function sendPoolFail(res, json, peeked) {
     const mapped = mapUpstreamError(429, { error: { code } })
     return json(res, mapped.status, mapped.body)
   }
-  const mapped = rewritePoolErrorForClient(makeError({ type: ErrorType.OVERLOADED, code, message: code, status: 503 }))
+  const mapped = rewriteClient503To429(
+    rewritePoolErrorForClient(makeError({ type: ErrorType.OVERLOADED, code, message: code, status: 503 })),
+    { panelDiagnostics },
+  )
   const retryMs = Number(peeked?.retry_after_ms)
   if (mapped.retryAfterSec || retryMs > 0) {
     const secs = retryMs > 0 ? Math.max(1, Math.ceil(retryMs / 1000)) : mapped.retryAfterSec
@@ -585,7 +595,11 @@ export async function handleUserCountTokens(req, res, deps) {
     usersRepo: deps.apiKeyStore?.users || null,
     keyScopeOverride: poolKeyScopeOverride,
   })
-  if (!peeked.ok) return sendPoolFail(res, json, peeked)
+  if (!peeked.ok) {
+    const panelDiagnostics =
+      req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+    return sendPoolFail(res, json, peeked, { panelDiagnostics })
+  }
   if (gate.wait) {
     const again = await blockCountTokensBeforeHop(req, parsed.body, {
       ...deps,

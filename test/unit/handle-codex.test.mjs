@@ -1513,8 +1513,10 @@ test('an all-rest OpenAI pool answers 503 with Retry-After for the next window',
   }
   try {
     const out = await handleCodexProtocol(args)
-    assert.equal(out.status, 503)
+    assert.equal(out.status, 429)
     assert.equal(out.body.error.code, 'pool_unavailable')
+    assert.equal(out.body.error.message, '负载过高稍后重试')
+    assert.equal(args.logBag.error_code, 'pool_unavailable')
     // Public client body MUST NOT leak internal scheduler explain details
     assert.equal(out.body.error.explain, undefined)
     assert.equal(args.logBag.scheduler_explain?.reason, 'pool_resting')
@@ -1663,8 +1665,9 @@ test('M3 D4: handleCodexProtocol fails closed 503 scheduler_unavailable when run
       routing: {},
       projectRoot: root,
     })
-    assert.equal(out.status, 503)
+    assert.equal(out.status, 429)
     assert.equal(out.body.error.code, 'scheduler_unavailable')
+    assert.equal(out.body.error.message, '负载过高稍后重试')
     assert.equal(headers['retry-after'], '1')
     assert.equal(logBag.error_code, 'scheduler_unavailable')
   } finally {

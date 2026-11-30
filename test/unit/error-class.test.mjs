@@ -226,3 +226,30 @@ test('default auth mute keeps policy 403s that already name a non-auth class', a
     .map((r) => r.error_code)
   assert.deepEqual(kept.sort(), ['claude_code_only', 'distill_blocked', 'key_group_mismatch', 'upstream_auth_error'])
 })
+
+test('Requirement 4: 503 sub-categories and client 429 overload rewrites classify accurately', () => {
+  for (const [code, expectedClass] of [
+    ['continuation_storage_error', 'other'],
+    ['tool_grant_storage_error', 'other'],
+    ['storage_unavailable', 'other'],
+    ['worker_process_exit', 'other'],
+    ['scheduler_unavailable', 'other'],
+    ['provider_overloaded', 'overloaded'],
+    ['runtime_queue_full', 'overloaded'],
+    ['runtime_queue_timeout', 'overloaded'],
+    ['upstream_server_error', 'upstream'],
+    ['no_available_account', 'unavailable'],
+  ]) {
+    assert.equal(classifyRequestError({ status: 429, error_code: code }).error_class, expectedClass, code)
+    assert.equal(classifyRequestError({ status: 503, error_code: code }).error_class, expectedClass, `${code}@503`)
+  }
+  assert.equal(classifyRequestError({ status: 429, error_message: '负载过高稍后重试' }).error_class, 'overloaded')
+  assert.equal(
+    classifyRequestError({
+      status: 429,
+      error_code: 'http_429',
+      error_details: { sub_category: 'continuation_storage_error' },
+    }).error_class,
+    'other',
+  )
+})

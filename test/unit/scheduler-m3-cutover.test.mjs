@@ -930,11 +930,12 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
     },
   })
   assert.equal(codexCalls, 0)
-  assert.equal(codexRes.statusCode, 503)
+  assert.equal(codexRes.statusCode, 429)
   assert.equal(codexRes.headers['retry-after'], '1')
   assert.equal(codexRes.body?.error?.code, 'scheduler_unavailable')
+  assert.equal(codexRes.body?.error?.message, '负载过高稍后重试')
 
-  // Plane 3: Gemini Scheduler & Public Handler -> 503 scheduler_unavailable, Retry-After: 1, 0 host runs
+  // Plane 3: Gemini Scheduler & Public Handler -> client boundary 429 负载过高稍后重试, Retry-After: 1, 0 host runs
   let gemRuns = 0
   const gemHost = makeFakeGeminiHost([{ id: 'gem-fc-1', models: ['gemini-4-neon'] }], {
     onRun: () => {
@@ -972,8 +973,10 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
     gemRes,
   )
   assert.equal(gemRuns, 0)
-  assert.equal(gemRes.statusCode, 503)
+  assert.equal(gemRes.statusCode, 429)
   assert.equal(gemRes.headers['retry-after'], '1')
+  assert.equal(gemRes.body?.error?.code, 429)
+  assert.equal(gemRes.body?.error?.message, '负载过高稍后重试')
 
   // Plane 4: API Direct -> 503 scheduler_unavailable
   const apiSched = new ApiScheduler({ schedulerRuntime: rt })

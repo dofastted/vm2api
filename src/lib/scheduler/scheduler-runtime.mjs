@@ -252,7 +252,15 @@ export function classifyErrorClass({
   if (/jev_block|jev_intercept|intercept_block/.test(sig)) return 'jev_blocked'
   if (/refusal/.test(sig)) return 'refusal'
   if (/context_length|context_too_long|prompt_too_long|too_many_tokens/.test(sig)) return 'context_too_long'
-  if (st === 529 || /overload/.test(sig)) return 'overloaded529'
+  if (
+    st === 529 ||
+    (/overload/.test(sig) &&
+      !/continuation_storage_error|tool_grant_storage_error|tool_grant_wal_error|storage_unavailable|runtime_queue_full|runtime_queue_timeout|slot_busy|worker_process_exit/.test(
+        sig,
+      ))
+  ) {
+    return 'overloaded529'
+  }
   if (/quota_exhausted|account_quota_exhausted|insufficient_quota|usage_limit/.test(sig)) return 'quota_exhausted'
   if (st === 429 || /rate_limit/.test(sig)) return 'rate_limit429'
   if (st === 401 || st === 403 || /auth_error|authentication|unauthorized|permission_denied|oauth_required/.test(sig)) {
