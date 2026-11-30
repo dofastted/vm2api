@@ -43,7 +43,7 @@ const baseFor = (root, kernel) =>
   kernel === 'crag' ? path.join(root, 'share/crag/kernels/v2') : path.join(root, 'share/wrap-cli-releases')
 const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
-const CRAG_PINNED_RELEASES = [
+export const CRAG_PINNED_RELEASES = [
   {
     tag: 'payload-2026.11.30-crag-4.0.5',
     label: '4.0.5（推荐）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT',
