@@ -102,3 +102,25 @@ test('writeKernelConfig writes shm_profile native_multisession and memory_high_m
   assert.equal(reverted.sessionPolicyChanged, true)
   assert.equal(JSON.parse(fs.readFileSync(reverted.configPath, 'utf8')).shm_profile, undefined)
 })
+
+test('writeKernelConfig uses executable /run/kin/work/.crag-native-assets for custom KVM slots', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sup-kvm-asset-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routing = { inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' } }
+
+  const dockerWritten = writeKernelConfig(
+    root,
+    { id: 'vm-doc-asset', dataplane: 'crag', runtime: { type: 'docker' } },
+    { routing, token: 'tok-doc', publish: false },
+  )
+  assert.equal(JSON.parse(fs.readFileSync(dockerWritten.configPath, 'utf8')).asset_dir, '/run/kin/crag-native-assets')
+
+  const kvmWritten = writeKernelConfig(
+    root,
+    { id: 'vm-kvm-asset', dataplane: 'crag', kernel: 'debian-13', runtime: { type: 'kvm' } },
+    { routing, token: 'tok-kvm', publish: false, runtimeMode: 'custom-os', kvmMode: 'custom-erofs' },
+  )
+  const kvmDoc = JSON.parse(fs.readFileSync(kvmWritten.configPath, 'utf8'))
+  assert.equal(kvmDoc.asset_dir, '/run/kin/work/.crag-native-assets')
+  assert.equal(kvmDoc.work_dir, '/run/kin/work')
+})

@@ -421,7 +421,6 @@ unixTest('writeKernelConfig Docker vs KVM parity in custom-os mode with strict d
   for (const field of [
     'credential_path',
     'license_dir',
-    'asset_dir',
     'work_dir',
     'dataplane',
     'crag_kernel_version',
@@ -441,6 +440,9 @@ unixTest('writeKernelConfig Docker vs KVM parity in custom-os mode with strict d
   // Strictly assert ONLY the allowed platform divergences.
   assert.equal(docCfg.runtime_kind, 'docker')
   assert.equal(kvmCfg.runtime_kind, 'kvm')
+  assert.equal(docCfg.asset_dir, '/run/kin/crag-native-assets')
+  assert.equal(kvmCfg.asset_dir, '/run/kin/work/.crag-native-assets')
+  assert.equal(tcgCfg.asset_dir, '/run/kin/work/.crag-native-assets')
   assert.equal(docCfg.socket_path, '/run/kin/kernel.sock')
   assert.equal(kvmCfg.socket_path, '/run/kin-guest/kernel.sock')
   assert.equal(docCfg.disable_dumpable, undefined)
