@@ -12,7 +12,7 @@ import unittest
 
 INSTALLER = Path(__file__).resolve().parents[2] / "deploy" / "install.sh"
 # Load definitions without running the installer's command dispatch.
-DEFINITIONS, DISPATCH, _ = INSTALLER.read_text().partition('\nCOMMAND="install"\n')
+DEFINITIONS, DISPATCH, TAIL = INSTALLER.read_text().partition('\nCOMMAND="install"\n')
 if not DISPATCH:
     raise RuntimeError("Installer command dispatch marker not found")
 
@@ -42,6 +42,7 @@ prepare_arch_env() { :; }
 prepare_arm64_host() { :; }
 start_stack() { :; }
 sync_wrap_cli() { :; }
+run_upgrade_vm_maintain() { :; }
 print_login_banner() { :; }
 print_changelog_slice() { :; }
 release_notes() { :; }
@@ -266,6 +267,261 @@ docker() {
                     "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
                 ],
             )
+
+
+class VmMaintainTests(unittest.TestCase):
+    def run_cli(self, cli_args, *, mock="", extra_env=None):
+        env = os.environ.copy()
+        env.update(extra_env or {})
+        script = DEFINITIONS + "\n" + mock + '\nset -- ' + " ".join(f'"{a}"' for a in cli_args) + "\n" + DISPATCH + TAIL
+        return subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_vm_maintain_cli_dispatch_defaults_dry_run_and_forwards_all_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "exec-trace"
+            mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+docker() {
+  case "$1" in
+    ps) printf 'kin-31\n' ;;
+    inspect)
+      if [ "$2" = "--format" ] && [ "$3" = "{{.State.Running}}" ]; then
+        printf 'true\n'
+      else
+        printf 'ghcr.io/dofastted/kin-kvm-debian:13\n'
+      fi
+      ;;
+    pull) printf 'pull %s\n' "$2" >> "$TRACE" ;;
+    exec)
+      shift
+      if [ "$2" = "test" ] && [ "$3" = "-f" ]; then
+        return 0
+      fi
+      printf 'exec %s\n' "$*" >> "$TRACE"
+      if [[ "$*" == *"--json"* ]]; then
+        printf '{"ok":true,"mode":"dry-run"}\n'
+      fi
+      ;;
+  esac
+}
+'''
+            res_dry = self.run_cli(
+                [
+                    "vm-maintain",
+                    "--ids=vm-01,vm-02",
+                    "--components=disk,config",
+                    "--concurrency",
+                    "3",
+                    "--disk-warn-pct=85",
+                    "--no-resize",
+                    "--recreate-outdated",
+                    "--pull-crag",
+                    "--crag-tag=payload-2026.11.30-crag-4.0.1",
+                    "--strict",
+                    "--json",
+                ],
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            self.assertEqual(json.loads(res_dry.stdout), {"ok": True, "mode": "dry-run"})
+            self.assertEqual(
+                trace.read_text().splitlines(),
+                [
+                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
+                ],
+            )
+
+            trace.unlink()
+            res_apply = self.run_cli(
+                ["maintain", "--apply", "--concurrency=4"],
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
+            self.assertEqual(
+                trace.read_text().splitlines(),
+                [
+                    "pull ghcr.io/dofastted/kin-kvm-debian:13",
+                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
+                ],
+            )
+
+    def test_vm_maintain_strict_exit_2_and_flag_validation(self):
+        mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+docker() {
+  case "$1" in
+    inspect) printf 'true\n' ;;
+    exec)
+      shift
+      if [ "$2" = "test" ] && [ "$3" = "-f" ]; then return 0; fi
+      return 2
+      ;;
+  esac
+}
+'''
+        res_strict = self.run_cli(["vm-maintain", "--strict"], mock=mock)
+        self.assertEqual(res_strict.returncode, 2, res_strict.stderr)
+
+        for bad_args in (
+            ["vm-maintain", "--dry-run", "--apply"],
+            ["vm-maintain", "--concurrency", "9"],
+            ["vm-maintain", "--disk-warn-pct", "30"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                res_bad = self.run_cli(bad_args, mock=mock)
+                self.assertEqual(res_bad.returncode, 64, res_bad.stderr)
+
+    def test_vm_maintain_offline_and_stopped_container_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "vm-maintain.mjs").write_text("// stub\n")
+            trace = Path(tmp) / "node-trace"
+            mock = r'''
+need_root() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+docker() {
+  if [ "$1" = "inspect" ]; then printf 'false\n'; return 0; fi
+  exit 99
+}
+node() { printf 'node %s\n' "$*" >> "$TRACE"; }
+'''
+            res_fallback = self.run_cli(
+                ["vm-maintain", "--dir", str(root), "--json"],
+                mock=mock,
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_fallback.returncode, 0, res_fallback.stderr)
+            self.assertEqual(res_fallback.stdout.strip(), "")
+            self.assertIn("--offline", res_fallback.stderr)
+            self.assertEqual(
+                trace.read_text().splitlines(),
+                [f"node {root}/scripts/vm-maintain.mjs {root} --dry-run --json --offline"],
+            )
+
+            (root / "scripts" / "vm-maintain.mjs").unlink()
+            res_missing = self.run_cli(["vm-maintain", "--dir", str(root)], mock=mock)
+            self.assertEqual(res_missing.returncode, 1)
+
+    def test_upgrade_runs_vm_maintain_and_respects_guards(self):
+        base_mock = r'''
+need_root() { :; }
+require_cmds() { :; }
+resolve_host_arch() { HOST_ARCH=amd64; }
+fetch_release_files() { :; }
+prepare_arch_env() { :; }
+prepare_arm64_host() { :; }
+prepare_gemini_host() { :; }
+update_default_crag() { :; }
+sync_wrap_cli() { :; }
+print_login_banner() { :; }
+print_changelog_slice() { :; }
+release_notes() { :; }
+local_version() { echo 1.4.303; }
+install_mode() { echo image; }
+start_stack() { echo "start_stack" >> "$TRACE"; }
+cmd_db_migrate() { echo "db_migrate $*" >> "$TRACE"; }
+TARGET_VERSION=v1.4.304
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            root.mkdir()
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            (root / ".env.example").write_text("PORT=8787\n")
+            (root / "data").mkdir()
+            (root / "data" / "kin.db").write_text("sqlite")
+            trace = Path(tmp) / "trace"
+
+            # 1. --no-start skips maintenance without calling docker
+            res_no_start = run_installer(
+                f'INSTALL_DIR="{root}"; NO_START=1; cmd_upgrade',
+                mock=base_mock + '\ndocker() { exit 99; }',
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_no_start.returncode, 0, res_no_start.stderr)
+
+            # 2. bluegreen/active skips maintenance
+            (root / "bluegreen").mkdir()
+            (root / "bluegreen" / "active").write_text("blue")
+            res_bg = run_installer(
+                f'INSTALL_DIR="{root}"; cmd_upgrade',
+                mock=base_mock + '\ndocker() { exit 99; }',
+                extra_env={"TRACE": str(trace)},
+            )
+            self.assertEqual(res_bg.returncode, 0, res_bg.stderr)
+            (root / "bluegreen" / "active").unlink()
+
+            # 3. Normal SQLite upgrade with --no-sync-wrap and --auto-migrate runs db-migrate THEN vm-maintain
+            docker_mock = r'''
+docker() {
+  case "$1" in
+    ps) printf 'kin-31\n' ;;
+    inspect)
+      if [ "$2" = "--format" ] && [ "$3" = "{{.State.Running}}" ]; then
+        printf 'true\n'
+      else
+        printf 'ghcr.io/dofastted/kin-kvm-debian:13\n'
+      fi
+      ;;
+    pull) echo "pull $2" >> "$TRACE" ;;
+    exec)
+      shift
+      if [ "$2" = "test" ] && [ "$3" = "-f" ]; then
+        [ "${HAS_HELPER:-1}" = 1 ] && return 0 || return 1
+      fi
+      echo "exec $*" >> "$TRACE"
+      [ "${FAIL_MAINTAIN:-0}" = 1 ] && return 1 || return 0
+      ;;
+  esac
+}
+'''
+            trace.write_text("")
+            res_mig = run_installer(
+                f'INSTALL_DIR="{root}"; SYNC_WRAP=0; AUTO_MIGRATE=1; cmd_upgrade',
+                mock=base_mock + docker_mock,
+                extra_env={"TRACE": str(trace), "HAS_HELPER": "1", "FAIL_MAINTAIN": "0"},
+            )
+            self.assertEqual(res_mig.returncode, 0, res_mig.stderr)
+            lines = trace.read_text().splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    "start_stack",
+                    "db_migrate ",
+                    "pull ghcr.io/dofastted/kin-kvm-debian:13",
+                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit",
+                ],
+            )
+            self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())
+
+            # 4. Older container without vm-maintain.mjs skips gracefully
+            trace.write_text("")
+            res_old = run_installer(
+                f'INSTALL_DIR="{root}"; cmd_upgrade',
+                mock=base_mock + docker_mock,
+                extra_env={"TRACE": str(trace), "HAS_HELPER": "0"},
+            )
+            self.assertEqual(res_old.returncode, 0, res_old.stderr)
+            self.assertIn("已更新到", res_old.stdout)
+
+            # 5. Failing vm-maintain.mjs aborts cmd_upgrade before final ok banner
+            res_fail = run_installer(
+                f'INSTALL_DIR="{root}"; cmd_upgrade',
+                mock=base_mock + docker_mock,
+                extra_env={"TRACE": str(trace), "HAS_HELPER": "1", "FAIL_MAINTAIN": "1"},
+            )
+            self.assertEqual(res_fail.returncode, 1)
+            self.assertNotIn("已更新到", res_fail.stdout)
 
 
 if __name__ == "__main__":
