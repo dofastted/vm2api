@@ -670,3 +670,53 @@ unixTest(
     assert.equal(fs.statSync(bootNoShrink.state_disk).size, 2 * 1024 ** 3)
   },
 )
+
+unixTest('state disk boot retries a marked resize without truncating and blocks failed verification', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-resize-pending-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const img = path.join(tmp, 'slot-state.ext4')
+  fs.writeFileSync(img, Buffer.alloc(1024 * 1024))
+  const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
+  const functions = ['resolve_state_mb', 'ensure_state_ext4']
+    .map((name) => {
+      const match = entry.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      assert.ok(match, name)
+      return match[0]
+    })
+    .join('\n')
+  const toolsDir = path.join(tmp, 'tools')
+  fs.mkdirSync(toolsDir)
+  fs.writeFileSync(path.join(toolsDir, 'e2fsck'), '#!/bin/sh\necho fsck >> "$CALL_LOG"\nexit "${FSCK_EXIT:-0}"\n', {
+    mode: 0o755,
+  })
+  fs.writeFileSync(
+    path.join(toolsDir, 'resize2fs'),
+    '#!/bin/sh\necho resize >> "$CALL_LOG"\nexit "${RESIZE_EXIT:-0}"\n',
+    { mode: 0o755 },
+  )
+  const shell = `${functions}\nfind_e2fs_tool() { printf '%s/%s' "$TOOLS_DIR" "$1"; }\ndie() { echo "$*" >&2; exit 1; }\nlog() { :; }\nensure_state_ext4`
+  const run = (extra = {}) =>
+    spawnSync('bash', ['-eu', '-c', shell], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        SLOT_KVM: tmp,
+        TOOLS_DIR: toolsDir,
+        CALL_LOG: path.join(tmp, 'calls'),
+        KIN_KVM_STATE_MB: '2',
+        ...extra,
+      },
+    })
+  assert.notEqual(run({ RESIZE_EXIT: '1' }).status, 0)
+  assert.equal(fs.statSync(img).size, 2 * 1024 ** 2)
+  assert.ok(fs.existsSync(`${img}.resize-pending`))
+  const before = fs.readFileSync(path.join(tmp, 'calls'), 'utf8')
+  assert.notEqual(run({ FSCK_EXIT: '4' }).status, 0)
+  assert.equal(fs.readFileSync(path.join(tmp, 'calls'), 'utf8'), before + 'fsck\n')
+  assert.ok(fs.existsSync(`${img}.resize-pending`))
+  const recovered = run({ KIN_KVM_STATE_MB: '1' })
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.equal(fs.statSync(img).size, 2 * 1024 ** 2)
+  assert.equal(fs.existsSync(`${img}.resize-pending`), false)
+  assert.ok(fs.readFileSync(path.join(tmp, 'calls'), 'utf8').endsWith('fsck\nresize\nfsck\n'))
+})
