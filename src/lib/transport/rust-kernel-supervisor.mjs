@@ -1704,6 +1704,9 @@ export function writeKernelConfig(
       config.bridge_socket_dir = String(bridgeSocketDir || CUSTOM_OS_BRIDGE_TMPFS_DIR).trim()
     }
     if (kind === 'kvm' && isCustomKvmMode({ vm: target, kvmMode, runtimeMode })) {
+      // crag-debian13 1.1.0 guests keep Debian initramfs `/run` mounted `noexec` while
+      // `/run/kin/work` is an executable tmpfs; place CRAG 4.0+ native_shm assets there.
+      config.asset_dir = '/run/kin/work/.crag-native-assets'
       // Guest root holds CAP_SYS_PTRACE (`core_check` / `crag-core-check.mjs --user 0`),
       // while Docker slots keep `disable_dumpable` unset so non-root `kincli` checks pass.
       config.disable_dumpable = true
