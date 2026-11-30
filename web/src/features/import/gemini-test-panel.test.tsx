@@ -117,6 +117,39 @@ test('shows Google verification guidance and safe link when account requires bro
   expect(html).toContain('https://accounts.google.com/v3/signin/continue')
 })
 
+test('shows actual ToS violation detail and Google appeal link when account is disabled for ToS', () => {
+  const appealUrl = 'https://forms.gle/hGzM9MEUv2azZsrb9'
+  const tosBlocked: GeminiEnvironment = {
+    ...environment,
+    account: {
+      state: 'ok',
+      checked_at: '2026-11-30T09:01:42Z',
+      email: 'ylx184685@gmail.com',
+      project_id: 'aicode-consumers',
+      region: null,
+      plan: 'Google AI Pro',
+      expires_at: null,
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      error_message:
+        'This service has been disabled in this account for violation of Terms of Service.',
+      appeal_url: appealUrl,
+      quotas: [],
+      credits: [],
+    },
+  }
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={tosBlocked} />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('TOS_VIOLATION')
+  expect(html).toContain('violation of Terms of Service')
+  expect(html).toContain('打开 Google 申诉页')
+  expect(html).toContain(appealUrl)
+  expect(html).not.toContain('打开 Google 验证页')
+})
+
 test('renders cleanly with mixed Gemini and Anthropic (ag- prefixed) discovered models', () => {
   const mixed: GeminiEnvironment = {
     ...environment,
@@ -130,7 +163,11 @@ test('renders cleanly with mixed Gemini and Anthropic (ag- prefixed) discovered 
       plan: 'Google AI Pro',
       expires_at: null,
       model_catalog: [
-        { id: 'claude-sonnet-4-6-high', provider: 'anthropic', quota_group: '3p' },
+        {
+          id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
         { id: 'gemini-4-neon', provider: 'google', quota_group: 'gemini' },
         { id: 'gpt-oss-120b-medium', provider: 'openai', quota_group: '3p' },
       ],

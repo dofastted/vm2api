@@ -869,6 +869,20 @@ test('account-level 403s (ToS disabled / suspended / location / auth_failed / pr
   assert.equal(nestedGeminiTos.upstreamReason, 'TOS_VIOLATION')
   assert.match(nestedGeminiTos.message, /Terms of Service/i)
 
+  const cragMisclassifiedTos = mapCragWorkerError(403, {
+    error: {
+      code: 'gemini_account_verification_required',
+      message:
+        'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.',
+      upstream_status: 403,
+      validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+    },
+  })
+  assert.equal(cragMisclassifiedTos.code, 'gemini_account_ineligible')
+  assert.equal(cragMisclassifiedTos.status, 403)
+  assert.equal(cragMisclassifiedTos.upstreamReason, 'TOS_VIOLATION')
+  assert.equal(cragMisclassifiedTos.validationUrl, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+
   const nestedAnthropicSuspended = mapCragWorkerError(403, {
     type: 'error',
     error: {
