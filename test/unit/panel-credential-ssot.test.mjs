@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { writeRemoteFile } from '../../src/lib/cluster/remote-fs.mjs'
 import { sealWorkerCredentialFile, writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { notifyRustKernelCredentialsSync } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { buildPanelOauthConfig, runSlotOauth } from '../../src/lib/transport/slot-oauth.mjs'
 import { pushCustomKvmSlotCredentials, slotHost } from '../../src/lib/vm/slot-host.mjs'
 
@@ -309,4 +311,108 @@ test('host credential operations reject symlinked .claude and credentials.json w
   assert.equal(fs.readlinkSync(path.join(claudeDir, '.credentials.json')), 'credentials.json')
   assert.equal(sealWorkerCredentialFile(homeDir).sealed, true)
   assert.equal(buildPanelOauthConfig(exec).ok, true)
+})
+
+test('syncCredentials preserves read-only projection and fires non-blocking POST /internal/v1/credentials/sync', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'k-sync-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const slotDir = path.join(root, 'vm-1')
+  const homeDir = path.join(slotDir, 'cli-home')
+  const runDir = path.join(slotDir, 'run')
+  fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.writeFileSync(path.join(runDir, 'internal.token'), 'sync-tok-51\n', { mode: 0o600 })
+
+  writeWorkerCredentialFile(homeDir, {
+    access_token: 'at-proj',
+    refresh_token: 'rt-proj',
+    expires_at: Date.now() + 3600_000,
+  })
+  assert.equal(sealWorkerCredentialFile(homeDir).sealed, true)
+
+  const received = []
+  let resolveHit
+  const hitPromise = new Promise((resolve) => {
+    resolveHit = resolve
+  })
+  const sockPath = path.join(runDir, 'kernel.sock')
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        token: req.headers['x-kin-internal-token'],
+        body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'),
+      })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, changed: true, kin_generation: 2 }))
+      resolveHit()
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+
+  const vm = { id: 'vm-1', dataplane: 'crag', crag_kernel_version: 'v2' }
+  const host = slotHost(vm)
+  // Must resolve immediately with { skipped: true } without blocking on the HTTP roundtrip.
+  const out = await host.syncCredentials(vm, slotDir)
+  assert.deepEqual(out, { skipped: true })
+
+  await Promise.race([
+    hitPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('credentials sync POST not received')), 2000)),
+  ])
+  assert.equal(received.length, 1)
+  assert.equal(received[0].method, 'POST')
+  assert.equal(received[0].url, '/internal/v1/credentials/sync')
+  assert.equal(received[0].token, 'sync-tok-51')
+  assert.equal(received[0].body.reason, 'panel_sync')
+
+  // Read-only credentials.json projection and .credentials.json alias stay 100% intact.
+  const credFile = path.join(homeDir, '.claude', 'credentials.json')
+  assert.equal(fs.readlinkSync(path.join(homeDir, '.claude', '.credentials.json')), 'credentials.json')
+  assert.equal(JSON.parse(fs.readFileSync(credFile, 'utf8')).claudeAiOauth.accessToken, 'at-proj')
+  assert.equal(fs.statSync(credFile).mode & 0o222, 0)
+})
+
+test('pushCustomKvmSlotCredentials triggers non-blocking kernel sync and swallows kernel sync failures', async (t) => {
+  const { slotDir, homeDir, vm } = makeKvmSlot(t)
+  writeWorkerCredentialFile(homeDir, {
+    access_token: 'at-kvm-sync',
+    refresh_token: 'rt-kvm-sync',
+    expires_at: Date.now() + 3600_000,
+  })
+  const calls = []
+  const client = {
+    syncFile: async (params) => ({ ok: true, result: { target: params.target } }),
+  }
+  const result = await pushCustomKvmSlotCredentials(vm, slotDir, {
+    client,
+    notifyKernelCredentialsSync: async (exec) => {
+      calls.push({ id: exec.vmId, homeDir: exec.homeDir })
+      throw new Error('kernel_not_listening')
+    },
+  })
+  assert.equal(result.pushed, true)
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.deepEqual(calls, [{ id: vm.id, homeDir }])
+
+  // Unreachable socket returns ok:false gracefully without throwing.
+  const missing = await notifyRustKernelCredentialsSync({ vmId: vm.id, vm, homeDir }, { timeoutMs: 200 })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.skipped, true)
+  assert.equal(missing.reason, 'socket_missing')
+
+  const failed = await notifyRustKernelCredentialsSync(
+    { vmId: vm.id, vm, homeDir },
+    {
+      post: async () => {
+        throw new Error('ECONNREFUSED')
+      },
+    },
+  )
+  assert.equal(failed.ok, false)
+  assert.match(failed.error, /ECONNREFUSED/)
 })

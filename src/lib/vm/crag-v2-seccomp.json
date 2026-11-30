@@ -1018,6 +1018,17 @@
       ]
     },
     {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 1342308352,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
       "names": ["mount"],
       "action": "SCMP_ACT_ALLOW",
       "args": [

@@ -100,6 +100,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     persona_preset: vm.persona_preset || null,
     dataplane: vm.dataplane || null,
     crag_kernel_version: vm.crag_kernel_version || null,
+    ...(vm.shm_profile ? { shm_profile: vm.shm_profile } : {}),
+    ...(vm.native_multisession === true ? { native_multisession: true } : {}),
+    ...(vm.native_multisession_memory ? { native_multisession_memory: vm.native_multisession_memory } : {}),
     kernel_installation: vm.kernel_installation
       ? {
           kernel: vm.kernel_installation.kernel,
@@ -599,6 +602,10 @@ function applySlotEnginePatch(vm, patch = {}) {
   if (Object.prototype.hasOwnProperty.call(patch, 'crag_kernel_version')) {
     if (patch.crag_kernel_version) vm.crag_kernel_version = patch.crag_kernel_version
     else delete vm.crag_kernel_version
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'shm_profile')) {
+    if (patch.shm_profile) vm.shm_profile = patch.shm_profile
+    else delete vm.shm_profile
   }
 }
 
