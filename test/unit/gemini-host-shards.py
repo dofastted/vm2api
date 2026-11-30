@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -1219,6 +1220,13 @@ with tempfile.TemporaryDirectory() as td_id:
         "dmi": {"sys_vendor": "Dell Inc.", "../escape": "bad"},
         "hardware": {"en0_mac": "00:1a:2b:3c:4d:01"},
     }
+    # Seed host-locked CRAGM1 license machine-id before any computer profile persistence.
+    host_license_mid_path = env_dir_u / "machine-id"
+    host_license_mid_bytes = ("0" * 32 + "\n").encode("ascii")
+    host_license_mid_path.write_bytes(host_license_mid_bytes)
+    host_license_mid_path.chmod(0o644)
+    host_license_mid_hash = hashlib.sha256(host_license_mid_bytes).hexdigest()
+
     sanitized_p = impl._persist_computer_files(
         env_dir_u, computer_profile=profile_v1, system_files=sysfiles_v1
     )
@@ -1228,7 +1236,9 @@ with tempfile.TemporaryDirectory() as td_id:
     assert (env_dir_u / "computer" / "computer-profile.json").is_file()
     assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN01"
     assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "a" * 32
-    assert (env_dir_u / "machine-id").read_text().strip() == "a" * 32
+    # CRAGM1 license machine-id at env_dir/machine-id must remain byte-for-byte untouched.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
     assert (env_dir_u / "computer" / "system" / "etc" / "timezone").read_text().strip() == "America/New_York"
     assert (env_dir_u / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
     assert not (env_dir_u / "computer" / "system" / "dmi" / "escape").exists()
@@ -1256,12 +1266,17 @@ with tempfile.TemporaryDirectory() as td_id:
     shard_u.policy = impl.DEFAULT_RUNTIME_POLICY
     shard_u.host = SimpleNamespace(directory=root_id, payload_mode="legacy_release", env_uid=lambda _e: os.getuid())
 
-    # Stage account files -> writes installation_id to BOTH antigravity-cli & antigravity-ide + stages computer/
+    # Stage account files -> writes installation_id (strict 36B raw ASCII UUID, no \n) to BOTH
+    # antigravity-cli & antigravity-ide + stages computer/
     shard_u._stage_account_files(env_obj, (("tok",), b'{"token":{}}'))
     cli_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-cli" / "installation_id"
     ide_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-ide" / "installation_id"
-    assert cli_id_file.read_text().strip() == install_id_v1
-    assert ide_id_file.read_text().strip() == install_id_v1
+    cli_id_raw = cli_id_file.read_bytes()
+    ide_id_raw = ide_id_file.read_bytes()
+    assert len(cli_id_raw) == 36 and b"\n" not in cli_id_raw and b"\r" not in cli_id_raw
+    assert len(ide_id_raw) == 36 and b"\n" not in ide_id_raw and b"\r" not in ide_id_raw
+    assert cli_id_raw == install_id_v1.encode("ascii")
+    assert ide_id_raw == install_id_v1.encode("ascii")
     assert (cli_id_file.stat().st_mode & 0o777) == 0o600
     assert (ide_id_file.stat().st_mode & 0o777) == 0o600
     assert (shard_u.accounts_root / env_id_u / "computer" / "computer-profile.json").is_file()
@@ -1312,13 +1327,15 @@ with tempfile.TemporaryDirectory() as td_id:
     h_u._schedule_warm_locked = lambda *_a, **_kw: None
     h_u.save = lambda: None
 
-    # Imported profile gets installation_id pre-written
+    # Imported profile gets strict 36B installation_id pre-written (no trailing newline)
     prof_id = h_u._write_imported_profile(
         env_dir_u, os.getuid(), {"token": {"access_token": "ya29.x"}}, installation_id=install_id_v1
     )
     env_obj["profile"] = prof_id
-    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_text().strip() == install_id_v1
-    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_text().strip() == install_id_v1
+    prof_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    prof_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(prof_cli_id_raw) == 36 and b"\n" not in prof_cli_id_raw and prof_cli_id_raw == install_id_v1.encode("ascii")
+    assert len(prof_ide_id_raw) == 36 and b"\n" not in prof_ide_id_raw and prof_ide_id_raw == install_id_v1.encode("ascii")
 
     # Strategy 2A bind_proxy updates IP/TZ, preserves device & installation_id
     h_u.bind_proxy(
@@ -1362,8 +1379,63 @@ with tempfile.TemporaryDirectory() as td_id:
         },
     )
     assert impl.env_installation_id(env_obj) == install_id_v2
-    assert (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_text().strip() == install_id_v2
+    reset_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    reset_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(reset_cli_id_raw) == 36 and b"\n" not in reset_cli_id_raw and reset_cli_id_raw == install_id_v2.encode("ascii")
+    assert len(reset_ide_id_raw) == 36 and b"\n" not in reset_ide_id_raw and reset_ide_id_raw == install_id_v2.encode("ascii")
     assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN02"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "b" * 32
+    # fingerprint/reset must NEVER overwrite or drift top-level CRAGM1 env_dir/machine-id.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
+
+    # Outer bwrap (Agy.start) must always mount env_dir/machine-id (NOT computer/system/etc/machine-id)
+    # to /etc/machine-id so craggemini CRAGM1 license verification never fails after fingerprint/reset,
+    # while keeping non-CRAGM1 computer mounts (/etc/timezone, /etc/kin-dmi, /etc/kin-hardware, /etc/kin-computer).
+    captured_bwrap_argv = []
+    fake_agy = impl.Agy.__new__(impl.Agy)
+    fake_agy.host = SimpleNamespace(
+        directory=root_id,
+        egress_uid=os.getuid(),
+        payload=root_id / "payload",
+        ensure_env_machine_id=lambda _e: host_license_mid_path,
+        acquire_slot_network=lambda *a, **kw: {
+            "lock": None,
+            "egress": SimpleNamespace(poll=lambda: None),
+            "relay": None,
+        },
+    )
+    fake_agy.environment = env_obj
+    fake_agy.slot = 0
+    fake_agy.uid = os.getuid()
+    fake_agy.directory = env_dir_u / ("terminal-" + "e" * 32)
+    fake_agy.profile = env_dir_u / prof_id
+    fake_agy.owns_directory = False
+    fake_agy.network = ["0", str(os.getuid()), "192.0.2.11", "1080"]
+    fake_agy.namespace = "vm2agy0"
+    fake_agy.proxy_hash = b"0" * 32
+    fake_agy.egress_options = {}
+    fake_agy.launch_cli = lambda argv, _size: captured_bwrap_argv.extend(argv)
+    fake_agy.start(PROXY, (80, 24))
+
+    ro_binds = {}
+    idx = 0
+    while idx < len(captured_bwrap_argv) - 2:
+        if captured_bwrap_argv[idx] == "--ro-bind":
+            ro_binds[captured_bwrap_argv[idx + 2]] = captured_bwrap_argv[idx + 1]
+            idx += 3
+        else:
+            idx += 1
+    assert ro_binds.get("/etc/machine-id") == str(host_license_mid_path), (
+        f"outer bwrap must bind env_dir/machine-id, got {ro_binds.get('/etc/machine-id')!r}"
+    )
+    assert ro_binds.get("/etc/machine-id") != str(env_dir_u / "computer" / "system" / "etc" / "machine-id")
+    assert ro_binds.get("/etc/timezone") == str(env_dir_u / "computer" / "system" / "etc" / "timezone")
+    assert ro_binds.get("/etc/kin-dmi") == str(env_dir_u / "computer" / "system" / "dmi" / "id")
+    assert ro_binds.get("/etc/kin-hardware") == str(env_dir_u / "computer" / "system" / "hardware")
+    assert ro_binds.get("/etc/kin-computer") == str(env_dir_u / "computer")
+    hn_idx = captured_bwrap_argv.index("--hostname")
+    assert captured_bwrap_argv[hn_idx + 1] == "DESKTOP-WIN02"
 
     # telemetry-set toggles enable_telemetry
     h_u.set_telemetry({"id": env_id_u, "telemetry_enabled": False, "telemetry_mode": "disabled"})
