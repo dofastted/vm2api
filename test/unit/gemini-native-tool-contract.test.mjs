@@ -677,6 +677,120 @@ test('only current declarations authorize emitted calls; history names do not gr
   assert.equal(restore(parse({ tools: [] }), chunk(['unknown'])).error?.code, 'gemini_inference_invalid_output')
 })
 
+test('undeclared diagnostics retain raw names and the tools=0 error contract', async () => {
+  const name = 'mcp__craggemini__default_api.UnKnown'
+  const body = chunk([name])
+  const result = restore(parse({ tools: [] }), body)
+  assert.deepEqual(result.error, {
+    kind: 'error',
+    status: 502,
+    code: 'gemini_inference_invalid_output',
+    reason: 'undeclared_tool_call',
+    localError: true,
+    message: `Upstream returned an undeclared function call. rawName="${name}", cleanName="UnKnown"`,
+  })
+  for (const stream of [false, true]) {
+    const failures = []
+    const f = requiredToolFixture({
+      frames: [frame(body)],
+      runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => failures.push(payload) }),
+    })
+    const res = await f.call(requestBody({ tools: [], stream }))
+    assert.equal(res.status, 502, res.text)
+    assert.equal(f.logs[0].error_code, 'gemini_inference_invalid_output')
+    assert.ok(f.logs[0].error_message.includes(name), 'request log retains the upstream name')
+    assert.equal(failures[0].http_status, 200)
+    assert.equal(failures[0].error_class, 'request_protocol', 'upstreamReason still drives local failure attribution')
+    assert.ok(failures[0].error_message.includes(name), 'scheduler failure retains the upstream name')
+  }
+})
+
+test('undeclared diagnostics sanitize controls and bound each name including the ellipsis', () => {
+  for (const name of [
+    `bad\n\r\t\u0000\u001b\u007f\u0085\u2028\u2029\u202e${'x'.repeat(200)}`,
+    'x'.repeat(120),
+    'x'.repeat(121),
+    'quote"back\\slash',
+  ]) {
+    const result = restore(parse({ tools: [] }), chunk([name]))
+    const message = result.error.message
+    assert.doesNotMatch(message, /[\p{Cc}\p{Cf}\u2028\u2029]/u, 'diagnostic message has no control or line characters')
+    const values = [...message.matchAll(/(?:rawName|cleanName)=("(?:\\.|[^"\\])*")/g)].map((m) => JSON.parse(m[1]))
+    assert.equal(values.length, 2)
+    const clean = name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
+    for (const value of values) {
+      assert.doesNotMatch(value, /[\p{Cc}\p{Cf}\u2028\u2029]/u, 'diagnostic names have no controls after JSON decoding')
+      assert.ok(value.length <= 120, 'each diagnostic name is at most 120 characters')
+      assert.equal(value, clean.length > 120 ? `${clean.slice(0, 119)}…` : clean, 'names preserve the bounded prefix')
+    }
+  }
+})
+
+test('undeclared diagnostics include a wire name only when a history mapping exists', () => {
+  const name = `old\n${'x'.repeat(150)}`
+  const ir = parse({
+    input: [
+      { type: 'function_call', call_id: 'old', name, arguments: '{}' },
+      { type: 'function_call_output', call_id: 'old', output: 'done' },
+      { role: 'user', content: 'continue' },
+    ],
+  })
+  buildGeminiRequest(ir, { target: 'antigravity' })
+  const entry = [...ir.restoreContext.toolMap.values()].find((item) => item.origName === name)
+  assert.ok(entry)
+  const rawName = `mcp_crag_${entry.wireName}`
+  const result = restore(ir, chunk([rawName]))
+  assert.equal(
+    result.error.message,
+    `Upstream returned an undeclared function call. rawName=${JSON.stringify(rawName)}, cleanName=${JSON.stringify(entry.wireName)}, wireName=${JSON.stringify(entry.wireName)}`,
+  )
+})
+
+test('undeclared diagnostics report only the first call and ignore later content', () => {
+  const ir = parse()
+  const decoder = createGeminiEventDecoder()
+  const transform = createGeminiRestoreTransform(ir.restoreContext)
+  const outputs = []
+  const emit = (event) => outputs.push(event)
+  decoder.decodeChunk(chunk(['first_missing', 'second_missing']), (event) => transform.push(event, emit))
+  const errors = outputs.filter((event) => event.kind === 'error')
+  assert.equal(errors.length, 1, 'first invalid call emits an immediate error')
+  const firstMessage = errors[0].message
+  decoder.decodeChunk(chunk(['known', 'third_missing']), (event) => transform.push(event, emit))
+  transform.push({ kind: 'text', text: 'after_failure' }, emit)
+  transform.push({ kind: 'thinking', text: 'after_failure' }, emit)
+  transform.flush(emit)
+  assert.equal(outputs.filter((event) => event.kind === 'error').length, 1)
+  assert.equal(
+    outputs.filter((event) => ['tool_call', 'text', 'thinking', 'stop'].includes(event.kind)).length,
+    0,
+    'later declared calls and content remain suppressed',
+  )
+  assert.equal(errors[0].message, firstMessage, 'emitted errors must not be mutated')
+  assert.equal(
+    firstMessage,
+    'Upstream returned an undeclared function call. rawName="first_missing", cleanName="first_missing"',
+  )
+})
+
+test('declared calls expose no rawName on decoder or restored events', () => {
+  const ir = parse()
+  const decoder = createGeminiEventDecoder()
+  const transform = createGeminiRestoreTransform(ir.restoreContext)
+  const decoded = []
+  const restored = []
+  decoder.decodeChunk(chunk(['mcp_crag_known']), (event) => {
+    decoded.push(event)
+    transform.push(event, (out) => restored.push(out))
+  })
+  transform.flush((event) => restored.push(event))
+  for (const events of [decoded, restored]) {
+    assert.equal(events.filter((event) => event.kind === 'tool_call').length, 1)
+    for (const event of events) assert.equal(Object.hasOwn(event, 'rawName'), false)
+  }
+  assert.equal(restored.find((event) => event.kind === 'tool_call').name, 'known')
+})
+
 test('valid declared, namespaced and collision-disambiguated tools still round-trip', () => {
   const ir = parse({
     tools: [

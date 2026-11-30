@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.327 — 2026-12-01 · Gemini「未声明函数调用」的 502 错误里带上上游返回的函数名
+
+- **`undeclared_tool_call` 的错误信息追加 `rawName` / `cleanName`，有历史映射时再带 `wireName`（#2360，Refs #2289；作者 dofastted，Codex 施工、我复核并退回过一次）**：
+  - **问题**（来自 #2289 报告者 liu-collab 的现场，我没有复现）：上游返回本次请求没有声明的函数调用时，错误信息是固定的 `Upstream returned an undeclared function call.`，看不出是“上游凭空生成了一个函数调用”，还是“名字变体没匹配上”（大小写、`mcp__` 前缀、`gemini_ns:` 命名空间）。报告者明确同意带完整工具名。
+  - **改动**（读自合并后的代码，`src/lib/protocol/gemini-convert.mjs`）：message 变成 `Upstream returned an undeclared function call. rawName="…", cleanName="…"`，仅当该名字在历史映射里存在时追加 `, wireName="…"`。名字先去掉控制字符、格式字符和行 / 段分隔符，再按 JSON 转义；名字本身超过 120 个字符时截成 119 个字符加 `…`。原始名保存在模块私有的 `WeakMap` 里（键是 decoder 产生的事件对象），不给公共事件加字段；拿不到时回退到清洗后的名字。我用真实 HTTP 链路核对过：stream 与非 stream 的响应体里 `error.message` 都带这些名字，请求日志的 `error_message` 也带。
+  - **没有改**：状态码 502、`code`、`reason=undeclared_tool_call`、`localError`；`scheduler.mjs` 里按 `upstreamReason` 做的熔断 / 重试 / 健康惩罚分类；“首个未声明调用只发一次错误、之后的事件被忽略”的原流程（所以一个响应里有多个未声明调用时只报第一个）；`tool_choice=none` 的 `disallowed_tool_call` 路径。
+  - **验证**：Node 22 容器加真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233；27 个关联测试文件整批跑，其中 6 个文件共 12 个用例失败，全是容器环境（无 `python3`、只读挂载），这 6 个文件在有 `python3` 的本机重跑 73/73。新增 6 个用例（并入既有测试文件）；撤掉源码补丁后 4 个变红；六处手破（不清洗、不截断、`wireName` 总是追加、改掉 `reason`、`rawName` 漏进公共事件、首错后事件不再被忽略）各被拦下。
+  - **已知边界**：
+    - **只补了可观测性，没有修任何行为**。报告者在 1.4.308 上一直没能再复现，所以这个版本不解决他遇到的 502，只是下次出现时能看到名字。
+    - 响应体里的 `message` 变长，并且会带上上游返回的名字（可能是模型自己编的）；已做清洗和长度限制，但依赖 `message` 全文匹配的客户端要留意。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证；容器里缺 `python3` 的 6 个文件靠本机 Node 24 补跑，没有在 Node 22 加 `python3` 的组合下跑。
+    - **#2289 里“`failed_retryable` 却没有第二次尝试”不在这个版本**：我读代码发现 `action=failover` 在换号之前就写进了记录，换号失败且同账号重试被禁止时会原样重抛 502、不写日志；下一步单独补这条路径的可观测性，不改重试行为。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.326 — 2026-12-01 · 指纹重置不再破坏 CRAGM1 许可绑定，`installation_id` 写 36 字节，并钉选 CRAGGemini 0.5.11
 
 - **`fingerprint/reset` 保留顶层 `machine-id`，`installation_id` 不再带换行，钉选 `payload-2026.11.30-gemini-0.5.11`（#2353，作者 dofastted）**：
