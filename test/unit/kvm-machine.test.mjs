@@ -6,9 +6,11 @@ import path from 'node:path'
 import {
   dockerEnvMap,
   ensureKvmMachineRecord,
+  kvmContainerDiskDrift,
   kvmEnvMapIncomplete,
   kvmMachineFields,
 } from '../../src/lib/vm/kvm-machine.mjs'
+import { persistAccountTier } from '../../src/lib/vm/vm-registry.mjs'
 import { buildKvmRunArgs } from '../../src/lib/vm/vm-runtime.mjs'
 
 test('dockerEnvMap parses Config.Env rows', () => {
@@ -98,4 +100,56 @@ test('buildKvmRunArgs uses backfilled machine identity', () => {
   assert.ok(args.includes('KIN_KVM_DISK_SERIAL=KIN123'))
   assert.equal(kvmMachineFields(vm).mac, '52:54:00:11:22:33')
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('kvmMachineFields defaults to 1 GB, grants max tier 2 GB, and persistAccountTier bumps disk_gb', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-tier-disk-'))
+  try {
+    fs.mkdirSync(path.join(root, 'vms', 'vm-pro', 'cli-home'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'vms', 'vm-max', 'cli-home'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'vms', 'vm-custom', 'cli-home'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', 'vm-pro.json'),
+      JSON.stringify({ id: 'vm-pro', runtime: { type: 'kvm' }, machine: { memory: '1g', vcpus: 2, disk_gb: 1 } }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'vm-max.json'),
+      JSON.stringify({ id: 'vm-max', runtime: { type: 'kvm' }, machine: { memory: '1g', vcpus: 2, disk_gb: 1 } }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'vm-custom.json'),
+      JSON.stringify({ id: 'vm-custom', runtime: { type: 'kvm' }, machine: { memory: '1g', vcpus: 2, disk_gb: 5 } }),
+    )
+
+    assert.equal(kvmMachineFields({ id: 'vm-bare', machine: {} }).disk_gb, 1)
+    persistAccountTier(root, 'vm-pro', 'pro', { source: 'usage' })
+    persistAccountTier(root, 'vm-max', 'max', { source: 'profile' })
+    persistAccountTier(root, 'vm-custom', 'max', { source: 'profile' })
+
+    const proSaved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-pro.json'), 'utf8'))
+    const maxSaved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-max.json'), 'utf8'))
+    const customSaved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-custom.json'), 'utf8'))
+    assert.equal(proSaved.machine.disk_gb, 1)
+    assert.equal(maxSaved.machine.disk_gb, 2)
+    assert.equal(customSaved.machine.disk_gb, 5)
+    assert.equal(kvmMachineFields(maxSaved).disk_gb, 2)
+    assert.equal(kvmMachineFields(customSaved).disk_gb, 5)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('kvmContainerDiskDrift detects custom-erofs KIN_KVM_DISK_GB mismatch and ignores legacy', () => {
+  const customVm = {
+    id: 'vm-31',
+    kernel: 'crag-debian13',
+    runtime: { type: 'kvm' },
+    machine: { disk_gb: 2 },
+    claude: { account_tier: 'max' },
+  }
+  const runStale = () => ({ ok: true, stdout: JSON.stringify(['KIN_KVM_DISK_GB=1']) })
+  const runMatch = () => ({ ok: true, stdout: JSON.stringify(['KIN_KVM_DISK_GB=2']) })
+  assert.equal(kvmContainerDiskDrift(customVm, 'kin-31', { run: runStale }), true)
+  assert.equal(kvmContainerDiskDrift(customVm, 'kin-31', { run: runMatch }), false)
+  assert.equal(kvmContainerDiskDrift({ ...customVm, kernel: 'debian-12' }, 'kin-31', { run: runStale }), false)
 })

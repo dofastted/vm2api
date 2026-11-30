@@ -3,7 +3,8 @@
  * They live on vm.machine and in the stopped container's env; image/network recreate
  * must backfill from the container (or guest hardware probe) before docker rm.
  */
-import { VM_CONFIG_DEFAULTS } from './machine-spec.mjs'
+import { isCustomKvmMode } from './custom-os-runtime.mjs'
+import { slotDiskGb, VM_CONFIG_DEFAULTS } from './machine-spec.mjs'
 import { patchVmRecord } from './vm-registry.mjs'
 
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i
@@ -116,13 +117,22 @@ export function kvmContainerEnvIncomplete(containerName, { run } = {}) {
   return kvmEnvMapIncomplete(env, env ? Object.entries(env).map(([k, v]) => `${k}=${v}`) : [])
 }
 
-export function kvmMachineFields(vm) {
+/** True when a stopped custom-erofs container's KIN_KVM_DISK_GB differs from the target slot disk. */
+export function kvmContainerDiskDrift(vm, containerName, { routing = null, run } = {}) {
+  if (!vm?.id || !isCustomKvmMode({ vm })) return false
+  const env = readDockerContainerEnv(containerName, { run })
+  if (!env) return false
+  const wanted = String(slotDiskGb(vm, routing))
+  return String(env.KIN_KVM_DISK_GB || '').trim() !== wanted
+}
+
+export function kvmMachineFields(vm, routing = null) {
   const m = vm?.machine && typeof vm.machine === 'object' ? vm.machine : {}
   const smbios = m.smbios && typeof m.smbios === 'object' ? m.smbios : {}
   const d = VM_CONFIG_DEFAULTS
   return {
     vcpus: Number.isInteger(m.vcpus) ? m.vcpus : d.vcpus,
-    disk_gb: Number.isInteger(m.disk_gb) ? m.disk_gb : d.disk_gb,
+    disk_gb: slotDiskGb(vm, routing),
     cpu_model: m.cpu_model || d.cpu_model,
     mac: macOk(m.mac),
     smbios: {

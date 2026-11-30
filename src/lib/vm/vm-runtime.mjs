@@ -109,6 +109,7 @@ import { allocateCid, attachCidOwnerPid, claimExistingCid, releaseCid } from './
 import { ensureSlotAgentToken, readSlotAgentToken, syncCustomKvmSlotFiles } from './kvm-slot-agent-client.mjs'
 import {
   ensureKvmMachineRecord,
+  kvmContainerDiskDrift,
   kvmContainerEnvIncomplete,
   kvmMachineFields,
   readDockerContainerEnv,
@@ -1201,7 +1202,7 @@ export function shouldReplaceSlotContainer({
 }
 
 function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing }) {
-  const m = kvmMachineFields(vm)
+  const m = kvmMachineFields(vm, routing)
   // Current kin-kvm-entry requires these vars, then uses qemu-smbios.args for -smbios.
   // A missing fingerprint field stays "-", never the OptiPlex default. smc_version and
   // rom_hex have no device property, so they are not environment variables.
@@ -2042,7 +2043,10 @@ async function startVmRuntimeAdmitted(
       imageId: localImageId,
       runtime: runtimeKind(vm),
     }) ||
-    (kvm && existing && kvmContainerEnvIncomplete(name, { run: sh }))
+    (kvm &&
+      existing &&
+      (kvmContainerEnvIncomplete(name, { run: sh }) ||
+        kvmContainerDiskDrift(vm, name, { routing: resolvedRouting, run: sh })))
   let stoppedCidCheck = null
   if (!replaceContainer && kvm && existing && !existing.running && isCustomKvmMode({ vm })) {
     try {

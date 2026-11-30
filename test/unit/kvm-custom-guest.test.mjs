@@ -167,7 +167,7 @@ function runEntryDryRun(tmp, extraEnv = {}) {
     KIN_KVM_GID: '1000',
     KIN_KVM_MEMORY_MB: '1024',
     KIN_KVM_VCPUS: '2',
-    KIN_KVM_DISK_GB: '10',
+    KIN_KVM_DISK_GB: '1',
     KIN_KVM_CPU_MODEL: 'host',
     KIN_KVM_MAC: '98:fa:9b:00:00:01',
     KIN_KVM_DISK_SERIAL: 'KIN0001',
@@ -207,6 +207,7 @@ unixTest(
     assert.equal(plan.transport, 'vsock')
     assert.equal(plan.agent_token_in_env, false, 'KIN_AGENT_TOKEN must be scrubbed before launching child processes')
     assert.equal(fs.existsSync(plan.state_disk), true, 'offline mke2fs slot-state.ext4 must be created')
+    assert.equal(fs.statSync(plan.state_disk).size, 1024 ** 3, 'default slot-state.ext4 must be 1 GiB')
     const slotKey = path.join(tmp, 'slot-kvm', 'id_ed25519')
     const slotPub = path.join(tmp, 'slot-kvm', 'id_ed25519.pub')
     assert.equal(fs.existsSync(slotKey), true, 'ensure_key must generate per-slot id_ed25519 for kin-guest-exec')
@@ -587,5 +588,85 @@ unixTest(
     )
     const [pid1, pid2] = out.trim().split(/\s+/)
     assert.ok(Number(pid1) > 1 && Number(pid2) > 1 && pid1 !== pid2)
+  },
+)
+
+unixTest(
+  'kin-kvm-entry auto-expands smaller slot-state.ext4 on boot without losing credentials and never shrinks',
+  (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-state-expand-'))
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+
+    // 1. Seed a legacy 32 MiB slot-state.ext4 via KIN_KVM_STATE_MB=32.
+    const boot32 = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_STATE_MB: '32',
+    })
+    assert.equal(fs.statSync(boot32.state_disk).size, 32 * 1024 * 1024)
+
+    const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
+    const credSrc = path.join(tmp, 'cred.json')
+    const credPayload = '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-preserve"}}\n'
+    fs.writeFileSync(credSrc, credPayload)
+    const writeCred = spawnSync(
+      'debugfs',
+      ['-w', '-R', `write ${credSrc} /home/.claude/credentials.json`, boot32.state_disk],
+      {
+        encoding: 'utf8',
+        env: envPath,
+      },
+    )
+    assert.equal(writeCred.status, 0, `debugfs write failed:\n${writeCred.stderr}`)
+
+    // 2. Boot with default 1 GiB (KIN_KVM_DISK_GB=1, KIN_KVM_STATE_MB unset) -> auto-expands 32 MiB -> 1 GiB.
+    const boot1g = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '1',
+    })
+    assert.equal(fs.statSync(boot1g.state_disk).size, 1024 ** 3)
+    assert.equal(
+      execFileSync('debugfs', ['-R', 'cat /home/.claude/credentials.json', boot1g.state_disk], {
+        encoding: 'utf8',
+        env: envPath,
+      }),
+      credPayload,
+    )
+    const fsck1g = spawnSync('e2fsck', ['-fn', boot1g.state_disk], { encoding: 'utf8', env: envPath })
+    assert.equal(fsck1g.status, 0, `e2fsck -fn after 1G expand failed:\n${fsck1g.stdout}\n${fsck1g.stderr}`)
+
+    // 3. Boot with 2 GiB (max tier) -> auto-expands 1 GiB -> 2 GiB and preserves credentials.
+    const boot2g = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '2',
+    })
+    assert.equal(fs.statSync(boot2g.state_disk).size, 2 * 1024 ** 3)
+    assert.equal(
+      execFileSync('debugfs', ['-R', 'cat /home/.claude/credentials.json', boot2g.state_disk], {
+        encoding: 'utf8',
+        env: envPath,
+      }),
+      credPayload,
+    )
+    const fsck2g = spawnSync('e2fsck', ['-fn', boot2g.state_disk], { encoding: 'utf8', env: envPath })
+    assert.equal(fsck2g.status, 0, `e2fsck -fn after 2G expand failed:\n${fsck2g.stdout}\n${fsck2g.stderr}`)
+
+    // 4. Boot with smaller target (1 GiB) -> never shrinks existing 2 GiB state disk.
+    const bootNoShrink = runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1042',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+      KIN_KVM_DISK_GB: '1',
+    })
+    assert.equal(fs.statSync(bootNoShrink.state_disk).size, 2 * 1024 ** 3)
   },
 )
