@@ -4,6 +4,7 @@ import { flattenSearchResultHistory, rectifyUnofficialRequestForRetry } from '..
 import {
   assistantStopReason,
   assistantVisibleOutput,
+  classify503Subcategory,
   isCompleteAssistantMessage,
   isClientCancelledResult,
   isIncompleteAssistantMessage,
@@ -920,18 +921,42 @@ function classifyUpstreamResultRaw(
     }
   }
   if (status === 408 || status === 502 || status === 503 || status === 504 || status >= 500) {
-    if (workerCode === 'slot_busy' || /no free slot|slot_busy/i.test(hay)) {
-      return continueWithoutCooldown({
-        scope: 'worker',
-        reason: 'slot_busy',
-        retrySameAccount: false,
-      })
-    }
     const providerMessage = String(result?.providerResult?.error?.message || '')
     const combinedMessage = providerMessage ? `${message} ${providerMessage}`.trim() : message
     const combinedHay = providerMessage
       ? `${hay} ${result?.providerResult?.error?.type || ''} ${result?.providerResult?.error?.code || ''} ${providerMessage}`
       : hay
+    const sub503 = classify503Subcategory({
+      status,
+      body: result?.body,
+      providerResult: result?.providerResult,
+      code: workerCode,
+      upstreamType: result?.body?.error?.type || result?.providerResult?.error?.type,
+      message: combinedMessage,
+    })
+    if (sub503?.source === 'local_slot_storage') {
+      return {
+        scope: 'worker',
+        action: 'continue',
+        reason: sub503.subCategory,
+        cooldownUntil: null,
+        retrySameAccount: false,
+        circuit: true,
+      }
+    }
+    if (
+      sub503?.subCategory === ErrorCode.RUNTIME_QUEUE_FULL ||
+      sub503?.subCategory === ErrorCode.RUNTIME_QUEUE_TIMEOUT ||
+      sub503?.subCategory === ErrorCode.SLOT_BUSY ||
+      workerCode === 'slot_busy' ||
+      /no free slot|slot_busy/i.test(hay)
+    ) {
+      return continueWithoutCooldown({
+        scope: 'worker',
+        reason: sub503?.subCategory || 'slot_busy',
+        retrySameAccount: false,
+      })
+    }
     // The VM's native Claude process died before answering (cgroup OOM or pids
     // limit, crash). The account is fine: try another unit, open no circuit.
     if (isNativeProcessExit(workerCode, combinedHay) || result?.providerResult?.error?.type === 'process_error') {

@@ -589,8 +589,377 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     const res2 = makeAgentRes()
     await handleAgentSessions(req2, res2)
     activeVms = saved
-    assert.equal(res2.statusCode, 503)
+    // Non-diagnostic client boundary: an internal 503 is rewritten to 429 (rewriteClient503To429, #2275).
+    assert.equal(res2.statusCode, 429)
     const payload2 = JSON.parse(Buffer.concat(res2.chunks).toString('utf8'))
     assert.equal(payload2.error.code, 'agent_session_slot_unavailable')
   }
+})
+
+function makeHarness(root, slot, timeoutMs = 1000) {
+  let nextBody = null
+  const logs = []
+  const billing = []
+  const bindings = new Map()
+  const vm = {
+    id: 'vm-a',
+    platform: 'anthropic',
+    dataplane: 'crag',
+    status: 'running',
+    shm_profile: 'native_multisession',
+  }
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: writeJsonRes,
+    readBody: async () => nextBody,
+    requireAuth: () => true,
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: timeoutMs } },
+    requestLog: { start: () => ({ request_id: 'probe-' + Math.random() }), finish: (_ctx, bag) => logs.push(bag) },
+    stickyRouter: { resolve: (k) => bindings.get(k), bind: (k, v) => bindings.set(k, v) },
+    apiKeyStore: { acquire: () => ({ ok: true }), release: () => {}, recordUsage: (...args) => billing.push(args) },
+    getRoutingConfig: () => ({
+      inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
+      agent_sessions: { allowed_key_ids: ['key-allowed'] },
+    }),
+    listVms: () => [vm],
+    slotExec: () => ({ vmId: vm.id, homeDir: slot.homeDir, vm }),
+    dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
+    env: {},
+  })
+  return {
+    logs,
+    billing,
+    async request(body, signal = null, configureResponse = null) {
+      nextBody = body
+      const res = makeAgentRes()
+      configureResponse?.(res)
+      await handleAgentSessions(makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' }, signal }), res)
+      return res
+    },
+  }
+}
+function temp(t) {
+  const r = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-rv-'))
+  t.after(() => fs.rmSync(r, { recursive: true, force: true }))
+  return r
+}
+
+test('stream-returned session_id should resume the same kernel session', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_q, r, b) {
+      r.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': b.session_id })
+      r.end(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: b.session_id,
+          usage: { input_tokens: 1, output_tokens: 1 },
+          total_cost_usd: 0.001,
+        }) + '\n',
+      )
+    },
+  })
+  const h = makeHarness(root, slot)
+  const first = await h.request({ session_id: 'public-session', prompt: 'hello' })
+  const returned = JSON.parse(Buffer.concat(first.chunks).toString()).session_id
+  const second = await h.request({ session_id: returned, prompt: 'continue' })
+  assert.equal(first.headers['x-claude-code-session-id'], returned)
+  assert.equal(
+    slot.requests[1].body.session_id,
+    slot.requests[0].body.session_id,
+    'following the streamed session ID must not rehash into a different session',
+  )
+})
+
+test('configured upstream timeout should remain active after headers', async (t) => {
+  const root = temp(t)
+  let terminateResponse
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_q, r, b) {
+      r.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      r.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: b.session_id }) + '\n')
+      terminateResponse = () => r.end()
+    },
+  })
+  const h = makeHarness(root, slot, 60)
+  const ctrl = new AbortController()
+  let finished = false
+  const pending = h.request({ prompt: 'hang' }, ctrl.signal).then((r) => {
+    finished = true
+    return r
+  })
+  await new Promise((r) => setTimeout(r, 250))
+  const completedByDeadline = finished
+  ctrl.abort()
+  await pending
+  terminateResponse?.()
+  assert.equal(h.logs.at(-1)?.error_code, 'worker_timeout')
+  assert.equal(slot.cancels.length, 1)
+  assert.equal(completedByDeadline, true, 'response is still open after >4x configured deadline')
+})
+
+test('a stream that keeps delivering data is not cut by the configured deadline', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_q, r, b) {
+      r.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      let sent = 0
+      const timer = setInterval(() => {
+        sent += 1
+        if (sent < 12) {
+          r.write(JSON.stringify({ type: 'assistant', session_id: b.session_id, message: { content: [] } }) + '\n')
+          return
+        }
+        clearInterval(timer)
+        r.end(
+          JSON.stringify({
+            type: 'result',
+            subtype: 'success',
+            session_id: b.session_id,
+            usage: { input_tokens: 1, output_tokens: 1 },
+            total_cost_usd: 0.001,
+          }) + '\n',
+        )
+      }, 40)
+      r.on('close', () => clearInterval(timer))
+    },
+  })
+  // 12 frames at 40ms = ~480ms of streaming against a 300ms deadline: only silence may trip the deadline.
+  const h = makeHarness(root, slot, 300)
+  const res = await h.request({ prompt: 'long but alive' })
+  const lastFrame = JSON.parse(Buffer.concat(res.chunks).toString().trim().split('\n').at(-1))
+  assert.equal(lastFrame.type, 'result')
+  assert.equal(h.logs.at(-1)?.final_state, 'verified')
+  assert.equal(h.billing.length, 1)
+})
+
+test('EOF without a terminal result must not be marked verified', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_q, r) {
+      r.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      r.end(
+        JSON.stringify({
+          type: 'assistant',
+          message: { model: 'claude-sonnet-4-6', content: [{ type: 'text', text: 'partial' }] },
+        }) + '\n',
+      )
+    },
+  })
+  const h = makeHarness(root, slot)
+  const res = await h.request({ prompt: 'partial' })
+  assert.equal(h.billing.length, 0)
+  assert.equal(
+    JSON.parse(Buffer.concat(res.chunks).toString().trim().split('\n').at(-1)).error.code,
+    'agent_session_incomplete',
+  )
+  assert.notEqual(
+    h.logs.at(-1)?.final_state,
+    'verified',
+    'an incomplete stream needs failure/incomplete classification',
+  )
+})
+
+for (const format of ['ndjson', 'sse']) {
+  test(`agent ${format} rewrites protocol IDs across UTF-8 chunks without changing caller data`, async (t) => {
+    const root = temp(t)
+    const nativeId = 'native-session-uuid'
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res, body) {
+        res.writeHead(200, {
+          'content-type': format === 'sse' ? 'text/event-stream' : 'application/x-ndjson',
+          'x-claude-code-session-id': nativeId,
+        })
+        const events = [
+          { type: 'system', subtype: 'init', session_id: nativeId },
+          {
+            type: 'assistant',
+            session_id: nativeId,
+            message: {
+              content: [
+                { type: 'text', text: `中文 ${body.session_id}` },
+                { type: 'tool_use', id: 'call-1', name: 'inspect', input: { session_id: body.session_id } },
+              ],
+            },
+          },
+          {
+            type: 'result',
+            subtype: 'success',
+            session_id: nativeId,
+            usage: { input_tokens: 3, output_tokens: 2 },
+            total_cost_usd: 0.01,
+          },
+        ]
+        const raw =
+          format === 'sse'
+            ? ': heartbeat\r\n\r\n' +
+              events
+                .map(
+                  (event) =>
+                    `event: ${event.type}\r\ndata: ${JSON.stringify(event, null, 2).replaceAll('\n', '\r\ndata: ')}\r\n\r\n`,
+                )
+                .join('') +
+              'data: [DONE]\r\n\r\n'
+            : events.map((event) => JSON.stringify(event)).join('\n') // Last NDJSON line need not end in LF.
+        const bytes = Buffer.from(raw)
+        const split = bytes.indexOf(Buffer.from('中')) + 1
+        res.write(bytes.subarray(0, split))
+        setTimeout(() => res.end(bytes.subarray(split)), 5)
+      },
+    })
+    const h = makeHarness(root, slot)
+    const res = await h.request({ session_id: 'public-unicode', prompt: 'test' })
+    const raw = Buffer.concat(res.chunks).toString('utf8')
+    const frames = raw
+      .split('\n')
+      .filter((line) => (format === 'sse' ? line.startsWith('data: {') : line.startsWith('{')))
+      .map((line) => JSON.parse(format === 'sse' ? line.slice(6) : line))
+    assert.equal(res.headers['x-claude-code-session-id'], 'public-unicode')
+    assert.deepEqual(
+      frames.map((frame) => frame.session_id),
+      ['public-unicode', 'public-unicode', 'public-unicode'],
+    )
+    const internalId = slot.requests[0].body.session_id
+    assert.equal(frames[1].message.content[0].text, `中文 ${internalId}`)
+    assert.equal(frames[1].message.content[1].input.session_id, internalId)
+    assert.equal(h.logs[0].final_state, 'verified')
+    assert.equal(h.billing.length, 1)
+    assert.equal(h.billing[0][1].input_tokens, 3)
+    if (format === 'sse') assert.match(raw, /: heartbeat\n\ndata:|: heartbeat\n\nevent:/)
+  })
+}
+
+for (const shape of ['direct', 'nested', 'events']) {
+  test(`non-stream ${shape} maps returned IDs and requires a real result`, async (t) => {
+    const root = temp(t)
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res, body) {
+        const result = {
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          result: `Text ${body.session_id}`,
+        }
+        const response =
+          shape === 'direct'
+            ? result
+            : shape === 'nested'
+              ? { session_id: body.session_id, result }
+              : { session_id: body.session_id, events: [{ type: 'system', session_id: body.session_id }, result] }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(response))
+      },
+    })
+    const h = makeHarness(root, slot)
+    const res = await h.request({ session_id: 'public-json', prompt: 'test', stream: false })
+    const body = JSON.parse(Buffer.concat(res.chunks).toString())
+    assert.equal(res.statusCode, 200)
+    assert.equal(body.session_id, 'public-json')
+    const result = shape === 'direct' ? body : shape === 'nested' ? body.result : body.events[1]
+    assert.equal(result.session_id, 'public-json')
+    assert.equal(result.result, `Text ${slot.requests[0].body.session_id}`)
+    if (shape === 'events') assert.equal(body.events[0].session_id, 'public-json')
+    assert.equal(h.logs[0].final_state, 'verified')
+  })
+}
+
+for (const payload of ['not json', '{}', '{"result":{}}', '{"type":"result","subtype":"unknown"}']) {
+  test(`non-stream incomplete response ${payload} returns 502`, async (t) => {
+    const root = temp(t)
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(payload)
+      },
+    })
+    const h = makeHarness(root, slot)
+    const res = await h.request({ prompt: 'test', stream: false })
+    assert.equal(res.statusCode, 502)
+    assert.equal(JSON.parse(Buffer.concat(res.chunks)).error.code, 'agent_session_incomplete')
+    assert.equal(h.logs[0].final_state, 'error')
+    assert.equal(h.billing.length, 0)
+  })
+}
+
+test('SSE DONE without result produces an error frame, not verified', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: [DONE]\n\n')
+    },
+  })
+  const h = makeHarness(root, slot)
+  const res = await h.request({ prompt: 'test' })
+  assert.match(Buffer.concat(res.chunks).toString(), /event: error\ndata: .*agent_session_incomplete/)
+  assert.doesNotMatch(Buffer.concat(res.chunks).toString(), /\[DONE\]/)
+  assert.equal(h.logs[0].final_state, 'error')
+})
+
+for (const tail of ['data: {"type":"result","subtype":"success"}\n', 'data: {"type":"result"']) {
+  test(`SSE EOF does not dispatch an unterminated result: ${tail.trim()}`, async (t) => {
+    const root = temp(t)
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(tail)
+      },
+    })
+    const h = makeHarness(root, slot)
+    const res = await h.request({ prompt: 'test' })
+    const raw = Buffer.concat(res.chunks).toString()
+    assert.match(raw, /event: error\ndata: .*agent_session_incomplete/)
+    assert.doesNotMatch(raw, /"type":"result"/)
+    assert.equal(h.logs[0].final_state, 'error')
+    assert.equal(h.billing.length, 0)
+  })
+}
+
+test('terminal usage survives cancellation after result delivery and bills once', async (t) => {
+  const root = temp(t)
+  let closeResponse
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res, body) {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      res.write(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          usage: { input_tokens: 9, output_tokens: 4 },
+          total_cost_usd: 0.02,
+        }) + '\n',
+      )
+      closeResponse = () => res.end()
+    },
+  })
+  const ctrl = new AbortController()
+  const h = makeHarness(root, slot)
+  await h.request({ prompt: 'test', session_id: 'public-test' }, ctrl.signal, (res) => {
+    const write = res.write.bind(res)
+    res.write = (chunk) => {
+      const written = write(chunk)
+      ctrl.abort()
+      return written
+    }
+  })
+  closeResponse?.()
+  assert.equal(h.logs[0].final_state, 'cancelled')
+  assert.equal(h.billing.length, 1)
+  assert.equal(h.billing[0][1].input_tokens, 9)
+  assert.equal(h.billing[0][2].officialCost, 0.02)
+})
+
+test('error_max_turns result remains a terminal failure with usage', async (t) => {
+  const root = temp(t)
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res) {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      res.end(JSON.stringify({ type: 'result', subtype: 'error_max_turns', usage: { input_tokens: 5 } }) + '\n')
+    },
+  })
+  const h = makeHarness(root, slot)
+  await h.request({ prompt: 'test' })
+  assert.equal(h.logs[0].final_state, 'error')
+  assert.equal(h.billing.length, 1)
 })

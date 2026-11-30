@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mapUpstreamError,
+  passthroughUpstreamError,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
+  classify503Subcategory,
   poolErrorKind,
   retryAfterSeconds,
   isWrapConnectionError,
@@ -19,6 +22,7 @@ import {
   sanitizeErrorDetailsForLog,
   resolveLoggedErrorCode,
   extractErrorLogFields,
+  CLIENT_OVERLOAD_429_MESSAGE,
   CLIENT_POOL_BUSY_MESSAGE,
   CLIENT_POOL_UNAVAILABLE_MESSAGE,
 } from '../../src/lib/core/errors.mjs'
@@ -987,4 +991,115 @@ test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable ho
   assert.equal(directCalls.length, 1)
   assert.equal(switchCalls.length, 0)
   assert.equal(circuitFailures.length, 0)
+})
+
+test('Requirement 4: 503 sub-categorization, log field sanitization, and client 429 rewrite vs panel diagnostics', () => {
+  const contErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'continuation_storage_error',
+      message:
+        'write /var/lib/kin-slot/continuations.db failed: ENOSPC: no space left on device (Bearer sk-ant-secret123)',
+    },
+  })
+  assert.equal(contErr.status, 503)
+  assert.equal(contErr.body.error.code, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.sub_category, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.source, 'local_slot_storage')
+  assert.match(contErr.body.error.details.root_cause, /continuation storage unavailable/i)
+  assert.doesNotMatch(contErr.body.error.details.root_cause, /sk-ant-secret123/)
+
+  // ph24 case: crag-v2 tool grant WAL failure returned as 503 overloaded_error must NOT map to 529 upstream_overloaded
+  const walErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      message: 'failed to append tool grant WAL: No space left on device',
+    },
+  })
+  assert.equal(walErr.status, 503)
+  assert.equal(walErr.body.error.code, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.sub_category, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.source, 'local_slot_storage')
+
+  const queueErr = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'runtime queue is full' },
+  })
+  assert.equal(queueErr.status, 503)
+  assert.equal(queueErr.body.error.code, 'runtime_queue_full')
+  assert.equal(queueErr.body.error.details.source, 'local_kernel_queue')
+
+  const procExit = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'process_error', message: 'crag-v2 exited with code 137' },
+  })
+  assert.equal(procExit.status, 503)
+  assert.equal(procExit.body.error.code, 'worker_process_exit')
+  assert.equal(procExit.body.error.details.sub_category, 'worker_process_exit')
+
+  const provOverloaded = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'upstream provider overloaded' },
+  })
+  assert.equal(provOverloaded.status, 503)
+  assert.equal(provOverloaded.body.error.code, 'provider_overloaded')
+  assert.equal(provOverloaded.body.error.details.sub_category, 'provider_overloaded')
+
+  const upstream503 = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'api_error', message: 'backend temporary unavailable' },
+  })
+  assert.equal(upstream503.status, 503)
+  assert.equal(upstream503.body.error.code, 'upstream_server_error')
+  assert.equal(upstream503.body.error.details.sub_category, 'upstream_server_error')
+
+  const noAccount = classify503Subcategory({
+    status: 503,
+    code: 'no_available_account',
+    message: 'No eligible Claude accounts remain',
+  })
+  assert.equal(noAccount.subCategory, 'no_available_account')
+
+  // Strict passthrough treats slot storage/WAL faults as local gateway errors
+  const strictCont = passthroughUpstreamError(503, {
+    type: 'error',
+    error: { type: 'continuation_storage_error', message: 'ENOSPC' },
+  })
+  assert.equal(strictCont.status, 503)
+  assert.equal(strictCont.body.error.code, 'continuation_storage_error')
+
+  // Diagnostic vs client inference rewrite
+  const diagnostic = rewriteClient503To429(contErr, { panelDiagnostics: true })
+  assert.equal(diagnostic.status, 503)
+  assert.equal(diagnostic.body.error.code, 'continuation_storage_error')
+
+  const clientMapped = rewriteClient503To429(contErr, { panelDiagnostics: false })
+  assert.equal(clientMapped.status, 429)
+  assert.equal(clientMapped.body.error.type, 'overloaded_error')
+  assert.equal(clientMapped.body.error.code, 'continuation_storage_error')
+  assert.equal(clientMapped.body.error.message, CLIENT_OVERLOAD_429_MESSAGE)
+  assert.equal(clientMapped.body.error.details, undefined)
+  assert.ok(clientMapped.retryAfterSec >= 1)
+
+  // Non-503 contracts (e.g. 529 pool_overloaded) remain intact
+  const native529 = mapUpstreamError(529, { error: { type: 'overloaded_error', message: 'busy' } })
+  assert.equal(rewriteClient503To429(native529, { panelDiagnostics: false }).status, 529)
+
+  // Log extractor and resolver preserve specific sub-category instead of generic overloaded_error/upstream_error
+  const walLog = extractErrorLogFields({
+    status: 503,
+    body: { type: 'error', error: { type: 'overloaded_error', message: 'failed to append tool grant WAL: ENOSPC' } },
+  })
+  assert.equal(walLog.error_details.sub_category, 'tool_grant_storage_error')
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: null,
+      mappedCode: 'tool_grant_storage_error',
+      upstreamType: walLog.upstream_type,
+      subCategory: walLog.error_details.sub_category,
+      fallbackCode: 'upstream_error',
+    }),
+    'tool_grant_storage_error',
+  )
 })

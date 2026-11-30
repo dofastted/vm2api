@@ -11,6 +11,7 @@ import { flattenSearchResultHistory, searchHistoryFingerprint } from '../protoco
 import { MIN_THINKING_BUDGET } from '../protocol/thinking.mjs'
 import {
   CLIENT_POOL_BUSY_MESSAGE,
+  classify503Subcategory,
   clientCancelledResult,
   extractErrorLogFields,
   isClientCancelledResult,
@@ -241,14 +242,16 @@ function totalTokensOf(result) {
   return Number.isFinite(total) && total > 0 ? Math.round(total) : null
 }
 
-function attemptDiagnostics(result, { includeError = true } = {}) {
+function attemptDiagnostics(result, { includeError = true, policy = null } = {}) {
   const corr = extractProviderCorrelation(result)
-  const errFields = includeError && result && !result.ok ? extractErrorLogFields(result) : null
+  const errFields = includeError && result && !result.ok ? extractErrorLogFields(result, null, policy) : null
   const errorCode =
     includeError && result && !result.ok
       ? resolveLoggedErrorCode({
           explicitCode: result?.body?.error?.code,
           upstreamType: errFields?.upstream_type,
+          subCategory: errFields?.error_details?.sub_category,
+          fallbackCode: result?.status === 503 ? policy?.reason : null,
         })
       : null
   return {
@@ -404,8 +407,20 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
 
 function buildRustFailureReport(result, policy, error = null) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
-  const rawCode = String(result?.body?.error?.code || policy?.reason || error?.code || '').trim()
-  const rawMsg = String(result?.body?.error?.message || error?.message || '').trim()
+  const sub503 =
+    httpStatus === 503
+      ? classify503Subcategory({
+          status: httpStatus,
+          body: result?.body,
+          providerResult: result?.providerResult,
+          code: result?.body?.error?.code || error?.code,
+          upstreamType: result?.body?.error?.type,
+          message: result?.body?.error?.message || error?.message,
+          policyReason: policy?.reason,
+        })
+      : null
+  const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
+  const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
   const isTimeout =
     policy?.reason === 'worker_timeout' ||
     policy?.reason === 'provider_timeout' ||
@@ -1713,6 +1728,24 @@ export class FailoverRunner {
           }
 
           const terminalState = result?.terminalState || (result?.ok ? 'unknown' : 'error')
+          const diag = attemptDiagnostics(result, { includeError: !result?.ok, policy })
+          if (!result?.ok && (result?.status === 503 || diag.errorDetails?.sub_category)) {
+            console.error(
+              JSON.stringify({
+                event: 'pool-503-attempt',
+                request_id: reqId,
+                attempt_no: attemptNo,
+                vm_id: selected?.vmId || null,
+                account_id: selected?.accountId || null,
+                status: result?.status ?? null,
+                error_code: diag.errorCode,
+                sub_category: diag.errorDetails?.sub_category || diag.errorCode || null,
+                root_cause: diag.errorDetails?.root_cause || null,
+                scope: policy.scope,
+                action: policy.action,
+              }),
+            )
+          }
           this.attemptsRepo?.complete?.(reqId, attemptNo, {
             upstreamStatus: result?.status ?? null,
             errorScope: policy.scope,
@@ -1723,7 +1756,7 @@ export class FailoverRunner {
             usage: usageOf(result),
             ttftMs: result?.ttftMs ?? null,
             latencyMs: Date.now() - attemptStarted,
-            ...attemptDiagnostics(result, { includeError: !result?.ok }),
+            ...diag,
           })
           if (typeof onAttempt === 'function') {
             await onAttempt({ attemptNo, selected, result, policy })
@@ -1997,7 +2030,7 @@ export class FailoverRunner {
             downstreamCommitted: committed,
             terminalState: result.terminalState,
             latencyMs: Date.now() - attemptStarted,
-            ...attemptDiagnostics(result),
+            ...attemptDiagnostics(result, { policy }),
           })
 
           const failureReport = buildRustFailureReport(result, policy, error)

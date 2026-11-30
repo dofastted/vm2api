@@ -1244,7 +1244,7 @@ function kvmSlotContainerBody(
   const memStr = slotMemory(vm, routing)
   const mem = parseMemoryBytes(memStr) + KVM_MEMORY_OVERHEAD
   const [uid, gid] = String(slotUser || '0:0').split(':')
-  const m = kvmMachineFields(vm)
+  const m = kvmMachineFields(vm, routing)
   const s = m.smbios
   const hostName = String(vm.fingerprint?.hostname || '').trim() || slotName
   const machineId = String(vm.fingerprint?.guest_machine_id || vm.fingerprint?.machine_id || '').trim()

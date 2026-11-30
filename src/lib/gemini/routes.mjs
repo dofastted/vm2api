@@ -62,6 +62,7 @@ import {
   extractErrorLogFields,
   mapUpstreamError,
   resolveLoggedErrorCode,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
 } from '../core/errors.mjs'
 import { resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
@@ -2566,42 +2567,82 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
 })
 
-function publicError(error) {
+function publicError(error, { panelDiagnostics = true } = {}) {
   if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
-    return {
+    const rawMsg = error?.message || 'Rust scheduler sidecar is unavailable'
+    const raw = {
       status: 503,
-      retryAfter: 1,
+      retryAfterSec: 1,
       body: {
         error: {
           type: 'api_error',
           code: 'scheduler_unavailable',
-          message: error?.message || 'Rust scheduler sidecar is unavailable',
+          message: rawMsg,
         },
       },
+    }
+    const client = rewriteClient503To429(raw, { panelDiagnostics })
+    return {
+      status: client.status,
+      retryAfter: client.retryAfterSec ?? 1,
+      loggedCode: 'scheduler_unavailable',
+      logMessage: rawMsg,
+      logFields: {
+        upstream_type: 'api_error',
+        error_details: {
+          sub_category: 'scheduler_unavailable',
+          root_cause: rawMsg,
+          source: 'local_scheduler',
+        },
+      },
+      body: client.body,
     }
   }
   if (error instanceof SchedulerApiError) {
     const formatted = formatSchedulerError(error)
     const rewritten = rewritePoolErrorForClient(formatted, formatted.body)
     const retryAfter = rewritten.retryAfterSec ?? formatted.retryAfterSec ?? undefined
+    const client = rewriteClient503To429(
+      { status: rewritten.status, body: rewritten.body, retryAfterSec: retryAfter },
+      { panelDiagnostics },
+    )
     return {
-      status: rewritten.status,
-      retryAfter,
-      details: rewritten.body?.error?.details,
+      status: client.status,
+      retryAfter: client.retryAfterSec ?? retryAfter,
+      details: client.status === 429 && rewritten.status === 503 ? undefined : rewritten.body?.error?.details,
+      loggedCode: formatted.code || rewritten.body?.error?.code || 'scheduler_error',
+      logMessage: rewritten.body?.error?.message || error.message || 'Scheduler rejected request',
       body: {
         error: {
-          type: rewritten.body?.error?.type || 'api_error',
-          code: rewritten.body?.error?.code || formatted.code,
-          message: rewritten.body?.error?.message || error.message || 'Scheduler rejected request',
+          type: client.body?.error?.type || 'api_error',
+          code: client.body?.error?.code || formatted.code,
+          message: client.body?.error?.message || error.message || 'Scheduler rejected request',
         },
       },
     }
   }
   const code = typeof error?.code === 'string' ? error.code : FAILURE
   if (code === FAILURE || HOST_INFRASTRUCTURE_CODES.has(code)) {
-    return {
+    const rawMsg = 'Gemini host is not available.'
+    const raw = {
       status: 503,
-      body: { error: { type: 'api_error', code: FAILURE, message: 'Gemini host is not available.' } },
+      body: { error: { type: 'api_error', code: FAILURE, message: rawMsg } },
+    }
+    const client = rewriteClient503To429(raw, { panelDiagnostics })
+    return {
+      status: client.status,
+      ...(client.retryAfterSec ? { retryAfter: client.retryAfterSec } : {}),
+      loggedCode: code,
+      logMessage: rawMsg,
+      logFields: {
+        upstream_type: 'api_error',
+        error_details: {
+          sub_category: code,
+          root_cause: rawMsg,
+          source: 'gemini_host',
+        },
+      },
+      body: client.body,
     }
   }
   if (code === 'gemini_pool_overloaded' || code === 'gemini_no_account') {
@@ -2730,13 +2771,18 @@ function publicError(error) {
     Number.isFinite(Number(error?.retryAfter)) && Number(error.retryAfter) > 0
       ? Math.max(1, Math.ceil(Number(error.retryAfter)))
       : mapped.retryAfterSec
+  const client = rewriteClient503To429(
+    { status: mapped.status, body: mapped.body, retryAfterSec: retryAfter },
+    { panelDiagnostics },
+  )
   return {
-    status: mapped.status,
-    details: mergedDetails,
-    retryAfter,
+    status: client.status,
+    details: client.status === 429 && mapped.status === 503 ? undefined : mergedDetails,
+    retryAfter: client.retryAfterSec ?? retryAfter,
     logFields,
     loggedCode,
-    body: mapped.body,
+    logMessage: mapped.body?.error?.message || null,
+    body: client.body,
   }
 }
 
@@ -3868,9 +3914,11 @@ export function createGeminiPublicHandler({
           return
         }
         observeGeminiError(error)
-        const mapped = publicError(error)
+        const panelDiagnostics =
+          req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+        const mapped = publicError(error, { panelDiagnostics })
         logBag.error_code = mapped.loggedCode || mapped.body.error.code
-        logBag.error_message = mapped.body.error.message
+        logBag.error_message = mapped.logMessage || mapped.body.error.message
         if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
         if (mapped.logFields?.error_details) logBag.error_details = mapped.logFields.error_details
         logBag.final_state = 'failed'
@@ -4195,9 +4243,11 @@ export function createGeminiPublicHandler({
         return
       }
       observeGeminiError(error)
-      const mapped = publicError(error)
+      const panelDiagnostics =
+        req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+      const mapped = publicError(error, { panelDiagnostics })
       logBag.error_code = mapped.loggedCode || mapped.body.error.code
-      logBag.error_message = mapped.body.error.message
+      logBag.error_message = mapped.logMessage || mapped.body.error.message
       if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
       if (mapped.logFields?.error_details) logBag.error_details = mapped.logFields.error_details
       logBag.final_state = 'failed'

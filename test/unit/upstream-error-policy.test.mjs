@@ -1456,3 +1456,59 @@ test('deterministic request-schema 400s stop without tripping unit circuits', ()
     assert.equal(shouldContinue(policy), false, label)
   }
 })
+
+test('Requirement 4: 503 local storage / WAL / queue faults route on worker without account overload cooldown', () => {
+  const now = 1_700_000_000_000
+  for (const [label, body, expectedReason, expectedCircuit] of [
+    [
+      'continuation_storage_error',
+      { error: { type: 'continuation_storage_error', message: 'ENOSPC: no space left on device' } },
+      'continuation_storage_error',
+      true,
+    ],
+    [
+      'tool_grant_wal_503_overloaded',
+      { error: { type: 'overloaded_error', message: 'append tool grant WAL failed: disk is full' } },
+      'tool_grant_storage_error',
+      true,
+    ],
+    [
+      'generic_disk_full',
+      { error: { type: 'api_error', message: 'sqlite_full: database or disk is full' } },
+      'storage_unavailable',
+      true,
+    ],
+    [
+      'runtime_queue_full',
+      { error: { type: 'overloaded_error', message: 'runtime queue is full' } },
+      'runtime_queue_full',
+      undefined,
+    ],
+  ]) {
+    const policy = classifyUpstreamResult({ status: 503, body }, { model: 'claude-sonnet-5', now })
+    assert.equal(policy.scope, 'worker', label)
+    assert.equal(policy.action, 'continue', label)
+    assert.equal(policy.reason, expectedReason, label)
+    assert.equal(policy.retrySameAccount, false, label)
+    assert.equal(policy.cooldownUntil, null, label)
+    assert.equal(policy.circuit, expectedCircuit, label)
+  }
+
+  const genuineOverload = classifyUpstreamResult(
+    { status: 503, body: { error: { type: 'overloaded_error', message: 'upstream overloaded' } } },
+    { model: 'claude-sonnet-5', now },
+  )
+  assert.equal(genuineOverload.scope, 'provider')
+  assert.equal(genuineOverload.reason, 'provider_overloaded')
+  assert.equal(genuineOverload.cooldownUntil, null)
+  assert.equal(genuineOverload.circuit, true)
+
+  const generic503 = classifyUpstreamResult(
+    { status: 503, body: { error: { type: 'api_error', message: 'upstream down' } } },
+    { model: 'claude-sonnet-5', now },
+  )
+  assert.equal(generic503.scope, 'provider')
+  assert.equal(generic503.reason, 'upstream_server_error')
+  assert.equal(generic503.cooldownUntil, null)
+  assert.equal(generic503.circuit, true)
+})

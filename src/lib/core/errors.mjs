@@ -75,10 +75,22 @@ export const ErrorCode = {
   UPSTREAM_EMPTY_STREAM: 'upstream_empty_stream',
   CLI_ERROR: 'cli_error',
   KERNEL_UNAVAILABLE: 'kernel_unavailable',
+  WRAP_CONNECTION_ERROR: 'wrap_connection_error',
   SLOT_OAUTH_UNAVAILABLE: 'slot_oauth_unavailable',
   CLUSTER_SLOT_RECONNECTING: 'cluster_slot_reconnecting',
   CLUSTER_DELIVERY_UNCONFIRMED: 'cluster_delivery_unconfirmed',
   KERNEL_ERROR: 'kernel_error',
+  CONTINUATION_STORAGE_ERROR: 'continuation_storage_error',
+  TOOL_GRANT_STORAGE_ERROR: 'tool_grant_storage_error',
+  STORAGE_UNAVAILABLE: 'storage_unavailable',
+  RUNTIME_QUEUE_FULL: 'runtime_queue_full',
+  RUNTIME_QUEUE_TIMEOUT: 'runtime_queue_timeout',
+  SLOT_BUSY: 'slot_busy',
+  WORKER_PROCESS_EXIT: 'worker_process_exit',
+  PROVIDER_OVERLOADED: 'provider_overloaded',
+  UPSTREAM_SERVER_ERROR: 'upstream_server_error',
+  NO_AVAILABLE_ACCOUNT: 'no_available_account',
+  SCHEDULER_UNAVAILABLE: 'scheduler_unavailable',
   FABLE_REQUIRES_MAX: 'fable_requires_max',
   NATIVE_HANDOFF_MISSING: 'native_handoff_missing',
   NATIVE_HANDOFF_INVALID: 'native_handoff_invalid',
@@ -134,6 +146,7 @@ export const CLIENT_POOL_BUSY_MESSAGE = '号池负载过高，稍后再试'
 export const CLIENT_POOL_UNAVAILABLE_MESSAGE = '号池当前没有可用账号'
 export const CLIENT_POOL_RATE_LIMITED_MESSAGE = '号池账号均被上游限流，稍后再试'
 export const CLIENT_POOL_FABLE_RATE_LIMITED_MESSAGE = '号池中暂无可用 Fable 额度，请等待额度重置'
+export const CLIENT_OVERLOAD_429_MESSAGE = '负载过高稍后重试'
 
 /**
  * Capacity: every eligible seat stayed busy until the bounded wait ran out, the
@@ -592,6 +605,298 @@ export function sanitizeErrorToken(value, maxLen = 128) {
   return trimmed
 }
 
+/** Bounded single-line diagnostic summary sanitizer (redacts secret prefixes; keeps readable descriptions). */
+export function sanitizeErrorSummary(value, maxLen = 200) {
+  if (typeof value !== 'string') return null
+  const cleaned = value
+    .replace(/(?:Bearer|sk-(?:ant|kin|vm)-|AIza|eyJ)[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return null
+  const limit = Math.min(240, Math.max(16, Number(maxLen) || 200))
+  return cleaned.length > limit ? `${cleaned.slice(0, limit - 3)}...` : cleaned
+}
+
+const DISK_IO_ERROR_RE =
+  /(?:\bENOSPC\b|\bEROFS\b|\bEIO\b|no space left|disk(?:\s+is)?\s+full|read-only file system|unable to open database file|database or disk is full|sqlite_full|i\/o error)/i
+const TOOL_GRANT_WAL_RE =
+  /(?:tool[_ -]?grant.*(?:wal|append|persist|storage|disk|enospc|no space|read-only|i\/o|sqlite|write)|wal.*tool[_ -]?grant|append tool grant|failed to record tool grant|tool_grant_wal_error|tool_grant_storage_error)/i
+const CONTINUATION_STORAGE_RE = /(?:continuation_storage_error|continuation[_ -]?storage)/i
+const RUNTIME_QUEUE_RE =
+  /runtime queue (timeout|is full)|(?:^|[^a-z])(runtime_queue_timeout|runtime_queue_full|queue_full|queue_timeout)(?:[^a-z]|$)/i
+
+function rawMessageFromErrorInput({ body = null, providerResult = null, message = null } = {}) {
+  const parts = []
+  for (const candidate of [
+    message,
+    body?.error?.message,
+    typeof body?.error === 'string' ? body.error : null,
+    body?.message,
+    body?.raw,
+    providerResult?.error?.message,
+    typeof providerResult?.error === 'string' ? providerResult.error : null,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim()) parts.push(candidate.trim())
+  }
+  return parts.join(' ').trim()
+}
+
+function appendSafeDetail(baseSummary, rawMsg) {
+  const safe = sanitizeErrorSummary(rawMsg, 120)
+  if (!safe) return baseSummary
+  if (safe.toLowerCase().includes(baseSummary.toLowerCase())) return safe
+  return sanitizeErrorSummary(`${baseSummary}: ${safe}`, 200)
+}
+
+/**
+ * SSOT classifier for 503 and local slot/storage/overload sub-categories.
+ * Ensures upstream failover decisions, `request_attempts`, `usage_logs`,
+ * and structured logs share one exact sub-category & root-cause taxonomy.
+ */
+export function classify503Subcategory({
+  status = null,
+  body = null,
+  providerResult = null,
+  code = null,
+  upstreamType = null,
+  message = null,
+  policyReason = null,
+} = {}) {
+  const numStatus = status == null ? null : Number(status)
+  if (numStatus !== null && Number.isFinite(numStatus) && numStatus > 0 && numStatus < 500) {
+    return null
+  }
+  const errCode = sanitizeErrorToken(code ?? body?.error?.code ?? providerResult?.error?.code, 128) || ''
+  const upType = sanitizeErrorToken(upstreamType ?? upstreamErrorType(body) ?? providerResult?.error?.type, 128) || ''
+  const reason = sanitizeErrorToken(policyReason ?? body?.error?.details?.reason, 128) || ''
+  const combinedMsg = rawMessageFromErrorInput({ body, providerResult, message })
+  const hay = `${errCode} ${upType} ${reason} ${combinedMsg}`.trim()
+
+  if (
+    errCode === 'continuation_storage_error' ||
+    upType === 'continuation_storage_error' ||
+    CONTINUATION_STORAGE_RE.test(hay)
+  ) {
+    const isDisk = DISK_IO_ERROR_RE.test(combinedMsg)
+    return {
+      subCategory: ErrorCode.CONTINUATION_STORAGE_ERROR,
+      rootCause: appendSafeDetail(
+        isDisk
+          ? 'CRAG continuation storage unavailable (disk full or I/O error)'
+          : 'CRAG continuation storage error on slot',
+        combinedMsg,
+      ),
+      source: 'local_slot_storage',
+      scope: 'worker',
+      circuit: true,
+      retrySameAccount: false,
+    }
+  }
+
+  if (
+    errCode === 'tool_grant_wal_error' ||
+    errCode === 'tool_grant_storage_error' ||
+    upType === 'tool_grant_wal_error' ||
+    upType === 'tool_grant_storage_error' ||
+    TOOL_GRANT_WAL_RE.test(hay)
+  ) {
+    return {
+      subCategory: ErrorCode.TOOL_GRANT_STORAGE_ERROR,
+      rootCause: appendSafeDetail('Tool grant WAL / storage unavailable (disk full or I/O error)', combinedMsg),
+      source: 'local_slot_storage',
+      scope: 'worker',
+      circuit: true,
+      retrySameAccount: false,
+    }
+  }
+
+  if (errCode === 'storage_unavailable' || upType === 'storage_unavailable' || DISK_IO_ERROR_RE.test(hay)) {
+    return {
+      subCategory: ErrorCode.STORAGE_UNAVAILABLE,
+      rootCause: appendSafeDetail(
+        'Slot disk or local storage unavailable (disk full / read-only / I/O error)',
+        combinedMsg,
+      ),
+      source: 'local_slot_storage',
+      scope: 'worker',
+      circuit: true,
+      retrySameAccount: false,
+    }
+  }
+
+  const queueMatch = RUNTIME_QUEUE_RE.exec(hay)
+  if (
+    errCode === 'runtime_queue_timeout' ||
+    errCode === 'runtime_queue_full' ||
+    reason === 'runtime_queue_timeout' ||
+    reason === 'runtime_queue_full' ||
+    queueMatch
+  ) {
+    const isTimeout =
+      errCode === 'runtime_queue_timeout' ||
+      reason === 'runtime_queue_timeout' ||
+      (queueMatch && /timeout/i.test(queueMatch[1] || queueMatch[2] || ''))
+    return {
+      subCategory: isTimeout ? ErrorCode.RUNTIME_QUEUE_TIMEOUT : ErrorCode.RUNTIME_QUEUE_FULL,
+      rootCause: isTimeout
+        ? 'Slot runtime request queue timed out waiting for free seat'
+        : 'Slot runtime request queue is full',
+      source: 'local_kernel_queue',
+      scope: 'worker',
+      circuit: false,
+      retrySameAccount: false,
+    }
+  }
+
+  if (errCode === 'slot_busy' || reason === 'slot_busy' || /no free slot|slot_busy/i.test(hay)) {
+    return {
+      subCategory: ErrorCode.SLOT_BUSY,
+      rootCause: 'Slot worker has no free concurrency seat',
+      source: 'local_slot_worker',
+      scope: 'worker',
+      circuit: false,
+      retrySameAccount: false,
+    }
+  }
+
+  if (
+    errCode === 'worker_process_exit' ||
+    reason === 'worker_process_exit' ||
+    upType === 'process_error' ||
+    /(?:exit(?:ed| code)?|sigkill|sigterm|sigabrt|killed|process exited|spawn .* (?:enoent|eacces)|crag.*(?:died|crashed))/i.test(
+      hay,
+    )
+  ) {
+    return {
+      subCategory: ErrorCode.WORKER_PROCESS_EXIT,
+      rootCause: appendSafeDetail('Slot worker process exited unexpectedly', combinedMsg),
+      source: 'local_slot_worker',
+      scope: 'worker',
+      circuit: true,
+      retrySameAccount: false,
+    }
+  }
+
+  if (errCode === ErrorCode.SCHEDULER_UNAVAILABLE || reason === 'scheduler_unavailable') {
+    return {
+      subCategory: ErrorCode.SCHEDULER_UNAVAILABLE,
+      rootCause: appendSafeDetail('Scheduler runtime is unavailable', combinedMsg),
+      source: 'local_scheduler',
+      scope: 'worker',
+      circuit: false,
+      retrySameAccount: false,
+    }
+  }
+
+  if (
+    errCode === ErrorCode.KERNEL_UNAVAILABLE ||
+    errCode === 'wrap_connection_error' ||
+    errCode === ErrorCode.SLOT_OAUTH_UNAVAILABLE ||
+    errCode === ErrorCode.CLUSTER_SLOT_RECONNECTING
+  ) {
+    const defaults = {
+      kernel_unavailable: 'Slot kernel is unavailable or unreachable',
+      wrap_connection_error: 'Wrap CLI socket/bridge connection error',
+      slot_oauth_unavailable: 'Slot OAuth credential is unavailable',
+      cluster_slot_reconnecting: 'Remote cluster slot bridge is reconnecting',
+    }
+    return {
+      subCategory: errCode,
+      rootCause: appendSafeDetail(defaults[errCode], combinedMsg),
+      source: 'local_slot_transport',
+      scope: 'worker',
+      circuit: false,
+      retrySameAccount: false,
+    }
+  }
+
+  if (
+    errCode === 'no_available_account' ||
+    errCode === ErrorCode.POOL_UNAVAILABLE ||
+    errCode === 'account_pool_exhausted' ||
+    errCode === 'api_pool_exhausted' ||
+    /no eligible.*accounts? remain|no available account/i.test(combinedMsg)
+  ) {
+    return {
+      subCategory: errCode === 'no_available_account' ? ErrorCode.NO_AVAILABLE_ACCOUNT : ErrorCode.POOL_UNAVAILABLE,
+      rootCause: 'No available account remaining in eligible pool',
+      source: 'pool_scheduler',
+      scope: 'pool',
+      circuit: false,
+      retrySameAccount: false,
+    }
+  }
+
+  if (
+    numStatus === 503 &&
+    (upType === 'overloaded_error' ||
+      errCode === 'overloaded_error' ||
+      errCode === 'server_is_overloaded' ||
+      reason === 'provider_overloaded' ||
+      /overload|capacity/i.test(hay))
+  ) {
+    return {
+      subCategory: ErrorCode.PROVIDER_OVERLOADED,
+      rootCause: appendSafeDetail('Upstream or runtime overloaded (HTTP 503)', combinedMsg),
+      source: 'upstream_provider',
+      scope: 'provider',
+      circuit: false,
+      retrySameAccount: true,
+    }
+  }
+
+  if (numStatus === 503 || reason === 'upstream_server_error') {
+    const explicitSafe = errCode && !['upstream_error', 'error', 'api_error'].includes(errCode) ? errCode : null
+    return {
+      subCategory: explicitSafe || ErrorCode.UPSTREAM_SERVER_ERROR,
+      rootCause: appendSafeDetail('Upstream server unavailable (HTTP 503)', combinedMsg),
+      source: 'upstream_provider',
+      scope: 'provider',
+      circuit: false,
+      retrySameAccount: true,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Standard end-user 429 overload response used on non-diagnostic client inference routes.
+ */
+export function makeClientOverload429Error({
+  requestId = null,
+  retryAfterSec = 1,
+  code = ErrorCode.UPSTREAM_OVERLOADED,
+  details = undefined,
+} = {}) {
+  const parsedRetry = Number(retryAfterSec)
+  return {
+    ...makeError({
+      type: ErrorType.OVERLOADED,
+      code: sanitizeErrorToken(code, 128) || ErrorCode.UPSTREAM_OVERLOADED,
+      message: CLIENT_OVERLOAD_429_MESSAGE,
+      status: 429,
+      ...(details ? { details } : {}),
+      request_id: requestId,
+    }),
+    retryAfterSec: Number.isFinite(parsedRetry) && parsedRetry >= 1 ? Math.ceil(parsedRetry) : 1,
+  }
+}
+
+/**
+ * Rewrite an outbound 503 response at non-diagnostic client inference boundaries
+ * to HTTP 429 (`负载过高稍后重试`), preserving diagnostic/panel/admin callers.
+ */
+export function rewriteClient503To429(mapped, { panelDiagnostics = false } = {}) {
+  if (panelDiagnostics || !mapped || mapped.status !== 503) return mapped
+  return makeClientOverload429Error({
+    requestId: mapped.body?.error?.request_id ?? null,
+    retryAfterSec: mapped.retryAfterSec || 1,
+    code: mapped.body?.error?.code || ErrorCode.UPSTREAM_OVERLOADED,
+  })
+}
+
 function sanitizeInterruptedAt(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value)
   if (typeof value === 'string') {
@@ -658,6 +963,10 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   if (u400Category) out.upstream_400_category = u400Category
   const u400Action = sanitizeErrorToken(src.upstream_400_action, 32)
   if (u400Action) out.upstream_400_action = u400Action
+  const subCategory = sanitizeErrorToken(src.sub_category ?? src.error_subcategory, 64)
+  if (subCategory) out.sub_category = subCategory
+  const rootCause = sanitizeErrorSummary(src.root_cause, 200)
+  if (rootCause) out.root_cause = rootCause
   for (const [key, value] of Object.entries(src)) {
     if (!/^jev_score_[a-z][a-z0-9_-]{0,31}$/.test(key)) continue
     const num = Number(value)
@@ -669,6 +978,9 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
     const compact = {}
     for (const key of [
       'upstream_type',
+      'sub_category',
+      'root_cause',
+      'source',
       'retryable',
       'reason',
       'prior_reason',
@@ -685,29 +997,46 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
     ]) {
       if (Object.hasOwn(out, key)) compact[key] = out[key]
     }
+    if (Buffer.byteLength(JSON.stringify(compact), 'utf8') > ERROR_DETAILS_MAX_BYTES && compact.root_cause) {
+      compact.root_cause = sanitizeErrorSummary(compact.root_cause, 96)
+    }
     return Object.keys(compact).length ? compact : null
   }
   return out
 }
 
+const GENERIC_503_REPLACEABLE_CODES = new Set([
+  ErrorCode.UPSTREAM_ERROR,
+  ErrorCode.OVERLOADED,
+  'overloaded_error',
+  'api_error',
+  'server_error',
+  'upstream_server_error',
+])
+
 /**
  * Resolve logged `error_code` without letting a generic `'upstream_error'` fallback
  * hide a more specific mapped code or upstream error type (e.g. CRAG 409
- * `partial_provider_output_nonretryable` or 410 `upstream_invalid_request`).
+ * `partial_provider_output_nonretryable` or 410 `upstream_invalid_request`, or
+ * 503 sub-categories such as `continuation_storage_error` / `tool_grant_storage_error`).
  */
 export function resolveLoggedErrorCode({
   explicitCode = null,
   mappedCode = null,
   upstreamType = null,
   fallbackCode = null,
+  subCategory = null,
 } = {}) {
   const explicit = sanitizeErrorToken(explicitCode, 128)
   const mapped = sanitizeErrorToken(mappedCode, 128)
   const upType = sanitizeErrorToken(upstreamType, 128)
   const fallback = sanitizeErrorToken(fallbackCode, 128)
+  const sub = sanitizeErrorToken(subCategory, 64)
   if (mapped === ErrorCode.REFUSAL_GUARD || mapped === ErrorCode.THIRD_PARTY_CLIENT) return mapped
+  if (sub && (!explicit || GENERIC_503_REPLACEABLE_CODES.has(explicit))) return sub
   if (explicit) return explicit
   if (mapped && mapped !== ErrorCode.UPSTREAM_ERROR) return mapped
+  if (sub) return sub
   if (upType && !GENERIC_UPSTREAM_TYPES.has(upType)) return upType
   if (fallback && fallback !== ErrorCode.UPSTREAM_ERROR) return fallback
   return mapped || fallback || null
@@ -717,9 +1046,10 @@ export function resolveLoggedErrorCode({
  * Extract safe `upstream_type` and allowlisted scalar `error_details` from a hop
  * result (and optional mapped client error) for normal-mode logs and attempts.
  */
-export function extractErrorLogFields(result = null, mappedError = null) {
+export function extractErrorLogFields(result = null, mappedError = null, policy = null) {
   const body = result?.body
   const status = mappedError?.status ?? result?.status ?? null
+  const rawStatus = result?.status ?? mappedError?.status ?? null
   const rawType = sanitizeErrorToken(upstreamErrorType(body), 128)
   const mappedDetails =
     mappedError?.body?.error?.details &&
@@ -759,6 +1089,31 @@ export function extractErrorLogFields(result = null, mappedError = null) {
     ) {
       delete candidate.retryable
     }
+  }
+
+  const subInfo = classify503Subcategory({
+    status: rawStatus,
+    body,
+    providerResult: result?.providerResult,
+    code: body?.error?.code ?? mappedError?.body?.error?.code,
+    upstreamType,
+    policyReason: policy?.reason ?? candidate.reason,
+  })
+  if (
+    subInfo &&
+    (Number(rawStatus) === 503 ||
+      Number(status) === 503 ||
+      subInfo.subCategory === ErrorCode.CONTINUATION_STORAGE_ERROR ||
+      subInfo.subCategory === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||
+      subInfo.subCategory === ErrorCode.STORAGE_UNAVAILABLE ||
+      subInfo.subCategory === ErrorCode.RUNTIME_QUEUE_FULL ||
+      subInfo.subCategory === ErrorCode.RUNTIME_QUEUE_TIMEOUT ||
+      subInfo.subCategory === ErrorCode.SLOT_BUSY ||
+      subInfo.subCategory === ErrorCode.WORKER_PROCESS_EXIT)
+  ) {
+    if (!candidate.sub_category) candidate.sub_category = subInfo.subCategory
+    if (!candidate.root_cause) candidate.root_cause = subInfo.rootCause
+    if (!candidate.source && subInfo.source) candidate.source = subInfo.source
   }
 
   return {
@@ -1033,7 +1388,49 @@ export function mapUpstreamError(status, body, headers = {}) {
     })
   }
 
-  if (status === 529 || upType === 'overloaded_error') {
+  const sub503 =
+    status === 503 ||
+    inboundCode === ErrorCode.CONTINUATION_STORAGE_ERROR ||
+    upType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
+    inboundCode === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||
+    inboundCode === 'tool_grant_wal_error' ||
+    inboundCode === ErrorCode.STORAGE_UNAVAILABLE
+      ? classify503Subcategory({ status, body, code: inboundCode, upstreamType: upType, message: msg })
+      : null
+  if (sub503) {
+    const isOverloadOrLocal503 =
+      sub503.source === 'local_slot_storage' ||
+      sub503.source === 'local_kernel_queue' ||
+      sub503.subCategory === ErrorCode.WORKER_PROCESS_EXIT ||
+      sub503.subCategory === ErrorCode.PROVIDER_OVERLOADED
+    const retryAfterSec = isOverloadOrLocal503 ? retryAfterSeconds(headers['retry-after']) || 1 : undefined
+    return {
+      ...makeError({
+        type: isOverloadOrLocal503 ? ErrorType.OVERLOADED : ErrorType.UPSTREAM,
+        code: sub503.subCategory,
+        message:
+          sub503.source === 'local_slot_storage' ||
+          sub503.source === 'local_kernel_queue' ||
+          sub503.subCategory === ErrorCode.WORKER_PROCESS_EXIT
+            ? sub503.rootCause
+            : String(msg),
+        status: 503,
+        details: {
+          source: sub503.source,
+          sub_category: sub503.subCategory,
+          root_cause: sub503.rootCause,
+          upstream_type: upType,
+          upstream_status: status || 503,
+          ...(body?.error?.upstream_code ? { upstream_code: body.error.upstream_code } : {}),
+          ...(!isOverloadOrLocal503 ? terminalRelayDetails(status, body) : {}),
+        },
+        request_id,
+      }),
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+    }
+  }
+
+  if (status === 529 || (status !== 503 && upType === 'overloaded_error')) {
     return {
       ...makeError({
         type: ErrorType.OVERLOADED,
@@ -1169,6 +1566,14 @@ const STRICT_LOCAL_GATEWAY_CODES = new Set([
   'crag_prompt_too_large',
   'pool_forbidden',
   'pool_unavailable',
+  'no_available_account',
+  'continuation_storage_error',
+  'tool_grant_storage_error',
+  'tool_grant_wal_error',
+  'storage_unavailable',
+  'runtime_queue_full',
+  'runtime_queue_timeout',
+  'worker_process_exit',
 ])
 
 const SEMANTIC_TYPE_STATUS = Object.freeze({
@@ -1201,11 +1606,15 @@ export function passthroughUpstreamError(status, body, headers = {}) {
     (typeof body?.message === 'string' ? body.message : null) ??
     (typeof body?.raw === 'string' ? body.raw : null) ??
     null
+  const inboundType = String(body?.error?.type || '')
   if (
     /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
       inboundCode,
     ) ||
     STRICT_LOCAL_GATEWAY_CODES.has(inboundCode) ||
+    inboundType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
+    inboundType === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||
+    inboundType === 'tool_grant_wal_error' ||
     isClientCancelledCode(inboundCode, rawMsg) ||
     (inboundCode === ErrorCode.REFUSAL_GUARD && body?.error?.details?.blocked_by !== 'upstream')
   ) {

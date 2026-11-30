@@ -802,7 +802,7 @@ export function CreateVmForm({
         summaryCaution={d.memory === '256m' || d.memory === '512m'}
         hint={
           kvm
-            ? '固化到槽位，开机后不变。'
+            ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
             : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
         }
         action={

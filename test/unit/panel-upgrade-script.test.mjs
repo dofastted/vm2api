@@ -33,8 +33,15 @@ if (args[0] === 'compose') {
   console.log(process.env.SAME_CONTAINER === '1' ? 'old-id' : 'new-id')
 } else if (args[0] === 'exec') {
   const interactive = args[1] === '-i'
+  const fullCmd = args.slice(interactive ? 3 : 2)
   const cmd = args.slice(interactive ? 4 : 3)
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
+    process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
   if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
+    process.exit(process.env.FAIL_VM_MAINTAIN === '1' ? 1 : 0)
+  }
   const result = spawnSync(process.execPath, cmd, { stdio: 'inherit' })
   process.exit(result.status ?? 1)
 } else { process.exit(2) }
@@ -342,4 +349,29 @@ test('panel upgrade preserves unmigrated SQLite installs instead of flipping the
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('panel upgrade runs unified vm-maintain remediation when present and fails if remediation fails', async () => {
+  const okRun = await runUpgrade({ source: false, env: { HAS_VM_MAINTAIN: '1' } })
+  assert.equal(okRun.code, 0, okRun.stderr)
+  const maintainCall = okRun.calls.find(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/vm-maintain.mjs'),
+  )
+  assert.ok(maintainCall, 'expected vm-maintain.mjs call after fleet-services.mjs')
+  assert.deepEqual(maintainCall.slice(0, 7), [
+    'exec',
+    'custom-control',
+    'node',
+    '/opt/vm2api/scripts/vm-maintain.mjs',
+    '/opt/vm2api',
+    '--apply',
+    '--components=inventory,config,disk,runtime,circuit',
+  ])
+
+  const failRun = await runUpgrade({
+    source: false,
+    env: { HAS_VM_MAINTAIN: '1', FAIL_VM_MAINTAIN: '1' },
+  })
+  assert.equal(failRun.code, 1)
+  assert.match(failRun.stderr, /VM maintenance\/disk remediation failed/)
 })

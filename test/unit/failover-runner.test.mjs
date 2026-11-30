@@ -3649,3 +3649,75 @@ test('terminal switchNode errors (422 poison_abort, 403 pool_forbidden, 429 sess
     assert.equal(result.body.error.code, tc.code, tc.code)
   }
 })
+
+test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error record exact sub-category in request_attempts and Rust server5xx report', async () => {
+  const completedAttempts = []
+  const switchFailures = []
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const schedulerRuntime = {
+    ...baseRt,
+    async switchNode(params, opts) {
+      if (params?.failure) switchFailures.push(params.failure)
+      return baseRt.switchNode(params, opts)
+    },
+  }
+  const attemptsRepo = {
+    begin() {},
+    complete(reqId, attemptNo, data) {
+      completedAttempts.push({ reqId, attemptNo, data })
+    },
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime,
+    attemptsRepo,
+    config: { max_attempts: 2, max_account_switches: 2, same_account_retry_delay_ms: 0 },
+  })
+  let hop = 0
+  const res = await runner.run({
+    requestId: 'req-503-subcat',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    model: 'claude-sonnet-test',
+    callAttempt: async () => {
+      hop += 1
+      if (hop === 1) {
+        return {
+          ok: false,
+          status: 503,
+          body: {
+            type: 'error',
+            error: {
+              type: 'continuation_storage_error',
+              message: 'ENOSPC: no space left on device',
+            },
+          },
+        }
+      }
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          type: 'error',
+          error: {
+            type: 'overloaded_error',
+            message: 'append tool grant WAL failed: disk full',
+          },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, false)
+  assert.equal(completedAttempts.length, 2)
+  assert.equal(completedAttempts[0].data.errorCode, 'continuation_storage_error')
+  assert.equal(completedAttempts[0].data.errorDetails.sub_category, 'continuation_storage_error')
+  assert.match(completedAttempts[0].data.errorDetails.root_cause, /continuation storage unavailable/i)
+  assert.equal(completedAttempts[1].data.errorCode, 'tool_grant_storage_error')
+  assert.equal(completedAttempts[1].data.errorDetails.sub_category, 'tool_grant_storage_error')
+  assert.match(completedAttempts[1].data.errorDetails.root_cause, /Tool grant WAL/i)
+
+  assert.equal(switchFailures.length >= 1, true)
+  assert.equal(switchFailures[0].http_status, 503)
+  assert.equal(switchFailures[0].error_class, 'server5xx')
+  assert.equal(switchFailures[0].error_signature, 'continuation_storage_error')
+})

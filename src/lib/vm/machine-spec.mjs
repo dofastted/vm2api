@@ -28,6 +28,11 @@ export const VM_CPU_MODELS = Object.freeze([
   'Haswell-noTSX-IBRS',
 ])
 
+export const VM_DISK_GB_MIN = 1
+export const VM_DISK_GB_MAX = 200
+export const VM_DISK_GB_DEFAULT = 1
+export const VM_DISK_GB_MAX_TIER = 2
+
 export const VM_CONFIG_DEFAULTS = Object.freeze({
   default_platform: 'anthropic',
   default_dataplane: 'wrap',
@@ -37,7 +42,7 @@ export const VM_CONFIG_DEFAULTS = Object.freeze({
   default_locale: 'en_US.UTF-8',
   memory: '512m',
   vcpus: 2,
-  disk_gb: 20,
+  disk_gb: VM_DISK_GB_DEFAULT,
   cpu_model: 'host',
   smbios: Object.freeze({
     manufacturer: 'Dell Inc.',
@@ -206,9 +211,7 @@ function invalidField(field, message) {
 
 export function normalizeVmConfig(raw) {
   const src = isPlainObject(raw) ? raw : {}
-  const default_platform = platformOk(src.default_platform)
-    ? src.default_platform
-    : VM_CONFIG_DEFAULTS.default_platform
+  const default_platform = platformOk(src.default_platform) ? src.default_platform : VM_CONFIG_DEFAULTS.default_platform
   const normalizedKernel = kernelOk(src.default_kernel)
     ? normalizeKernelValue(src.default_kernel)
     : VM_CONFIG_DEFAULTS.default_kernel
@@ -216,24 +219,14 @@ export function normalizeVmConfig(raw) {
     default_platform === 'openai' && normalizedKernel === 'crag-debian13'
       ? VM_CONFIG_DEFAULTS.default_kernel
       : normalizedKernel
-  const rawDataplane = dataplaneOk(src.default_dataplane)
-    ? src.default_dataplane
-    : VM_CONFIG_DEFAULTS.default_dataplane
+  const rawDataplane = dataplaneOk(src.default_dataplane) ? src.default_dataplane : VM_CONFIG_DEFAULTS.default_dataplane
   const default_dataplane =
-    default_platform === 'openai'
-      ? 'wrap'
-      : default_kernel === 'crag-debian13'
-        ? 'crag'
-        : rawDataplane
-  const default_region = regionOk(src.default_region)
-    ? src.default_region.trim()
-    : VM_CONFIG_DEFAULTS.default_region
-  const default_locale = localeOk(src.default_locale)
-    ? src.default_locale.trim()
-    : VM_CONFIG_DEFAULTS.default_locale
+    default_platform === 'openai' ? 'wrap' : default_kernel === 'crag-debian13' ? 'crag' : rawDataplane
+  const default_region = regionOk(src.default_region) ? src.default_region.trim() : VM_CONFIG_DEFAULTS.default_region
+  const default_locale = localeOk(src.default_locale) ? src.default_locale.trim() : VM_CONFIG_DEFAULTS.default_locale
   const memory = memoryOk(src.memory) ? String(src.memory).trim().toLowerCase() : VM_CONFIG_DEFAULTS.memory
   const vcpus = isIntInRange(src.vcpus, 1, 16) ? src.vcpus : VM_CONFIG_DEFAULTS.vcpus
-  const disk_gb = isIntInRange(src.disk_gb, 10, 200) ? src.disk_gb : VM_CONFIG_DEFAULTS.disk_gb
+  const disk_gb = isIntInRange(src.disk_gb, VM_DISK_GB_MIN, VM_DISK_GB_MAX) ? src.disk_gb : VM_CONFIG_DEFAULTS.disk_gb
   const cpu_model = cpuModelOk(src.cpu_model) ? src.cpu_model : VM_CONFIG_DEFAULTS.cpu_model
   const default_runtime = runtimeOk(src.default_runtime) ? src.default_runtime : VM_CONFIG_DEFAULTS.default_runtime
   const mac_oui = macOuiOk(src.mac_oui) ? String(src.mac_oui).trim().toLowerCase() : VM_CONFIG_DEFAULTS.mac_oui
@@ -291,8 +284,11 @@ export function validateVmConfigPatch(patch) {
   if (Object.prototype.hasOwnProperty.call(patch, 'vcpus') && !isIntInRange(patch.vcpus, 1, 16)) {
     return invalidField('vcpus', '必须是 1 到 16 的整数')
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'disk_gb') && !isIntInRange(patch.disk_gb, 10, 200)) {
-    return invalidField('disk_gb', '必须是 10 到 200 的整数')
+  if (
+    Object.prototype.hasOwnProperty.call(patch, 'disk_gb') &&
+    !isIntInRange(patch.disk_gb, VM_DISK_GB_MIN, VM_DISK_GB_MAX)
+  ) {
+    return invalidField('disk_gb', `必须是 ${VM_DISK_GB_MIN} 到 ${VM_DISK_GB_MAX} 的整数`)
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'cpu_model') && !cpuModelOk(patch.cpu_model)) {
     return invalidField('cpu_model', `必须是 ${VM_CPU_MODELS.join('、')}`)
@@ -353,7 +349,27 @@ export function slotDockerCpus(vm) {
   return value
 }
 
-export function resolveMachineSpec({ config, overrides, runtime } = {}) {
+export function isMaxTierVm(vm) {
+  if (!vm || typeof vm !== 'object') return false
+  const c = vm.claude && typeof vm.claude === 'object' ? vm.claude : {}
+  const tier = String(c.account_tier || vm.account_tier || '')
+    .trim()
+    .toLowerCase()
+  if (tier === 'max') return true
+  const rlt = String(c.rate_limit_tier || vm.rate_limit_tier || '')
+    .trim()
+    .toLowerCase()
+  return /max_20x|max_5x|20x|5x/.test(rlt)
+}
+
+export function tierMinDiskGb(vmOrTier) {
+  if (typeof vmOrTier === 'string') {
+    return vmOrTier.trim().toLowerCase() === 'max' ? VM_DISK_GB_MAX_TIER : VM_DISK_GB_DEFAULT
+  }
+  return isMaxTierVm(vmOrTier) ? VM_DISK_GB_MAX_TIER : VM_DISK_GB_DEFAULT
+}
+
+export function resolveMachineSpec({ config, overrides, runtime, accountTier } = {}) {
   const base = normalizeVmConfig(config)
   if (overrides != null && !isPlainObject(overrides)) {
     throw invalidMachine('machine 必须是对象')
@@ -373,6 +389,7 @@ export function resolveMachineSpec({ config, overrides, runtime } = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, 'vcpus')) base.vcpus = patch.vcpus
     if (Object.prototype.hasOwnProperty.call(patch, 'disk_gb')) base.disk_gb = patch.disk_gb
   }
+  base.disk_gb = Math.max(base.disk_gb, tierMinDiskGb(accountTier))
   const brand = randomSmbios()
   return {
     memory: base.memory,
@@ -435,6 +452,13 @@ export function slotMemory(vm, routing) {
   const fromVm = vm?.machine?.memory
   if (memoryOk(fromVm)) return String(fromVm).trim().toLowerCase()
   return normalizeVmConfig(routing?.vm).memory
+}
+
+/** Effective writable disk size in GB: recorded/routing value, raised to 2 GB minimum for max tier. */
+export function slotDiskGb(vm, routing) {
+  const fromVm = vm?.machine?.disk_gb
+  const base = isIntInRange(fromVm, VM_DISK_GB_MIN, VM_DISK_GB_MAX) ? fromVm : normalizeVmConfig(routing?.vm).disk_gb
+  return Math.max(base, tierMinDiskGb(vm))
 }
 
 export function memoryMiB(str) {

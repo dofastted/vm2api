@@ -54,7 +54,7 @@ import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/cod
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
-import { ensureSlotSmbios } from './machine-spec.mjs'
+import { ensureSlotSmbios, VM_DISK_GB_MAX_TIER } from './machine-spec.mjs'
 
 export { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
 
@@ -273,9 +273,15 @@ export function persistAccountTier(projectRoot, vmId, tier, { source = null } = 
   if (source === 'profile' || source === 'usage') {
     ensureSlotSubscriptionType(path.join(projectRoot, 'vms', vmId, 'cli-home'), key, { source })
   }
-  if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source) return vm
+  const hasMachine = vm.machine && typeof vm.machine === 'object'
+  const currentDisk = Number.isInteger(vm.machine?.disk_gb) ? vm.machine.disk_gb : 0
+  const diskNeedsBump = key === 'max' && (hasMachine || vm.runtime?.type === 'kvm') && currentDisk < VM_DISK_GB_MAX_TIER
+  if (vm.claude.account_tier === key && (vm.claude.account_tier_source || null) === source && !diskNeedsBump) return vm
   vm.claude.account_tier = key
   vm.claude.account_tier_source = source
+  if (diskNeedsBump) {
+    vm.machine = { ...(hasMachine ? vm.machine : {}), disk_gb: VM_DISK_GB_MAX_TIER }
+  }
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(file, vm, { mode: 0o600 })
   return vm

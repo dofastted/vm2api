@@ -100,7 +100,7 @@ function runKvmEntryDryRun(tmp, extraEnv = {}) {
     KIN_KVM_GID: '1000',
     KIN_KVM_MEMORY_MB: '2048',
     KIN_KVM_VCPUS: '2',
-    KIN_KVM_DISK_GB: '20',
+    KIN_KVM_DISK_GB: '1',
     KIN_KVM_CPU_MODEL: 'host',
     KIN_KVM_MAC: '98:fa:9b:11:22:33',
     KIN_KVM_DISK_SERIAL: 'S649NX0T04123456',

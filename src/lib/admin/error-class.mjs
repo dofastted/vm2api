@@ -69,11 +69,27 @@ const CODE_MAP = {
   account_pool_exhausted: 'unavailable',
   api_pool_exhausted: 'unavailable',
   no_eligible_accounts: 'unavailable',
+  no_available_account: 'unavailable',
   pool_unavailable: 'unavailable',
+  agent_session_slot_unavailable: 'unavailable',
+  risk_route_unavailable: 'unavailable',
   server_overloaded: 'overloaded',
+  server_is_overloaded: 'overloaded',
+  overloaded_error: 'overloaded',
   upstream_overloaded: 'overloaded',
+  provider_overloaded: 'overloaded',
+  runtime_queue_full: 'overloaded',
+  runtime_queue_timeout: 'overloaded',
   slot_busy: 'overloaded',
-  // Kernel restarting / slot restore: platform side, not provider overload.
+  // Kernel / slot local storage / worker exit: platform side, not provider overload or rate limit.
+  continuation_storage_error: 'other',
+  tool_grant_storage_error: 'other',
+  tool_grant_wal_error: 'other',
+  storage_unavailable: 'other',
+  worker_process_exit: 'other',
+  scheduler_unavailable: 'other',
+  codex_kernel_unavailable: 'other',
+  gemini_host_unavailable: 'other',
   kernel_unavailable: 'other',
   restore_in_progress: 'other',
   wrap_connection_error: 'other',
@@ -90,6 +106,7 @@ const CODE_MAP = {
   oauth_need_reimport: 'credential',
   oauth_refresh_failed: 'credential',
   upstream_error: 'upstream',
+  upstream_server_error: 'upstream',
   distill_blocked: 'distill',
   refusal_guard: 'refusal',
   content_filter_refusal: 'refusal',
@@ -246,11 +263,13 @@ export function classifyRequestError(row = {}) {
   if (!isErrorRow(row)) return null
   const status = Number(row.status) || 0
   const code = String(row.error_code || '').trim()
+  const subCode = String(row.error_details?.sub_category || '').trim()
   const text = hay(row)
-  let id = CODE_MAP[code] || null
+  let id = CODE_MAP[code] || CODE_MAP[subCode] || null
 
   if (/signature|thinking block|skip_thought_signature|must contain thinking/.test(text)) id = 'signature'
   else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
+  else if (!id && /负载过高/.test(text)) id = 'overloaded'
   else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
   // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
   // feed only reads the refusal class, so the sentence wins over that code.
