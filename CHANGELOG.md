@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.323 — 2026-12-01 · custom-erofs KVM 槽位的许可证同步去掉热路径上的重复同步，并对 `license_invalid` 做一次退避重试
+
+- **KVM 许可证同步去重、刷新即推送、`license_invalid` 重试与对外脱敏（#2349，接管并取代 #2343；作者 dofastted，#2349 在其提交之上加了 2 个提交）**：
+  - **问题**（作者描述，我没有在真实 custom-erofs KVM 槽位上复现）：custom-erofs KVM 槽位每次推理都触发 `admitCragInference` → `publishLocalKvmCragLicense` → `kin-slot-agent`，因为没有摘要缓存和同内容跳过，每次都写 `sync-pending` 并重写 guest tmpfs 里的授权文件，高并发下 `crag-v2` 撞上竞态就偶发 `403 license_invalid`；面板 `status()` 与后台 `refreshExpired()` 写盘新权益后不会主动推给在线槽位；`license_invalid` 出现后没有重新核验与退避重试，原始报错直接透传给终端用户。
+  - **改动**（均读自合并后的代码）：
+    - `src/lib/vm/kvm-crag-subscription.mjs`：按 `(projectRoot, vm.id, container_id, started_at, mode)` 缓存已发布的摘要，并用 `rootGen` / `slotGen` 代际失效；命中缓存直接本地验签放行，不做 `docker inspect`、不发 RPC、不写 `sync-pending`；冷启动时用 `kin-slot-agent` 返回的只读 SHA-256 摘要跳过无变更重写；`docker/kin-kvm/guest/kin-slot-agent` 对内容一致的文件保留原 inode。
+    - `src/lib/vm/crag-subscription.mjs`：`syncOnlineBindings` 在 `status()`、`refreshExpired()`、`exclusive()` 收尾把更新推给在线本地 KVM、远端 KVM 与远端集群槽位；新增 `resyncSlotBinding` 供槽位遇 `license_invalid` 时按需核验并强制重推。
+    - `kernel-router.mjs`、`user-count-tokens.mjs`、`handle-agent-sessions.mjs`：在响应未提交给客户端时遇到 `license_invalid`，本地 `console.warn`（前缀 `[crag-license]`）、触发 `resyncCragLicense`、等待默认 5 秒（可用 `routing.inference.license_invalid_retry_delay_ms` 调整，限制在 0 到 30000 毫秒）后**重试一次**；一个请求内只重试一次（共享状态），客户端断开会立即取消等待。
+    - **对外脱敏**：对非诊断用户（包括 `strictPassthrough` 与 SSE 错误帧），所有 `license_invalid` 统一改成 HTTP 429 `overloaded_error`、`Retry-After` 至少 5 秒、文案为「负载过高稍后重试」；管理员面板诊断仍保留真实的 403 与明细。
+  - **我加的两个提交**：（1）`kernel-router.test.mjs` 新增「流已开始后遇到 `license_invalid` 不重试、不 resync」用例——重试的 4 个守卫里，`committed` 这一条手破后原有 108 个用例仍全部通过，会让客户端收到两段拼接的回答；（2）**修复 #2343 引入的 CI 失败**：`sleepWithAbort()` 对退避定时器做了 `unref`，在没有其它活动句柄的进程里 `await` 永不返回，`user-count-tokens` 的重试用例在 CI（Node 22）里被 `cancelledByParent` 取消。已去掉 `unref` 并新增回归用例。
+  - **验证**：合并最新 `dev` 后 `kin-slot-agent` Python 单测 11/11；`crag-subscription-license`、`crag-subscription`、`errors-map`、`kernel-router`、`kvm-crag-subscription-agent`、`rust-kernel-health`、`upstream-error-policy`、`user-count-tokens` 全部通过；编译 `kin-scheduler` 后 `npm run test:ci` 13/13；CI 在新 head 上通过。**CI 与生产是 Node 22，本地是 Node 24，所以 `unref` 问题在本地没有复现**；我用 `node:22-bookworm-slim` 容器复现了与 CI 逐字相同的取消，并验证去掉 `unref` 后通过。
+  - **已知边界与设计取舍**：
+    - **没有在 `ph24` 或真实 custom-erofs KVM 槽位上验证**，也不知道高并发下 `403 license_invalid` 的竞态是否真的因这些改动消失，需要部署后观察线上 `license_invalid` 与 `sync-pending` 指标。
+    - **真实过期或无效的许可证也会被对外显示成 429「负载过高」**：这个脱敏对竞态合适，但对持续性的许可证问题，终端用户和客户端的自动重试只会一直看到「过载」，要靠面板诊断与本地 `[crag-license]` 日志才能发现。
+    - `clusterDeliveryUnconfirmed` 守卫没有用例（单元夹具造不出集群 go-worker 响应）。
+    - `kernel-router.test.mjs` 在 Node 22 容器里有 1 个与本改动无关的失败（`kernel.json rename keeps the control-plane gid while adopting the slot uid`，容器内 root 加只读挂载的属主差异，加回或去掉 `unref` 都是同一条），我没有在非 root 环境复核。
+- 部署说明：含 `docker/kin-kvm/guest/kin-slot-agent` 的改动。**该 agent 随 `docker/kin-kvm` 镜像放在客机的 `/usr/local/sbin/kin-slot-agent`，由 `kin-guest-init` 启动；控制面升级不会改动已运行客机里的那一份，客机端的新行为（对内容一致的文件保留原 inode、返回只读摘要）要等客机用新镜像重新启动后才会出现，具体需要怎么操作我没有验证**；控制面其余部分（Node）随控制面升级生效，旧 agent 配新控制面时的行为我也没有验证。零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.322 — 2026-12-01 · 默认 CRAG 内核钉选到 4.0.5，并用测试锁住钉选一致性
 
 - **CRAG 默认钉选 4.0.4 → `payload-2026.11.30-crag-4.0.5`，并新增钉选一致性用例（#2345，接管并取代 #2337；作者 dofastted，#2345 在其提交之上加了 1 个测试提交）**：
