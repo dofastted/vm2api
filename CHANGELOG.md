@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.311 — 2026-11-30 · 离线扩容失败后不再截短镜像，改为标记待恢复并校验；配置巡检不再清除 `kernel_restart_pending`（更正 1.4.307 的失败重启说明）
+
+- **`vm-maintain` 离线扩容失败后保留镜像并强制恢复校验，配置巡检保留待重启标记（#2298，作者 DNAlec）**：
+  - **问题 1（扩容失败后截短镜像）**：`resizeSlotStateExt4` 与 `docker/kin-kvm/kin-kvm-entry` 的 `ensure_state_ext4` 在 `resize2fs` 失败后把镜像截回旧长度。`resize2fs` 失败前可能已经写入新的超级块，截短后超级块与设备长度不一致。维护者用真实 e2fsprogs 复现：让真实 `resize2fs` 写完元数据后再报告失败，`dev` 把 32 MiB 的镜像截短后，超级块仍声称 131072 块、设备只有 32768 块，此后 `e2fsck -f -p` 返回 4，第二次维护或启动的预检直接失败，镜像无法自愈（Node 函数与启动脚本两条路径结果一致）。注意：触发条件（`resize2fs` 在写完元数据后失败）没能用 SIGKILL 复现，只验证了它的后果。
+  - **修复 1**：失败后不再截短。扩容前写 `slot-state.ext4.resize-pending` 标记，成功并通过 `e2fsck -fn` 校验后才清除；即使镜像已达目标大小，只要标记存在，维护与启动都会先 `e2fsck -f -p` 再执行恢复；`vm-maintain` 的巡检会把它报为 `kvm_state_disk_resize_pending` 并计划恢复。`e2fsck` 预检只接受退出码 0 和 1；`defaultRun` 对非数字退出状态（超时被杀、命令不存在）的回退值由 `1` 改为 `-1`，否则超时的 `e2fsck` 会被当成“已修正错误”。
+  - **行为变化（更正 1.4.307 的说明）**：1.4.307 写道“扩容失败且槽位原本在运行时，先拉起再返回原错误”。现在只有两种失败出口会拉起槽位：（1）`e2fsck`/`resize2fs` 都找不到、也没有备用 KVM 镜像（`e2fsprogs_unavailable`），且此前没有未完成的恢复标记；（2）Docker helper 本身没能启动（`docker` 退出码 125/126/127），且此前没有未完成的恢复标记。其余出口（`e2fsck` 预检失败、`truncate`、`resize2fs`、扩容后的 `e2fsck` 校验失败、Docker helper 启动后失败或超时）一律不再自动重启槽位，其中 `e2fsck` 预检失败发生在写标记与改动磁盘之前，这样处理比必要的更保守。槽位会留在停止状态，等待下一次维护或启动做恢复校验，`install.sh upgrade` 自动执行的 `vm-maintain --apply` 在这种情况下仍以退出码 1 结束。
+  - **问题 2 / 修复 2**：1.4.306 起的配置巡检会无条件清除 `kernel_restart_pending`，这会丢掉后续内核同步所需的重试信号（`wrap-cli-runtime.mjs` 用它强制内核同步，`kernel-install.mjs` 与 `vm-registry.mjs` 各有自己的清除路径）。现在配置巡检保留它并报 `kernel_restart_pending`（`warn`），只计入告警数与 `--strict` 的退出码，不影响升级后自动 `--apply` 的成败。
+  - **验证与已知边界**：在最新 `dev` 合入后：`fleet-services` + `kvm-custom-guest` 29/29、`npm run test:ci` 229/229、8 个关联后端测试文件 133/133、部署侧 Python 全部通过、`bash -n kin-kvm-entry` 通过；对 8 个关键行为手破，6 处被自带用例拦下。**已知覆盖缺口**：`defaultRun` 的 `-1` 回退与 `e2fsck` 预检判定没有用例锁住（手破存活），已建议作者后续补一条注入 `e2fsck` 超时的用例。**未验证**：真实 `docker run`、真实 KVM 槽位上的故障恢复、`ph24`。`vm-maintain.mjs` 里夹带了 Biome 格式化带来的无关缩进改动，不影响行为。
+- 部署说明：控制面（Node）源码与 KVM 启动脚本 `docker/kin-kvm/kin-kvm-entry` 改动；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。`kin-kvm-entry` 随 KVM 运行镜像分发，新行为在槽位下一次启动时生效。本次发版不包含 `ph24` 部署。
+
 ## 1.4.310 — 2026-11-30 · 修复协议整流（非指令 `role: "system"` 后接 `user` 与 `compaction` 缺策略）、Beta 门控 400 误分类并钉选 CRAG 4.0.3（#2301）
 
 - **协议 400 修复、拒绝分类校准与 CRAG 4.0.3 钉选（#2301，关联内核 PR `dofastted/crag#50`）**：
