@@ -289,6 +289,59 @@ def test_resolve_latest_agy_manifest_and_upgrade_in_place():
         assert patched_paths == ["agy"]
 
 
+def test_agy_manifest_url_checks_each_reject_on_their_own():
+    """Every rule in the agy archive URL allowlist must reject independently (#2328 review)."""
+    good = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+
+    def resolve(url):
+        body = json.dumps({"version": "1.5.20", "url": url, "sha512": "a" * 128}).encode("utf-8")
+        return impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: body}))
+
+    assert resolve(good)["url"] == good
+    # Each variant violates exactly one rule, so removing any single check must fail this test.
+    variants = {
+        "host": good.replace("storage.googleapis.com", "evil.example"),
+        "scheme": good.replace("https://", "http://"),
+        "username": good.replace("https://", "https://user@"),
+        "password": good.replace("https://", "https://:pw@"),
+        "port": good.replace("storage.googleapis.com", "storage.googleapis.com:8443"),
+        "query": good + "?x=1",
+        "fragment": good + "#x",
+        "prefix": good.replace("/antigravity-public/antigravity-cli/", "/antigravity-public/other/"),
+        "suffix": good.replace("cli_linux_x64.tar.gz", "cli_linux_x64.zip"),
+        "traversal": good.replace("/1.5.20-1/", "/../1.5.20-1/"),
+    }
+    for label, url in variants.items():
+        try:
+            resolve(url)
+        except RuntimeError as error:
+            assert "untrusted agy archive URL" in str(error), (label, str(error))
+        else:
+            raise AssertionError(f"agy manifest URL accepted despite bad {label}: {url}")
+
+
+def test_agy_archive_download_fails_closed_on_sha512_mismatch():
+    """A tampered archive must be rejected and must not be left on disk (#2328 review)."""
+    url = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+    tampered = b"not-the-archive-the-manifest-described"
+    manifest = {"version": "1.5.20", "url": url, "sha512": hashlib.sha512(b"the real archive").hexdigest()}
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "cli_linux_x64.tar.gz"
+        try:
+            impl.download_agy_archive(_FakeOpener({url: tampered}), manifest, dest)
+        except RuntimeError as error:
+            assert "SHA-512 does not match" in str(error), str(error)
+        else:
+            raise AssertionError("agy archive with the wrong SHA-512 was accepted")
+        assert not dest.exists()
+
+
 def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
     """Pinned prepare() reuses a matching local agy binary instead of re-downloading 99MB."""
     tag = "payload-2026.11.26-gemini-0.4.13"
