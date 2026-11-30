@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.318 — 2026-11-30 · Gemini 流末尾的全 0 `usageMetadata` 不再抹掉已经上报的用量
+
+- **后到的全 0 `usageMetadata` 不再覆盖同一条流里已报的 token 计数（#2329，关联 #2323，未关闭该 issue）**：
+  - **问题**：`src/lib/protocol/gemini-convert.mjs` 的 `mergeRawUsage()` 对每个非空字段做后写者胜的合并，`0` 也算非空。Gemini 工具轮次若先在某一帧（例如 `functionCall` 帧）报了真实 usage，随后以 `parts: []`、`finishReason: STOP` 的末帧补一个全 0 的 `usageMetadata`，所有计数器都会被覆盖成 0：`usage_logs` 记 0/0，客户端收到的 `usageMetadata` 也是 0。#2323 报告者贴出的末帧形状（空 `parts` + 全 0 usage）与这种末帧一致。
+  - **修复**：`usageMetadata` 在同一条流内是累计值，已有正数的计数器不会被后到的 `0` 覆盖；非零值仍按原样后写者胜；只有一帧全 0（此前没有任何值）时结果仍为 0。
+  - **验证与已知边界**：`gemini-request-log.test.mjs` 15/15（含 2 个新用例）、引用 `gemini-convert` / `usageMetadata` 的 16 个测试文件逐个运行全部通过、编译 `kin-scheduler` 后 `npm run test:ci` 13/13；去掉守卫与把守卫条件写错这两处手破各被新用例拦下，另一处手破（把守卫改成「任何 0 都跳过」）两个新用例都分辨不出，属已知覆盖缺口。**这次只修了 vm2api 这一侧已证实的覆盖缺陷**：如果 CRAGGemini 载荷对工具轮次从头到尾都只上报 0（#2323 报告者使用 0.5.4），本修复无法补回，需要在闭源仓处理，已登记待确认，等报告者给出逐帧 usage 后再定级。`src/lib/gemini/scheduler.mjs` 里为 Anthropic / OpenAI 形状响应构造 usage 的同类后写者胜逻辑未改，也未做端到端验证。未在 `ph24` 或真实载荷上验证。
+- 部署说明：仅控制面（Node）源码变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。行为变化：此前被记成 0 的此类请求，升级后会按已上报的真实用量记账与对外显示。
+
 ## 1.4.317 — 2026-11-30 · 原生工具批次校验失败时，报错带上失败的 `tool_use` 块序号与失败项
 
 - **`native_handoff_invalid` 报错不再只说「身份或参数非法」（#2324，关联 #2316，未关闭该 issue）**：
