@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.322 — 2026-12-01 · 默认 CRAG 内核钉选到 4.0.5，并用测试锁住钉选一致性
+
+- **CRAG 默认钉选 4.0.4 → `payload-2026.11.30-crag-4.0.5`，并新增钉选一致性用例（#2345，接管并取代 #2337；作者 dofastted，#2345 在其提交之上加了 1 个测试提交）**：
+  - **问题**（作者描述，内核在闭源仓 `dofastted/crag#52`，我没有读内核源码也没有复现）：4.0.4 的 Mode B 零注入出站，`system[0]` 的 billing header 末尾缺少 `prompt_version=…`，且没有对齐 `cli/human` 入口，第三方提示词走零注入时上游返回 400（`Third-party apps now draw from your extra usage`）。
+  - **改动**：`deploy/payload.json` 的 `crag_release` 与 11 个 CRAG 资产（`crag-v2`、`crag-v2.payload.enc`、`manifest.json`、`unpack-note.md`、`crag-v2-licensed-amd64.tar.gz` 等）钉到 4.0.5；`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES` 新增 4.0.5 为推荐项，4.0.4 标为历史。零密钥轮换。
+  - **钉选核对（我做的）**：`payload.json` 的 11 项资产与 release `payload-2026.11.30-crag-4.0.5` 的 size、sha256 逐字节相等（release 共 12 个资产，另 1 个是 `SHA256SUMS`，未钉选，该 release 是 prerelease）；目录条目的 tarball size / sha256、manifest sha256 与 release 资产也相等。
+  - **新增的测试**：原先对钉选写错没有任何拦截——我手破目录里的 sha256 改一位、size 改 1 字节、`payload.json` 的 `crag_release` 退回 4.0.4，`install-payload` 与 `kernel-catalog` 共 50 个用例全部仍然通过，错误只会在运维于生产拉取内核时才暴露。现在 `kernel-catalog.test.mjs` 有 1 个用例断言 `payload.json` 与目录的 tag、tarball size/sha256、manifest sha256 一致，且「推荐且非历史」的条目只有当前钉选的一个；5 处手破全部被拦下。为此 `CRAG_PINNED_RELEASES` 加了 `export`，内容没改。
+  - **验证**：合并最新 `dev` 后 `install-payload` 4/4、`kernel-catalog` 47/47、编译 `kin-scheduler` 后 `npm run test:ci` 13/13。
+  - **已知边界**：作者记录的真实使用（控制面 `kernels/pull`、`crag-update` 升级单槽零注入 VM 至 `4.0.5-native-v4`、一次实盘第三方请求返回 HTTP 200）不是我复现的，也没有写明槽位是 Docker 还是 KVM。**逐环境运行证据：Docker 槽无、KVM 客机（`crag-debian13`）无法确认、custom-os 客机无、ARM64 无**；4.0.4 → 4.0.5 的改动按作者描述只涉及 Mode B 请求体里的 billing header 文本，不涉及挂载 / 可执行目录等运行条件，但这是读描述，不是我验证的。没有下载 release 资产，没有跑 `fetch-payload.mjs --check` 与 `verifyCragV2Tree`。
+- 部署说明：含 `deploy/payload.json`（CRAG 钉选）与 `src/lib/admin/kernel-catalog.mjs` 变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。**行为变化：`install.sh` 的 `SYNC_WRAP` 默认为 1，默认升级会把活跃 CRAG 槽同步到钉选版本，即升级后默认槽位会被带到 4.0.5**；不想自动同步的按既有开关关闭。是否在 `ph24` 先金丝雀再全量由维护者决定，本发布不部署。
+
 ## 1.4.321 — 2026-12-01 · 修复下载 agy 后缓存权限过宽，导致再次执行 `prepare-gemini` 被自己的缓存校验拒绝
 
 - **新下载的 agy 缓存改为 0700（#2336，作者 DNAlec，修复 v1.4.319 引入的回归）**：
