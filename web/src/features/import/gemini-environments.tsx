@@ -20,6 +20,7 @@ import {
   safeGoogleAppealUrl,
   safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -250,6 +251,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
     project_id: string | null
     region: string | null
     plan: string | null
+    plan_id?: string | null
     expires_at: string | null
     eligibility?:
       | 'verification_required'
@@ -920,7 +922,7 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>项目 / 地区 / 订阅</dt>
         <dd>
           {account?.project_id || '—'} / {account?.region || '—'} /{' '}
-          {account?.plan || '—'}
+          {geminiPlanLabel(account) || '—'}
         </dd>
       </div>
       <div>

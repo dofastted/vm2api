@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.324 — 2026-12-01 · 面板区分 Google AI Ultra 的 20x 与 5x 档位
+
+- **Gemini 账号展示 Google tier id，Ultra 20x 与 5x 不再同名（#2352，接管并取代 #2348；作者 panjinhe，#2352 在其提交之上加了 1 个测试提交）**：
+  - **问题**：Google 对两档 Ultra 都报 `Google AI Ultra`，宿主只存 `paidTier.name`，所以面板里 20x 与 5x 账号看起来一模一样（槽位列表、槽位详情、账号身份、池成员、Gemini 环境页）。`loadCodeAssist` 其实用 `paidTier.id` 区分了两档：`g1-ultra-tier` 与 `g1-ultra-lite-tier`。
+  - **改动**（均读自合并后的代码）：
+    - `scripts/gemini_host_account.py`：新增 `tier_id()`，只接受 `[a-z0-9][a-z0-9._-]{0,63}` 的整串匹配，存为 `account.plan_id`；优先取 `paidTier`，没有时回落到 `currentTier`；`plan` 字段不变。
+    - `src/lib/gemini/routes.mjs`：账号视图用同一个格式限制透传 `plan_id`。
+    - `web/src/lib/gemini-plan.ts`：新增 `geminiPlanLabel`，`g1-ultra-tier` 显示为「Google AI Ultra 20x」，`g1-ultra-lite-tier` 显示为「Google AI Ultra 5x」，其它 id 仍显示原 `plan`；替换了原先 5 处直接读 `account.plan` 的位置。
+    - 作者说明调度与计费不读 `plan_id`，存的 `plan` 字段也没动。
+  - **我加的测试提交**：作者只断言了一个正常 id（`g1-pro-tier`）。我对 `tier_id()` 手破——去掉格式校验、去掉 `currentTier` 回落——原有测试仍全部通过。现在新增表驱动用例（20x / 5x / 64 位边界通过；65 位、大写、末尾换行、内嵌换行加头注入、含空格、HTML、空串、非字符串、非 dict、None 全部拒绝），并给既有用例补了 `currentTier` 回落的断言；4 处手破全部被拦下。
+  - **验证**：伤害扫描无命中；合并最新 `dev` 后 Python 与 Node 后端测试、前端 22 个相关用例与 `pnpm test:ci` 100 例、`tsc -b` 通过；Node 22 容器里 `gemini-routes-import-proxy`、`gemini-panel-vm-align` 通过。
+  - **已知边界**：**已有账号要等下一次账号刷新才会拿到 `plan_id`**（作者说明），在那之前仍显示原来的「Google AI Ultra」；路由侧 `routes.mjs` 里同款的 `PLAN_ID` 正则没有测试守着（把它放宽成任意字符串后测试仍通过，视图函数未导出，没补）；作者在生产机上用两个真实 Ultra 账号验证了 `plan_id` 分别为 `g1-ultra-tier` 与 `g1-ultra-lite-tier`，那是作者的记录，不是我复现的；前端作者只做了单测与类型检查，我也没有在浏览器里看过面板上 20x / 5x 的实际展示；Google 以后新增 Ultra 档位 id 时会回落显示原 `plan`，需要在 `PLAN_SUFFIX` 里加一行。
+- 部署说明：含后端（Python 宿主脚本与 Node 路由）与前端变更；零数据库迁移、零 Rust / Go 改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。`scripts/gemini_host_account.py` 属于 Gemini 宿主（`vm2api-gemini.service`），**宿主要加载到新版脚本后才会开始写入 `plan_id`；升级时是否会自动重启宿主我没有验证**（`install.sh` 里有重启 `vm2api-gemini.service` 的步骤，但我没有读出它在普通升级里是否总会执行）；前端随控制面升级生效。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.323 — 2026-12-01 · custom-erofs KVM 槽位的许可证同步去掉热路径上的重复同步，并对 `license_invalid` 做一次退避重试
 
 - **KVM 许可证同步去重、刷新即推送、`license_invalid` 重试与对外脱敏（#2349，接管并取代 #2343；作者 dofastted，#2349 在其提交之上加了 2 个提交）**：
