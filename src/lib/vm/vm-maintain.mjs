@@ -68,7 +68,7 @@ function defaultRun(argv, opts = {}) {
   } catch (err) {
     return {
       ok: false,
-      code: typeof err.status === 'number' ? err.status : 1,
+      code: typeof err.status === 'number' ? err.status : -1,
       stdout: String(err.stdout || '').trim(),
       stderr: String(err.stderr || err.message || '').trim(),
     }
@@ -266,7 +266,9 @@ export function inspectGuestDiskUsage(vm, { run = defaultRun, execGuestDf } = {}
 
 /**
  * Safely expand an offline `slot-state.ext4` image using `e2fsck -f -p` +
- * `truncate` + `resize2fs`, rolling back file length if `resize2fs` fails.
+ * `truncate` + `resize2fs`. Never truncate an image after a failed resize: it
+ * may already contain relocated filesystem data. A persistent marker forces
+ * recovery/verification before the image can be booted or treated as resized.
  * Falls back to a one-shot KVM runner container when host `e2fsprogs` is absent
  * (such as inside the `vm2api` control-plane container).
  */
@@ -287,34 +289,42 @@ export function resizeSlotStateExt4({
   if (!Number.isFinite(targetBytes) || targetBytes <= 0) {
     return { ok: false, code: 'invalid_target_bytes', error: 'targetBytes must be positive' }
   }
-  if (currentBytes >= targetBytes) {
+  const pendingPath = `${stateImg}.resize-pending`
+  const recoveryPending = fs.existsSync(pendingPath)
+  if (currentBytes >= targetBytes && !recoveryPending) {
     return { ok: true, changed: false, currentBytes, targetBytes }
   }
+  targetBytes = Math.max(currentBytes, Math.trunc(targetBytes))
 
   const e2fsckBin = findTool('e2fsck', { run })
   const resize2fsBin = findTool('resize2fs', { run })
   if (e2fsckBin && resize2fsBin) {
     const fsck = run([e2fsckBin, '-f', '-p', stateImg], { timeout: 60_000 })
-    if (fsck.code >= 2) {
+    if (fsck.code !== 0 && fsck.code !== 1) {
       return {
         ok: false,
         code: 'e2fsck_failed',
+        restartSafe: false,
         error: `e2fsck -f -p failed (exit=${fsck.code}): ${fsck.stderr || fsck.stdout}`,
       }
     }
     try {
+      fs.writeFileSync(pendingPath, 'offline filesystem resize requires verification\n')
       fs.truncateSync(stateImg, targetBytes)
     } catch (err) {
-      return { ok: false, code: 'truncate_failed', error: `truncate failed: ${err?.message || err}` }
+      return {
+        ok: false,
+        code: 'truncate_failed',
+        restartSafe: false,
+        error: `prepare resize failed: ${err?.message || err}`,
+      }
     }
     const resized = run([resize2fsBin, stateImg], { timeout: 120_000 })
     if (!resized.ok) {
-      try {
-        fs.truncateSync(stateImg, currentBytes)
-      } catch { }
       return {
         ok: false,
         code: 'resize2fs_failed',
+        restartSafe: false,
         error: `resize2fs failed: ${resized.stderr || resized.stdout}`,
       }
     }
@@ -323,26 +333,33 @@ export function resizeSlotStateExt4({
       return {
         ok: false,
         code: 'e2fsck_verify_failed',
+        restartSafe: false,
         error: `post-resize e2fsck -fn failed: ${verify.stderr || verify.stdout}`,
       }
     }
+    fs.rmSync(pendingPath, { force: true })
     return { ok: true, changed: true, currentBytes, targetBytes, method: 'local' }
   }
 
   if (!kvmImage) {
-    return { ok: false, code: 'e2fsprogs_unavailable', error: 'e2fsck/resize2fs and fallback KVM image unavailable' }
+    return {
+      ok: false,
+      code: 'e2fsprogs_unavailable',
+      restartSafe: !recoveryPending,
+      error: 'e2fsck/resize2fs and fallback KVM image unavailable',
+    }
   }
   const hostKvmDir = toHost(kvmDir || path.dirname(stateImg), { projectRoot })
   const script = [
     'set -eu',
     'img=/slot/kvm/slot-state.ext4',
+    'printf \"%s\\n\" \"offline filesystem resize requires verification\" > \"$img.resize-pending\"',
     'cur=$(stat -Lc %s "$img")',
     `tgt=${Math.trunc(targetBytes)}`,
-    'if [ "$cur" -ge "$tgt" ]; then exit 0; fi',
     'rc=0; e2fsck -f -p "$img" || rc=$?',
     'if [ "$rc" -ge 2 ]; then echo "e2fsck failed rc=$rc" >&2; exit 2; fi',
-    'truncate -s "$tgt" "$img"',
-    'if ! resize2fs "$img"; then truncate -s "$cur" "$img" || true; exit 3; fi',
+    'if [ "$cur" -lt "$tgt" ]; then truncate -s "$tgt" "$img"; fi',
+    'resize2fs "$img"',
     'e2fsck -fn "$img"',
   ].join('; ')
   const dockerRes = run(
@@ -353,9 +370,13 @@ export function resizeSlotStateExt4({
     return {
       ok: false,
       code: 'docker_resize_failed',
+      // Docker's 125/126/127 mean the helper could not start. Other failures
+      // (including a lost/timed-out docker client) may have modified the disk.
+      restartSafe: [125, 126, 127].includes(dockerRes.code) && !fs.existsSync(pendingPath),
       error: dockerRes.stderr || dockerRes.stdout || 'container offline resize failed',
     }
   }
+  fs.rmSync(pendingPath, { force: true })
   return { ok: true, changed: true, currentBytes, targetBytes, method: 'docker_helper' }
 }
 
@@ -510,11 +531,10 @@ function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDis
 
   if (vm.kernel_restart_pending && vm.status !== 'starting') {
     findings.push({
-      code: 'stale_kernel_restart_pending',
-      severity: 'fixable',
-      detail: `leftover kernel_restart_pending=${vm.kernel_restart_pending}`,
+      code: 'kernel_restart_pending',
+      severity: 'warn',
+      detail: `kernel restart still required: ${vm.kernel_restart_pending}`,
     })
-    plannedActions.push('clear_kernel_restart_pending')
   }
 
   if (projectRoot && vm.id && !vm.kernel_operation) {
@@ -529,17 +549,13 @@ function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDis
         })
         plannedActions.push('cleanup_rollback_dirs')
       }
-    } catch { }
+    } catch {}
   }
 
   return { findings, plannedActions, targetDiskGb, floorGb }
 }
 
-function applyVmLogicalFixes(
-  projectRoot,
-  vm,
-  { targetDiskGb, containerEnv, clearRestartPending = false, allowLegacyLower = false } = {},
-) {
+function applyVmLogicalFixes(projectRoot, vm, { targetDiskGb, containerEnv, allowLegacyLower = false } = {}) {
   const applied = []
   const slotDir = path.join(projectRoot, 'vms', vm.id)
   if (!vm.kernel_operation && fs.existsSync(slotDir)) {
@@ -579,10 +595,6 @@ function applyVmLogicalFixes(
     if (kvm && ensureKvmMachineRecord(record, { containerEnv })) {
       applied.push('backfill_kvm_machine_identity')
     }
-    if (clearRestartPending && record.kernel_restart_pending) {
-      delete record.kernel_restart_pending
-      applied.push('clear_kernel_restart_pending')
-    }
     return record
   })
   return applied
@@ -607,7 +619,7 @@ function inspectInventorySync(projectRoot, db) {
       try {
         const vm = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
         if (vm?.id) fileVms.set(vm.id, { vm, mtimeMs: Math.floor(fs.statSync(path.join(dir, file)).mtimeMs) })
-      } catch { }
+      } catch {}
     }
   }
   summary.vm_files = fileVms.size
@@ -892,11 +904,11 @@ export async function maintainFleet(
     const logical = has('config')
       ? inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDisk })
       : {
-        findings: [],
-        plannedActions: [],
-        targetDiskGb: disk.target_gb,
-        floorGb: kvm ? targetDiskFloorGb(vm) : 0,
-      }
+          findings: [],
+          plannedActions: [],
+          targetDiskGb: disk.target_gb,
+          floorGb: kvm ? targetDiskFloorGb(vm) : 0,
+        }
     findings.push(...logical.findings)
     planned.push(...logical.plannedActions)
     disk.target_gb = logical.targetDiskGb
@@ -956,12 +968,24 @@ export async function maintainFleet(
         }
       }
 
-      if (kvm && !hostDisk.missing && hostDisk.host_bytes !== null && hostDisk.host_bytes < disk.target_gb * GIB) {
+      const resizePending = customKvm && hostDisk.host_path && fs.existsSync(`${hostDisk.host_path}.resize-pending`)
+      if (
+        kvm &&
+        !hostDisk.missing &&
+        hostDisk.host_bytes !== null &&
+        (hostDisk.host_bytes < disk.target_gb * GIB || resizePending)
+      ) {
         resizeKind = customKvm ? 'state_ext4' : 'qcow2'
         findings.push({
-          code: customKvm ? 'kvm_state_disk_undersized' : 'kvm_qcow2_undersized',
+          code: resizePending
+            ? 'kvm_state_disk_resize_pending'
+            : customKvm
+              ? 'kvm_state_disk_undersized'
+              : 'kvm_qcow2_undersized',
           severity: 'fixable',
-          detail: `${hostDisk.kind} ${Math.round(hostDisk.host_bytes / MIB)}MiB < target ${disk.target_gb * 1024}MiB`,
+          detail: resizePending
+            ? 'previous filesystem resize requires recovery and verification'
+            : `${hostDisk.kind} ${Math.round(hostDisk.host_bytes / MIB)}MiB < target ${disk.target_gb * 1024}MiB`,
         })
         planned.push(customKvm ? 'resize_state_ext4' : 'resize_qcow2')
       }
@@ -1060,7 +1084,6 @@ export async function maintainFleet(
           applyVmLogicalFixes(projectRoot, vm, {
             targetDiskGb: disk.target_gb,
             containerEnv,
-            clearRestartPending: true,
             allowLegacyLower,
           }),
         )
@@ -1091,25 +1114,25 @@ export async function maintainFleet(
           const resizeRes =
             resizeKind === 'state_ext4'
               ? (ops.resizeSlotStateExt4 || resizeSlotStateExt4)({
-                stateImg: hostDisk.host_path,
-                targetBytes: disk.target_gb * GIB,
-                kvmDir,
-                kvmImage,
-                projectRoot,
-                run,
-              })
+                  stateImg: hostDisk.host_path,
+                  targetBytes: disk.target_gb * GIB,
+                  kvmDir,
+                  kvmImage,
+                  projectRoot,
+                  run,
+                })
               : (ops.resizeLegacyQcow2 || resizeLegacyQcow2)({
-                qcow2Path: hostDisk.host_path,
-                overlaySizePath: hostDisk.overlay_size_path,
-                targetGb: disk.target_gb,
-                kvmDir,
-                kvmImage,
-                projectRoot,
-                run,
-              })
+                  qcow2Path: hostDisk.host_path,
+                  overlaySizePath: hostDisk.overlay_size_path,
+                  targetGb: disk.target_gb,
+                  kvmDir,
+                  kvmImage,
+                  projectRoot,
+                  run,
+                })
           if (!resizeRes?.ok) {
-            // The slot was serving before maintenance: a failed resize must not leave it stopped.
-            if (wasRunning) {
+            // Restart only if the failed operation left a known-safe disk.
+            if (wasRunning && resizeRes?.restartSafe !== false) {
               const restarted = await restartSlot()
               if (!restarted?.ok) {
                 const cause = resizeRes?.error || resizeRes?.code || 'disk_resize_failed'

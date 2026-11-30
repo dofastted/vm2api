@@ -692,8 +692,8 @@ test('maintainFleet dry-run previews and --apply remediates config drift, proact
   assert.equal(dry.ok, true)
   assert.equal(dry.mode, 'dry_run')
   assert.equal(dry.summary.drift_found, 4)
-  assert.equal(dry.summary.planned, 3)
-  assert.equal(dry.summary.warned, 1)
+  assert.equal(dry.summary.planned, 2)
+  assert.equal(dry.summary.warned, 2)
   assert.equal(resizedExt4.length, 0)
   assert.equal(resizedQcow.length, 0)
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8')).machine.disk_gb, 1)
@@ -718,7 +718,7 @@ test('maintainFleet dry-run previews and --apply remediates config drift, proact
   assert.equal(vm01After.proxy_cli_enabled, false)
   assert.equal(vm01After.schedule_off, true)
   assert.ok(vm01After.machine.smbios?.manufacturer)
-  assert.equal(vm01After.kernel_restart_pending, undefined)
+  assert.equal(vm01After.kernel_restart_pending, 'old_restart')
   assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-01', 'crag-rollback-stale')), false)
   assert.equal(fs.statSync(ext4Path01).size, 2 * 1024 ** 3)
 
@@ -1223,4 +1223,187 @@ test('maintainFleet ignores disk_gb on docker VMs and fixes legacy custom-erofs 
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-33.json'), 'utf8')).machine.disk_gb, 2)
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-34.json'), 'utf8')).machine.disk_gb, 1)
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-39.json'), 'utf8')).machine.disk_gb, 10)
+})
+
+test('config maintenance preserves a failed kernel restart for the kernel-sync retry path', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-pending-restart-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const file = path.join(root, 'vms', 'vm-01.json')
+  for (const status of ['running', 'stopped', 'starting']) {
+    fs.writeFileSync(file, JSON.stringify({ id: 'vm-01', status, kernel_restart_pending: 'kernel_restart_failed' }))
+    const report = await maintainFleet(root, {
+      dryRun: false,
+      components: ['config'],
+      ops: {
+        inspectContainerOutcome: () => ({ status: 'missing' }),
+        startSlotReady: () => {
+          assert.fail('config-only maintenance must not restart')
+        },
+      },
+    })
+    assert.equal(JSON.parse(fs.readFileSync(file)).kernel_restart_pending, 'kernel_restart_failed')
+    assert.ok(!report.items[0].applied_actions.includes('clear_kernel_restart_pending'))
+  }
+})
+
+test('offline ext4 resize preserves the grown image on late failure and verifies recovery at the same size', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-resize-recovery-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const stateImg = path.join(dir, 'slot-state.ext4')
+  const env = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH}` }
+  const mk = spawnSync('mke2fs', ['-t', 'ext4', '-q', stateImg, '32M'], { encoding: 'utf8', env })
+  if (mk.error?.code === 'ENOENT') {
+    t.skip('e2fsprogs unavailable')
+    return
+  }
+  assert.equal(mk.status, 0, mk.stderr)
+  let failLate = true
+  let calls = 0
+  const run = ([cmd, ...args]) => {
+    const res = spawnSync(cmd, args, { encoding: 'utf8', env })
+    if (cmd.endsWith('resize2fs')) {
+      calls += 1
+      if (failLate) {
+        assert.equal(res.status, 0, res.stderr)
+        return { ok: false, code: 1, stderr: 'injected late failure after metadata growth' }
+      }
+    }
+    return { ok: res.status === 0, code: res.status, stdout: res.stdout, stderr: res.stderr }
+  }
+  const opts = { stateImg, targetBytes: 128 * 1024 ** 2, run, findTool: (tool) => tool }
+  const failed = resizeSlotStateExt4(opts)
+  assert.equal(failed.ok, false)
+  assert.equal(failed.restartSafe, false)
+  assert.equal(fs.statSync(stateImg).size, opts.targetBytes)
+  assert.ok(fs.existsSync(`${stateImg}.resize-pending`))
+  failLate = false
+  assert.equal(resizeSlotStateExt4({ ...opts, targetBytes: 64 * 1024 ** 2 }).ok, true)
+  assert.equal(calls, 2, 'pending resize must not be skipped just because the image is large enough')
+  assert.equal(fs.statSync(stateImg).size, opts.targetBytes, 'recovery never shrinks')
+  assert.equal(fs.existsSync(`${stateImg}.resize-pending`), false)
+  assert.equal(spawnSync('e2fsck', ['-fn', stateImg], { env }).status, 0)
+})
+
+test('unsafe resize failures do not restart a serving slot onto an unverified disk', async (t) => {
+  const failed = await applyFailedResize(t, {
+    running: true,
+    resizeResult: {
+      ok: false,
+      code: 'resize2fs_failed',
+      restartSafe: false,
+      error: 'filesystem verification required',
+    },
+  })
+  assert.deepEqual(failed.calls, ['stop:vm-01', 'resize'])
+  assert.equal(failed.report.ok, false)
+})
+
+test('container resize helper preserves recovery marker on failure and retries an already enlarged image', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-helper-recovery-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const stateImg = path.join(dir, 'slot-state.ext4')
+  fs.writeFileSync(stateImg, Buffer.alloc(1024))
+  let fail = true
+  const opts = {
+    stateImg,
+    targetBytes: 4096,
+    kvmImage: 'fixture',
+    kvmDir: dir,
+    findTool: () => null,
+    toHost: (p) => p,
+    run: (argv) => {
+      assert.equal(argv[0], 'docker')
+      const script = argv.at(-1).replaceAll('/slot/kvm/slot-state.ext4', stateImg)
+      // Run the actual helper shell, with fake filesystem tools only.
+      const shell = `e2fsck() { return 0; }; resize2fs() { return ${fail ? 1 : 0}; }; ${script}`
+      const r = spawnSync('sh', ['-c', shell], { encoding: 'utf8' })
+      return { ok: r.status === 0, code: r.status, stdout: r.stdout, stderr: r.stderr }
+    },
+  }
+  const failed = resizeSlotStateExt4(opts)
+  assert.equal(failed.restartSafe, false)
+  assert.equal(fs.statSync(stateImg).size, 4096)
+  assert.ok(fs.existsSync(`${stateImg}.resize-pending`))
+  fail = false
+  assert.equal(resizeSlotStateExt4(opts).ok, true)
+  assert.equal(fs.existsSync(`${stateImg}.resize-pending`), false)
+})
+
+test('maintenance plans recovery even when a pending state image already meets its target size', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-pending-image-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const dir = path.join(root, 'vms', 'vm-01', 'kvm')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-01.json'),
+    JSON.stringify({
+      id: 'vm-01',
+      status: 'stopped',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      runtime: { type: 'kvm' },
+      machine: { disk_gb: 1 },
+    }),
+  )
+  const img = path.join(dir, 'slot-state.ext4')
+  fs.writeFileSync(img, '')
+  fs.truncateSync(img, 1024 ** 3)
+  fs.writeFileSync(`${img}.resize-pending`, 'pending')
+  let repairs = 0
+  const report = await maintainFleet(root, {
+    dryRun: false,
+    components: ['disk'],
+    ops: {
+      inspectContainerOutcome: () => ({ status: 'missing' }),
+      resizeSlotStateExt4: ({ stateImg }) => {
+        assert.equal(stateImg, img)
+        repairs += 1
+        return { ok: true, changed: true }
+      },
+    },
+  })
+  assert.equal(repairs, 1)
+  assert.ok(report.items[0].findings.some((f) => f.code === 'kvm_state_disk_resize_pending'))
+})
+
+test('failed or signalled filesystem checks never proceed to resize', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-fsck-failure-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const stateImg = path.join(dir, 'slot-state.ext4')
+  fs.writeFileSync(stateImg, Buffer.alloc(1024))
+  for (const code of [-1, null, 4]) {
+    const result = resizeSlotStateExt4({
+      stateImg,
+      targetBytes: 2048,
+      findTool: (s) => s,
+      run: ([cmd]) => {
+        assert.equal(cmd, 'e2fsck')
+        return { ok: false, code, stderr: 'interrupted check' }
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.restartSafe, false)
+    assert.equal(fs.statSync(stateImg).size, 1024)
+  }
+})
+
+test('a helper that cannot start permits restart only if no earlier resize needs recovery', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-helper-start-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const stateImg = path.join(dir, 'slot-state.ext4')
+  fs.writeFileSync(stateImg, Buffer.alloc(1024))
+  const opts = {
+    stateImg,
+    targetBytes: 2048,
+    kvmDir: dir,
+    kvmImage: 'missing-image',
+    findTool: () => null,
+    toHost: (p) => p,
+    run: () => ({ ok: false, code: 125, stderr: 'helper image unavailable' }),
+  }
+  assert.equal(resizeSlotStateExt4(opts).restartSafe, true)
+  fs.writeFileSync(`${stateImg}.resize-pending`, 'earlier incomplete resize')
+  assert.equal(resizeSlotStateExt4(opts).restartSafe, false)
+  assert.equal(fs.statSync(stateImg).size, 1024)
 })

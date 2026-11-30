@@ -394,13 +394,14 @@ resolve_state_mb() {
 
 ensure_state_ext4() {
   local state_img="$SLOT_KVM/slot-state.ext4"
+  local resize_pending="$SLOT_KVM/slot-state.ext4.resize-pending"
   local state_mb target_bytes current_bytes
   state_mb=$(resolve_state_mb)
   target_bytes=$((state_mb * 1024 * 1024))
   STATE_IMG=$state_img
   if [ -f "$state_img" ]; then
     current_bytes=$(stat -Lc %s "$state_img" 2>/dev/null || wc -c < "$state_img" | tr -d '[:space:]')
-    if [ "$current_bytes" -lt "$target_bytes" ]; then
+    if [ "$current_bytes" -lt "$target_bytes" ] || [ -e "$resize_pending" ]; then
       local e2fsck_bin resize2fs_bin fsck_out fsck_rc=0 resize_out
       e2fsck_bin=$(find_e2fs_tool e2fsck)
       resize2fs_bin=$(find_e2fs_tool resize2fs)
@@ -410,11 +411,15 @@ ensure_state_ext4() {
       if [ "$fsck_rc" -ge 2 ]; then
         die "e2fsck -f -p failed before expanding $state_img (exit=$fsck_rc): $fsck_out"
       fi
-      truncate -s "$target_bytes" "$state_img" || die "truncate failed expanding $state_img to ${state_mb} MiB"
-      if ! resize_out=$("$resize2fs_bin" "$state_img" 2>&1); then
-        truncate -s "$current_bytes" "$state_img" 2>/dev/null || true
-        die "resize2fs failed expanding $state_img to ${state_mb} MiB: $resize_out"
+      printf '%s\n' 'offline filesystem resize requires verification' > "$resize_pending" || die "cannot mark pending resize"
+      if [ "$current_bytes" -lt "$target_bytes" ]; then
+        truncate -s "$target_bytes" "$state_img" || die "truncate failed expanding $state_img to ${state_mb} MiB"
       fi
+      if ! resize_out=$("$resize2fs_bin" "$state_img" 2>&1); then
+        die "resize2fs failed; preserving expanded image for recovery: $resize_out"
+      fi
+      fsck_out=$("$e2fsck_bin" -fn "$state_img" 2>&1) || die "post-resize filesystem verification failed: $fsck_out"
+      rm -f "$resize_pending" || die "cannot clear pending resize"
       log "expanded offline ext4 state disk $state_img (${current_bytes} -> ${target_bytes} bytes, ${state_mb} MiB)"
     fi
     return 0
