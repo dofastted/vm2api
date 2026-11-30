@@ -1376,4 +1376,169 @@ with tempfile.TemporaryDirectory() as td_id:
     assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
     assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
 
+# 10. Security regression: FD-level O_NOFOLLOW / dir_fd symlink refusal in
+# _write_agy_installation_ids, _copy_computer_tree_for_uid, and CragDaemonShard._stage_account_files.
+import errno as _errno
+
+with tempfile.TemporaryDirectory(prefix="gemini-symlink-sec-") as sec_tmp:
+    sec_root = Path(sec_tmp)
+    sentinel_dir = sec_root / "host-sentinel-dir"
+    sentinel_dir.mkdir(mode=0o750)
+    os.chmod(sentinel_dir, 0o750)
+    sentinel_keep = sentinel_dir / "keep.txt"
+    sentinel_keep.write_text("HOST-DIR-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_keep, 0o640)
+
+    sentinel_file = sec_root / "host-sentinel-file"
+    sentinel_file.write_text("HOST-FILE-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_file, 0o640)
+
+    sentinel_dir_ino = sentinel_dir.stat().st_ino
+    sentinel_file_ino = sentinel_file.stat().st_ino
+    sec_install_id = "55555555-5555-4555-8555-555555555501"
+
+    def _assert_sentinels_untouched():
+        assert (sentinel_dir.stat().st_mode & 0o777) == 0o750
+        assert sorted(p.name for p in sentinel_dir.iterdir()) == ["keep.txt"]
+        assert sentinel_keep.read_text(encoding="utf-8") == "HOST-DIR-SENTINEL\n"
+        assert (sentinel_keep.stat().st_mode & 0o777) == 0o640
+        assert sentinel_file.read_text(encoding="utf-8") == "HOST-FILE-SENTINEL\n"
+        assert (sentinel_file.stat().st_mode & 0o777) == 0o640
+
+    def _assert_eloop(fn):
+        try:
+            fn()
+        except OSError as err:
+            assert err.errno == _errno.ELOOP, f"expected ELOOP, got {err!r}"
+        else:
+            raise AssertionError("expected ELOOP symlink refusal, but call succeeded")
+
+    fchown_inodes = []
+
+    def _spy_fchown(fd, uid_val, gid_val):
+        fchown_inodes.append((os.fstat(fd).st_ino, uid_val, gid_val))
+
+    def _forbid_path_chown(*args, **kwargs):
+        raise AssertionError(f"path-based os.chown must not be called: {args!r}")
+
+    with (
+        patch.object(impl.os, "geteuid", return_value=0),
+        patch.object(impl.os, "chown", side_effect=_forbid_path_chown),
+        patch.object(impl.os, "fchown", side_effect=_spy_fchown),
+    ):
+        # Case 1a: guest home itself is a symlink to host sentinel dir
+        home_sym = sec_root / "home-sym"
+        home_sym.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_sym, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1b: guest home/.gemini is a symlink to host sentinel dir
+        home_1b = sec_root / "home-1b"
+        home_1b.mkdir(mode=0o700)
+        (home_1b / ".gemini").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1b, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1c: guest home/.gemini/antigravity-cli is a symlink to host sentinel dir
+        home_1c = sec_root / "home-1c"
+        (home_1c / ".gemini").mkdir(parents=True, mode=0o700)
+        (home_1c / ".gemini" / "antigravity-cli").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1c, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1d: target installation_id file is a symlink to host sentinel file
+        home_1d = sec_root / "home-1d"
+        (home_1d / ".gemini" / "antigravity-cli").mkdir(parents=True, mode=0o700)
+        (home_1d / ".gemini" / "antigravity-cli" / "installation_id").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1d, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 2: _copy_computer_tree_for_uid refuses destination symlinks & skips source symlinks
+        src_comp = sec_root / "src-computer"
+        (src_comp / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (src_comp / "computer-profile.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+        (src_comp / "system" / "etc" / "hostname").write_text("DESKTOP-SEC01\n", encoding="utf-8")
+        # Plant symlinks in src tree: must never be followed or copied
+        (src_comp / "evil-src-file").symlink_to(sentinel_file)
+        (src_comp / "evil-src-dir").symlink_to(sentinel_dir)
+
+        # Case 2a: destination computer dir itself is a symlink to host sentinel dir
+        dst_2a = sec_root / "dst-2a-computer"
+        dst_2a.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2a, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2b: destination computer/system subdir is a symlink to host sentinel dir
+        dst_2b = sec_root / "dst-2b-computer"
+        dst_2b.mkdir(mode=0o755)
+        (dst_2b / "system").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2b, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2c: destination file computer/computer-profile.json is a symlink to host sentinel file
+        dst_2c = sec_root / "dst-2c-computer"
+        dst_2c.mkdir(mode=0o755)
+        (dst_2c / "computer-profile.json").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2c, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2d: stale symlink in dst_dir is unlinked safely without touching target,
+        # and symlinks in src_dir are never copied.
+        dst_2d = sec_root / "dst-2d-computer"
+        dst_2d.mkdir(mode=0o755)
+        (dst_2d / "stale-dir-link").symlink_to(sentinel_dir)
+        assert impl._copy_computer_tree_for_uid(src_comp, dst_2d, 2001) is True
+        assert not (dst_2d / "stale-dir-link").exists() and not (dst_2d / "stale-dir-link").is_symlink()
+        assert not (dst_2d / "evil-src-file").exists()
+        assert not (dst_2d / "evil-src-dir").exists()
+        assert (dst_2d / "system" / "etc" / "hostname").read_text(encoding="utf-8") == "DESKTOP-SEC01\n"
+        _assert_sentinels_untouched()
+
+        # Case 2e: CragDaemonShard._stage_account_files refuses symlinked computer & .gemini dirs,
+        # and stages clean computer trees root-owned (without fchown to sandbox uid).
+        sec_env_id = "gemini-" + "b" * 24
+        sec_host_dir = sec_root / "host-state"
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (sec_host_dir / sec_env_id / "computer" / "computer-profile.json").write_text(
+            '{"schema_version":1}\n', encoding="utf-8"
+        )
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc" / "hostname").write_text(
+            "DESKTOP-SEC02\n", encoding="utf-8"
+        )
+        sec_env = {
+            "id": sec_env_id,
+            "name": "sec-test",
+            "proxy_id": "px-1",
+            "slot": 0,
+            "auth_method": "oauth",
+            "auth_state": "authorized",
+            "computer_profile": {"device": {"installation_id": sec_install_id}},
+        }
+        sec_shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+        sec_shard.shard_id = "shard-sec"
+        sec_shard.uid = 2001
+        sec_shard.accounts_root = sec_root / "shard-accounts"
+        sec_shard.accounts_root.mkdir(mode=0o700)
+        sec_shard.host = SimpleNamespace(
+            directory=sec_host_dir,
+            payload_mode="legacy_release",
+            env_uid=lambda _e: 2001,
+        )
+        # Plant symlink at /accounts/<env_id>/computer -> sentinel_dir
+        (sec_shard.accounts_root / sec_env_id).mkdir(mode=0o700)
+        (sec_shard.accounts_root / sec_env_id / "computer").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}')))
+        _assert_sentinels_untouched()
+
+        # Remove symlink -> clean staging succeeds, and staged computer files are NOT fchowned to sandbox uid.
+        (sec_shard.accounts_root / sec_env_id / "computer").unlink()
+        fchown_inodes.clear()
+        sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}'))
+        staged_comp_file = sec_shard.accounts_root / sec_env_id / "computer" / "computer-profile.json"
+        assert staged_comp_file.is_file()
+        assert staged_comp_file.stat().st_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_dir_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_file_ino not in {ino for ino, _, _ in fchown_inodes}
+        _assert_sentinels_untouched()
+
 print("UNIFIED_IDENTITY_HOST_OK")
