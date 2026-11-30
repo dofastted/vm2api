@@ -3350,3 +3350,53 @@ unixTest(
     assert.ok(abortElapsed < 1000, `abort should cancel 5s sleep quickly, took ${abortElapsed}ms`)
   },
 )
+
+// #2343 review: the license_invalid retry must never run once the client already received
+// part of the response, otherwise the client would see two answers glued together.
+unixTest('CRAG license_invalid after the stream has started is not resynced or retried', async (t) => {
+  withFakeKernelBin(t)
+  t.mock.method(console, 'warn', () => {})
+
+  let attempts = 0
+  const fx = await kernelFixture((req, res) => {
+    if (req.url === '/internal/health') return res.end(JSON.stringify(cragHealth(cragCapabilities)))
+    attempts++
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_lic_mid","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}\n\n',
+    )
+    res.write(
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+    )
+    res.write(
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n',
+    )
+    res.write(
+      'event: error\ndata: {"type":"error","error":{"type":"license_invalid","message":"The license or encrypted package is invalid. Obtain an authentic replacement."}}\n\n',
+    )
+    res.end()
+  })
+  t.after(() => fx.close())
+  licenseCragFixture(fx)
+
+  let resyncCalls = 0
+  const lines = []
+  const result = await dispatchStreamInference({
+    exec: fx.exec,
+    body: { model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'hi' }] },
+    routing: { inference: { health_ttl_ms: 0 } },
+    licenseInvalidRetryDelayMs: 10,
+    licenseInvalidRetryState: { retried: false },
+    resyncCragLicense: async () => {
+      resyncCalls++
+      return { ok: true }
+    },
+    onEvent: (line) => lines.push(line),
+  })
+
+  assert.equal(result.committed, true, 'the partial text was already delivered to the client')
+  assert.equal(attempts, 1, 'a committed stream must not be re-sent')
+  assert.equal(resyncCalls, 0, 'and must not trigger a license resync')
+  assert.equal(result.license_retried, undefined)
+  assert.equal(lines.filter((line) => line.includes('"message_start"')).length, 1)
+})
