@@ -172,9 +172,20 @@ test('CRAG encrypted craggemini payload verification rejects tampering, wrong is
   const authority = makeAuthority()
   const wrongAuthority = makeAuthority()
 
-  // Seed with exact AGY_SHA256 pin mismatch -> must fail on agy check.
-  const badAgy = seedCragGeminiPayloadDir(path.join(root, 'bad-agy'), authority)
-  await assert.rejects(() => verifyCragGeminiPayload(badAgy.dir, authority.publicPem), {
+  // Dynamic agy binding: a valid 64-hex digest (or a newer/patched agy binary on disk) is accepted
+  // while signed craggemini payload assets remain strictly pinned to manifest.json + Ed25519 signature.
+  const dynamicAgy = seedCragGeminiPayloadDir(path.join(root, 'dynamic-agy'), authority, {
+    agy: Buffer.from('newer-official-agy-1.5.20-binary'),
+    agyDigestOverride: AGY_SHA256,
+  })
+  const dynamicVerified = await verifyCragGeminiPayload(dynamicAgy.dir, authority.publicPem)
+  assert.equal(dynamicVerified.version, '0.3.0-rc.3')
+
+  // Malformed non-hex agy digest in manifest.json is still rejected.
+  const badAgyHex = seedCragGeminiPayloadDir(path.join(root, 'bad-agy-hex'), authority, {
+    agyDigestOverride: 'not-a-valid-sha256',
+  })
+  await assert.rejects(() => verifyCragGeminiPayload(badAgyHex.dir, authority.publicPem), {
     code: 'gemini_payload_invalid_manifest',
   })
 

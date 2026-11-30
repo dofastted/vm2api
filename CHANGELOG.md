@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.319 — 2026-11-30 · CRAGGemini 不再把官方 agy CLI 固定在 1.5.9：载荷校验、拉取与维护脚本按已安装 / 官方最新版本动态绑定
+
+- **agy CLI 版本动态绑定，并补上下载校验的测试（#2328，经 #2333 合入，作者 dofastted；#2333 在其提交之上加了 1 个测试提交）**：
+  - **问题**：改前 `src/lib/gemini/payload.mjs`、`scripts/gemini-host.py`、`scripts/fetch-default-gemini.py`、`scripts/gemini-maintenance.py` 把官方 agy CLI 固定在 1.5.9 的已知 SHA-256 上：校验时要求清单里的 agy 摘要属于内置白名单，拉取固定走旧的 1.5.9 归档 URL，补丁要求钉选的原始 / 补丁后哈希，官方 CLI 升级后这套校验与更新判定都对不上。
+  - **改动**（均读自合并后的代码）：
+    - `payload.mjs`：清单里的 `agy` 条目只要求是 64 位十六进制，校验时不再比对磁盘上 agy 的摘要；`craggemini`、`craggemini.payload.enc`、`libagy_bridge.so`、`crag-license-public.pem` 的校验代码本次没有改动。
+    - `fetch-default-gemini.py`：agy 改为从 Google 官方更新清单解析当前最新的 Linux x64 版本，要求 HTTPS、归档 URL 的主机与路径白名单（`storage.googleapis.com`、固定前缀与后缀、无用户信息 / 端口 / query / fragment / `..`）、SHA-512 比对、大小上限，校验失败即删除半成品；新增 `--agy-only` 原地升级；补丁不再要求钉选的原始 / 补丁后哈希。
+    - `gemini-host.py`：`installed_agy_sha256()` 返回已安装 agy 的实时 SHA-256（stat 缓存，不是 64 位十六进制时回落到内置值），`verify_agy_sha256: true` 保持开启；新增 `installed_agy_version()`。
+    - `gemini-maintenance.py`：`can_update` 与状态改用实际执行 `agy --version` 探测到的版本，探测不到才回落到目录里的 `cli_version`。
+    - #2333 补的测试：原先 #2328 自带测试的反例 URL 同时违反多条规则，去掉主机白名单、SHA-512 比对或 `..` 检查后测试仍全部通过；现在新增两个用例，每个 URL 只违反一条规则（host、scheme、username、password、port、query、fragment、prefix、suffix、traversal），并覆盖归档 SHA-512 不匹配时失败关闭且不落盘。
+  - **验证**：合并最新 `dev` 后，#2328 列出的 6 个 Python 测试脚本与 6 个 Node 测试文件全部通过，编译 `kin-scheduler` 后 `npm run test:ci` 13/13；对 `fetch-default-gemini.py` 的 11 处手破（上述 10 类 URL 规则加 SHA-512 比对）都被新用例拦下；用 `resolve_latest_agy_manifest` 请求 Google 的真实更新清单，解析出 `1.5.20`，与作者在 PR 正文里写的 `ph24` 热修版本一致，另离线构造 4 个不受信 URL 全部被拒。
+  - **已知边界与安全取舍**：
+    - 校验的信任根由「固定哈希」变为「Google 更新清单（TLS）+ 清单里的 SHA-512」；运行时 `verify_agy_sha256` 的比对基准变成宿主上报的实时哈希。craggemini 侧具体如何比对属闭源实现，我没有验证。
+    - `--reuse-agy` 复用本地 agy 时（`install.sh` 升级会把当前 `${current}/agy` 传进来，两个调用点都没有传 `expected_version`），只检查常规文件、属主、权限（无组 / 其他人写）与大小，**不再比对哈希或版本**。
+    - 宿主与维护脚本会对本地 agy 执行 `agy --version`（先检查 ELF 魔数、5 秒超时、清空环境变量）。
+    - 没有下载真实归档、没有跑 `--agy-only` 原地升级，没有在 ARM64、`ph24` 或真实 CRAGGemini 载荷上验证；`ph24` 的实机验证是作者在 PR 正文里写的，不是我复现的。
+- 部署说明：仅控制面（Node）与 Python 脚本变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。升级时 `install.sh` 会把当前已安装的 agy 作为 `--reuse-agy` 带入新的默认载荷准备，该文件通过属主、权限与大小检查时被复用，否则拉取官方当前最新版，两种情况都不会退回 1.5.9。
+
 ## 1.4.318 — 2026-11-30 · Gemini 流末尾的全 0 `usageMetadata` 不再抹掉已经上报的用量
 
 - **后到的全 0 `usageMetadata` 不再覆盖同一条流里已报的 token 计数（#2329，关联 #2323，未关闭该 issue）**：
