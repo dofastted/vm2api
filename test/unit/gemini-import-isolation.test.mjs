@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test, { after } from 'node:test'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
+
+const testComputersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-import-iso-'))
+after(() => fs.rmSync(testComputersDir, { recursive: true, force: true }))
 
 function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
   const id = 'gemini-old'
@@ -32,6 +38,7 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
   const panel = createGeminiPanelHandler({
     json: (_, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
+    computersDir: testComputersDir,
     proxyPool: () => ({
       snapshot: () => ({
         proxies: ['proxy-platform', 'proxy-next'].map((id) => ({

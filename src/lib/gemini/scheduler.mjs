@@ -3010,6 +3010,7 @@ export function createGeminiScheduler({
   callHostStream,
   resolveProxy,
   resolveProxyEgressOptions = null,
+  resolveProxyIp = null,
   poolScheduler = null,
   schedulerRuntime = null,
   getSchedulerRuntime = null,
@@ -3634,6 +3635,9 @@ export function createGeminiScheduler({
             last_inference: environment.last_inference || null,
             quotas: Array.isArray(environment.account?.quotas) ? environment.account.quotas : [],
             quota_groups: Array.isArray(environment.account?.quota_groups) ? environment.account.quota_groups : [],
+            ...(environment.computer_profile && typeof environment.computer_profile === 'object'
+              ? { computer_profile: environment.computer_profile }
+              : {}),
           })
         }
       }
@@ -4196,6 +4200,11 @@ export function createGeminiScheduler({
             if (typeof proxyId !== 'string' || !ID.test(proxyId)) throw fail(502, 'gemini_host_protocol_error')
             const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
             const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
+            const boundRequestIp =
+              (typeof resolveProxyIp === 'function' ? resolveProxyIp(proxyId, envOwner) : null) ||
+              account?.computer_profile?.egress?.request_ip_address ||
+              account?.computer_profile?.egress?.bound_ip ||
+              null
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
@@ -4324,6 +4333,7 @@ export function createGeminiScheduler({
                 proxyUrl,
                 proxySha256,
                 ...(egressOptions ? { egressOptions } : {}),
+                ...(boundRequestIp ? { requestIp: boundRequestIp } : {}),
                 model: resolved.upstreamModel,
               })
             }
@@ -4534,6 +4544,7 @@ export function createGeminiScheduler({
                     proxy_url: proxyUrl,
                     ...(proxySha256 ? { proxy_sha256: proxySha256 } : {}),
                     ...(egressOptions ? { egress_options: egressOptions } : {}),
+                    ...(boundRequestIp ? { request_ip_address: boundRequestIp } : {}),
                     model: resolved.upstreamModel,
                     request_id: attemptRequestId,
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),

@@ -9,6 +9,11 @@ import { GeminiConfigPane } from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
 const slotFixture = vi.hoisted(() => ({ unknown: false }))
+const configFixture = vi.hoisted(() => ({
+  telemetry_enabled: true,
+  default_platform: 'windows',
+  fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+}))
 
 type ReactQuery = {
   useQueryClient: typeof useQueryClient
@@ -36,49 +41,65 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
-  useQuery: () => ({
-    data: {
-      available: true,
-      mode: 'sharded',
-      accounts_per_daemon: 50,
-      daemon_fault_isolation: true,
-      planned_shards: 2,
-      authorized_oauth_accounts: 55,
-      total_accounts: 55,
-      total_active_slots: slotFixture.unknown ? null : 6,
-      total_idle_slots: slotFixture.unknown ? null : 12,
-      shm_ring_stats: {
-        requests_total: 120,
-        responses_total: 480,
-        request_bytes_total: 2 * 1024 * 1024,
-        response_bytes_total: 8 * 1024 * 1024,
-        crc_errors_total: 0,
-        backpressure_waits_total: 1,
-      },
-      shards: [
-        {
-          shard_id: 'shard-0',
-          kind: 'shard',
-          alive: true,
-          ready: true,
-          pid: 12345,
-          capacity: 50,
-          account_count: 50,
-          account_ids: [],
-          active_slots: slotFixture.unknown ? null : 5,
-          idle_slots: 10,
-          total_slots: 15,
-          circuit_open_accounts: 0,
-          shm_enabled: true,
-          shm_ring_stats: null,
-          fault_isolated: false,
-          restart_count: 0,
+  useQuery: (options?: { queryKey?: readonly unknown[] }) => {
+    const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('config')) {
+      return {
+        data: {
+          ok: true,
+          telemetry_enabled: configFixture.telemetry_enabled,
+          default_platform: configFixture.default_platform,
+          fallback_geos: configFixture.fallback_geos,
         },
-      ],
-    },
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
+    return {
+      data: {
+        available: true,
+        mode: 'sharded',
+        accounts_per_daemon: 50,
+        daemon_fault_isolation: true,
+        planned_shards: 2,
+        authorized_oauth_accounts: 55,
+        total_accounts: 55,
+        total_active_slots: slotFixture.unknown ? null : 6,
+        total_idle_slots: slotFixture.unknown ? null : 12,
+        shm_ring_stats: {
+          requests_total: 120,
+          responses_total: 480,
+          request_bytes_total: 2 * 1024 * 1024,
+          response_bytes_total: 8 * 1024 * 1024,
+          crc_errors_total: 0,
+          backpressure_waits_total: 1,
+        },
+        shards: [
+          {
+            shard_id: 'shard-0',
+            kind: 'shard',
+            alive: true,
+            ready: true,
+            pid: 12345,
+            capacity: 50,
+            account_count: 50,
+            account_ids: [],
+            active_slots: slotFixture.unknown ? null : 5,
+            idle_slots: 10,
+            total_slots: 15,
+            circuit_open_accounts: 0,
+            shm_enabled: true,
+            shm_ring_stats: null,
+            fault_isolated: false,
+            restart_count: 0,
+          },
+        ],
+      },
+      isFetching: false,
+      refetch: vi.fn(),
+    }
+  },
 }))
 
 describe('settings Gemini entry & scheduling config pane', () => {
@@ -113,6 +134,14 @@ describe('settings Gemini entry & scheduling config pane', () => {
     )
 
     expect(html).toContain('CRAGGemini 守护进程与运行状态')
+    expect(html).toContain('身份指纹与 Clearcut 遥测')
+    expect(html).toContain('Clearcut 遥测')
+    expect(html).toContain(
+      '基于每账号独立原生 Windows 电脑指纹与 installation_id 聚合，可在单个账号单独覆写'
+    )
+    expect(html).toContain('全局开启')
+    expect(html).toContain('Windows')
+    expect(html).toContain('New York · Los Angeles · Oregon')
     expect(html).toContain('分片接管 · 50/进程')
     expect(html).toContain('shard-0')
     expect(html).toContain('入口与协议准入')
@@ -189,5 +218,19 @@ it('renders missing daemon busy and idle counts as unknown', () => {
     expect(html).not.toContain('>0 / 0<')
   } finally {
     slotFixture.unknown = false
+  }
+})
+
+it('reflects global Clearcut telemetry disabled state in Gemini config pane', () => {
+  configFixture.telemetry_enabled = false
+  try {
+    const html = renderToStaticMarkup(
+      <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+    )
+    expect(html).toContain('全局关闭')
+    expect(html).toContain('aria-label="全局 Clearcut 遥测"')
+    expect(html).toContain('data-state="unchecked"')
+  } finally {
+    configFixture.telemetry_enabled = true
   }
 })

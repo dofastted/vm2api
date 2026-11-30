@@ -899,6 +899,7 @@ export function createPanelHandler(ctx) {
     geminiMockStore,
     ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
+    projectRoot: ctx.cfg?.paths?.project || undefined,
     publicBaseUrl: ctx.cfg?.base_url || null,
     testChatLoopback: () =>
       ctx.cfg?.api_key

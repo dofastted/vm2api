@@ -506,14 +506,14 @@ def refresh_oauth_token(
         if entry[1] in seen_ids:
             continue
         seen_ids.add(entry[1])
-        clients.append(entry)
+        clients.append((name, *entry))
     if not clients:
         return {"state": "error", "error": "oauth_client_not_configured"}
 
     last_error = None
     last_message = None
     last_status = 0
-    for idx, (token_url, client_id, client_secret, resolved_method) in enumerate(clients):
+    for idx, (client_key_name, token_url, client_id, client_secret, resolved_method) in enumerate(clients):
         form = {
             "client_id": client_id,
             "grant_type": "refresh_token",
@@ -554,7 +554,11 @@ def refresh_oauth_token(
                     "expiry": expiry_iso,
                 },
                 "auth_method": resolved_method,
+                "oauth_client_id": client_id,
+                "oauth_client_key": client_key_name,
             }
+            if isinstance(is_gcp_tos, bool):
+                token_doc["is_gcp_tos"] = is_gcp_tos
             if provider:
                 token_doc["wif_provider"] = provider
                 token_doc["saved_wif_provider"] = provider
@@ -592,8 +596,17 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
     auth_method = oauth_token.get("auth_method")
     wif_provider = oauth_token.get("wif_provider")
     oauth_client_key = oauth_token.get("oauth_client_key")
+    oauth_client_id_hint = text(oauth_token.get("oauth_client_id"), 256)
     is_gcp_tos = oauth_token.get("is_gcp_tos") if isinstance(oauth_token.get("is_gcp_tos"), bool) else None
+    tos_accepted_hint = oauth_token.get("tos_accepted") if isinstance(oauth_token.get("tos_accepted"), bool) else None
+    firebase_id_token = (
+        oauth_token.get("firebase_id_token").strip()
+        if isinstance(oauth_token.get("firebase_id_token"), str)
+        and oauth_token.get("firebase_id_token").strip()
+        else None
+    )
     project_hint = text(oauth_token.get("project_id"))
+    email_hint = text(oauth_token.get("principal_email") or oauth_token.get("email"), 254)
     refreshed = refresh_oauth_token(
         proxy_url,
         refresh_token,
@@ -605,14 +618,29 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         token_doc = refreshed["token_doc"]
+        if oauth_client_id_hint and not token_doc.get("oauth_client_id"):
+            token_doc["oauth_client_id"] = oauth_client_id_hint
+        if isinstance(is_gcp_tos, bool) and "is_gcp_tos" not in token_doc:
+            token_doc["is_gcp_tos"] = is_gcp_tos
+        if isinstance(tos_accepted_hint, bool):
+            token_doc["tos_accepted"] = tos_accepted_hint
+        if firebase_id_token:
+            # Persisted only to 0600 local token_doc; never returned in API views or logs.
+            token_doc["firebase_id_token"] = firebase_id_token
         probe_doc = dict(token_doc)
         if project_hint and not probe_doc.get("project_id"):
             probe_doc["project_id"] = project_hint
+        if email_hint and not probe_doc.get("principal_email"):
+            probe_doc["principal_email"] = email_hint
         account = probe_oauth_token(proxy_url, probe_doc, imported=False)
         if account.get("state") in ("ok", "partial"):
-            email = account.get("email")
-            if token_doc.get("auth_method") == "gcp" and isinstance(email, str) and email:
-                token_doc["id_token_email"] = email
+            email = account.get("principal_email") or account.get("email") or email_hint
+            if isinstance(email, str) and email:
+                token_doc["principal_email"] = email
+                if token_doc.get("auth_method") == "gcp":
+                    token_doc["id_token_email"] = email
+            if isinstance(account.get("tos_accepted"), bool):
+                token_doc["tos_accepted"] = account["tos_accepted"]
             return {"account": account, "token_doc": token_doc}
         return {"account": account}
 
@@ -938,7 +966,16 @@ def _merge_refreshed_token_doc(existing_token, refreshed_doc):
     merged["token"] = dict(refreshed_doc["token"])
     if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
         merged["auth_method"] = refreshed_doc["auth_method"]
-    for extra_key in ("wif_provider", "saved_wif_provider"):
+    for extra_key in (
+        "wif_provider",
+        "saved_wif_provider",
+        "oauth_client_id",
+        "oauth_client_key",
+        "is_gcp_tos",
+        "tos_accepted",
+        "principal_email",
+        "id_token_email",
+    ):
         if extra_key in refreshed_doc:
             merged[extra_key] = refreshed_doc[extra_key]
     return merged
@@ -1282,9 +1319,46 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
     # Keep the link even when paid/current-tier metadata correctly suppresses
     # alternative-tier eligibility failures. A URL alone never blocks scheduling.
     validation_url = validation_url or verification_url(assist_data)
+    principal_email = (
+        text(user_data.get("email"), 254)
+        or text(token.get("principal_email"), 254)
+        or text(token.get("id_token_email"), 254)
+    )
+    oauth_client_id = (
+        text(token.get("oauth_client_id"), 256)
+        or text(token.get("client_id"), 256)
+        or text(credential.get("client_id"), 256)
+    )
+    ineligible_list = assist_data.get("ineligibleTiers") if isinstance(assist_data, dict) else None
+    has_tos_violation = isinstance(ineligible_list, list) and any(
+        isinstance(entry, dict) and entry.get("reasonCode") == "TOS_VIOLATION"
+        for entry in ineligible_list
+    )
+    if has_tos_violation:
+        tos_accepted = False
+    elif assist_status == 200 and (
+        assist_data.get("paidTier") or assist_data.get("currentTier") or onboard_project
+    ):
+        tos_accepted = True
+    elif isinstance(token.get("tos_accepted"), bool):
+        tos_accepted = token["tos_accepted"]
+    else:
+        tos_accepted = None
+    if isinstance(token.get("is_gcp_tos"), bool):
+        is_gcp_tos_val = token["is_gcp_tos"]
+    elif token.get("auth_method") == "gcp":
+        is_gcp_tos_val = True
+    else:
+        is_gcp_tos_val = None
+    has_firebase_id_token = bool(
+        (isinstance(token.get("firebase_id_token"), str) and token["firebase_id_token"].strip())
+        or (
+            isinstance(credential.get("firebase_id_token"), str)
+            and credential["firebase_id_token"].strip()
+        )
+    )
     account = {
-        "email": text(user_data.get("email"), 254)
-        or text(token.get("id_token_email"), 254),
+        "email": principal_email,
         "project_id": project,
         "region": text(token.get("region")),
         "plan": tier(assist_data.get("paidTier"))
@@ -1293,6 +1367,16 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
         or text(token.get("user_tier")),
         "expires_at": text(expiry),
     }
+    if principal_email:
+        account["principal_email"] = principal_email
+    if oauth_client_id:
+        account["oauth_client_id"] = oauth_client_id
+    if isinstance(tos_accepted, bool):
+        account["tos_accepted"] = tos_accepted
+    if isinstance(is_gcp_tos_val, bool):
+        account["is_gcp_tos"] = is_gcp_tos_val
+    if has_firebase_id_token:
+        account["has_firebase_id_token"] = True
     if eligibility:
         account["eligibility"] = eligibility
     if validation_url:

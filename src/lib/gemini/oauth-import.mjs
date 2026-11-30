@@ -69,7 +69,10 @@ const NON_GEMINI_PROVIDERS = new Set([
 const ALLOWED_OAUTH_AUTH_METHODS = new Set(['consumer', 'personal_consumer', 'gcp', 'business_licensed_enterprise'])
 const WIF_PROVIDER_RE = /^[A-Za-z0-9._:/-]{1,512}$/
 const OAUTH_CLIENT_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9._:/-]{1,256}$/
 const PROJECT_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
+const EMAIL_RE = /^[^\s\x00-\x1f\x7f@]{1,64}@[^\s\x00-\x1f\x7f@]{1,189}$/
+const FIREBASE_ID_TOKEN_RE = /^[A-Za-z0-9._~+/-]{16,8192}={0,2}$/
 const MAX_RECURSION_DEPTH = 16
 
 function isRecord(value) {
@@ -245,10 +248,43 @@ function extractOptionalAuthMeta(sources, fallbackProjectId = null) {
         }
       }
     }
+    if (!out.oauth_client_id) {
+      const clientIdRaw = doc.oauth_client_id ?? doc.oauthClientId ?? doc.client_id ?? doc.clientId
+      if (typeof clientIdRaw === 'string') {
+        const clientId = clientIdRaw.trim()
+        if (clientId && OAUTH_CLIENT_ID_RE.test(clientId)) {
+          out.oauth_client_id = clientId
+        }
+      }
+    }
     if (out.is_gcp_tos === undefined) {
       const tosRaw = doc.is_gcp_tos !== undefined ? doc.is_gcp_tos : doc.isGcpTos
       if (typeof tosRaw === 'boolean') {
         out.is_gcp_tos = tosRaw
+      }
+    }
+    if (out.tos_accepted === undefined) {
+      const acceptedRaw = doc.tos_accepted !== undefined ? doc.tos_accepted : doc.tosAccepted
+      if (typeof acceptedRaw === 'boolean') {
+        out.tos_accepted = acceptedRaw
+      }
+    }
+    if (!out.principal_email) {
+      const emailRaw = doc.principal_email ?? doc.principalEmail ?? doc.id_token_email
+      if (typeof emailRaw === 'string') {
+        const email = emailRaw.trim()
+        if (email && email.length <= 254 && EMAIL_RE.test(email)) {
+          out.principal_email = email
+        }
+      }
+    }
+    if (!out.firebase_id_token) {
+      const fbRaw = doc.firebase_id_token ?? doc.firebaseIdToken
+      if (typeof fbRaw === 'string') {
+        const fbToken = fbRaw.trim()
+        if (fbToken && FIREBASE_ID_TOKEN_RE.test(fbToken)) {
+          out.firebase_id_token = fbToken
+        }
       }
     }
     if (!out.project_id) {
