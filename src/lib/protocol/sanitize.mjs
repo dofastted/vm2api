@@ -352,6 +352,7 @@ export function sanitizeAnthropicBody(
     normalizeAnthropicMessages(out, { preserveConsecutiveUser })
     stripIllegalBodyContentFields(out)
   }
+  out = ensureCompactionContextManagement(out)
 
   if (Array.isArray(out.tools) && out.tools.length === 0) delete out.tools
   // Do not overwrite caller max_tokens (thinking budget). Only fill if missing.
@@ -461,6 +462,9 @@ export function normalizeAnthropicMessages(
   }
 
   body.messages = merged
+  if (messagesContainCompactionBlock(body.messages) && !hasCompactionStrategyEdit(body.context_management)) {
+    body.context_management = ensureCompactionContextManagement(body).context_management
+  }
   repairAutoModeReminders(body)
   if (systemParts.length) body.system = appendSystemParts(body.system, systemParts)
   if (!keepMessageEffort && (trailingEmptyEffort || liftedContentEffort)) {
@@ -642,6 +646,51 @@ export function dropEmptySystemControlTurns(body) {
   const out = { ...body, messages: mergeConsecutiveAnthropicMessages(messages) }
   if (!keepMessageEffort && effort) applyLiftedEffort(out, effort)
   return out
+}
+
+export const DEFAULT_COMPACTION_EDIT = Object.freeze({ type: 'compact_20260112' })
+
+export function messagesContainCompactionBlock(messages) {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block && typeof block === 'object' && block.type === 'compaction') return true
+    }
+  }
+  return false
+}
+
+export function hasCompactionStrategyEdit(contextManagement) {
+  if (!contextManagement || typeof contextManagement !== 'object' || Array.isArray(contextManagement)) return false
+  if (!Array.isArray(contextManagement.edits)) return false
+  return contextManagement.edits.some(
+    (edit) => edit && typeof edit === 'object' && typeof edit.type === 'string' && edit.type.startsWith('compact_'),
+  )
+}
+
+/**
+ * Anthropic rejects any request whose `messages[]` carry a `compaction` block
+ * unless `context_management.edits` includes a matching `compact_*` strategy
+ * (e.g. after prepending a synthetic `user` turn before a leading compacted
+ * `assistant` turn). Preserves any existing `compact_*` strategy verbatim.
+ */
+export function ensureCompactionContextManagement(body) {
+  if (!body || typeof body !== 'object') return body
+  if (!messagesContainCompactionBlock(body.messages)) return body
+  if (hasCompactionStrategyEdit(body.context_management)) return body
+  const base =
+    body.context_management && typeof body.context_management === 'object' && !Array.isArray(body.context_management)
+      ? body.context_management
+      : {}
+  const existingEdits = Array.isArray(base.edits) ? base.edits : []
+  return {
+    ...body,
+    context_management: {
+      ...base,
+      edits: [...existingEdits, { ...DEFAULT_COMPACTION_EDIT }],
+    },
+  }
 }
 
 /** `output_config` / `clear_at` are per-turn controls, not content. */

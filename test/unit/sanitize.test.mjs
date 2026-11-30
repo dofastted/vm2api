@@ -262,3 +262,44 @@ test('applyStructuredOutput promotes response_format before drop', () => {
   assert.ok(result.output_config)
   assert.equal(result.output_config.format.type, 'json_schema')
 })
+
+test('sanitizeAnthropicBody fills compact_20260112 in context_management.edits when messages carry compaction blocks', () => {
+  const leadingAssistant = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'assistant', content: [{ type: 'compaction', content: 'Summary text' }] },
+      { role: 'user', content: 'Continue' },
+    ],
+  }
+  const normalized = sanitizeAnthropicBody(leadingAssistant)
+  assert.deepEqual(
+    normalized.messages.map((m) => m.role),
+    ['user', 'assistant', 'user'],
+  )
+  assert.deepEqual(normalized.context_management, { edits: [{ type: 'compact_20260112' }] })
+
+  // Canonical history reuse path also ensures compact_20260112 when absent, while keeping existing edits
+  const canonical = {
+    model: 'claude-opus-5-5',
+    context_management: { edits: [{ type: 'clear_thinking_20251015' }] },
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Start' }] },
+      { role: 'assistant', content: [{ type: 'compaction', content: 'Summary text' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Next' }] },
+    ],
+  }
+  const reused = sanitizeAnthropicBody(canonical, { reuseCanonicalHistory: true })
+  assert.equal(reused.messages, canonical.messages)
+  assert.deepEqual(reused.context_management, {
+    edits: [{ type: 'clear_thinking_20251015' }, { type: 'compact_20260112' }],
+  })
+
+  // Existing compact_* strategy is preserved untouched
+  const existingCompact = {
+    model: 'claude-opus-5-5',
+    context_management: { edits: [{ type: 'compact_20260904' }] },
+    messages: canonical.messages,
+  }
+  const preserved = sanitizeAnthropicBody(existingCompact, { reuseCanonicalHistory: true })
+  assert.deepEqual(preserved.context_management, { edits: [{ type: 'compact_20260904' }] })
+})
