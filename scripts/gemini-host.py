@@ -5395,9 +5395,48 @@ class Host:
 
     def installed_agy_sha256(self):
         digest, _ = self._inspect_installed_agy()
-        if isinstance(digest, str) and digest in AGY_ALLOWED_SHA256S:
+        if isinstance(digest, str) and len(digest) == 64:
             return digest
         return AGY_SHA256
+
+    def installed_agy_version(self):
+        agy_path = self.payload / "agy"
+        try:
+            info = os.stat(agy_path, follow_symlinks=False)
+        except OSError:
+            return None
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        cached = getattr(self, "_agy_version_cache", None)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        version = None
+        if os.access(agy_path, os.X_OK):
+            try:
+                with agy_path.open("rb") as fh:
+                    is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    res = subprocess.run(
+                        [str(agy_path), "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                    )
+                    if res.returncode == 0:
+                        raw = (res.stdout or "").strip().splitlines()
+                        cand = raw[0].strip() if raw else ""
+                        if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
+                            version = cand
+            except (OSError, subprocess.SubprocessError):
+                version = None
+        self._agy_version_cache = (stat_key, version)
+        return version
 
     def agy_patch_status(self):
         _, patch_info = self._inspect_installed_agy()
