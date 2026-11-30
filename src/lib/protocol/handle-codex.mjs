@@ -344,6 +344,21 @@ export function isCodexGrantDead(result) {
   return /token_revoked|invalidated oauth token|token has been revoked|oauth_revoked/i.test(hay)
 }
 
+/**
+ * A 401 whose body says the access token expired (not revoked). The AT TTL is
+ * ~240h and only the quota/search paths rotate on 401, so an inference hit on
+ * an expired token used to surface the 401 to the client until a manual probe
+ * rotated the RT. The kernel re-reads codex-credentials.json on every hop, so
+ * one rotation recovers the in-flight request too.
+ */
+export function isCodexTokenExpired(result) {
+  if (!result || result.ok === true) return false
+  if (Number(result.status) !== 401) return false
+  if (isCodexGrantDead(result)) return false
+  const hay = `${result.body?.error?.message || ''} ${result.body?.error?.code || ''} ${result.error || ''}`
+  return /token is expired|authentication token is expired|expired access token/i.test(hay)
+}
+
 export function codexFailureHold(result, now = Date.now()) {
   if (!result || result.ok === true || result.committed === true) return null
   const status = Number(result.status) || 0
@@ -1412,6 +1427,40 @@ export async function handleCodexProtocol({
       }
 
       let { result, policyRefusal } = await runAttempt()
+      // Self-heal an expired access token before any failover decision: rotate
+      // the RT once and retry the same hop. The kernel re-reads the credential
+      // file on every hop, so the retry picks up the fresh token — the same
+      // recovery the quota/search paths already do on 401, and what the
+      // official Codex CLI does client-side (401 expired -> refresh -> retry).
+      if (
+        !policyRefusal &&
+        isCodexTokenExpired(result) &&
+        !res.headersSent &&
+        !hopEmitted &&
+        !result.committed &&
+        !gone.signal.aborted &&
+        attempts < failoverBudget.maxAttempts
+      ) {
+        const heal = await rotateCodexAccessForRequest(projectRoot, vm, {
+          proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
+          fetchImpl: ops.fetchImpl,
+          refresh: ops.refreshCodexAccessToken,
+        })
+        if (heal.grantDead) {
+          // The token endpoint answered revocation: park the slot through the grant-dead branch
+          // below, otherwise every request would hit the token endpoint again with a dead RT.
+          result = { ...result, grantDead: true }
+        } else if (heal.rotated) {
+          attempts += 1
+          hops += 1
+          logBag.attempt_count += 1
+          logBag.codex_access_rotated = true
+          hopEmitted = false
+          const healed = await runAttempt()
+          result = healed.result
+          policyRefusal = healed.policyRefusal
+        }
+      }
       let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
       while (
         !policyRefusal &&
@@ -1549,7 +1598,7 @@ export async function handleCodexProtocol({
         return res.end()
       }
 
-      if (!policyRefusal && isCodexGrantDead(result)) {
+      if (!policyRefusal && (result?.grantDead === true || isCodexGrantDead(result))) {
         try {
           persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
           markCodexGrantDead(projectRoot, vm.id, {
@@ -1681,6 +1730,24 @@ function searchCredentials(projectRoot, vm) {
     refresh: String(first.refresh_token || vm.codex?.refresh_token || '').trim(),
     accountId: String(first.chatgpt_account_id || vm.codex?.chatgpt_account_id || '').trim(),
   }
+}
+
+/**
+ * Rotate the slot's codex access token for the in-flight request path.
+ * `usedAccess` must be the token the failed hop actually used (read from the
+ * credential file): passing null would make refreshSearchAccess return the
+ * on-disk token as "already different" and never hit the token endpoint.
+ */
+async function rotateCodexAccessForRequest(
+  projectRoot,
+  vm,
+  { proxyUrl, fetchImpl, refresh = refreshCodexAccessToken } = {},
+) {
+  const used = searchCredentials(projectRoot, vm).access
+  const next = await refreshSearchAccess(projectRoot, vm, used, { proxyUrl, fetchImpl, refresh })
+  if (typeof next === 'string' && next.startsWith('grant-dead:')) return { rotated: false, grantDead: true }
+  if (!next || next === used) return { rotated: false }
+  return { rotated: true }
 }
 
 function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh }) {

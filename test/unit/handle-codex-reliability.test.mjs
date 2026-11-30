@@ -169,7 +169,7 @@ const response = {
   usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
 }
 
-function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop } = {}) {
+function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop, refresh, fetchImpl } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-relay-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   for (const id of ['gpt-a', 'gpt-b']) {
@@ -250,6 +250,8 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         assert.equal(ownsCodexKernelInFlight(exec.vmId, opts?.requestLease), true)
         return { ok: true }
       },
+      ...(refresh ? { refreshCodexAccessToken: refresh } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {
@@ -527,4 +529,173 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.upstream?.first_text_ms, 12)
   assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})
+
+const expired401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: {
+    error: {
+      code: 'invalid_api_key',
+      message: 'Provided authentication token is expired. Please try signing in again.',
+    },
+  },
+}
+
+const revoked401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: { error: { code: 'invalid_api_key', message: 'invalidated oauth token' } },
+}
+
+test('Codex 401 token-expired rotates the access token and retries the same hop', async (t) => {
+  let hops = 0
+  const refreshCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async (args) => {
+      refreshCalls.push(args)
+      return {
+        ok: true,
+        access_token: 'at-rotated-2',
+        refresh_token: 'rt-kept',
+        expires_at: Date.now() + 240 * 3600_000,
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0].refreshToken, 'test-only')
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-rotated-2')
+})
+
+test('Codex 401 revoked does not rotate or retry', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return revoked401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: 'should-not-happen' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 两跳是既有跨槽 failover（revoked 号被排除后换 gpt-b 再试）——不是自愈轮换
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+  // 两个槽都没碰 token 端点
+  assert.equal(refreshCalls, 0)
+})
+
+test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => ({ ok: false, error: 'refresh_failed' }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 第一槽自愈失败后 401 属可 failover：换号再试一轮=既有行为，共两跳两槽
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+})
+
+test('Codex token-expired rotates once per slot and stops after failover', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: `at-rotated-${refreshCalls}`, refresh_token: 'rt-kept' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // gpt-a 自愈重试一次后仍 401 → 换 gpt-b 又自愈一次（两槽各一轮=上限）→ 终止透传
+  assert.equal(hops, 4)
+  assert.equal(refreshCalls, 2)
+})
+
+// ops = {} 是生产形态（deps.codexOps 从未被设置）：自愈必须靠内置的 refreshCodexAccessToken，
+// 不能依赖测试注入的 refresh。这里只注入 fetchImpl，走真实的令牌刷新与落盘逻辑，不碰网络。
+function tokenEndpointFetch(calls, answer) {
+  return async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body || '') })
+    return {
+      status: answer.status,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(answer.json),
+      json: async () => answer.json,
+    }
+  }
+}
+
+test('Codex 401 token-expired self-heals with the built-in refresh when ops carries none (production shape)', async (t) => {
+  let hops = 0
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    fetchImpl: tokenEndpointFetch(endpointCalls, {
+      status: 200,
+      json: { access_token: 'at-built-in', refresh_token: 'rt-built-in', expires_in: 3600 },
+    }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(endpointCalls.length, 1)
+  assert.match(endpointCalls[0].body, /grant_type=refresh_token/)
+  assert.match(endpointCalls[0].body, /refresh_token=test-only/)
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-built-in')
+})
+
+test('Codex 401 token-expired with a revoked refresh token parks the slot and asks the token endpoint once per slot', async (t) => {
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async () => expired401,
+    fetchImpl: tokenEndpointFetch(endpointCalls, { status: 401, json: { error: 'token_revoked' } }),
+  })
+  await handleCodexProtocol(fx.args)
+  // 请求以 401 结束（两个槽的 token 都过期且 RT 已吊销），没有死循环。
+  assert.equal(fx.res.statusCode, 401)
+  // 吊销只需发现一次：每个槽各问一次令牌端点，随后被标记为 oauth_revoked 不可调度。
+  assert.equal(endpointCalls.length, 2)
+  for (const id of ['gpt-a', 'gpt-b']) {
+    const parked = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', `${id}.json`), 'utf8'))
+    assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
+  }
 })
