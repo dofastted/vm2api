@@ -596,7 +596,7 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
   }
 })
 
-function makeHarness(root, slot, timeoutMs = 1000) {
+function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
   let nextBody = null
   const logs = []
   const billing = []
@@ -624,6 +624,7 @@ function makeHarness(root, slot, timeoutMs = 1000) {
     slotExec: () => ({ vmId: vm.id, homeDir: slot.homeDir, vm }),
     dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
     env: {},
+    ...extraDeps,
   })
   return {
     logs,
@@ -962,4 +963,73 @@ test('error_max_turns result remains a terminal failure with usage', async (t) =
   await h.request({ prompt: 'test' })
   assert.equal(h.logs[0].final_state, 'error')
   assert.equal(h.billing.length, 1)
+})
+
+test('agent sessions resync and retry once on CRAG license_invalid, and mask persistent license_invalid while logging locally', async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const root = temp(t)
+  const rawLicenseErr = JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  })
+
+  // 1. Transient license_invalid recovers after resync + backoff retry.
+  let hits = 0
+  const transientSlot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res, body) {
+      hits++
+      if (hits === 1) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        return res.end(rawLicenseErr)
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          result: 'ok-after-resync',
+          usage: { input_tokens: 4, output_tokens: 2 },
+        }),
+      )
+    },
+  })
+  let resyncs = 0
+  const hOk = makeHarness(root, transientSlot, 1000, {
+    licenseInvalidRetryDelayMs: 25,
+    resyncCragLicense: async ({ vm }) => {
+      resyncs++
+      assert.equal(vm.id, 'vm-a')
+      return { ok: true }
+    },
+  })
+  const okRes = await hOk.request({ prompt: 'hello', stream: false })
+  assert.equal(okRes.statusCode, 200)
+  assert.equal(hits, 2)
+  assert.equal(resyncs, 1)
+  assert.equal(hOk.logs[0].final_state, 'verified')
+
+  // 2. Persistent license_invalid retains raw error in local logBag, masks client response as 429 + Retry-After.
+  const root2 = temp(t)
+  const brokenSlot = await startMockCragSlot(t, root2, 'vm-a', {
+    handler(_req, res) {
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(rawLicenseErr)
+    },
+  })
+  const hFail = makeHarness(root2, brokenSlot, 1000, {
+    licenseInvalidRetryDelayMs: 25,
+    resyncCragLicense: async () => ({ ok: false }),
+  })
+  const failRes = await hFail.request({ prompt: 'hello', stream: false })
+  const clientText = Buffer.concat(failRes.chunks).toString('utf8')
+  assert.equal(failRes.statusCode, 429)
+  assert.ok(Number(failRes.headers['retry-after']) >= 5)
+  assert.doesNotMatch(clientText, /license|encrypted package|authentic replacement/i)
+  assert.equal(hFail.logs[0].final_state, 'error')
+  assert.equal(hFail.logs[0].error_code, 'license_invalid')
+  assert.match(hFail.logs[0].error_message, /The license or encrypted package is invalid/)
 })
