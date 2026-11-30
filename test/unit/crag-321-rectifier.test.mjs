@@ -181,11 +181,19 @@ test('leading messages[0] role=system tool_addition/tool_removal/text/clear_at r
   }
   const snapshot = structuredClone(inbound)
 
-  // Strict passthrough (e.g. version-skewed official client)
-  const strictOut = prepareCragRequest(inbound, { capabilities: V4_CAPS }, { strictPassthrough: true })
+  // Strict passthrough (e.g. version-skewed official client): strips out-of-spec
+  // unknown top-level keys (Option A) and reports them via onSpecStripped while
+  // keeping all valid 2.1.321 fields & structural repairs intact.
+  const strictStripped = []
+  const strictOut = prepareCragRequest(
+    inbound,
+    { capabilities: V4_CAPS },
+    { strictPassthrough: true, onSpecStripped: (fields) => strictStripped.push(...fields) },
+  )
   assert.deepEqual(inbound, snapshot, 'input must never be mutated')
   assert21321Invariants(strictOut, { strictPassthrough: true })
-  assert.deepEqual(strictOut.future_official_flag, { keep: true })
+  assert.equal('future_official_flag' in strictOut, false)
+  assert.deepEqual(strictStripped, ['future_official_flag'])
   assert.deepEqual(
     strictOut.tools.map((t) => t.name),
     ['existing_tool', 'lookup_doc'],
@@ -490,8 +498,9 @@ test('strictPassthrough rectifies role=developer, empty system shells, legacy pe
   const out = prepared.gated
   assert21321Invariants(out, { strictPassthrough: true })
 
-  // Future official flag preserved untouched
-  assert.deepEqual(out.future_official_flag, { v: '2.1.400' })
+  // Out-of-spec post-2.1.321 top-level flag stripped and recorded for observability
+  assert.equal('future_official_flag' in out, false)
+  assert.deepEqual(prepared.specStrippedFields, ['future_official_flag'])
   // thinking.budgetTokens -> numeric budget_tokens
   assert.deepEqual(out.thinking, { type: 'enabled', budget_tokens: 2048 })
   // Trailing empty effort directive on claude-sonnet-4-6 dropped & lifted (lowercased) to top-level output_config

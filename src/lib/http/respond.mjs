@@ -134,6 +134,7 @@ const RESERVED_GATEWAY_HEADERS = new Set([
   'connection',
   'x-accel-buffering',
   'x-kin-rewrite',
+  'x-kin-spec-stripped',
   'x-request-id',
   'x-kin-request-id',
   'set-cookie',
@@ -181,6 +182,7 @@ export function createRespond(cfg, options = {}) {
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     if (body?.error?.details?.retryable === false && !Object.hasOwn(headers, 'x-should-retry')) {
       headers['x-should-retry'] = 'false'
     }
@@ -199,6 +201,7 @@ export function createRespond(cfg, options = {}) {
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     res.writeHead(200, headers)
     applySseSocketTuning(res, { tcpNodelay: resolveNodelay() })
   }

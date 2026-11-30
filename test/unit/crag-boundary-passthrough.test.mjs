@@ -283,7 +283,9 @@ test('crag_strict_passthrough: true performs 0 silent mutations, strips only pri
   assert.equal(preparedWithThread.gated.messages[1].role, 'system')
   assert.equal(preparedWithThread.gated.messages[1].clear_at, 2)
   assert.equal(preparedWithThread.gated.system[0].text.includes('cch=00000;'), true)
-  assert.deepEqual(preparedWithThread.gated.future_official_flag, { enabled: true })
+  // Out-of-spec top-level fields outside 2.1.321 spec are silently stripped & recorded
+  assert.equal('future_official_flag' in preparedWithThread.gated, false)
+  assert.deepEqual(preparedWithThread.specStrippedFields, ['future_official_flag'])
 
   // Omitted thinking stays omitted (ensureOfficialPrintThinking must NOT inject adaptive thinking)
   const { body: sealedNoThinking } = finalizeWorkerPayload({
@@ -871,7 +873,7 @@ test('2.1.321 / 5.x fields pass CRAG whitelist cleanly even when crag_strict_pas
   assert.deepEqual(cleaned.messages[2].content[0].cache_control, { type: 'ephemeral', ttl: '5m', scope: 'org' })
 })
 
-test('crag_strict_passthrough: true preserves 2.1.321 fields, mid-conv role:"system" (incl. clear_at), unknown fields/blocks, and forwards allowlisted caller headers', async () => {
+test('crag_strict_passthrough: true preserves 2.1.321 fields, strips out-of-spec top-level keys with observability, keeps mid-conv role:"system" (incl. clear_at), and forwards allowlisted caller headers', async () => {
   const headlessExec = makeExec({
     workerStatus: {
       ok: true,
@@ -905,7 +907,7 @@ test('crag_strict_passthrough: true preserves 2.1.321 fields, mid-conv role:"sys
       { role: 'user', content: 'second' },
     ],
   }
-  const { envelope } = await workerEnvelope({
+  const { envelope, specStrippedFields } = await workerEnvelope({
     body: inbound,
     reqHeaders: {
       authorization: 'Bearer secret-token',
@@ -928,7 +930,8 @@ test('crag_strict_passthrough: true preserves 2.1.321 fields, mid-conv role:"sys
   assert.deepEqual(envelope.body.fallbacks, inbound.fallbacks)
   assert.equal(envelope.body.fallback_credit_token, 'fb_strict_1')
   assert.deepEqual(envelope.body.request_tags, ['strict', 'subagent'])
-  assert.deepEqual(envelope.body.future_official_extension, { mode: 'v2' })
+  assert.equal('future_official_extension' in envelope.body, false)
+  assert.deepEqual(specStrippedFields, ['future_official_extension'])
   assert.equal(envelope.body.messages[0].content[1].type, 'future_content_block')
   assert.equal(envelope.body.messages[1].role, 'system')
   assert.equal(envelope.body.messages[1].clear_at, 3)
