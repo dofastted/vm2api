@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.305 — 2026-11-30 · 默认开放 `/v1/agent/sessions`、默认启用 CRAG `native_multisession` 并钉选 CRAG 4.0.2
+
+- **`POST /v1/agent/sessions` 默认开放、`native_multisession` 默认启动并钉选 CRAG 4.0.2（#2272，关联内核 PR `dofastted/crag#49`）**：
+  - **默认开放会话权限与显式 Opt-Out**：`src/lib/admin/key-scope.mjs` 的 `keyAllowsAgentSessions` 改为默认放行已认证的 Claude 合格调用方（managed `all|anthropic` 且 `category !== 'api'`、`master`、`panelRole === 'admin'`），完整保留 `gemini`/`openai` `key_group_mismatch` 与 `category === 'api'` 拒绝；新增全局关闭开关（`routing.agent_sessions.enabled === false` / `KIN_AGENT_SESSIONS_ENABLED=0|false`），并保留逐 key（`allow_agent_sessions === false/0`、`agent_sessions === false/0`）、`allow_master === false` 与 `allow_panel_admin === false` 显式 opt-out。
+  - **CRAG v2 槽位默认启用 `native_multisession`**：`src/lib/vm/slot-engine.mjs`、`slot-capacity.mjs`、`vm-registry.mjs`、`vm-runtime.mjs`、`rust-kernel-supervisor.mjs` 与 `handle-agent-sessions.mjs` 将 `DEFAULT_CRAG_SHM_PROFILE` 切换为 `native_multisession`（按 `pro`/`max_5x`/`max_20x` 提供 `1g`/`2g`/`3g` 内存上限，不增加额外磁盘占用），非 CRAG（`wrap`/`cc`）及 Codex 槽位不启用。显式 `shm_profile: 'co_located_256m'` 或 `native_multisession: false` 可清晰回退至 `256m`，`summarizeVm` 保留布尔 `native_multisession: false`，且 `writeKernelConfig` 显式向 `kernel.json` 写入 `shm_profile: "co_located_256m"` 避免被 CRAG 4.0.2 `>= 512 MiB` 自动默认覆盖；`effectiveSlotCount` 统一走 `headlessBridge` 容量计算（排除显式 legacy V3 TUI 能力）。完整保留 `deriveScopedKernelSessionId` 租户隔离、sticky `session_id`、客户端取消透传与终态计费。
+  - **CRAG 4.0.2 载荷与目录钉选**：`deploy/payload.json` 升级 `crag_release` 至公开 prerelease `payload-2026.11.30-crag-4.0.2`（12 资产，归档 `crag-v2-licensed-amd64.tar.gz` `169904599` B，SHA-256 `6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8`，`manifest.json` SHA-256 `4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481`，零密钥轮换，保留 `issuer_public_key_id: 9dbb4bc2…` 与 `payload_key_id: 835451e2…`）；`src/lib/admin/kernel-catalog.mjs` 将 `4.0.2` 置顶推荐、`4.0.1` 标为历史。
+  - **测试并入**：更新 9 个既有 `test/unit/*.test.mjs` 契约用例，0 新增测试文件。
+- **验证与已知边界**：
+  - 合并前：`npm run test:ci` 13/13 套件（191/191）全绿；15 个关联单测套件 15/15 全绿；`test_native_cli.py` 7/7、`gemini-host-license-align.py` 与 `biome format` 全绿；从 GitHub Release `payload-2026.11.30-crag-4.0.2` 真实下载全部 29 个资产并通过 `fetch-payload.mjs --check` 与 `verifyCragV2Tree` 校验（`software_version: 4.0.2`、`kernel_generation: 5`、`claudeVersion: 2.1.321`）；三项手破验证（回退 `keyAllowsAgentSessions` 默认拒绝、回退 `DEFAULT_CRAG_SHM_PROFILE`、篡改 `crag-v2` 1 字节）均立即检出并还原复绿；GitHub Actions `ci`（run `46363625374`）及 Cursor Approval / Security Agent 全绿。
+  - **未在发版前验证的**：`ph24` 生产主机滚动部署与真机多会话回归测试将在本版镜像发布后执行。
+- 部署说明：包含控制面（Node）源码变更与 `deploy/payload.json` CRAG 4.0.2 钉选，零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。升级控制面镜像并同步默认 CRAG 载荷后，CRAG v2 槽位将默认以 `native_multisession` 运行并自动开放 `/v1/agent/sessions`（需要回退 256m 的槽位可显式设置 `shm_profile: "co_located_256m"` 或 `native_multisession: false`）。
+
 ## 1.4.304 — 2026-11-30 · 删除用户时一并清除其两步验证（2FA）配置，同名重建的账号不再继承旧的密钥和恢复码
 
 - **删除面板用户时清除该用户的 2FA 记录（#2269）**：
