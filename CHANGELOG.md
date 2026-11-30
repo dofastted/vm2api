@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.316 — 2026-11-30 · 修复 Gemini 调度器对 master API key 误触 `apiKeyStore` 401 拦截，并在面板诊断通道透传脱敏 403 详情与申诉链接（#2320）
+
+- **Gemini master 密钥 `apiKeyStore` 守卫与面板诊断 403 详情透传（#2320）**：
+  - **问题**：`src/lib/gemini/scheduler.mjs` 在 `stream()` 入口无条件调用 `apiKeyStore?.acquire?.(apiKeyRecord)`（与 `finally` 中的 `release`）。生产环境传入真实 `apiKeyStore` 后，使用 master API key（含面板 test-chat loopback）时 `apiKeyRecord` 为 `undefined`，`apiKeyStore.acquire(undefined)` 直接返回 `401 invalid_api_key: Invalid credentials`；此外 `src/lib/gemini/routes.mjs` 的 `publicError` 对 `PUBLIC_FIXED_MESSAGE_CODES` 未区分诊断通道，遮蔽了面板诊断所需的真实 403 详情、`upstream_reason` 及安全申诉链接。
+  - **修复**：`scheduler.mjs` 改为仅在 `apiKeyRecord` 存在时执行 `apiKeyStore.acquireAsync`/`acquire` 与 `release`（与 `handle-protocol.mjs`、`handle-agent-sessions.mjs` 一致），并在 `known()` / `buildMappedInferFailure()` 中保留 `validationUrl` 与 `appealUrl`；`direct-client.mjs` 分别提取保留 `validationUrl` 与 `appealUrl`；`routes.mjs` 的 `publicError` 新增 `diagnosticDetail`（默认 `false`，仅 `handleGeminiPublic` 在 master 严格诊断钉槽下传入 `panelDiagnostics`），在保持公网非诊断调用仍回固定英文文案且不暴露详情/链接的前提下，向面板诊断回传脱敏 `detail`、`upstream_reason` 及白名单校验后的 `validation_url`/`appeal_url`。
+  - **验证与已知边界**：基于 `ph24` 实机部署 `v1.4.312` 后复现的 401 根因定位修复；`test/unit/gemini-host.test.mjs` 注入生产形态 `apiKeyStore` 并验证面板诊断可见脱敏 `TOS_VIOLATION` + `forms.gle` 申诉链接、公网非诊断调用仍屏蔽；Biome（0 问题）、`node --check`、7 个关联单测（165/165）、`verify-craggemini-sessions.mjs`（178/178 样本、14/14 resume/switch、234/234 `gemini-host.py`，0 失败）、2 处手破（移除 `apiKeyRecord` 守卫、关闭 `diagnosticDetail`）均失败并还原通过；GitHub Actions `ci`（run `46420253942`）与 Cursor Approval / Security Agent 全绿；0 新增测试文件。**未验证**：全量 `npm run test:unit`、Web 前端测试（未改动 `web/`）与 ARM64 本地交叉编译。
+- 部署说明：仅控制面（Node）源码变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。
+
 ## 1.4.315 — 2026-11-30 · Antigravity 请求清洗只剥协议元数据里的 `cache_control`，保留工具 schema、参数与结果里的同名业务属性（#2317，取代 #2297）
 
 - **`cache_control` 清除改为只遍历协议容器，并补上内联工具定义（#2317，作者 DNAlec 的 #2297 加维护者修正）**：
