@@ -53,7 +53,7 @@ import {
   RECOVERABLE_GEMINI_SEAT_CODES,
 } from './subscription.mjs'
 import { PLATFORM_SCOPE, geminiEnvMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode } from '../core/errors.mjs'
+import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode, sanitizeErrorDetailsForLog } from '../core/errors.mjs'
 import { AttemptCoordinator } from '../pool/unit-decision.mjs'
 import { classifyUpstreamResult, shouldContinue } from '../pool/upstream-error-policy.mjs'
 import {
@@ -5610,18 +5610,19 @@ export function createGeminiScheduler({
                   ? 'quota'
                   : classifiedPolicy.scope || 'upstream'
             const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
+            const attemptResult = {
+              upstreamStatus: attemptUpstreamStatus,
+              errorScope,
+              action,
+              cooldownUntil: classifiedPolicy.cooldownUntil ?? null,
+              downstreamCommitted: emittedOutput,
+              terminalState: willRetryOrFailover ? 'failed_retryable' : 'failed',
+              usage: error?.usage || null,
+              ttftMs: error?.timing?.ttftMs ?? null,
+              latencyMs: attemptLatencyMs,
+            }
             try {
-              attemptsRepoRef?.complete?.(requestId, attempts, {
-                upstreamStatus: attemptUpstreamStatus,
-                errorScope,
-                action,
-                cooldownUntil: classifiedPolicy.cooldownUntil ?? null,
-                downstreamCommitted: emittedOutput,
-                terminalState: willRetryOrFailover ? 'failed_retryable' : 'failed',
-                usage: error?.usage || null,
-                ttftMs: error?.timing?.ttftMs ?? null,
-                latencyMs: attemptLatencyMs,
-              })
+              attemptsRepoRef?.complete?.(requestId, attempts, attemptResult)
             } catch {}
             attemptRecords.push({
               attempt_no: attempts,
@@ -5673,10 +5674,49 @@ export function createGeminiScheduler({
                   { signal },
                 )
               } catch (switchErr) {
+                // Diagnostic failures must not replace the error already chosen for the client.
+                const recordSwitchFailure = (exitError, errorCode = 'scheduler_switch_failed') => {
+                  if (signal?.aborted || exitError?.name === 'AbortError' || exitError?.code === 'ABORT_ERR') return
+                  const switchStatus = Number.isInteger(exitError?.status) ? exitError.status : null
+                  // Use the existing diagnostic allowlist; never persist a raw proxy URL.
+                  const errorDetails = sanitizeErrorDetailsForLog({
+                    source: 'scheduler_switch',
+                    upstream_code: exitError?.code,
+                    reason: switchStatus == null ? null : `switch_error_status_${switchStatus}`,
+                    root_cause:
+                      typeof exitError?.message === 'string'
+                        ? exitError.message.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[REDACTED_URL]')
+                        : null,
+                  })
+                  try {
+                    attemptsRepoRef?.complete?.(requestId, attempts, {
+                      ...attemptResult,
+                      action: 'stop',
+                      terminalState: 'failed',
+                      errorCode,
+                      errorDetails,
+                    })
+                  } catch {}
+                  try {
+                    console.error(
+                      JSON.stringify({
+                        event: 'gemini-scheduler-switch-failed',
+                        request_id: requestId,
+                        attempt_no: attempts,
+                        node_key: currentNodeKey,
+                        account_id: accountKey,
+                        switch_error_code: errorDetails?.upstream_code ?? null,
+                        switch_error_status: switchStatus,
+                      }),
+                    )
+                  } catch {}
+                }
                 if (switchErr instanceof SchedulerUnavailableError || switchErr?.code === 'scheduler_unavailable') {
+                  recordSwitchFailure(switchErr, 'scheduler_unavailable')
                   throw switchErr
                 }
                 if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
+                  recordSwitchFailure(switchErr, switchErr.code)
                   throw attachAttemptMeta(known(switchErr))
                 }
                 const isTerminalSwitch =
@@ -5686,6 +5726,7 @@ export function createGeminiScheduler({
                     switchErr.code === 'poison_abort' ||
                     switchErr.code === 'pool_forbidden')
                 if (isTerminalSwitch) {
+                  recordSwitchFailure(switchErr, switchErr.code)
                   throw switchErr
                 }
                 // Anthropic parity: when no alternate free node is available, fall back to a
@@ -5712,13 +5753,22 @@ export function createGeminiScheduler({
                     )
                   } catch (reErr) {
                     if (reErr instanceof SchedulerUnavailableError || reErr?.code === 'scheduler_unavailable') {
+                      recordSwitchFailure(reErr, 'scheduler_unavailable')
                       throw reErr
                     }
                     if (reErr instanceof SchedulerApiError) {
-                      if (reErr.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(reErr))
-                      if (reErr.code === 'poison_abort' || reErr.status === 422) throw reErr
+                      if (reErr.code === 'gemini_quota_exhausted') {
+                        recordSwitchFailure(reErr, reErr.code)
+                        throw attachAttemptMeta(known(reErr))
+                      }
+                      if (reErr.code === 'poison_abort' || reErr.status === 422) {
+                        recordSwitchFailure(reErr, reErr.code)
+                        throw reErr
+                      }
+                      recordSwitchFailure(reErr)
                       throw lastError
                     }
+                    recordSwitchFailure(reErr)
                     throw reErr
                   }
                   activeLeaseId = reacquired.lease_id
@@ -5729,8 +5779,10 @@ export function createGeminiScheduler({
                   continue
                 }
                 if (switchErr instanceof SchedulerApiError) {
+                  recordSwitchFailure(switchErr)
                   throw lastError
                 }
+                recordSwitchFailure(switchErr)
                 throw switchErr
               }
               excludedNodeKeys.add(currentNodeKey)

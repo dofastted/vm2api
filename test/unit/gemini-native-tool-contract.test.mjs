@@ -6,10 +6,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as immediate } from 'node:timers/promises'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
+import { applyMigrations } from '../../src/lib/db/database.mjs'
+import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
@@ -23,7 +26,7 @@ import {
   parseInboundToGemini,
 } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
-import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { SchedulerApiError, SchedulerUnavailableError } from '../../src/lib/transport/scheduler-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 const model = 'gemini-4-neon-xhigh'
 const frame = (body) => `data: ${JSON.stringify(body)}\n\n`
@@ -1156,6 +1159,257 @@ test('local tool validation is request-scoped for release and failover without t
     assert.equal(completed.length, switches + 1)
     assert.ok(completed.every((result) => result.errorScope === 'request'))
   }
+})
+
+function switchAttemptFixture(
+  t,
+  { switchError, reacquireError, transient = false, abortWait = false, abortSwitch = false } = {},
+) {
+  const db = new DatabaseSync(':memory:')
+  applyMigrations(db)
+  t.after(() => db.close())
+  const attemptsRepo = new RequestAttemptsRepo(db)
+  const snapshots = []
+  const complete = attemptsRepo.complete.bind(attemptsRepo)
+  t.mock.method(attemptsRepo, 'complete', (...args) => {
+    const row = complete(...args)
+    snapshots.push(row)
+    return row
+  })
+  const logs = []
+  t.mock.method(console, 'error', (line) => {
+    if (String(line).includes('gemini-scheduler-switch-failed')) logs.push(String(line))
+  })
+  const controller = new AbortController()
+  const aborted = Object.assign(new Error('cancelled during switch recovery'), { name: 'AbortError' })
+  let acquisitions = 0
+  let switches = 0
+  let firstRow
+  const runtime = createMockSchedulerRuntime({
+    onAcquire: () => {
+      acquisitions++
+      if (acquisitions > 1 && reacquireError) throw reacquireError
+    },
+    onSwitch: ({ body }) => {
+      switches++
+      firstRow = attemptsRepo.list('validation-0')[0]
+      assert.equal(body.next_attempt.attemptNo, 2)
+      if (abortSwitch) {
+        controller.abort(aborted)
+        throw aborted
+      }
+      if (abortWait) setImmediate(() => controller.abort(aborted))
+      if (switchError) throw switchError
+    },
+  })
+  let responses = 0
+  const f = fixture({
+    runtime,
+    attemptsRepo,
+    envIds: ['a', 'b'],
+    getRoutingConfig: () => ({
+      gemini: { failover: { max_account_switches: 1 } },
+      failover: { same_account_retry_delay_ms: abortWait ? 10 : 0 },
+    }),
+    responseFactory: () => {
+      const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }
+      const body =
+        responses++ === 0
+          ? transient
+            ? { error: { code: 502, status: 'BAD_GATEWAY', message: 'upstream failure' }, usageMetadata }
+            : chunk(['not_declared'], { usageMetadata })
+          : chunk(['known'], { usageMetadata })
+      return Readable.from([frame(body)])
+    },
+  })
+  let thrown
+  const stream = f.scheduler.stream.bind(f.scheduler)
+  t.mock.method(f.scheduler, 'stream', async (opts) => {
+    try {
+      return await stream({ ...opts, ...(abortWait || abortSwitch ? { signal: controller.signal } : {}) })
+    } catch (err) {
+      thrown = err
+      throw err
+    }
+  })
+  return {
+    ...f,
+    run: () => f.call(requestBody()),
+    rows: () => attemptsRepo.list('validation-0'),
+    snapshots,
+    switchLogs: logs,
+    firstRow: () => firstRow,
+    thrown: () => thrown,
+    calls: () => f.calls,
+    acquisitions: () => acquisitions,
+    switches: () => switches,
+    aborted,
+  }
+}
+
+const switchApiError = (status, code) =>
+  new SchedulerApiError({
+    status,
+    code,
+    message: `switch failed sk-ant-secret123 https://proxy-user:proxy-password@192.0.2.1:1080 ${'x'.repeat(300)}`,
+  })
+
+for (const [label, makeError, specificCode] of [
+  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
+  ['422', () => switchApiError(422, 'invalid_selection'), 'invalid_selection'],
+  ['403', () => switchApiError(403, 'access_denied'), 'access_denied'],
+  ['poison', () => switchApiError(409, 'poison_abort'), 'poison_abort'],
+  ['forbidden', () => switchApiError(409, 'pool_forbidden'), 'pool_forbidden'],
+  ['quota', () => switchApiError(429, 'gemini_quota_exhausted'), 'gemini_quota_exhausted'],
+  ['unavailable', () => new SchedulerUnavailableError('scheduler offline'), 'scheduler_unavailable'],
+  ['other', () => Object.assign(new Error('unexpected switch failure'), { code: 'EIO', status: 500 })],
+]) {
+  test(`switch failure persists final attempt: ${label}`, async (t) => {
+    const switchError = makeError()
+    const f = switchAttemptFixture(t, { switchError })
+    const response = await f.run()
+    if (label === 'nonterminal') {
+      assert.equal(response.status, 502)
+      assert.equal(JSON.parse(response.text).error.code, 'upstream_empty_stream')
+      assert.equal(f.thrown().code, 'gemini_inference_invalid_output')
+      assert.equal(
+        f.thrown().message,
+        'Upstream returned an undeclared function call. rawName="not_declared", cleanName="not_declared"',
+      )
+    } else if (label !== 'quota') {
+      assert.equal(f.thrown(), switchError, 'preserve the exact thrown error and its cause chain')
+    } else {
+      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
+      assert.equal(f.thrown().status, 429)
+    }
+    const rows = f.rows()
+    assert.equal(rows.length, 1)
+    assert.equal(f.calls(), 1)
+    assert.equal(f.acquisitions(), 1, 'local tool failure must not retry the same account')
+    assert.equal(rows[0].action, 'stop')
+    assert.equal(rows[0].terminal_state, 'failed')
+    assert.equal(rows[0].error_code, specificCode || 'scheduler_switch_failed')
+    assert.equal(rows[0].error_details.upstream_code, switchError.code)
+    assert.equal(rows[0].error_details.reason, `switch_error_status_${switchError.status}`)
+    assert.ok(rows[0].error_details.root_cause.length <= 200)
+    assert.doesNotMatch(JSON.stringify(rows[0].error_details), /secret123|proxy-user|proxy-password|192\.0\.2\.1/)
+    const preserved = (row) => {
+      const { completed_at, action, terminal_state, error_code, error_details, ...rest } = row
+      return rest
+    }
+    assert.equal(f.snapshots.length, 2)
+    assert.equal(f.firstRow().upstream_status, 200)
+    assert.equal(f.firstRow().downstream_committed, false)
+    assert.equal(f.firstRow().usage.output_tokens, 5)
+    assert.ok(Number.isFinite(f.firstRow().latency_ms))
+    assert.deepEqual(
+      preserved(rows[0]),
+      preserved(f.firstRow()),
+      'second SQLite update preserves all original result fields',
+    )
+    assert.equal(f.switchLogs.length, 1)
+    const log = JSON.parse(f.switchLogs[0])
+    assert.equal(log.event, 'gemini-scheduler-switch-failed')
+    assert.equal(log.request_id, 'validation-0')
+    assert.equal(log.attempt_no, 1)
+    assert.equal(log.node_key, 'gemini_env:a')
+    assert.equal(log.account_id, 'gemini:a')
+    assert.equal(log.switch_error_code, switchError.code)
+    assert.equal(log.switch_error_status, switchError.status)
+    assert.doesNotMatch(f.switchLogs[0], /secret123|proxy-user|proxy-password|192\.0\.2\.1/)
+  })
+}
+
+for (const sameAccount of [false, true]) {
+  test(`switch recovery retains failover attempt when retry proceeds (sameAccount=${sameAccount})`, async (t) => {
+    const f = switchAttemptFixture(t, {
+      transient: sameAccount,
+      ...(sameAccount ? { switchError: switchApiError(429, 'pool_exhausted') } : {}),
+    })
+    const response = await f.run()
+    assert.equal(response.status, 200, response.text)
+    const rows = f.rows()
+    assert.equal(rows.length, 2)
+    assert.equal(f.calls(), 2)
+    assert.equal(f.switches(), 1)
+    assert.equal(rows[0].action, 'failover')
+    assert.equal(rows[0].terminal_state, 'failed_retryable')
+    assert.equal(rows[0].error_code, null)
+    assert.deepEqual(rows[0], f.firstRow())
+    assert.equal(rows[1].account_id, sameAccount ? 'gemini:a' : 'gemini:b')
+    assert.equal(rows[1].terminal_state, 'verified')
+    assert.equal(f.switchLogs.length, 0)
+  })
+}
+
+for (const [label, makeError] of [
+  ['unavailable', () => new SchedulerUnavailableError('reacquire offline')],
+  ['quota', () => switchApiError(429, 'gemini_quota_exhausted')],
+  ['poison', () => switchApiError(409, 'poison_abort')],
+  ['422', () => switchApiError(422, 'invalid_selection')],
+  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
+  ['other', () => new Error('reacquire failed')],
+]) {
+  test(`switch recovery failure persists final attempt: ${label}`, async (t) => {
+    const reacquireError = makeError()
+    const f = switchAttemptFixture(t, {
+      transient: true,
+      switchError: switchApiError(429, 'pool_exhausted'),
+      reacquireError,
+    })
+    await f.run()
+    assert.equal(f.rows().length, 1)
+    assert.equal(f.calls(), 1)
+    assert.equal(f.rows()[0].action, 'stop')
+    assert.equal(f.rows()[0].terminal_state, 'failed')
+    assert.equal(f.switchLogs.length, 1)
+    if (label === 'nonterminal') {
+      assert.equal(f.thrown().status, 502)
+      assert.equal(f.thrown().code, 'gemini_inference_failed')
+    } else if (label === 'quota') {
+      assert.equal(f.thrown().status, 429)
+      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
+    } else {
+      assert.equal(f.thrown(), reacquireError)
+    }
+  })
+}
+
+test('switch cancellation retains failover attempt when switchNode throws AbortError', async (t) => {
+  const f = switchAttemptFixture(t, { abortSwitch: true })
+  await f.run()
+  assert.equal(f.thrown(), f.aborted)
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1)
+  assert.equal(f.rows()[0].action, 'failover')
+  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
+  assert.equal(f.rows()[0].error_code, null)
+  assert.deepEqual(f.rows()[0], f.firstRow())
+  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
+  assert.equal(f.switchLogs.length, 0)
+})
+
+test('switch cancellation retains failover attempt when same-account retry sleep aborts', async (t) => {
+  const f = switchAttemptFixture(t, {
+    transient: true,
+    switchError: switchApiError(429, 'pool_exhausted'),
+    abortWait: true,
+  })
+  await f.run()
+  assert.equal(f.thrown().code, 'ABORT_ERR')
+  assert.equal(f.thrown().cause, f.aborted)
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1, 'cancelled sleep must not reacquire a node')
+  assert.equal(f.rows()[0].action, 'failover')
+  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
+  assert.equal(f.rows()[0].error_code, null)
+  assert.deepEqual(f.rows()[0], f.firstRow())
+  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
+  assert.equal(f.switchLogs.length, 0)
 })
 
 test('local tool failure after streamed output releases the lease without retry or health penalty', async () => {
