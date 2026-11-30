@@ -350,8 +350,9 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
         return
       }
       if (review.route === 'unavailable') {
-        assert.equal(response.status, 503)
+        assert.equal(response.status, 429)
         assert.equal(response.body.error.code, 'risk_route_unavailable')
+        assert.equal(response.body.error.message, '负载过高稍后重试')
         assert.equal(captured.length, 0)
         assert.equal(acquired, 0)
         return

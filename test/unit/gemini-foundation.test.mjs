@@ -2114,7 +2114,7 @@ test('publicError sanitizes HOST_INFRASTRUCTURE_CODES details/retryAfter while f
       scheduler,
     })
 
-    // 1. Infrastructure error must be sanitized: 503 gemini_host_unavailable, no details, no Retry-After.
+    // 1. Infrastructure error on non-diagnostic client inference route maps 503 -> 429 '负载过高稍后重试' with sanitized details and Retry-After.
     nextErr = infraErr
     const resInfra = makeRes()
     await handler(
@@ -2124,10 +2124,11 @@ test('publicError sanitizes HOST_INFRASTRUCTURE_CODES details/retryAfter while f
       }),
       resInfra,
     )
-    assert.equal(resInfra.statusCode, 503)
-    assert.equal(resInfra.headers['retry-after'], undefined)
+    assert.equal(resInfra.statusCode, 429)
+    assert.equal(resInfra.headers['retry-after'], '1')
     const infraBody = resInfra.jsonBody()
     assert.equal(infraBody.error.code, 'gemini_host_unavailable')
+    assert.equal(infraBody.error.message, '负载过高稍后重试')
     assert.equal(infraBody.error.details, undefined)
     assert.doesNotMatch(resInfra.bodyText(), /private-gemini\.sock/)
 

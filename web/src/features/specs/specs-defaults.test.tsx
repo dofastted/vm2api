@@ -106,7 +106,7 @@ describe('SpecsPage slot defaults UI', () => {
         default_locale: 'zh_CN.UTF-8',
         memory: '2g',
         vcpus: 2,
-        disk_gb: 20,
+        disk_gb: 1,
       },
     })
     qc.setQueryData(vmCreateOptionsQueryOptions().queryKey, {
@@ -126,5 +126,6 @@ describe('SpecsPage slot defaults UI', () => {
     expect(html).toContain('Debian 12 · 美西 · zh_CN')
     expect(html).toContain('新建 / 导入默认预选')
     expect(html).toContain('中文 (zh_CN)')
+    expect(html).toContain('1 GB')
   })
 })

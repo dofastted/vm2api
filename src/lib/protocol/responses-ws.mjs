@@ -22,6 +22,7 @@ import {
   resolveRiskRepos,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
+import { CLIENT_OVERLOAD_429_MESSAGE, ErrorType } from '../core/errors.mjs'
 import { SchedulerApiError, SchedulerUnavailableError } from '../scheduler/scheduler-runtime.mjs'
 
 export const RESPONSES_WS_QUEUE_LIMIT = 32
@@ -675,13 +676,16 @@ export function createResponsesWsHandler({
           } catch (error) {
             console.warn('[responses-ws] pre-dispatch gate error', error?.code || error?.name || 'unknown_error')
             currentReq = null
+            const panelDiagnostics =
+              req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
             sendFrame(
               ws,
               responsesWsErrorFrame({
-                status: 503,
-                type: 'overloaded_error',
+                status: panelDiagnostics ? 503 : 429,
+                type: ErrorType.OVERLOADED,
                 code: 'policy_gate_error',
-                message: 'Pre-dispatch policy check failed',
+                message: panelDiagnostics ? 'Pre-dispatch policy check failed' : CLIENT_OVERLOAD_429_MESSAGE,
+                ...(!panelDiagnostics ? { details: { retry_after_sec: 1 } } : {}),
               }),
             )
             continue
@@ -734,34 +738,48 @@ export function createResponsesWsHandler({
           } catch (error) {
             console.warn('[responses-ws] request failed', error?.code || error?.name || 'unknown_error')
             if (!res.writableEnded) res.end()
+            const wsPanelDiag =
+              req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
             if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
               sendFrame(
                 ws,
                 responsesWsErrorFrame({
-                  status: 503,
-                  type: 'api_error',
+                  status: wsPanelDiag ? 503 : 429,
+                  type: wsPanelDiag ? 'api_error' : ErrorType.OVERLOADED,
                   code: 'scheduler_unavailable',
-                  message: error?.message || 'Rust scheduler sidecar is unavailable',
+                  message: wsPanelDiag
+                    ? error?.message || 'Rust scheduler sidecar is unavailable'
+                    : CLIENT_OVERLOAD_429_MESSAGE,
                   details: { retry_after_sec: 1 },
                 }),
               )
             } else if (error instanceof SchedulerApiError) {
-              const status = error.status || 503
+              const rawStatus = error.status || 503
+              const status = !wsPanelDiag && rawStatus === 503 ? 429 : rawStatus
               sendFrame(
                 ws,
                 responsesWsErrorFrame({
                   status,
                   type:
-                    status === 429
-                      ? 'rate_limit_error'
-                      : status === 403
-                        ? 'permission_error'
-                        : status === 422
-                          ? 'invalid_request_error'
-                          : 'api_error',
+                    !wsPanelDiag && rawStatus === 503
+                      ? ErrorType.OVERLOADED
+                      : status === 429
+                        ? 'rate_limit_error'
+                        : status === 403
+                          ? 'permission_error'
+                          : status === 422
+                            ? 'invalid_request_error'
+                            : 'api_error',
                   code: error.code || 'scheduler_error',
-                  message: error.message || 'scheduler request rejected',
-                  ...(error.retryAfterSec ? { details: { retry_after_sec: error.retryAfterSec } } : {}),
+                  message:
+                    !wsPanelDiag && rawStatus === 503
+                      ? CLIENT_OVERLOAD_429_MESSAGE
+                      : error.message || 'scheduler request rejected',
+                  ...(error.retryAfterSec
+                    ? { details: { retry_after_sec: error.retryAfterSec } }
+                    : !wsPanelDiag && rawStatus === 503
+                      ? { details: { retry_after_sec: 1 } }
+                      : {}),
                 }),
               )
             } else {

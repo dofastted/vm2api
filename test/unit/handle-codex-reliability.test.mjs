@@ -396,7 +396,10 @@ for (const [code, status, committed, expectedHops] of [
     if (expectedHops === 2) {
       assert.notEqual(seen[0], seen[1])
       assert.equal(fx.res.statusCode, 200)
-    } else assert.equal(fx.res.statusCode, status)
+    } else {
+      assert.equal(fx.res.statusCode, status === 503 ? 429 : status)
+      if (status === 503) assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+    }
   })
 }
 
@@ -411,8 +414,10 @@ test('busy failover respects the attempt budget and preserves the last error', a
   fx.args.routing = { failover: { max_total_attempts: 1 } }
   await handleCodexProtocol(fx.args)
   assert.equal(hops, 1)
-  assert.equal(fx.res.statusCode, 503)
+  assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res.body.error.code, 'no_capacity')
+  assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+  assert.equal(fx.args.logBag.error_code, 'no_capacity')
 })
 
 for (const [name, cfg, routing, expected] of [

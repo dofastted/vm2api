@@ -15,7 +15,7 @@
  */
 import crypto from 'node:crypto'
 import { inboundBodyLimit } from '../core/config.mjs'
-import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
+import { ErrorCode, ErrorType, makeError, rewriteClient503To429 } from '../core/errors.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import {
@@ -403,16 +403,17 @@ export function createHandleAgentSessions(deps = {}) {
       logBag.error_code = 'agent_session_slot_unavailable'
       logBag.error_message = 'All authorized native_multisession slots are currently unavailable'
       logBag.final_state = 'error'
-      return json(
-        res,
-        503,
-        makeError({
-          type: ErrorType.OVERLOADED,
-          code: 'agent_session_slot_unavailable',
-          message: logBag.error_message,
-          status: 503,
-        }).body,
-      )
+      const rawErr = makeError({
+        type: ErrorType.OVERLOADED,
+        code: 'agent_session_slot_unavailable',
+        message: logBag.error_message,
+        status: 503,
+      })
+      const panelDiagnostics =
+        req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+      const out = rewriteClient503To429(rawErr, { panelDiagnostics })
+      if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
+      return json(res, out.status, out.body)
     }
 
     const rawSessionId =

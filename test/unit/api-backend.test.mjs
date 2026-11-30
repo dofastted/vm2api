@@ -466,7 +466,8 @@ test('OAuth cli-hop applies the resolved Protocol custom persona template', asyn
 
   try {
     await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
-    assert.equal(response.status, 503)
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.message, '负载过高稍后重试')
     assert.ok(prepared?.body)
     // The rendered custom prompt plus billing survives without a second
     // official-system rebuild inserting an extra identity block.
@@ -871,8 +872,9 @@ test('OpenAI chat carrying claude-opus-4-8 uses the Claude pool', async () => {
     await handler.handleProtocol(req, response, 'openai.chat', '/v1/chat/completions')
     assert.equal(poolCalls, 1)
     assert.equal(requestedModel, 'claude-opus-4-8')
-    assert.equal(response.status, 503)
-    assert.equal(response.body.error.message, 'Claude pool selected')
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.code, 'pool_probe')
+    assert.equal(response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -1003,7 +1005,8 @@ test('companion Haiku probe clears session sticky and skips session seat', async
     assert.equal(runOpts.skipSessionSeat, true)
     assert.equal(runOpts.stickyDeviceId, 'probe-device')
     assert.equal(runOpts.deviceKey, 'dev2:probe-device')
-    assert.equal(harness.response.status, 503)
+    assert.equal(harness.response.status, 429)
+    assert.equal(harness.response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(harness.root, { recursive: true, force: true })
   }
@@ -1951,3 +1954,50 @@ unixTest(
     }
   },
 )
+
+test('Requirement 4: mapProtocolClientError logs 503 sub-category/root_cause and returns 429 负载过高稍后重试 for clients while preserving 503 for pinned panelDiagnostics', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-req4-proto-'))
+  try {
+    const h = createHandleProtocol({
+      cfg: { paths: { project: root }, pool: {} },
+      requestLog: {
+        start() {
+          return {}
+        },
+        finish() {},
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const result = {
+      ok: false,
+      status: 503,
+      body: {
+        type: 'error',
+        error: {
+          type: 'overloaded_error',
+          message: 'failed to append tool grant WAL: No space left on device',
+        },
+      },
+    }
+    const clientLogBag = {}
+    const clientMapped = h.mapProtocolClientError(result, clientLogBag, 'upstream_error', { panelDiagnostics: false })
+    assert.equal(clientMapped.status, 429)
+    assert.equal(clientMapped.body.error.type, 'overloaded_error')
+    assert.equal(clientMapped.body.error.message, '负载过高稍后重试')
+    assert.equal(clientMapped.retryAfterSec, 1)
+    assert.equal(clientLogBag.error_code, 'tool_grant_storage_error')
+    assert.equal(clientLogBag.error_details.sub_category, 'tool_grant_storage_error')
+    assert.match(clientLogBag.error_message, /Tool grant WAL/i)
+
+    const diagLogBag = {}
+    const diagMapped = h.mapProtocolClientError(result, diagLogBag, 'upstream_error', { panelDiagnostics: true })
+    assert.equal(diagMapped.status, 503)
+    assert.equal(diagMapped.body.error.code, 'tool_grant_storage_error')
+    assert.equal(diagMapped.body.error.details.sub_category, 'tool_grant_storage_error')
+    assert.match(diagMapped.body.error.message, /Tool grant WAL/i)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

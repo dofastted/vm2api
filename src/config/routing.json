@@ -317,7 +317,7 @@
     "default_runtime": "docker",
     "memory": "512m",
     "vcpus": 2,
-    "disk_gb": 20,
+    "disk_gb": 1,
     "cpu_model": "host",
     "smbios": {
       "manufacturer": "Dell Inc.",

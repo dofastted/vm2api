@@ -97,6 +97,12 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
+import {
+  classify503Subcategory,
+  extractErrorLogFields,
+  resolveLoggedErrorCode,
+  rewriteClient503To429,
+} from '../core/errors.mjs'
 
 // Official Codex client headers for ChatGPT Responses. Auth is attached by the kernel.
 const CODEX_KERNEL_HEADER_ALLOWLIST = Object.freeze([
@@ -465,31 +471,58 @@ function buildCodexFailureReport(result) {
   }
 }
 
-function respondCodexSchedulerError({ res, json, stats, logBag, err }) {
+function isCodexPanelDiagnostics(req, pinVmId = undefined) {
+  if (req?.apiKeyKind !== 'master') return false
+  const pin = pinVmId === undefined ? pinnedVmIdFromRequest(req) : pinVmId
+  return Boolean(pin)
+}
+
+function sendCodexError(res, json, status, body, { panelDiagnostics = false, retryAfterSec = null } = {}) {
+  const numericStatus = Number(status) || 502
+  if (!panelDiagnostics && numericStatus === 503) {
+    const mapped429 = rewriteClient503To429({ status: 503, body, retryAfterSec }, { panelDiagnostics })
+    if (!res.headersSent) res.setHeader?.('retry-after', String(mapped429.retryAfterSec || 1))
+    return json(res, mapped429.status, mapped429.body)
+  }
+  if (retryAfterSec != null && !res.headersSent) res.setHeader?.('retry-after', String(retryAfterSec))
+  return json(res, numericStatus, body)
+}
+
+function respondCodexSchedulerError({ res, json, stats, logBag, err, panelDiagnostics = false }) {
   stats.errors++
   if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
     logBag.error_code = 'scheduler_unavailable'
     logBag.error_message = err?.message || 'Rust scheduler sidecar is unavailable'
+    logBag.error_details = {
+      sub_category: 'scheduler_unavailable',
+      root_cause: logBag.error_message,
+      source: 'local_scheduler',
+    }
     logBag.final_state = 'scheduler_unavailable'
-    if (!res.headersSent) res.setHeader?.('retry-after', '1')
-    return json(res, 503, {
-      type: 'error',
-      error: {
-        type: 'api_error',
-        code: 'scheduler_unavailable',
-        message: logBag.error_message,
+    return sendCodexError(
+      res,
+      json,
+      503,
+      {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'scheduler_unavailable',
+          message: logBag.error_message,
+        },
       },
-    })
+      { panelDiagnostics, retryAfterSec: 1 },
+    )
   }
   const formatted = formatSchedulerError(err)
   logBag.error_code = formatted.code
   logBag.error_message = formatted.body?.error?.message || null
   if (formatted.explain) logBag.scheduler_explain = formatted.explain
   logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'failed'
-  if (formatted.retryAfterSec != null && !res.headersSent) {
-    res.setHeader?.('retry-after', String(formatted.retryAfterSec))
-  }
-  return json(res, formatted.status, formatted.body)
+  return sendCodexError(res, json, formatted.status, formatted.body, {
+    panelDiagnostics,
+    retryAfterSec: formatted.retryAfterSec,
+  })
 }
 
 function validateCodexPreconditions({
@@ -872,12 +905,14 @@ export async function handleCodexProtocol({
   if (!preCheck.ok) return
 
   const rt = schedulerRuntime || req?._schedulerRuntime || null
+  const panelDiagnostics = isCodexPanelDiagnostics(req, pinVmId)
   if (!rt) {
     return respondCodexSchedulerError({
       res,
       json,
       stats,
       logBag,
+      panelDiagnostics,
       err: new SchedulerUnavailableError('Rust scheduler runtime is unavailable for Codex dispatch', {
         reason: 'runtime_missing',
       }),
@@ -1145,13 +1180,20 @@ export async function handleCodexProtocol({
             logBag.final_state = 'cancelled'
             return
           }
-          if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+          if (sw.fatalErr)
+            return respondCodexSchedulerError({ res, json, stats, logBag, panelDiagnostics, err: sw.fatalErr })
           break
         }
         await releaseActiveLeaseNow({ outcome: 'error', http_status: 503, error_class: 'server5xx' })
         stats.errors++
         logBag.error_code = 'codex_kernel_unavailable'
-        return json(res, 503, last.body)
+        logBag.error_message = last.body.error.message
+        logBag.error_details = {
+          sub_category: 'codex_kernel_unavailable',
+          root_cause: last.body.error.message,
+          source: 'codex_kernel',
+        }
+        return sendCodexError(res, json, 503, last.body, { panelDiagnostics })
       }
 
       hops += 1
@@ -1563,7 +1605,8 @@ export async function handleCodexProtocol({
           logBag.final_state = 'cancelled'
           return
         }
-        if (sw.fatalErr) return respondCodexSchedulerError({ res, json, stats, logBag, err: sw.fatalErr })
+        if (sw.fatalErr)
+          return respondCodexSchedulerError({ res, json, stats, logBag, panelDiagnostics, err: sw.fatalErr })
         break
       }
 
@@ -1589,10 +1632,41 @@ export async function handleCodexProtocol({
 
   if (last && !last.ok && !gone.signal.aborted) recordFinal400?.(last)
   stats.errors++
-  logBag.error_code = last?.body?.error?.code || 'codex_upstream'
-  logBag.error_message ||= last?.body?.error?.message || null
+  const errFields = last ? extractErrorLogFields(last) : null
+  const sub503 =
+    last?.status === 503
+      ? classify503Subcategory({
+          status: 503,
+          body: last.body,
+          code: last?.body?.error?.code,
+          upstreamType: errFields?.upstream_type,
+          message: last?.body?.error?.message,
+        })
+      : null
+  logBag.error_code =
+    resolveLoggedErrorCode({
+      explicitCode: last?.body?.error?.code,
+      upstreamType: errFields?.upstream_type,
+      subCategory: sub503?.subCategory || errFields?.error_details?.sub_category,
+      fallbackCode: 'codex_upstream',
+    }) || 'codex_upstream'
+  if (errFields?.upstream_type) logBag.upstream_type = errFields.upstream_type
+  if (errFields?.error_details || sub503) {
+    logBag.error_details = errFields?.error_details || {
+      sub_category: sub503.subCategory,
+      root_cause: sub503.rootCause,
+      source: sub503.source,
+    }
+  }
+  logBag.error_message ||= sub503?.rootCause || last?.body?.error?.message || null
   logBag.upstream_status = last?.status || 0
-  return json(res, last?.status || 502, last?.body || { error: { type: 'api_error', code: 'codex_upstream' } })
+  return sendCodexError(
+    res,
+    json,
+    last?.status || 502,
+    last?.body || { error: { type: 'api_error', code: 'codex_upstream' } },
+    { panelDiagnostics },
+  )
 }
 
 const CODEX_SEARCH_TIMEOUT_MS = 120000

@@ -4,11 +4,16 @@ import {
   SMBIOS_CATALOG,
   VM_CONFIG_DEFAULTS,
   VM_CPU_MODELS,
+  VM_DISK_GB_DEFAULT,
+  VM_DISK_GB_MAX,
+  VM_DISK_GB_MAX_TIER,
+  VM_DISK_GB_MIN,
   VM_MEMORY_OPTIONS,
   ensureSlotSmbios,
   memoryMiB,
   normalizeVmConfig,
   resolveMachineSpec,
+  slotDiskGb,
   slotMemory,
   randomSmbios,
   validateVmConfigPatch,
@@ -19,7 +24,7 @@ test('normalizeVmConfig fills defaults and replaces invalid fields', () => {
   const out = normalizeVmConfig({
     memory: '3g',
     vcpus: 99,
-    disk_gb: 1,
+    disk_gb: 0,
     cpu_model: 'nope',
     default_runtime: 'qemu',
     mac_oui: '01:00:00',
@@ -28,7 +33,7 @@ test('normalizeVmConfig fills defaults and replaces invalid fields', () => {
   })
   assert.equal(out.memory, '512m')
   assert.equal(out.vcpus, 2)
-  assert.equal(out.disk_gb, 20)
+  assert.equal(out.disk_gb, 1)
   assert.equal(out.cpu_model, 'host')
   assert.equal(out.default_runtime, 'docker')
   assert.equal(out.mac_oui, '52:54:00')
@@ -40,7 +45,7 @@ test('normalizeVmConfig fills defaults and replaces invalid fields', () => {
 test('validateVmConfigPatch names the field on every boundary', () => {
   assert.equal(validateVmConfigPatch(null).ok, true)
   assert.equal(validateVmConfigPatch({}).ok, true)
-  assert.equal(validateVmConfigPatch({ memory: '1g', vcpus: 1, disk_gb: 10 }).ok, true)
+  assert.equal(validateVmConfigPatch({ memory: '1g', vcpus: 1, disk_gb: 1 }).ok, true)
   assert.equal(validateVmConfigPatch({ vcpus: 16, disk_gb: 200, memory: '16g' }).ok, true)
 
   const memory = validateVmConfigPatch({ memory: '3g' })
@@ -57,7 +62,7 @@ test('validateVmConfigPatch names the field on every boundary', () => {
   const vcpusFrac = validateVmConfigPatch({ vcpus: 1.5 })
   assert.equal(vcpusFrac.ok, false)
 
-  const diskLo = validateVmConfigPatch({ disk_gb: 9 })
+  const diskLo = validateVmConfigPatch({ disk_gb: 0 })
   assert.equal(diskLo.ok, false)
   assert.match(diskLo.error, /disk_gb/)
   const diskHi = validateVmConfigPatch({ disk_gb: 201 })
@@ -244,12 +249,26 @@ test('slot creation defaults normalize, enforce cross-field invariants, and vali
   assert.equal(validateVmConfigPatch({ default_kernel: 'alpine' }).ok, false)
   assert.equal(validateVmConfigPatch({ default_region: 'mars' }).ok, false)
   assert.equal(validateVmConfigPatch({ default_locale: 'fr_FR.UTF-8' }).ok, false)
-  assert.equal(
-    validateVmConfigPatch({ default_platform: 'openai', default_dataplane: 'crag' }).ok,
-    false,
-  )
-  assert.equal(
-    validateVmConfigPatch({ default_platform: 'openai', default_kernel: 'crag-debian13' }).ok,
-    false,
-  )
+  assert.equal(validateVmConfigPatch({ default_platform: 'openai', default_dataplane: 'crag' }).ok, false)
+  assert.equal(validateVmConfigPatch({ default_platform: 'openai', default_kernel: 'crag-debian13' }).ok, false)
+})
+
+test('slotDiskGb and resolveMachineSpec default to 1 GB, bump max tier to 2 GB, and keep higher overrides', () => {
+  assert.equal(VM_DISK_GB_MIN, 1)
+  assert.equal(VM_DISK_GB_MAX, 200)
+  assert.equal(VM_DISK_GB_DEFAULT, 1)
+  assert.equal(VM_DISK_GB_MAX_TIER, 2)
+
+  assert.equal(resolveMachineSpec({}).disk_gb, 1)
+  assert.equal(resolveMachineSpec({ accountTier: 'pro' }).disk_gb, 1)
+  assert.equal(resolveMachineSpec({ accountTier: 'max' }).disk_gb, 2)
+  assert.equal(resolveMachineSpec({ accountTier: 'max', overrides: { disk_gb: 5 } }).disk_gb, 5)
+
+  assert.equal(slotDiskGb(null, null), 1)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 1 } }, {}), 1)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 4 } }, {}), 4)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 1 }, claude: { account_tier: 'max' } }, {}), 2)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 1 }, claude: { rate_limit_tier: 'default_claude_max_5x' } }, {}), 2)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 6 }, claude: { account_tier: 'max' } }, {}), 6)
+  assert.equal(slotDiskGb({ machine: { disk_gb: 0 } }, { vm: { disk_gb: 3 } }), 3)
 })
