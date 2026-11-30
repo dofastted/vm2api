@@ -543,6 +543,18 @@ test('parseDfPosix and computeProactiveDiskGb accurately detect high occupancy a
   assert.equal(computeProactiveDiskGb({ currentTargetGb: 1, hostGb: 1, usedKb: 890_000, usedPct: 85, warnPct: 80 }), 2)
   // Below threshold -> keeps target unchanged
   assert.equal(computeProactiveDiskGb({ currentTargetGb: 2, hostGb: 2, usedKb: 500_000, usedPct: 24, warnPct: 80 }), 2)
+  // Security boundary: spoofed/inflated guest usedKb > host image bytes cannot jump past 2x host size to 200G
+  assert.equal(
+    computeProactiveDiskGb({
+      currentTargetGb: 1,
+      hostGb: 1,
+      hostBytes: 1024 ** 3,
+      usedKb: 200_000_000,
+      usedPct: 99,
+      warnPct: 80,
+    }),
+    2,
+  )
 })
 
 test('maintainFleet dry-run previews and --apply remediates config drift, proactive disk growth, legacy qcow2, and stale state', async (t) => {

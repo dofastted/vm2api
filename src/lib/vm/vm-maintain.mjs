@@ -129,14 +129,24 @@ export function parseDfPosix(stdout) {
 export function computeProactiveDiskGb({
   currentTargetGb,
   hostGb = 0,
+  hostBytes = 0,
   usedKb = 0,
   usedPct = 0,
   warnPct = DEFAULT_DISK_WARN_PCT,
 }) {
   const baseline = Math.max(VM_DISK_GB_MIN, Math.trunc(Number(currentTargetGb) || VM_DISK_GB_MIN))
-  if (usedPct < warnPct) return baseline
+  const effectivePct = Math.max(0, Math.min(100, Number(usedPct) || 0))
+  if (effectivePct < warnPct) return baseline
+  const trustedHostBytes = Number.isFinite(hostBytes) && hostBytes > 0 ? hostBytes : 0
+  const maxHostKb =
+    trustedHostBytes > 0
+      ? Math.floor(trustedHostBytes / 1024)
+      : (Math.max(0, Math.trunc(Number(hostGb) || 0)) || baseline) * 1024 * 1024
+  const rawUsedKb = Number(usedKb)
+  const boundedUsedKb = Number.isFinite(rawUsedKb) && rawUsedKb > 0 ? Math.min(rawUsedKb, maxHostKb) : 0
   // Aim to bring post-resize occupancy at or below ~50% when disk usage hits warnPct.
-  const usedGiB = usedKb > 0 ? usedKb / (1024 * 1024) : (hostGb || baseline) * (usedPct / 100)
+  const hostCapGiB = trustedHostBytes > 0 ? trustedHostBytes / GIB : Math.max(0, Number(hostGb) || 0) || baseline
+  const usedGiB = boundedUsedKb > 0 ? boundedUsedKb / (1024 * 1024) : hostCapGiB * (effectivePct / 100)
   const targetForHeadroom = Math.ceil(usedGiB / 0.5)
   const minBump = hostGb > 0 && hostGb >= baseline ? hostGb + 1 : baseline
   return Math.min(VM_DISK_GB_MAX, Math.max(baseline, minBump, targetForHeadroom))
@@ -301,7 +311,7 @@ export function resizeSlotStateExt4({
     if (!resized.ok) {
       try {
         fs.truncateSync(stateImg, currentBytes)
-      } catch {}
+      } catch { }
       return {
         ok: false,
         code: 'resize2fs_failed',
@@ -519,7 +529,7 @@ function inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDis
         })
         plannedActions.push('cleanup_rollback_dirs')
       }
-    } catch {}
+    } catch { }
   }
 
   return { findings, plannedActions, targetDiskGb, floorGb }
@@ -597,7 +607,7 @@ function inspectInventorySync(projectRoot, db) {
       try {
         const vm = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'))
         if (vm?.id) fileVms.set(vm.id, { vm, mtimeMs: Math.floor(fs.statSync(path.join(dir, file)).mtimeMs) })
-      } catch {}
+      } catch { }
     }
   }
   summary.vm_files = fileVms.size
@@ -882,11 +892,11 @@ export async function maintainFleet(
     const logical = has('config')
       ? inspectVmLogicalDrift(vm, { projectRoot, routing, containerEnv, hostDisk })
       : {
-          findings: [],
-          plannedActions: [],
-          targetDiskGb: disk.target_gb,
-          floorGb: kvm ? targetDiskFloorGb(vm) : 0,
-        }
+        findings: [],
+        plannedActions: [],
+        targetDiskGb: disk.target_gb,
+        floorGb: kvm ? targetDiskFloorGb(vm) : 0,
+      }
     findings.push(...logical.findings)
     planned.push(...logical.plannedActions)
     disk.target_gb = logical.targetDiskGb
@@ -909,17 +919,20 @@ export async function maintainFleet(
           disk.guest_used_pct = df.used_pct
           if (df.used_pct >= warnPct) {
             if (kvm) {
-              const currentHostGb = hostDisk.host_bytes ? Math.floor(hostDisk.host_bytes / GIB) : disk.target_gb
-              const grownGb = computeProactiveDiskGb({
-                currentTargetGb: disk.target_gb,
-                hostGb: currentHostGb,
-                usedKb: df.used_kb,
-                usedPct: df.used_pct,
-                warnPct,
-              })
-              if (grownGb > disk.target_gb) {
-                disk.target_gb = grownGb
-                disk.host_target_bytes = grownGb * GIB
+              if (!hostDisk.missing && hostDisk.host_bytes > 0) {
+                const currentHostGb = Math.floor(hostDisk.host_bytes / GIB)
+                const grownGb = computeProactiveDiskGb({
+                  currentTargetGb: disk.target_gb,
+                  hostGb: currentHostGb,
+                  hostBytes: hostDisk.host_bytes,
+                  usedKb: df.used_kb,
+                  usedPct: df.used_pct,
+                  warnPct,
+                })
+                if (grownGb > disk.target_gb) {
+                  disk.target_gb = grownGb
+                  disk.host_target_bytes = grownGb * GIB
+                }
               }
               findings.push({
                 code: 'guest_disk_usage_high',
@@ -1073,22 +1086,22 @@ export async function maintainFleet(
           const resizeRes =
             resizeKind === 'state_ext4'
               ? (ops.resizeSlotStateExt4 || resizeSlotStateExt4)({
-                  stateImg: hostDisk.host_path,
-                  targetBytes: disk.target_gb * GIB,
-                  kvmDir,
-                  kvmImage,
-                  projectRoot,
-                  run,
-                })
+                stateImg: hostDisk.host_path,
+                targetBytes: disk.target_gb * GIB,
+                kvmDir,
+                kvmImage,
+                projectRoot,
+                run,
+              })
               : (ops.resizeLegacyQcow2 || resizeLegacyQcow2)({
-                  qcow2Path: hostDisk.host_path,
-                  overlaySizePath: hostDisk.overlay_size_path,
-                  targetGb: disk.target_gb,
-                  kvmDir,
-                  kvmImage,
-                  projectRoot,
-                  run,
-                })
+                qcow2Path: hostDisk.host_path,
+                overlaySizePath: hostDisk.overlay_size_path,
+                targetGb: disk.target_gb,
+                kvmDir,
+                kvmImage,
+                projectRoot,
+                run,
+              })
           if (!resizeRes?.ok) return resizeRes
           if (wasRunning) {
             const booted = await (ops.startSlotReady || startSlotReady)(
