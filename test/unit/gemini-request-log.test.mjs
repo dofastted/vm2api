@@ -1443,3 +1443,101 @@ test('body reader errors are classified as body_too_large (413) or invalid_json 
     assert.equal(logs.at(-1).attempt_count, 0)
   }
 })
+
+// #2323: a trailing all-zero usageMetadata (the synthetic terminal frame of a tool turn)
+// carries no information and must not erase usage already reported by an earlier frame.
+for (const [label, frames, expected] of [
+  ['usage in the functionCall frame, all-zero terminal frame', ['call-with-usage', 'zero-terminal'], [5000, 300]],
+  ['only an all-zero terminal frame stays zero', ['call-no-usage', 'zero-terminal'], [0, 0]],
+]) {
+  test(`Gemini trailing all-zero usageMetadata does not erase earlier usage: ${label}`, async (t) => {
+    const store = tmpLogStore('debug')
+    t.after(() => {
+      store.db.close()
+      fs.rmSync(store.dataDir, { recursive: true, force: true })
+    })
+    const meta = { conversation_id: 'gc_abcdef0123456789abcdef01', awaiting_tool_results: true }
+    const call = {
+      candidates: [
+        {
+          content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'Bash', args: { command: 'pwd' } } }] },
+          index: 0,
+        },
+      ],
+      modelVersion: 'gemini-4-neon',
+      responseId: 'r1',
+      craggeminiMeta: meta,
+    }
+    const frameByName = {
+      'call-with-usage': {
+        ...call,
+        usageMetadata: { promptTokenCount: 5000, candidatesTokenCount: 300, totalTokenCount: 5300 },
+      },
+      'call-no-usage': call,
+      'zero-terminal': {
+        candidates: [{ content: { role: 'model', parts: [] }, index: 0, finishReason: 'STOP' }],
+        modelVersion: 'gemini-4-neon',
+        responseId: 'r1',
+        usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+        craggeminiMeta: meta,
+      },
+    }
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      callHost: async (op) => {
+        if (op === 'list')
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'env-zero-1',
+                proxy_id: 'px-1',
+                auth_state: 'authorized',
+                auth_method: 'oauth',
+                models_discovered: true,
+                models: ['gemini-4-neon-xhigh'],
+                capabilities: [...FULL_GEMINI_CAPABILITIES],
+              },
+            ],
+          }
+        if (op === 'get') return { id: 'env-zero-1', proxy_id: 'px-1', auth_method: 'oauth' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async () =>
+        delayedSseResponse(
+          frames.map((name) => ({ delayMs: 5, data: `data: ${JSON.stringify(frameByName[name])}\n\n` })),
+        ),
+      resolveProxy: () => 'socks5h://192.0.2.10:1080',
+    })
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async () => ({}),
+      scheduler,
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const res = makeRes()
+    await handler(
+      makeReq({
+        url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+        body: {
+          contents: [{ role: 'user', parts: [{ text: 'run checks' }] }],
+          tools: [{ functionDeclarations: [{ name: 'Bash' }] }],
+        },
+      }),
+      res,
+    )
+    assert.equal(res.statusCode, 200)
+    const rows = store.db.prepare('SELECT input_tokens, output_tokens FROM usage_logs').all()
+    assert.equal(rows.length, 1)
+    assert.deepEqual([rows[0].input_tokens, rows[0].output_tokens], expected)
+    const sent = res
+      .bodyText()
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => JSON.parse(line.slice(5)).usageMetadata)
+      .filter(Boolean)
+    assert.equal(sent.at(-1).promptTokenCount, expected[0])
+    assert.equal(sent.at(-1).candidatesTokenCount, expected[1])
+  })
+}

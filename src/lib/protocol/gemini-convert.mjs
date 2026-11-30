@@ -4468,10 +4468,12 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
     const next = mergedRawUsage ? { ...mergedRawUsage } : {}
     let changed = false
     for (const [k, v] of Object.entries(raw)) {
-      if (v != null) {
-        next[k] = v
-        changed = true
-      }
+      if (v == null) continue
+      // usageMetadata is cumulative within one stream: a later 0 (e.g. the synthetic terminal
+      // frame of a tool turn) must not erase a counter an earlier frame already reported.
+      if (v === 0 && typeof next[k] === 'number' && next[k] > 0) continue
+      next[k] = v
+      changed = true
     }
     if (!changed && !mergedRawUsage) return null
     mergedRawUsage = next
