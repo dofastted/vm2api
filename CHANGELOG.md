@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.317 — 2026-11-30 · 原生工具批次校验失败时，报错带上失败的 `tool_use` 块序号与失败项
+
+- **`native_handoff_invalid` 报错不再只说「身份或参数非法」（#2324，关联 #2316，未关闭该 issue）**：
+  - **问题**：`src/lib/protocol/native-handoff.mjs` 的 `finish()` 在 `stop_reason=tool_use` 时，只要任一 `tool_use` 块的 `id` / `name` 非法、`input` 不是对象或残留 `_inputJson`，就统一抛 `native_handoff_invalid`，消息固定为 `Native tool batch has invalid identity or arguments`，看不出是哪一块、哪一项没过。#2316 的 4 次失败因此无法定位；加上 attempt 的 `upstream_status=502` 是 `nativeErrorStatus()` 对 V2 本地失败统一映射出的 502，不是上游返回，容易被误读成上游 502。
+  - **修复**：保留错误码、原有前缀文案与 502 状态，消息末尾追加 `(tool_use #<序号> of <总数>: <id|name|input_unfinished|input_not_object>)`，只写位置与失败项，不含 `id`、`name`、参数内容。
+  - **验证与已知边界**：`native-handoff.test.mjs` 71/71（含 3 个新用例）、10 个关联测试文件共 255/255、编译 `kin-scheduler` 后 `npm run test:ci` 13/13；4 处手破（失败项恒报 `id`、序号恒为 `#0`、消息追加 `block.name`、去掉原有前缀）各被新用例拦下。用真实 `consumeNativeHandoffStream`（V1、V2 两种 provider result）构造 SSE 流确认：工具块中途断流报 `native_handoff_missing`，中途收到上游 error 帧则原样透出上游错误，只有「流完整、`message_stop` 已到、provider 声明完整，但某个 `tool_use` 块非法」才会得到 `native_handoff_invalid`，所以 #2316 里「上游 502 中断导致该报错」的推断与代码不符。**这次改动只让报错可诊断，没有放行任何此前被拒绝的工具批次，也没有改重试 / 换号策略**；#2316 那 4 次的具体根因仍未确认，等报告者在带失败项的新报错下补充。未在 `ph24` 或真实 CRAG 内核上验证新文案。
+- 部署说明：仅控制面（Node）源码变更，只改一条错误消息文案；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。依赖该消息「完整等于」旧文案做匹配的外部脚本需要改成按错误码 `native_handoff_invalid` 匹配（仓库内没有这样的匹配）。
+
 ## 1.4.316 — 2026-11-30 · 修复 Gemini 调度器对 master API key 误触 `apiKeyStore` 401 拦截，并在面板诊断通道透传脱敏 403 详情与申诉链接（#2320）
 
 - **Gemini master 密钥 `apiKeyStore` 守卫与面板诊断 403 详情透传（#2320）**：
