@@ -1,0 +1,554 @@
+/**
+ * Allowlisted `POST /v1/agent/sessions` gateway handler for CRAG V5.1 `native_multisession`.
+ *
+ * Security & routing invariants:
+ * - Default DENIED (403) for ordinary API keys; requires explicit allowlist/scope grant
+ *   via `keyAllowsAgentSessions` AND at least one `native_multisession`-authorized CRAG v2 slot
+ *   within the key's VM/owner/pool scope.
+ * - Sticky `session_id` routing keeps multi-turn agent sessions pinned to the same slot
+ *   (where `/crag/sessions/<sid>/` transcript & `--resume` state live).
+ * - Client disconnect / `AbortSignal` destroys the upstream socket stream and fires
+ *   `POST /internal/v1/cancel` to tear down the worker sandbox immediately.
+ * - Terminal usage & cost are extracted from the stream's final `result` event (or JSON
+ *   `result` payload) and billed to the managed API key and request log.
+ */
+import crypto from 'node:crypto'
+import { inboundBodyLimit } from '../core/config.mjs'
+import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
+import { makeApiKeyGateError } from '../admin/api-keys.mjs'
+import { keyModelError } from '../admin/key-models.mjs'
+import {
+  keyAllowsAgentSessions,
+  keyAllowsVm,
+  keyScopeFromRequest,
+  resolvePoolAccessForKey,
+  vmPoolDenial,
+} from '../admin/key-scope.mjs'
+import { costColumnsFromUsage } from '../admin/pricing.mjs'
+import { presentedApiKeyForLog } from '../admin/request-log.mjs'
+import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { isNativeNodeVm } from '../cluster/placement.mjs'
+import { applySseSocketTuning, corsHeaders } from '../http/respond.mjs'
+import { requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
+import { dispatchRustAgentSession, kernelFaults } from '../transport/rust-kernel-client.mjs'
+import { isNativeMultisessionSlot, resolveCragKernelVersion, resolveKernelDataplane } from '../vm/slot-engine.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
+import { listVms as defaultListVms } from '../vm/vm-registry.mjs'
+import { slotExec as defaultSlotExec } from '../vm/slot-runtime.mjs'
+
+function responseClosed(res) {
+  return !!(res?.destroyed || res?.writableEnded || res?.closed)
+}
+
+function onResponseFinishOnce(res, fn) {
+  let done = false
+  const run = () => {
+    if (done) return
+    done = true
+    fn()
+  }
+  res.once('finish', run)
+  res.once('close', run)
+}
+
+function bindClientAbort(req, res) {
+  const abortController = new AbortController()
+  let settled = false
+  const onGone = () => {
+    if (settled || res?.writableEnded) return
+    if (!abortController.signal.aborted) abortController.abort(new Error('client_aborted'))
+  }
+  req?.once?.('aborted', onGone)
+  res?.once?.('close', onGone)
+  if (req?.signal) {
+    if (req.signal.aborted) onGone()
+    else req.signal.addEventListener('abort', onGone, { once: true })
+  }
+  return {
+    signal: abortController.signal,
+    settle() {
+      settled = true
+      req?.off?.('aborted', onGone)
+      res?.off?.('close', onGone)
+      req?.signal?.removeEventListener?.('abort', onGone)
+    },
+  }
+}
+
+function hasValidAgentPrompt(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+  if (typeof body.prompt === 'string' && body.prompt.length > 0) return true
+  if (Array.isArray(body.prompt) && body.prompt.length > 0) return true
+  if (typeof body.message?.content === 'string' && body.message.content.length > 0) return true
+  if (Array.isArray(body.message?.content) && body.message.content.length > 0) return true
+  if (Array.isArray(body.messages) && body.messages.some((m) => m?.role === 'user' && m?.content != null)) return true
+  return false
+}
+
+export function createHandleAgentSessions(deps = {}) {
+  const {
+    json,
+    readBody,
+    requireAuth,
+    requireAuthAsync,
+    cfg,
+    requestLog,
+    stickyRouter,
+    apiKeyStore,
+    stats = { requests: 0, errors: 0 },
+    getRoutingConfig = () => ({}),
+    getPoolScheduler = () => null,
+    admitCragInference = null,
+    geminiOwnerMap = () => new Map(),
+    apiEndpointStore = null,
+    listVms = defaultListVms,
+    slotExec = defaultSlotExec,
+    dispatchAgentSession = dispatchRustAgentSession,
+    env = process.env,
+  } = deps
+
+  let rrCursor = 0
+
+  const getRouting = () => (typeof getRoutingConfig === 'function' ? getRoutingConfig() : deps.routingConfig) || {}
+
+  function resolveGroupRate(req) {
+    const projected = req?.apiKeyRecord?._authProjection?.groupRateMultiplier
+    if (Number.isFinite(Number(projected))) return Number(projected)
+    const groupId = req?.apiKeyRecord?.group_id ?? 1
+    try {
+      return deps.groupsRepo?.rateMultiplier?.(groupId) ?? 1
+    } catch {
+      return 1
+    }
+  }
+
+  async function authenticateRequest(req, res) {
+    if (typeof requireAuthAsync === 'function') return requireAuthAsync(req, res)
+    if (typeof requireAuth === 'function') return requireAuth(req, res)
+    return true
+  }
+
+  async function acquireManagedKey(managedKey) {
+    if (!managedKey || !apiKeyStore) return { ok: true }
+    if (typeof apiKeyStore.acquireAsync === 'function') return apiKeyStore.acquireAsync(managedKey)
+    if (typeof apiKeyStore.acquire === 'function') return apiKeyStore.acquire(managedKey)
+    return { ok: true }
+  }
+
+  function releaseManagedKey(managedKey) {
+    if (!managedKey || !apiKeyStore) return
+    try {
+      apiKeyStore.release?.(managedKey)
+    } catch {}
+  }
+
+  function pickSlot(readySlots) {
+    const pool = typeof getPoolScheduler === 'function' ? getPoolScheduler() : deps.poolScheduler
+    const inflight = pool?.vmInflight
+    if (readySlots.length === 1) return readySlots[0]
+    let best = null
+    let bestLoad = Number.POSITIVE_INFINITY
+    const start = rrCursor % readySlots.length
+    rrCursor = (rrCursor + 1) % 0x7fffffff
+    for (let i = 0; i < readySlots.length; i += 1) {
+      const candidate = readySlots[(start + i) % readySlots.length]
+      const load = Number(inflight?.get?.(candidate.id) || 0)
+      if (load < bestLoad) {
+        bestLoad = load
+        best = candidate
+      }
+    }
+    return best || readySlots[0]
+  }
+
+  async function handleAgentSessions(req, res, pathName = '/v1/agent/sessions') {
+    stats.requests++
+    const protocol = 'anthropic.agent_sessions'
+    const logCtx = requestLog?.start
+      ? requestLog.start(req, { protocol, pathName })
+      : { request_id: crypto.randomUUID() }
+    requestLog?.bindLifecycle?.(logCtx, req, res)
+    res._kinRequestId = logCtx.request_id
+    requestLog?.tapResponse?.(logCtx, res)
+
+    const logBag = {
+      protocol,
+      model: null,
+      stream: true,
+      upstream_status: null,
+      vm_id: null,
+      account_id: null,
+      session_id: null,
+      usage: null,
+      error_code: null,
+      error_message: null,
+      via: 'rust-kernel',
+      final_state: null,
+    }
+
+    let settledLog = false
+    const finishLog = () => {
+      if (settledLog || !requestLog?.finish) return
+      settledLog = true
+      try {
+        requestLog.finish(logCtx, {
+          status: res.statusCode || 0,
+          api_key_kind: req.apiKeyKind || null,
+          api_key_id: req.apiKeyRecord?.id || null,
+          user_id: req.apiKeyRecord?.user_id ?? null,
+          group_id: req.apiKeyRecord?.group_id ?? 1,
+          rate_multiplier: resolveGroupRate(req),
+          ...logBag,
+        })
+      } catch {
+        requestLog?.abort?.(logCtx)
+      }
+    }
+    onResponseFinishOnce(res, finishLog)
+
+    if (!(await authenticateRequest(req, res))) {
+      logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
+      logBag.error_message = req.authError?.message || 'Invalid credentials'
+      logBag.api_key_presented = presentedApiKeyForLog(req.presentedApiKey)
+      return
+    }
+
+    const routing = getRouting()
+    const access = keyAllowsAgentSessions(req, { routing, env })
+    if (!access.allowed) {
+      stats.errors++
+      logBag.error_code = access.code
+      logBag.error_message = access.message
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        403,
+        makeError({
+          type: ErrorType.PERMISSION,
+          code: access.code,
+          message: access.message,
+          status: 403,
+        }).body,
+      )
+    }
+
+    let body
+    try {
+      body = await readBody(req, inboundBodyLimit(routing, cfg?.limits?.max_body_bytes))
+    } catch (error) {
+      stats.errors++
+      logBag.error_code = error?.body?.error?.code || ErrorCode.INVALID_JSON
+      logBag.error_message = error?.body?.error?.message || String(error?.message || error)
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        error?.status || 400,
+        error?.body ||
+          makeError({
+            type: ErrorType.INVALID_REQUEST,
+            code: ErrorCode.INVALID_JSON,
+            message: String(error?.message || error),
+            status: 400,
+          }).body,
+      )
+    }
+
+    if (!hasValidAgentPrompt(body)) {
+      stats.errors++
+      logBag.error_code = 'invalid_request_error'
+      logBag.error_message = 'agent session requires prompt or user message'
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        400,
+        makeError({
+          type: ErrorType.INVALID_REQUEST,
+          code: 'invalid_request_error',
+          message: 'agent session requires prompt or user message',
+          status: 400,
+        }).body,
+      )
+    }
+
+    logBag.stream = body.stream !== false
+    if (typeof body.model === 'string' && body.model.trim()) {
+      logBag.model = body.model.trim()
+      const modelDenied = keyModelError(req, logBag.model, { anthropic: true })
+      if (modelDenied) {
+        stats.errors++
+        logBag.error_code = modelDenied.body.error.code
+        logBag.error_message = modelDenied.body.error.message
+        logBag.final_state = 'rejected'
+        return json(res, modelDenied.status, modelDenied.body)
+      }
+    }
+
+    const projectRoot = cfg?.paths?.project || ''
+    const allVms = listVms(projectRoot) || []
+    const ownerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+    const scope = keyScopeFromRequest(req)
+    const poolDenial = vmPoolDenial(scope)
+    if (poolDenial) {
+      stats.errors++
+      logBag.error_code = poolDenial.code
+      logBag.error_message = poolDenial.message
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        403,
+        makeError({ type: ErrorType.PERMISSION, code: poolDenial.code, message: poolDenial.message, status: 403 }).body,
+      )
+    }
+
+    const poolAccess = resolvePoolAccessForKey({
+      key: req.apiKeyRecord || null,
+      apiKeyKind: req.apiKeyKind || null,
+      requestedPoolId: requestedPoolIdFromHeaders(req.headers || {}),
+      model: logBag.model,
+      vms: allVms,
+      geminiOwnerMap: typeof geminiOwnerMap === 'function' ? geminiOwnerMap() : null,
+      apiEndpoints: apiEndpointStore?.listRaw?.() || null,
+      ownerScope,
+    })
+    if (!poolAccess.ok) {
+      stats.errors++
+      const status = poolAccess.status || 403
+      logBag.error_code = poolAccess.code || 'pool_unavailable'
+      logBag.error_message = poolAccess.message || '分组池不可用'
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        status,
+        makeError({ type: ErrorType.PERMISSION, code: logBag.error_code, message: logBag.error_message, status }).body,
+      )
+    }
+    const poolAllowedVmSet =
+      !poolAccess.legacy && Array.isArray(poolAccess.allowedMembers)
+        ? new Set(poolAccess.allowedMembers.filter((m) => m.node_type === 'claude_vm').map((m) => m.node_id))
+        : null
+
+    const scopedCragSlots = allVms.filter((vm) => {
+      if (!vm?.id || isCodexVm(vm) || isNativeNodeVm(vm)) return false
+      if (resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) !== 'v2') return false
+      if (!keyAllowsVm(scope, vm)) return false
+      if (!vmMatchesOwnerScope(vm, ownerScope)) return false
+      if (poolAllowedVmSet && !poolAllowedVmSet.has(vm.id)) return false
+      return true
+    })
+
+    const authorizedSlots = scopedCragSlots.filter((vm) => isNativeMultisessionSlot(vm, routing))
+    if (!authorizedSlots.length) {
+      stats.errors++
+      logBag.error_code = 'native_multisession_required'
+      logBag.error_message = 'No native_multisession-authorized CRAG slot is available for this key'
+      logBag.final_state = 'rejected'
+      return json(
+        res,
+        403,
+        makeError({
+          type: ErrorType.PERMISSION,
+          code: 'native_multisession_required',
+          message: logBag.error_message,
+          status: 403,
+        }).body,
+      )
+    }
+
+    const readySlots = authorizedSlots.filter((vm) => {
+      if (vm.schedulable === false) return false
+      const st = String(vm.status || 'running').toLowerCase()
+      if (st === 'stopped' || st === 'paused' || st === 'disabled') return false
+      if (kernelFaults.has(vm.id)) return false
+      if (
+        logBag.model &&
+        vm.policy?.allowed_models?.length &&
+        !modelMatchesAllowlist(logBag.model, vm.policy.allowed_models)
+      ) {
+        return false
+      }
+      return true
+    })
+    if (!readySlots.length) {
+      stats.errors++
+      logBag.error_code = 'agent_session_slot_unavailable'
+      logBag.error_message = 'All authorized native_multisession slots are currently unavailable'
+      logBag.final_state = 'error'
+      return json(
+        res,
+        503,
+        makeError({
+          type: ErrorType.OVERLOADED,
+          code: 'agent_session_slot_unavailable',
+          message: logBag.error_message,
+          status: 503,
+        }).body,
+      )
+    }
+
+    const rawSessionId =
+      (typeof body.session_id === 'string' && body.session_id.trim()) ||
+      String(req.headers?.['x-claude-code-session-id'] || req.headers?.['x-session-id'] || '').trim()
+    const sessionId = rawSessionId || crypto.randomUUID()
+    logBag.session_id = sessionId
+
+    const keyScopeId = req.apiKeyRecord?.id || req.apiKeyKind || 'panel'
+    const stickyKey = `agent_sess:${keyScopeId}:${sessionId}`
+    let bound = null
+    if (stickyRouter) {
+      try {
+        bound =
+          typeof stickyRouter.resolveAsync === 'function'
+            ? await stickyRouter.resolveAsync(stickyKey)
+            : stickyRouter.resolve?.(stickyKey)
+      } catch {}
+    }
+
+    const selectedVm = (bound?.vmId && readySlots.find((vm) => vm.id === bound.vmId)) || pickSlot(readySlots)
+    const accountId = selectedVm.claude?.account_uuid || selectedVm.account_uuid || selectedVm.id
+    logBag.vm_id = selectedVm.id
+    logBag.account_id = accountId
+
+    if (stickyRouter?.bind) {
+      try {
+        stickyRouter.bind(stickyKey, { accountId, vmId: selectedVm.id, sessionId })
+      } catch {}
+    }
+
+    const managedKey = req.apiKeyRecord || null
+    if (managedKey) {
+      const gate = await acquireManagedKey(managedKey)
+      if (!gate.ok) {
+        stats.errors++
+        logBag.error_code = gate.code
+        logBag.error_message = gate.message
+        logBag.final_state = 'rejected'
+        const err = makeApiKeyGateError(gate)
+        if (err.headers) {
+          for (const [k, v] of Object.entries(err.headers)) {
+            if (v != null) res.setHeader?.(k, v)
+          }
+        }
+        return json(res, err.status, err.body)
+      }
+    }
+
+    const clientAbort = bindClientAbort(req, res)
+    let streamingHeadersSent = false
+    const recordTerminalBilling = (terminalUsage) => {
+      if (!terminalUsage) return
+      const model = terminalUsage.model || logBag.model
+      const usage = terminalUsage.usage || null
+      if (model) logBag.model = model
+      if (usage) logBag.usage = usage
+      const priced = costColumnsFromUsage(usage || {}, model)
+      Object.assign(logBag, priced)
+      if (terminalUsage.officialCost != null) {
+        logBag.total_cost = terminalUsage.officialCost
+      }
+      if (managedKey && apiKeyStore?.recordUsage && (usage || terminalUsage.officialCost != null)) {
+        try {
+          apiKeyStore.recordUsage(managedKey, usage || {}, {
+            model,
+            rateMultiplier: resolveGroupRate(req),
+            officialCost: terminalUsage.officialCost ?? priced.total_cost,
+          })
+        } catch {}
+      }
+    }
+
+    try {
+      const exec = slotExec(projectRoot, selectedVm)
+      const result = await dispatchAgentSession({
+        exec,
+        body: { ...body, session_id: sessionId },
+        routing,
+        signal: clientAbort.signal,
+        requestId: logCtx.request_id,
+        sessionId,
+        acceptHeader: req.headers?.accept || '',
+        timeoutMs: cfg?.limits?.upstream_timeout_ms || 600_000,
+        maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
+        admitCragInference,
+        onHeaders: (status, upstreamHeaders, resSessionId) => {
+          if (streamingHeadersSent || responseClosed(res)) return
+          streamingHeadersSent = true
+          const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
+          const headers = corsHeaders(
+            {
+              'content-type': contentType,
+              'cache-control': 'no-cache, no-transform',
+              connection: 'keep-alive',
+              'x-accel-buffering': 'no',
+              'x-claude-code-session-id': resSessionId || sessionId,
+              ...(res._kinRequestId ? { 'x-request-id': res._kinRequestId } : {}),
+            },
+            req,
+          )
+          res.writeHead(status || 200, headers)
+          applySseSocketTuning(res, { tcpNodelay: routing?.inference?.tcp_nodelay !== false })
+        },
+        onChunk: (chunk) => {
+          if (!responseClosed(res)) res.write(chunk)
+        },
+      })
+
+      logBag.upstream_status = result?.status || null
+      if (result?.sessionId && result.sessionId !== sessionId) {
+        logBag.session_id = result.sessionId
+        if (stickyRouter?.bind) {
+          try {
+            stickyRouter.bind(`agent_sess:${keyScopeId}:${result.sessionId}`, {
+              accountId,
+              vmId: selectedVm.id,
+              sessionId: result.sessionId,
+            })
+          } catch {}
+        }
+      }
+      if (result?.terminalUsage) {
+        recordTerminalBilling(result.terminalUsage)
+      }
+
+      if (result?.cancelled) {
+        logBag.final_state = 'cancelled'
+        clientAbort.settle()
+        if (!responseClosed(res) && res.headersSent) res.end()
+        return
+      }
+
+      if (!result?.ok) {
+        stats.errors++
+        logBag.final_state = 'error'
+        logBag.error_code = result?.body?.error?.code || result?.body?.error?.type || 'agent_session_failed'
+        logBag.error_message = result?.body?.error?.message || 'Agent session request failed'
+        clientAbort.settle()
+        if (!res.headersSent) {
+          return json(
+            res,
+            result?.status || 502,
+            result?.body || {
+              type: 'error',
+              error: { type: 'api_error', code: logBag.error_code, message: logBag.error_message },
+            },
+          )
+        }
+        if (!responseClosed(res)) res.end()
+        return
+      }
+
+      logBag.final_state = result.terminalUsage?.isError ? 'error' : 'verified'
+      clientAbort.settle()
+      if (body.stream === false) {
+        res.setHeader?.('x-claude-code-session-id', result.sessionId || sessionId)
+        return json(res, result.status || 200, result.body)
+      }
+      if (!responseClosed(res)) res.end()
+    } finally {
+      clientAbort.settle()
+      releaseManagedKey(managedKey)
+    }
+  }
+
+  return { handleAgentSessions }
+}

@@ -5,10 +5,17 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   assertCliHopAllowed,
+  CRAG_SHM_PROFILES,
+  DEFAULT_CRAG_SHM_PROFILE,
+  isNativeMultisessionCaps,
+  isNativeMultisessionSlot,
   KERNEL_NATIVE_SLOT_COUNT,
+  NATIVE_MULTISESSION_PROFILE,
+  normalizeCragShmProfile,
   normalizeInferenceConfig,
   normalizeKernelDataplane,
   normalizeSessionSlots,
+  parseCragShmProfilePatch,
   parseSlotEnginePolicyPatch,
   parseSlotPolicyTargets,
   personaModeFromPreset,
@@ -19,6 +26,7 @@ import {
   resolveOfficialCcInference,
   resolveSessionSlots,
   resolveSlotPersonaPreset,
+  resolveSlotShmProfile,
   slotPersonaModeOverride,
   validateInferenceRoutingPatch,
 } from '../../src/lib/vm/slot-engine.mjs'
@@ -277,4 +285,77 @@ test('patch parsers reject unknown values', () => {
   assert.ok(validateInferenceRoutingPatch({ inference: { eager_start: 1 } }).length)
   assert.ok(validateInferenceRoutingPatch({ inference: { health_ttl_ms: -1 } }).length)
   assert.deepEqual(validateInferenceRoutingPatch({ inference: { eager_start: false, health_ttl_ms: 0 } }), [])
+})
+
+test('CRAG shm_profile defaults to co_located_256m and supports explicit native_multisession opt-in', (t) => {
+  assert.deepEqual(CRAG_SHM_PROFILES, ['co_located_256m', 'native_multisession'])
+  assert.equal(DEFAULT_CRAG_SHM_PROFILE, 'co_located_256m')
+  assert.equal(NATIVE_MULTISESSION_PROFILE, 'native_multisession')
+  assert.equal(normalizeCragShmProfile(undefined), 'co_located_256m')
+  assert.equal(normalizeCragShmProfile('co_located_256m'), 'co_located_256m')
+  assert.equal(normalizeCragShmProfile('native_multisession'), 'native_multisession')
+  assert.equal(normalizeCragShmProfile('native-multisession'), 'native_multisession')
+  assert.equal(normalizeCragShmProfile('unknown'), null)
+
+  assert.deepEqual(parseCragShmProfilePatch('inherit'), { ok: true, value: '' })
+  assert.deepEqual(parseCragShmProfilePatch('default'), { ok: true, value: '' })
+  assert.deepEqual(parseCragShmProfilePatch('native_multisession'), { ok: true, value: 'native_multisession' })
+  assert.deepEqual(parseCragShmProfilePatch('co_located_256m'), { ok: true, value: 'co_located_256m' })
+  assert.equal(parseCragShmProfilePatch('invalid_profile').ok, false)
+
+  assert.equal(isNativeMultisessionCaps(['native_multisession_v51']), true)
+  assert.equal(isNativeMultisessionCaps(['headless_claude_bridge_v1']), false)
+
+  const cragRouting = { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } }
+  assert.equal(resolveSlotShmProfile({ id: 'vm-01' }, cragRouting), 'co_located_256m')
+  assert.equal(isNativeMultisessionSlot({ id: 'vm-01' }, cragRouting), false)
+  assert.equal(isNativeMultisessionSlot({ id: 'vm-01', shm_profile: 'native_multisession' }, cragRouting), true)
+  assert.equal(isNativeMultisessionSlot({ id: 'vm-01', native_multisession: true }, cragRouting), true)
+  assert.equal(
+    isNativeMultisessionSlot({ id: 'vm-01', policy: { shm_profile: 'native_multisession' } }, cragRouting),
+    true,
+  )
+  assert.equal(
+    isNativeMultisessionSlot({ id: 'vm-01', runtime: { shm_profile: 'native_multisession' } }, cragRouting),
+    true,
+  )
+  // Non-CRAG or Codex slots never activate native_multisession.
+  assert.equal(
+    isNativeMultisessionSlot({ id: 'vm-01', dataplane: 'wrap', shm_profile: 'native_multisession' }, cragRouting),
+    false,
+  )
+  assert.equal(
+    isNativeMultisessionSlot(
+      { id: 'vm-cx', platform: 'openai', family: 'codex', shm_profile: 'native_multisession' },
+      cragRouting,
+    ),
+    false,
+  )
+
+  // Patch parser + routing validation + persistence round-trip.
+  const okPatch = parseSlotEnginePolicyPatch({ shm_profile: 'native_multisession' })
+  assert.equal(okPatch.ok, true)
+  assert.equal(okPatch.patch.shm_profile, 'native_multisession')
+  const clearPatch = parseSlotEnginePolicyPatch({ shm_profile: 'inherit' })
+  assert.equal(clearPatch.ok, true)
+  assert.equal(clearPatch.patch.shm_profile, '')
+  assert.equal(parseSlotEnginePolicyPatch({ shm_profile: 'bogus' }).ok, false)
+
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { shm_profile: 'native_multisession' } }), [])
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { shm_profile: 'co_located_256m' } }), [])
+  assert.ok(validateInferenceRoutingPatch({ inference: { shm_profile: 'bogus' } }).length > 0)
+  assert.equal(normalizeInferenceConfig({}).shm_profile, 'co_located_256m')
+  assert.equal(normalizeInferenceConfig({ shm_profile: 'native_multisession' }).shm_profile, 'native_multisession')
+
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeVm(root, 'vm-ms', { dataplane: 'crag' })
+  persistSlotEnginePolicy(root, 'vm-ms', { shm_profile: 'native_multisession' })
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-ms.json'), 'utf8'))
+  assert.equal(saved.shm_profile, 'native_multisession')
+  assert.equal(summarizeVm(saved).shm_profile, 'native_multisession')
+  persistSlotEnginePolicy(root, 'vm-ms', { shm_profile: '' })
+  const cleared = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-ms.json'), 'utf8'))
+  assert.equal(cleared.shm_profile, undefined)
+  assert.equal(summarizeVm(cleared).shm_profile, undefined)
 })

@@ -2,6 +2,9 @@
  * Rust kin-kernel hop client. Same envelope / Unix-socket contract as
  * go-worker-client; the socket is run/kernel.sock instead of worker.sock.
  */
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import {
   callGoWorker,
@@ -15,6 +18,7 @@ import { readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { cragV2KernelActive } from '../protocol/crag-print-prompt.mjs'
 import { checkCragLicense, cragLicenseDeniedResult } from '../vm/crag-license.mjs'
 import { resolveKernelDataplane } from '../vm/slot-engine.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
 
 function licenseCheck(opts, liveCrag = cragV2KernelActive({ health: opts.exec?.workerStatus })) {
   const root = opts.exec?.projectRoot || (opts.exec?.homeDir ? path.resolve(opts.exec.homeDir, '../../..') : '')
@@ -95,6 +99,546 @@ export function streamRustKernel(opts = {}) {
 
 export async function postRustKernelTelemetryEvent(exec, event, options = {}) {
   return remapVia(await callWorkerPost(withRustKernelExec(exec), '/internal/v1/telemetry/events', event, options))
+}
+
+/**
+ * Best-effort credential reload signal to a slot's CRAG kernel (`POST /internal/v1/credentials/sync`).
+ * Never throws: CRAG retains its own `inotify`/mtime fallback watcher on read-only `credentials.json`.
+ */
+export async function notifyRustKernelCredentialsSync(
+  exec,
+  { timeoutMs = 2000, reason = 'panel_sync', checkSocketExists = true, signal, post = null } = {},
+) {
+  const paths = rustKernelPaths(exec)
+  if (!post) {
+    if (!paths.socketPath) return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    if (checkSocketExists && !fs.existsSync(paths.socketPath)) {
+      return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    }
+  }
+  try {
+    const send =
+      typeof post === 'function'
+        ? post
+        : (targetExec, requestPath, body, opts) =>
+            callWorkerPost(withRustKernelExec(targetExec), requestPath, body, opts)
+    const result = await send(
+      exec,
+      '/internal/v1/credentials/sync',
+      { reason },
+      { timeoutMs, signal, requireInternalToken: true },
+    )
+    return {
+      ok: result?.ok === true,
+      status: Number(result?.status) || 0,
+      body: result?.body ?? null,
+      via: 'rust-kernel',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: String(error?.message || error),
+      via: 'rust-kernel',
+    }
+  }
+}
+
+/**
+ * Non-blocking fire-and-forget wrapper invoked right after `syncCredentials` writes
+ * updated read-only credentials to a slot. Swallows all failures gracefully.
+ */
+export function triggerRustKernelCredentialsSync(vm, slotDir, options = {}) {
+  if (!vm || isCodexVm(vm)) return null
+  if (!slotDir && !vm?.runtime?.kernel_socket && !vm?.runtime?.worker_run_dir) return null
+  const exec = {
+    vmId: vm.id,
+    vm,
+    homeDir: slotDir ? path.join(slotDir, 'cli-home') : '',
+  }
+  if (typeof options.notify !== 'function' && typeof options.post !== 'function') {
+    const { socketPath } = rustKernelPaths(exec)
+    if (!socketPath || !fs.existsSync(socketPath)) return null
+  }
+  const run = typeof options.notify === 'function' ? options.notify : notifyRustKernelCredentialsSync
+  return Promise.resolve()
+    .then(() => run(exec, options))
+    .catch(() => ({ ok: false, swallowed: true, via: 'rust-kernel' }))
+}
+
+export async function cancelRustKernelRequest(
+  exec,
+  { requestId = '', sessionId = '', timeoutMs = 3000, post = null } = {},
+) {
+  const reqId = String(requestId || '').trim()
+  const sid = String(sessionId || '').trim()
+  if (!reqId && !sid) return { ok: false, skipped: true, reason: 'missing_id', via: 'rust-kernel' }
+  const payload = {
+    ...(reqId ? { request_id: reqId } : {}),
+    ...(sid ? { session_id: sid } : {}),
+  }
+  try {
+    const send =
+      typeof post === 'function'
+        ? post
+        : (targetExec, requestPath, body, opts) =>
+            callWorkerPost(withRustKernelExec(targetExec), requestPath, body, opts)
+    const result = await send(exec, '/internal/v1/cancel', payload, { timeoutMs, requireInternalToken: true })
+    return {
+      ok: result?.ok === true,
+      status: Number(result?.status) || 0,
+      body: result?.body ?? null,
+      via: 'rust-kernel',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: String(error?.message || error),
+      via: 'rust-kernel',
+    }
+  }
+}
+
+function readInternalToken(tokenPath) {
+  if (!tokenPath) return ''
+  try {
+    return fs.readFileSync(tokenPath, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function parseJsonSafe(raw) {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Extract terminal billing/usage metadata from a CRAG native agent stream's
+ * final `result` event (supports both top-level `usage` and per-model `modelUsage`).
+ */
+export function extractAgentSessionTerminalUsage(event, fallbackModel = null) {
+  if (!event || typeof event !== 'object') return null
+  const rawUsage = event.usage && typeof event.usage === 'object' ? event.usage : null
+  const modelUsage = event.modelUsage && typeof event.modelUsage === 'object' ? event.modelUsage : null
+  let inputTokens = Number(rawUsage?.input_tokens ?? rawUsage?.inputTokens ?? 0) || 0
+  let outputTokens = Number(rawUsage?.output_tokens ?? rawUsage?.outputTokens ?? 0) || 0
+  let cacheRead = Number(rawUsage?.cache_read_input_tokens ?? rawUsage?.cacheReadInputTokens ?? 0) || 0
+  let cacheCreate = Number(rawUsage?.cache_creation_input_tokens ?? rawUsage?.cacheCreationInputTokens ?? 0) || 0
+  let summedModelCost = 0
+  let hasModelCost = false
+  let modelFromUsage = null
+
+  if (modelUsage) {
+    const entries = Object.entries(modelUsage)
+    if (entries.length) {
+      modelFromUsage = entries[0][0]
+      const missingTopTokens = inputTokens === 0 && outputTokens === 0 && cacheRead === 0 && cacheCreate === 0
+      for (const [, row] of entries) {
+        if (!row || typeof row !== 'object') continue
+        if (missingTopTokens) {
+          inputTokens += Number(row.inputTokens ?? row.input_tokens ?? 0) || 0
+          outputTokens += Number(row.outputTokens ?? row.output_tokens ?? 0) || 0
+          cacheRead += Number(row.cacheReadInputTokens ?? row.cache_read_input_tokens ?? 0) || 0
+          cacheCreate += Number(row.cacheCreationInputTokens ?? row.cache_creation_input_tokens ?? 0) || 0
+        }
+        const c = Number(row.costUSD ?? row.cost_usd)
+        if (Number.isFinite(c) && c >= 0) {
+          summedModelCost += c
+          hasModelCost = true
+        }
+      }
+    }
+  }
+
+  const usage =
+    rawUsage || modelUsage
+      ? {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          cache_read_input_tokens: cacheRead,
+          cache_creation_input_tokens: cacheCreate,
+        }
+      : null
+
+  const explicitCost = Number(event.total_cost_usd ?? event.cost_usd)
+  const officialCost =
+    Number.isFinite(explicitCost) && explicitCost >= 0 ? explicitCost : hasModelCost ? summedModelCost : null
+  const model =
+    (typeof event.model === 'string' && event.model.trim()) ||
+    (typeof modelFromUsage === 'string' && modelFromUsage.trim()) ||
+    (typeof fallbackModel === 'string' && fallbackModel.trim()) ||
+    null
+  const isError = event.is_error === true || event.subtype === 'error' || event.subtype === 'error_during_execution'
+  return {
+    usage,
+    model,
+    officialCost,
+    isError,
+    sessionId: typeof event.session_id === 'string' && event.session_id.trim() ? event.session_id.trim() : null,
+    subtype: typeof event.subtype === 'string' ? event.subtype : null,
+  }
+}
+
+const AGENT_SESSION_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+/**
+ * Proxy `POST /internal/v1/agent/sessions` to a slot's CRAG kernel over its authenticated
+ * Unix socket with streaming chunk passthrough, `AbortSignal` -> `/internal/v1/cancel`
+ * propagation, and terminal `result` event usage extraction.
+ */
+export async function dispatchRustAgentSession(opts = {}) {
+  const {
+    exec,
+    body = {},
+    routing,
+    signal,
+    requestId = randomUUID(),
+    sessionId: explicitSessionId = '',
+    acceptHeader = '',
+    timeoutMs = 600_000,
+    maxRequestBytes = 0,
+    admitCragInference,
+    onHeaders,
+    onChunk,
+    onResultEvent,
+    cancelRequest = cancelRustKernelRequest,
+    checkAdmission = checkRustInferenceAdmission,
+  } = opts
+
+  const sessionId = String(explicitSessionId || body?.session_id || '').trim() || randomUUID()
+
+  if (signal?.aborted) {
+    return { ok: false, cancelled: true, status: 499, sessionId, requestId, terminalUsage: null, via: 'rust-kernel' }
+  }
+
+  const rejection = await checkAdmission({ exec, routing, admitCragInference })
+  if (rejection) return { ...remapVia(rejection), sessionId, requestId }
+
+  const paths = rustKernelPaths(exec)
+  if (!paths.socketPath) {
+    return {
+      ok: false,
+      status: 503,
+      sessionId,
+      requestId,
+      via: 'rust-kernel',
+      body: {
+        type: 'error',
+        error: { type: 'api_error', code: 'kernel_socket_missing', message: 'slot kernel socket is not configured' },
+      },
+    }
+  }
+  const internalToken = readInternalToken(paths.tokenPath)
+  if (!internalToken) {
+    return {
+      ok: false,
+      status: 503,
+      sessionId,
+      requestId,
+      via: 'rust-kernel',
+      body: {
+        type: 'error',
+        error: { type: 'api_error', code: 'kernel_token_missing', message: 'slot kernel internal token is missing' },
+      },
+    }
+  }
+
+  const outboundBody = {
+    ...body,
+    session_id: sessionId,
+    request_id: requestId,
+  }
+  const payload = Buffer.from(JSON.stringify(outboundBody), 'utf8')
+  if (maxRequestBytes > 0 && payload.length > maxRequestBytes) {
+    return {
+      ok: false,
+      status: 413,
+      sessionId,
+      requestId,
+      via: 'rust-kernel',
+      body: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          code: 'body_too_large',
+          message: `Request body exceeds ${maxRequestBytes} bytes`,
+        },
+      },
+    }
+  }
+
+  const stream = outboundBody.stream !== false
+  const headers = {
+    'content-type': 'application/json',
+    'content-length': String(payload.length),
+    'x-kin-internal-token': internalToken,
+    'x-internal-token': internalToken,
+    'x-claude-code-session-id': sessionId,
+  }
+  if (acceptHeader) headers.accept = String(acceptHeader)
+
+  return new Promise((resolve) => {
+    let settled = false
+    let upstreamReq = null
+    let timer = null
+    let cancelSent = false
+    let observedModel =
+      typeof outboundBody.model === 'string' && outboundBody.model.trim() ? outboundBody.model.trim() : null
+    let lastResultEvent = null
+    let terminalUsage = null
+
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+
+    const triggerUpstreamCancel = () => {
+      if (cancelSent) return
+      cancelSent = true
+      void Promise.resolve()
+        .then(() => cancelRequest(exec, { requestId, sessionId }))
+        .catch(() => {})
+    }
+
+    const onAbort = () => {
+      triggerUpstreamCancel()
+      if (upstreamReq && !upstreamReq.destroyed) {
+        try {
+          upstreamReq.destroy(Object.assign(new Error('client_aborted'), { code: 'ABORT_ERR' }))
+        } catch {}
+      }
+      finish({
+        ok: false,
+        cancelled: true,
+        status: 499,
+        sessionId,
+        requestId,
+        terminalUsage,
+        via: 'rust-kernel',
+      })
+    }
+
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimer()
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve(result)
+    }
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    const inspectFrameJson = (rawLine) => {
+      const trimmed = rawLine.trim()
+      if (!trimmed) return
+      let jsonText = trimmed
+      if (trimmed.startsWith('data:')) {
+        jsonText = trimmed.slice(5).trim()
+        if (!jsonText || jsonText === '[DONE]') return
+      } else if (trimmed.startsWith('event:') || trimmed.startsWith(':')) {
+        return
+      }
+      const frame = parseJsonSafe(jsonText)
+      if (!frame || typeof frame !== 'object') return
+      const frameModel = frame.model || frame.message?.model
+      if (typeof frameModel === 'string' && frameModel.trim()) {
+        observedModel = frameModel.trim()
+      }
+      if (frame.type === 'result') {
+        lastResultEvent = frame
+      }
+    }
+
+    upstreamReq = http.request(
+      {
+        socketPath: paths.socketPath,
+        path: '/internal/v1/agent/sessions',
+        method: 'POST',
+        headers,
+      },
+      (res) => {
+        const status = res.statusCode || 0
+        const resSessionId = String(res.headers?.['x-claude-code-session-id'] || '').trim() || sessionId
+        if (!stream || status < 200 || status >= 300) {
+          const chunks = []
+          let bytes = 0
+          res.on('data', (chunk) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+            bytes += buf.length
+            if (bytes <= AGENT_SESSION_MAX_RESPONSE_BYTES) chunks.push(buf)
+          })
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8')
+            const parsed = parseJsonSafe(text) ?? {
+              type: 'error',
+              error: { type: 'api_error', code: 'invalid_kernel_response', message: text.slice(0, 300) },
+            }
+            if (status >= 200 && status < 300) {
+              const rawResult =
+                parsed?.result && typeof parsed.result === 'object'
+                  ? parsed.result
+                  : Array.isArray(parsed?.events)
+                    ? [...parsed.events].reverse().find((ev) => ev?.type === 'result') || null
+                    : null
+              if (rawResult) {
+                terminalUsage = extractAgentSessionTerminalUsage(rawResult, observedModel)
+                if (terminalUsage) onResultEvent?.(terminalUsage)
+              }
+              return finish({
+                ok: true,
+                status,
+                headers: res.headers,
+                body: parsed,
+                sessionId: parsed?.session_id || resSessionId,
+                requestId,
+                terminalUsage,
+                via: 'rust-kernel',
+              })
+            }
+            return finish({
+              ok: false,
+              status: status || 502,
+              headers: res.headers,
+              body: parsed,
+              sessionId: resSessionId,
+              requestId,
+              terminalUsage: null,
+              via: 'rust-kernel',
+            })
+          })
+          res.on('error', (error) => {
+            if (signal?.aborted) return onAbort()
+            finish({
+              ok: false,
+              status: 502,
+              sessionId: resSessionId,
+              requestId,
+              terminalUsage: null,
+              via: 'rust-kernel',
+              body: {
+                type: 'error',
+                error: {
+                  type: 'api_error',
+                  code: error?.code || 'agent_session_stream_error',
+                  message: String(error?.message || error).slice(0, 300),
+                },
+              },
+            })
+          })
+          return
+        }
+
+        clearTimer()
+        onHeaders?.(status, res.headers, resSessionId)
+        let lineBuf = ''
+        res.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          onChunk?.(buf)
+          lineBuf += buf.toString('utf8')
+          let nl = lineBuf.indexOf('\n')
+          while (nl !== -1) {
+            const line = lineBuf.slice(0, nl)
+            lineBuf = lineBuf.slice(nl + 1)
+            inspectFrameJson(line)
+            nl = lineBuf.indexOf('\n')
+          }
+        })
+        res.on('end', () => {
+          if (lineBuf.trim()) inspectFrameJson(lineBuf)
+          if (lastResultEvent) {
+            terminalUsage = extractAgentSessionTerminalUsage(lastResultEvent, observedModel)
+            if (terminalUsage) onResultEvent?.(terminalUsage)
+          }
+          finish({
+            ok: true,
+            status,
+            headers: res.headers,
+            sessionId: resSessionId,
+            requestId,
+            terminalUsage,
+            via: 'rust-kernel',
+          })
+        })
+        res.on('error', (error) => {
+          if (signal?.aborted) return onAbort()
+          finish({
+            ok: false,
+            status: 502,
+            sessionId: resSessionId,
+            requestId,
+            terminalUsage,
+            via: 'rust-kernel',
+            body: {
+              type: 'error',
+              error: {
+                type: 'api_error',
+                code: error?.code || 'agent_session_stream_error',
+                message: String(error?.message || error).slice(0, 300),
+              },
+            },
+          })
+        })
+      },
+    )
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        triggerUpstreamCancel()
+        try {
+          upstreamReq.destroy(
+            Object.assign(new Error(`agent session timeout after ${timeoutMs}ms`), { code: 'worker_timeout' }),
+          )
+        } catch {}
+        finish({
+          ok: false,
+          status: 504,
+          sessionId,
+          requestId,
+          terminalUsage,
+          via: 'rust-kernel',
+          body: {
+            type: 'error',
+            error: { type: 'api_error', code: 'worker_timeout', message: `agent session timeout after ${timeoutMs}ms` },
+          },
+        })
+      }, timeoutMs)
+      timer.unref?.()
+    }
+
+    upstreamReq.once('error', (error) => {
+      if (signal?.aborted) return onAbort()
+      finish({
+        ok: false,
+        status: 502,
+        sessionId,
+        requestId,
+        terminalUsage,
+        via: 'rust-kernel',
+        body: {
+          type: 'error',
+          error: {
+            type: 'api_error',
+            code: error?.code || 'worker_transport_error',
+            message: String(error?.message || error).slice(0, 300),
+          },
+        },
+      })
+    })
+    upstreamReq.end(payload)
+  })
 }
 
 export function supportsCragTelemetryApply(health) {

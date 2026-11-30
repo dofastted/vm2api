@@ -211,6 +211,7 @@ import { createGracefulShutdown } from './lib/http/graceful-shutdown.mjs'
 import { createRoutingRuntime } from './lib/admin/routing-runtime.mjs'
 import { createImportCommit } from './lib/oauth/import-commit.mjs'
 import { createHandleProtocol } from './lib/protocol/handle-protocol.mjs'
+import { createHandleAgentSessions } from './lib/protocol/handle-agent-sessions.mjs'
 import { createResponsesWsHandler } from './lib/protocol/responses-ws.mjs'
 import { countTokensEnabled, handleUserCountTokens, handleUserUsage } from './lib/protocol/user-count-tokens.mjs'
 import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mjs'
@@ -1487,6 +1488,26 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   },
 })
 
+const { handleAgentSessions } = createHandleAgentSessions({
+  json,
+  readBody,
+  requireAuth,
+  requireAuthAsync,
+  cfg,
+  requestLog,
+  stickyRouter,
+  apiKeyStore,
+  apiEndpointStore,
+  stats,
+  admitCragInference: (input) => cragSubscription.admitInference(input),
+  geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
+  getRoutingConfig: () => routingConfig,
+  getPoolScheduler: () => poolScheduler,
+  get groupsRepo() {
+    return groupsRepo
+  },
+})
+
 const responsesWs = createResponsesWsHandler({
   handleProtocol,
   requireAuth,
@@ -2557,6 +2578,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && (p === '/v1/messages' || p === '/messages')) {
       return await handleProtocol(req, res, 'anthropic.messages', p)
+    }
+    if (req.method === 'POST' && (p === '/v1/agent/sessions' || p === '/agent/sessions')) {
+      return await handleAgentSessions(req, res, p)
     }
     if (req.method === 'POST' && (p === '/v1/alpha/search' || p === '/alpha/search')) {
       return await handleSearch(req, res, p)
