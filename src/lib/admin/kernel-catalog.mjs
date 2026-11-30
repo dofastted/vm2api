@@ -45,8 +45,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.11.30-crag-4.0.2',
+    label: '4.0.2（推荐）默认 native_multisession（≥512 MiB 自动启用、256m 保持 co_located_256m）与 KVM 沙箱加固',
+    size: 169904599,
+    manifestSha256: '4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481',
+    sha256: '6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8',
+  },
+  {
     tag: 'payload-2026.11.30-crag-4.0.1',
-    label: '4.0.1（推荐）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`',
+    label: '4.0.1（历史·建议改用 4.0.2）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`',
     size: 169747934,
     manifestSha256: '90f10cd63537fc33587de57d9c436496f50df8ab20b7427f9d439eab876300c7',
     sha256: '3a194c5c9755b7a0c08ce3b2e7c67a505eba82038cbdaf784e4940cf4afa17fa',

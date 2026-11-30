@@ -18,8 +18,10 @@
  * Config: routing.slot_capacity (all keys optional).
  */
 import {
+  CO_LOCATED_SHM_PROFILE,
   DEFAULT_CRAG_SHM_PROFILE,
   isHeadlessBridgeCaps,
+  isNativeMultisessionCaps,
   isNativeMultisessionSlot,
   KERNEL_NATIVE_SLOT_COUNT,
   NATIVE_MULTISESSION_PROFILE,
@@ -178,8 +180,9 @@ function explicitNativeMultisessionMemory(vm, routing, options) {
 }
 
 /**
- * Adaptive 1G/2G/3G memory tier for explicitly authorized `native_multisession` slots.
- * Default non-authorized slots remain on `co_located_256m`.
+ * Adaptive 1G/2G/3G memory ceiling per plan (`pro`/`max_5x`/`max_20x`) for
+ * CRAG `native_multisession` slots (default for CRAG v2; explicit
+ * `co_located_256m` or `native_multisession: false` opts back into 256m).
  */
 export function resolveNativeMultisessionCapacity(vm = null, routing = {}, options = null) {
   const plan = slotPlanOf(vm || {})
@@ -315,22 +318,28 @@ export function slotsForLimits({ memoryMiB: mib, pids }, routing, options = null
  * clamped to what the recorded limits hold. Never below 1, never above the
  * kernel maximum. With capacity disabled it is the kernel maximum (legacy).
  */
+function isLegacyTuiCaps(caps) {
+  return (
+    Array.isArray(caps) &&
+    caps.includes('linux_tui_native_queue') &&
+    !isHeadlessBridgeCaps(caps) &&
+    !isNativeMultisessionCaps(caps)
+  )
+}
+
 export function effectiveSlotCount(vm, routing, options = null) {
   const resolvedOptions = options ? { vm, ...options } : { vm }
-  if (isNativeMultisessionSlot(vm, routing, resolvedOptions)) {
-    const target = resolveSessionSlots(vm || {}, routing || {})
-    const rawVmMem = vm?.machine?.memory
-    const memMiB = memoryMiB(rawVmMem) || memoryMiB(slotMemory(vm, routing))
-    const fits = memMiB >= 1024 ? KERNEL_NATIVE_SLOT_COUNT : Math.max(1, Math.floor(memMiB / 128))
-    return Math.min(KERNEL_NATIVE_SLOT_COUNT, Math.max(1, Math.min(target, fits)))
-  }
-  const cfg = slotCapacityConfig(routing, resolvedOptions)
+  const effectiveOptions =
+    isNativeMultisessionSlot(vm, routing, resolvedOptions) && !isLegacyTuiCaps(resolvedOptions?.capabilities)
+      ? { ...resolvedOptions, headlessBridge: true }
+      : resolvedOptions
+  const cfg = slotCapacityConfig(routing, effectiveOptions)
   if (!cfg.enabled) return KERNEL_NATIVE_SLOT_COUNT
   const target = planSlots(vm, routing)
   const fits = slotsForLimits(
     { memoryMiB: memoryMiB(slotMemory(vm, routing)), pids: recordedPidsLimit(vm) },
     routing,
-    resolvedOptions,
+    effectiveOptions,
   )
   return Math.min(KERNEL_NATIVE_SLOT_COUNT, Math.max(1, Math.min(target, fits)))
 }
@@ -385,4 +394,4 @@ export function slotCreationLimits(vm, routing, options = null) {
   }
 }
 
-export { DEFAULT_CRAG_SHM_PROFILE, NATIVE_MULTISESSION_PROFILE }
+export { CO_LOCATED_SHM_PROFILE, DEFAULT_CRAG_SHM_PROFILE, NATIVE_MULTISESSION_PROFILE }

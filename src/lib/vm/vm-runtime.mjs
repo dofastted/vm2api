@@ -1788,7 +1788,7 @@ export function buildKvmRunArgs({
   ]
 }
 
-/** Profile-specific env vars for explicitly authorized `native_multisession` slots. */
+/** Profile-specific env vars for CRAG `native_multisession` slots (default for CRAG v2 unless opted out). */
 export function cragSlotProfileEnvArgs(vm, routing = {}, options = null) {
   if (isCodexVm(vm) || !isNativeMultisessionSlot(vm, routing, options)) return []
   const limits = slotCreationLimits(vm, routing, options)

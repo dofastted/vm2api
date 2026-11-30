@@ -36,18 +36,18 @@ test('writeKernelConfig writes configured slot locale alongside timezone', (t) =
   const doc = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
   assert.equal(doc.timezone, 'Asia/Shanghai')
   assert.equal(doc.locale, 'zh-CN')
-  assert.equal(doc.shm_profile, undefined)
-  assert.equal(doc.memory_high_mib, undefined)
+  assert.equal(doc.shm_profile, 'native_multisession')
+  assert.equal(doc.memory_high_mib, 850)
 })
 
-test('writeKernelConfig writes shm_profile native_multisession and memory_high_mib per tier', (t) => {
+test('writeKernelConfig defaults CRAG v2 slots to native_multisession with tier memory_high_mib and honors co_located_256m opt-out', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sup-shm-profile-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routing = { inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' } }
 
   const proWritten = writeKernelConfig(
     root,
-    { id: 'vm-ms-pro', dataplane: 'crag', shm_profile: 'native_multisession', claude: { plan: 'pro' } },
+    { id: 'vm-ms-pro', dataplane: 'crag', claude: { plan: 'pro' } },
     { routing, token: 'tok-pro', publish: false },
   )
   const proDoc = JSON.parse(fs.readFileSync(proWritten.configPath, 'utf8'))
@@ -56,7 +56,7 @@ test('writeKernelConfig writes shm_profile native_multisession and memory_high_m
 
   const max5xWritten = writeKernelConfig(
     root,
-    { id: 'vm-ms-5x', dataplane: 'crag', native_multisession: true, claude: { rate_limit_tier: 'max_5x' } },
+    { id: 'vm-ms-5x', dataplane: 'crag', claude: { rate_limit_tier: 'max_5x' } },
     { routing, token: 'tok-5x', publish: false },
   )
   const max5xDoc = JSON.parse(fs.readFileSync(max5xWritten.configPath, 'utf8'))
@@ -65,7 +65,7 @@ test('writeKernelConfig writes shm_profile native_multisession and memory_high_m
 
   const max20xWritten = writeKernelConfig(
     root,
-    { id: 'vm-ms-20x', dataplane: 'crag', shm_profile: 'native_multisession', claude: { rate_limit_tier: 'max_20x' } },
+    { id: 'vm-ms-20x', dataplane: 'crag', claude: { rate_limit_tier: 'max_20x' } },
     { routing, token: 'tok-20x', publish: false },
   )
   const max20xDoc = JSON.parse(fs.readFileSync(max20xWritten.configPath, 'utf8'))
@@ -77,7 +77,6 @@ test('writeKernelConfig writes shm_profile native_multisession and memory_high_m
     {
       id: 'vm-ms-ovr',
       dataplane: 'crag',
-      shm_profile: 'native_multisession',
       native_multisession_memory: '2g',
       claude: { plan: 'pro' },
     },
@@ -87,20 +86,22 @@ test('writeKernelConfig writes shm_profile native_multisession and memory_high_m
   assert.equal(overrideDoc.shm_profile, 'native_multisession')
   assert.equal(overrideDoc.memory_high_mib, 1700)
 
-  // Toggling shm_profile marks sessionPolicyChanged so the supervisor reloads kernel.json.
+  // Toggling shm_profile to explicit co_located_256m opt-out marks sessionPolicyChanged and drops memory_high_mib.
   const unchanged = writeKernelConfig(
-    root,
-    { id: 'vm-ms-pro', dataplane: 'crag', shm_profile: 'native_multisession', claude: { plan: 'pro' } },
-    { routing, token: 'tok-pro', publish: false },
-  )
-  assert.equal(unchanged.sessionPolicyChanged, false)
-  const reverted = writeKernelConfig(
     root,
     { id: 'vm-ms-pro', dataplane: 'crag', claude: { plan: 'pro' } },
     { routing, token: 'tok-pro', publish: false },
   )
-  assert.equal(reverted.sessionPolicyChanged, true)
-  assert.equal(JSON.parse(fs.readFileSync(reverted.configPath, 'utf8')).shm_profile, undefined)
+  assert.equal(unchanged.sessionPolicyChanged, false)
+  const optedOut = writeKernelConfig(
+    root,
+    { id: 'vm-ms-pro', dataplane: 'crag', shm_profile: 'co_located_256m', claude: { plan: 'pro' } },
+    { routing, token: 'tok-pro', publish: false },
+  )
+  assert.equal(optedOut.sessionPolicyChanged, true)
+  const optedOutDoc = JSON.parse(fs.readFileSync(optedOut.configPath, 'utf8'))
+  assert.equal(optedOutDoc.shm_profile, 'co_located_256m')
+  assert.equal(optedOutDoc.memory_high_mib, undefined)
 })
 
 test('writeKernelConfig uses executable /run/kin/work/.crag-native-assets for custom KVM slots', (t) => {
