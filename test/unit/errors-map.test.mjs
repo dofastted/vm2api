@@ -706,3 +706,285 @@ test('#1845: sanitizeErrorDetailsForLog, extractErrorLogFields, and resolveLogge
     'tool_turn_expired',
   )
 })
+
+test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable honors, and 404 conversation_not_found', async () => {
+  const { createGeminiPublicHandler } = await import('../../src/lib/gemini/routes.mjs')
+  const { createGeminiScheduler } = await import('../../src/lib/gemini/scheduler.mjs')
+  const { createMockSchedulerRuntime } = await import('../helpers/mock-scheduler-runtime.mjs')
+  const { FULL_GEMINI_CAPABILITIES } = await import('../../src/lib/protocol/gemini-convert.mjs')
+
+  let envBehavior = () => ({ status: 200 })
+  const circuitFailures = []
+  const switchCalls = []
+  const baseRt = createMockSchedulerRuntime()
+  const runtime = {
+    ...baseRt,
+    async acquireNode(params) {
+      return {
+        lease_id: `lease_${Date.now()}_${Math.random()}`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-a', node_key: 'gemini_env:env-err-a' },
+        explain: { affinity: { why: params.sessionId ? 'session_sticky' : 'score' } },
+      }
+    },
+    async switchNode(leaseId, payload) {
+      switchCalls.push(payload)
+      return {
+        lease_id: `${leaseId}_sw`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-b', node_key: 'gemini_env:env-err-b' },
+        explain: { affinity: { why: 'failover' } },
+      }
+    },
+  }
+
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: true,
+        capabilities: [
+          ...FULL_GEMINI_CAPABILITIES,
+          'acp_admission_v1',
+          'error_failoverable_v1',
+          'provider_result_v2',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          acp_admission_v1: true,
+          error_failoverable_v1: true,
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, opts })
+      return envBehavior(target.envId, opts)
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const makeOkChatRes = (text = 'recovered-on-b') => ({
+    ok: true,
+    res: {
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(
+          `data: ${JSON.stringify({ id: 'cmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\nevent: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', usage: { input_tokens: 8, output_tokens: 3 } })}\n\n`,
+        )
+      },
+      destroy() {},
+    },
+  })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: {
+      unitCircuit: {
+        stateOf: () => ({ state: 'closed' }),
+        recordFailure: (k) => circuitFailures.push(k),
+        recordSuccess: () => {},
+        releaseProbe: () => {},
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: ['env-err-a', 'env-err-b'].map((id) => ({
+            id,
+            proxy_id: `px-${id}`,
+            auth_state: 'authorized',
+            auth_method: 'oauth',
+            models_discovered: true,
+            models: ['gemini-4-neon'],
+            capabilities: [...FULL_GEMINI_CAPABILITIES],
+          })),
+        }
+      }
+      if (op === 'get') return { id: payload.id, proxy_id: `px-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.payload = body
+    },
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+
+  const invoke = async (url, body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      payload: null,
+      setHeader(k, v) {
+        this.headers[k.toLowerCase()] = v
+      },
+      writeHead(s) {
+        this.statusCode = s
+      },
+      write() {},
+      end() {},
+      once() {},
+    }
+    await handler(
+      {
+        method: 'POST',
+        url,
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-err-v2', group_type: 'gemini' },
+        body,
+        once() {},
+      },
+      res,
+    )
+    return res
+  }
+
+  // ERR-01: Pre-dispatch 400 (unsupported PDF media) -> 0 directCalls, 0 circuitFailures
+  directCalls.length = 0
+  circuitFailures.length = 0
+  const rPdf = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } }],
+      },
+    ],
+  })
+  assert.equal(rPdf.statusCode, 400)
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-02: Missing previous_response_id delta -> 404 conversation_not_found, x-should-retry: false, 0 directCalls
+  const rNotFound = await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: false,
+    previous_response_id: 'resp_missing_999',
+    input: 'delta turn only',
+  })
+  assert.equal(rNotFound.statusCode, 404)
+  assert.equal(rNotFound.payload?.error?.code, 'conversation_not_found')
+  assert.equal(rNotFound.headers['x-should-retry'], 'false')
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-03: acp_models_uninitialized (503, failoverable: true) -> switches to env-err-b without tripping circuit
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP model catalog still warming up')
+      err.status = 503
+      err.upstreamStatus = 503
+      err.code = 'gemini_upstream_unavailable'
+      err.workerCode = 'acp_models_uninitialized'
+      err.retryable = true
+      err.failoverable = true
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-warmup')
+  }
+  const rWarmup = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rWarmup.statusCode, 200)
+  assert.equal(rWarmup.payload.choices[0].message.content, 'from-b-after-warmup')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04: acp_builtin_tool_denied (502, failoverable: false, tripCircuit: false) -> stops after 1 attempt, 0 switches, 0 circuitFailures
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('ACP built-in host tool denied')
+    err.status = 502
+    err.upstreamStatus = 502
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'acp_builtin_tool_denied'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rDenied = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rDenied.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04b: bridge_disconnected (502, failoverable: true) -> switches to env-err-b without tripping circuit
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP stdio bridge disconnected')
+      err.status = 502
+      err.upstreamStatus = 502
+      err.code = 'gemini_inference_failed'
+      err.workerCode = 'bridge_disconnected'
+      err.bridgeDisconnected = true
+      err.retryable = false
+      err.failoverable = true
+      err.tripCircuit = false
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-bridge-disconnect')
+  }
+  const rBridge = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rBridge.statusCode, 200)
+  assert.equal(rBridge.payload.choices[0].message.content, 'from-b-after-bridge-disconnect')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-05: partial_output_nonretryable (409/502, retryable: false, failoverable: false) -> stops immediately after 1 attempt
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('Partial provider output interrupted')
+    err.status = 502
+    err.upstreamStatus = 409
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'partial_output_nonretryable'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rPartial = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rPartial.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+})
