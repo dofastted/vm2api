@@ -20,6 +20,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -147,7 +148,7 @@ function buildCandidates(
       node_key: nodeKeyOf('gemini_env', env.id),
       name: env.name || env.id,
       email: env.account?.email || null,
-      plan_tier: env.account?.plan || 'gemini',
+      plan_tier: geminiPlanLabel(env.account) || 'gemini',
       runtime_kind: 'gemini',
       protocol: 'gemini',
       weight_tier_mode:

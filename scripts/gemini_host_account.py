@@ -677,6 +677,18 @@ def tier(value):
     return text(value)
 
 
+_TIER_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def tier_id(value):
+    # Google gives every Ultra plan the same display name ("Google AI Ultra"); only the id
+    # (g1-ultra-tier vs g1-ultra-lite-tier) tells the plans apart.
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("id")
+    return raw if isinstance(raw, str) and _TIER_ID_RE.fullmatch(raw) else None
+
+
 def project_id_of(value):
     if isinstance(value, dict):
         return text(value.get("id")) or text(value.get("projectId"))
@@ -1367,6 +1379,9 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
         or text(token.get("user_tier")),
         "expires_at": text(expiry),
     }
+    plan_id = tier_id(assist_data.get("paidTier")) or tier_id(assist_data.get("currentTier"))
+    if plan_id:
+        account["plan_id"] = plan_id
     if principal_email:
         account["principal_email"] = principal_email
     if oauth_client_id:

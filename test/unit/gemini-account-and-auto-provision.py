@@ -98,6 +98,7 @@ def test_account_antigravity_ua_and_auto_onboard():
     assert result["email"] == "fresh@example.test"
     assert result["project_id"] == "proj-onboarded-1"
     assert result["plan"] == "Google AI Pro"
+    assert result["plan_id"] == "g1-pro-tier"
     assert result["models"] == ["claude-sonnet-4-6-high", "gemini-3-pro", "gpt-oss-120b-medium"]
     assert result["model_catalog"] == [
         {"id": "claude-sonnet-4-6-high", "provider": "anthropic", "quota_group": "3p"},

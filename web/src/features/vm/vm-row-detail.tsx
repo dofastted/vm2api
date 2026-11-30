@@ -4,6 +4,7 @@ import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
   fmtHealthPct,
@@ -493,10 +494,8 @@ export function VmRowDetail({
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         {vm.gemini ? (
           <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-            <span>
-              {slotRawEmail(vm) || '未提供邮箱'}
-            </span>
-            <span>{vm.gemini.account?.plan || 'Gemini'}</span>
+            <span>{slotRawEmail(vm) || '未提供邮箱'}</span>
+            <span>{geminiPlanLabel(vm.gemini.account) || 'Gemini'}</span>
             <span>
               {vm.gemini.models_discovered
                 ? `已发现 ${vm.gemini.models.length} 个模型`
