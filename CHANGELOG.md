@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.309 — 2026-11-30 · Codex 槽位访问令牌过期时自动轮换并重试当前请求（#2294，取代 #2292）
+
+- **Codex 过期访问令牌自愈（#2294，作者 grain-lu 的 #2292 加维护者修正）**：
+  - **问题**：Codex 推理请求命中已过期的 access token 时，客户端直接收到上游的 401（`Provided authentication token is expired`）。主聊天路径既不预检过期、也不在 401 时轮换，只有额度路径与搜索路径会轮换，所以闲置槽位会一直 401，直到有人在面板手动探测触发轮换（作者自述在生产里见过一个健康但闲置的账号连续 5 小时返回 401）。
+  - **修复**：`src/lib/protocol/handle-codex.mjs` 在 hop 返回“401 且 token 已过期”、且没有任何字节发给客户端时，复用搜索路径的 `refreshSearchAccess`（共享锁 `codex:<vmId>`、并发轮换采纳、落盘）轮换一次，再重试同一个 hop；每个槽位尝试最多轮换一次，仍受既有 failover 预算限制。吊销（`token_revoked` 等）仍走既有的 grant 失效路径，不触发轮换。不是周期性主动刷新：只有上游已经答复 401 才会轮换。
+  - **维护者在合并前修掉的两处缺陷**：（1）生产里 `handleCodexProtocol` 收到的 `ops` 是 `deps.codexOps || {}`，`codexOps` 从未被设置，`ops.refreshCodexAccessToken` 恒为 `undefined`，而作者原版把它直接传给没有默认值的 `refreshSearchAccess`，生产里会抛 `TypeError: refresh is not a function`，比修复前更差（修复前是换号重试后透传 401）；作者的用例因为注入了 `refresh` 而没有覆盖到。现在 `refresh` 默认用 `refreshCodexAccessToken`，并像搜索路径那样透传 `ops.fetchImpl`。（2）刷新端点答复 `oauth_revoked` 时，原版忽略了 `grantDead`，我复现 3 个请求对令牌端点发 6 次调用且从不标记槽位；现在把结果标成 `grantDead`，交给既有的 grant 失效分支（持久化 `oauth_revoked`、`markCodexGrantDead`、遥测下线）处理，状态与既有吊销路径一致。
+  - **验证与已知边界**：`handle-codex-reliability.test.mjs` 33/33（作者 31 例加维护者 2 例：生产形态自愈、吊销只问一次并标记），`npm run test:ci` 229/229，13 个关联后端测试文件 213 例 212 通过 0 失败；4 处手破各被对应用例拦下，0 新增测试文件。**未验证**：真实上游的过期 401 往返、真实调度器对被标记槽的排除（夹具里的假调度器不看 `schedulable`，只验证了标记后的字段）、`ph24`。**已知未改**：`usedAccess` 取自轮换时刻的凭据文件，一批同时 401 的请求里晚到的那个可能在别人刚轮换完之后再轮换一次（多一次令牌端点调用，用最新 RT），未实测频率，已在 #2292 下提示作者评估。
+- 部署说明：仅控制面（Node）源码变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。本次发版不包含 `ph24` 部署。
+
 ## 1.4.308 — 2026-11-30 · 代理池页面新增批量操作（批量测通 / 测地理 / 启用 / 禁用 / 删除）
 
 - **代理池页面批量操作（#2287，作者 Niutopia）**：
