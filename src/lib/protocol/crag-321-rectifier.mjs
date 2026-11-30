@@ -18,7 +18,12 @@
 import { repairCacheBreakpoints } from './cache-ttl.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
 import { CONTINUE_USER_TEXT, ensureOutputConfigSchema } from './request-rectifier.mjs'
-import { anthropicContentIsEmpty, messageHasTurnControls, stripIllegalContentFields } from './sanitize.mjs'
+import {
+  anthropicContentIsEmpty,
+  deferSystemTurnsFollowedByUser,
+  messageHasTurnControls,
+  stripIllegalContentFields,
+} from './sanitize.mjs'
 
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 const POSITIVE_INT_STR = /^\s*[1-9]\d*\s*$/
@@ -88,6 +93,18 @@ export function isAssistantEndingInServerToolResult(message) {
 
 function hasNonEmptyOutputConfig(config) {
   return isPlainObject(config) && Object.keys(config).length > 0
+}
+
+/** Non-directive system at `index`, anchored on a user, whose next non-directive turn is a user. */
+function systemTurnFollowedByUser(messages, index) {
+  let anchor = index - 1
+  while (anchor >= 0 && messages[anchor]?.role === 'system') anchor--
+  if (messages[anchor]?.role !== 'user') return false
+  for (let i = index + 1; i < messages.length; i++) {
+    if (isDirectiveOnlySystemMessage(messages[i])) continue
+    return messages[i]?.role === 'user'
+  }
+  return false
 }
 
 function isDirectiveOnlySystemMessage(message) {
@@ -216,6 +233,7 @@ function needsStructuralRectification(body, { strictPassthrough = false } = {}) 
       const prev = body.messages[i - 1]
       if (prev?.role !== 'user' && !isAssistantEndingInServerToolResult(prev)) return true
       if (!sawFirstNonDirective) return true
+      if (!strictPassthrough && systemTurnFollowedByUser(body.messages, i)) return true
       continue
     }
 
@@ -557,6 +575,20 @@ export function rectifyCrag321Request(
   if (pendingAfterNextUser.length > 0) {
     finalMessages.push(makeContinueUserTurn())
     flushPending()
+  }
+
+  // 4C. A system turn anchored on a user must precede an assistant or end the
+  //     array; defer any that is followed by another user turn. Strict
+  //     passthrough forwards the caller's order and lets upstream reject it.
+  const deferred = strictPassthrough
+    ? finalMessages
+    : deferSystemTurnsFollowedByUser(finalMessages, { isDirective: isDirectiveOnlySystemMessage })
+  if (deferred !== finalMessages) {
+    finalMessages.length = 0
+    for (const msg of deferred) {
+      if (msg.role === 'system' && !isDirectiveOnlySystemMessage(msg)) pushNonDirectiveSystem(finalMessages, msg)
+      else finalMessages.push(msg)
+    }
   }
 
   out.messages = finalMessages

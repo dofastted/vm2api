@@ -455,7 +455,9 @@ export function normalizeAnthropicMessages(
     mapped.push(keptAnthropicMessage(message, nextRole))
   }
 
-  const merged = mergeConsecutiveAnthropicMessages(mapped, { preserveConsecutiveUser })
+  let merged = mergeConsecutiveAnthropicMessages(mapped, { preserveConsecutiveUser })
+  const deferred = deferSystemTurnsFollowedByUser(merged)
+  if (deferred !== merged) merged = mergeConsecutiveAnthropicMessages(deferred, { preserveConsecutiveUser })
   if (merged.length && merged[0].role !== 'user' && !isLeadingSystemControl(merged[0])) {
     merged.unshift({ role: 'user', content: '.' })
   }
@@ -467,6 +469,55 @@ export function normalizeAnthropicMessages(
     applyLiftedEffort(body, trailingEmptyEffort || liftedContentEffort)
   }
   return body
+}
+
+/**
+ * Upstream rejects a non-directive mid-conversation system turn that is anchored
+ * on a user turn but followed by another user turn:
+ *   "messages.N: role 'system' must precede an 'assistant' message or end the array"
+ * OpenAI-style callers produce this with `user | developer | user`. Defer such
+ * turns past the following user turns so they sit right before the next
+ * non-user turn (or at the end). Turns anchored on an assistant ending in a
+ * server tool result are left alone. Returns `messages` unchanged when legal.
+ */
+export function deferSystemTurnsFollowedByUser(
+  messages,
+  { isDirective = (message) => message?.role === 'system' && anthropicContentIsEmpty(message.content) } = {},
+) {
+  if (!Array.isArray(messages)) return messages
+  const isContentSystem = (message) => message?.role === 'system' && !isDirective(message)
+  const lastNonDirective = (list, from) => {
+    for (let i = from; i >= 0; i--) if (!isDirective(list[i])) return i
+    return -1
+  }
+  const out = []
+  let held = []
+  let changed = false
+  for (const message of messages) {
+    if (message?.role === 'user') {
+      const indices = []
+      let p = lastNonDirective(out, out.length - 1)
+      while (p >= 0 && isContentSystem(out[p])) {
+        indices.unshift(p)
+        p = lastNonDirective(out, p - 1)
+      }
+      if (indices.length && p >= 0 && out[p]?.role === 'user') {
+        const moved = indices.map((index) => out[index])
+        for (let i = indices.length - 1; i >= 0; i--) out.splice(indices[i], 1)
+        held.push(...moved)
+        changed = true
+      }
+      out.push(message)
+      continue
+    }
+    if (held.length && !isDirective(message)) {
+      out.push(...held)
+      held = []
+    }
+    out.push(message)
+  }
+  if (held.length) out.push(...held)
+  return changed ? out : messages
 }
 
 /**

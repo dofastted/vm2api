@@ -1,5 +1,6 @@
 import { canRepairAdaptiveThinking, normalizeThinkingForModel } from '../protocol/thinking.mjs'
 import { removeCacheControlFields } from '../protocol/cache-ttl.mjs'
+import { liftMidConversationSystemMessages } from '../protocol/sanitize.mjs'
 import { flattenSearchResultHistory, rectifyUnofficialRequestForRetry } from '../protocol/request-rectifier.mjs'
 import {
   assistantStopReason,
@@ -52,6 +53,8 @@ const PREFILL_PATTERNS = [
 const TOOL_PAIR_PATTERNS = [/tool_use.*tool_result/i, /tool_result.*(?:required|missing|expected)/i, /tool_use_id/i]
 
 const SCHEMA_PATTERNS = [/additionalProperties/i, /output_config/i]
+// The message also mentions `output_config`, so this must be checked before SCHEMA_PATTERNS.
+const SYSTEM_POSITION_PATTERNS = [/role '?system'? must precede an '?assistant'? message/i]
 
 // Replayed search history encrypted for another account/organization.
 const SEARCH_HISTORY_PATTERNS = [/encrypted_content/i, /`?search_result`?\s+block/i, /web_search_result/i]
@@ -748,6 +751,14 @@ function classifyUpstreamResultRaw(
         cooldownUntil: null,
       }
     }
+    if (!repaired && !disableRequestRepair && SYSTEM_POSITION_PATTERNS.some((pattern) => pattern.test(hay))) {
+      return {
+        scope: 'request',
+        action: 'repair-and-retry',
+        reason: 'system_position_repairable',
+        cooldownUntil: null,
+      }
+    }
     if (!repaired && !disableRequestRepair && SCHEMA_PATTERNS.some((pattern) => pattern.test(hay))) {
       return {
         scope: 'request',
@@ -1076,6 +1087,9 @@ export function repairAnthropicRequest(body = {}, policy = {}) {
   }
   if (reason === 'search_repairable') {
     return flattenSearchResultHistory(body)
+  }
+  if (reason === 'system_position_repairable') {
+    return liftMidConversationSystemMessages(body)
   }
   if (reason === 'cache_control_repairable') {
     return removeCacheControlFields(body)
