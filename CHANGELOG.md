@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.303 — 2026-11-30 · 钉选 CRAGGemini 0.5.8（修复错误文本混入 protobuf 乱码与冷历史回放裁剪工具结果）
+
+- **`deploy/payload.json` 的 Gemini 默认载荷由 `payload-2026.11.29-gemini-0.5.7` 升到 `payload-2026.11.30-gemini-0.5.8`（#2263）**：只改 `geminiDefaultLinuxAmd64` 一个块，即 `tag` 与 5 个资产的 `size`、`sha256`（共 9 行），没有改任何源码。
+  - **载荷来源**：闭源仓 `antigravity-cli-proxy` `origin/master`（`4e1a239`）构建并签名，2026-11-30 10:03 发布为 prerelease，零密钥轮换（授权公钥 id 仍是 `f9572077…`，`crag-license-public.pem` 的大小与摘要不变）。
+  - **修复内容（来自该载荷的发布说明，我没有逐项验证运行时行为）**：#2200——Step-17 错误按 protobuf 字段逐项解析，502/429 的错误消息不再混入原始 wire 字节和尾部 UUID；#2094——冷历史回放保留超长工具结果的首尾，而不是只留约 2 KB 的头部。同一载荷还带来每账号 `rules_mode`（`official` / `zero`）、常驻单进程 ACP（每账号 250 MiB 基线加每会话 16 MiB，`max_live_acp_sessions_per_account` 默认 32）、V2 准入边界（单个文本块 190,000 字节）、封闭错误码字典与 `failoverable` 分类、15 秒伪 200 SSE 错误帧处理。
+  - **我核对过的兼容性**：0.5.7 到 0.5.8，内核的账号绑定、配置文件与策略补丁结构体只新增字段，没有删除或改名；manifest 能力清单新增 12 项、没有移除。宿主脚本本来就按能力位 `acp_process_per_session_v1` 与 `account_rules_v1` 门控新键，`max_live_acp_sessions_per_account`（宿主夹取到 1..64）落在内核校验的 1..=256 之内。这两个能力位在 0.5.7 上从未触发，0.5.8 会第一次真正走这些分支。
+  - **#2200 与 #2094 仍保持打开，等 `ph24` 上实机确认后再关。**
+- **验证与已知边界**：
+  - 合并前：新钉选与 0.5.8 release 的 5 个资产 `size`、`digest` 逐项一致，并在本机下载后重算 `sha256`；真实安装脚本 `scripts/fetch-default-gemini.py` 完整跑通——下载 5 个资产并按钉选核对，再取官方 `agy`、打 eligibility 补丁，输出 `Verified Gemini payload 0.5.8`；清单签名与授权校验通过。手破三种摘要错误（`sha256`、`size`、摘要退回 0.5.7）都被该脚本拒绝。`npm run test:ci` 225/225；`gemini-*` 全部测试加 `panel-kernels`、`kernel-catalog`、`install-payload`、`fleet-services` 共 454 例，453 通过、1 跳过、0 失败。
+  - 说明：`test/unit/fetch-default-gemini-pins.py` 与 `fetch-payload.mjs --check` 都不保护这个块的摘要（前者只验证 tag 与下载地址的推导，后者只查 `files`），所以我没有把它们当作摘要证据。
+  - **没有验证的**：`ph24` 灰度与线上验证；0.5.8 常驻单进程 ACP 的内存表现、190,000 字节准入上限对真实客户端请求的影响、15 秒伪 200 错误帧经本项目链路的端到端行为；已安装宿主如何切换到新载荷（`prepare-gemini` 的既有行为是不覆盖已有载荷，本版没有验证升级链路）；`install-gemini-payload.mjs --check` 整包验签（release 不含官方 `agy`，改用清单验签加成员逐项比对替代）。
+- 部署说明：只有 `deploy/payload.json` 一个文件变化，零源码、零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。新镜像烘焙的默认 Gemini 载荷变为 0.5.8；发布本身不改动 `ph24` 或任何现役宿主，是否切换现役载荷由部署流程另行决定。
+
 ## 1.4.302 — 2026-11-30 · 集成 CRAG 4.0.0 V5.1 `native_shm` 双平面、`/v1/agent/sessions` 原生会话网关与 Panel-SSOT 凭据同步
 
 - **CRAG 4.0.0 V5.1 控制面集成与载荷钉选（#2259，关联内核 PR `dofastted/crag#47` `33dc1711`）**：
