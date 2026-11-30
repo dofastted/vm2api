@@ -1381,7 +1381,8 @@ def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=No
     valid_id = _valid_installation_id(installation_id)
     if not valid_id:
         return False
-    payload = (valid_id + "\n").encode("ascii")
+    # AGY 1.5.20+ strictly requires a 36-byte raw ASCII UUID without trailing newline.
+    payload = valid_id.encode("ascii")
     home_fd = _open_or_create_dir_fd(
         home_dir, mode=0o700, uid=uid, anchor_dir=anchor_dir
     )
@@ -1456,9 +1457,10 @@ def _persist_computer_files(
         )
         if machine_id:
             mid_bytes = (machine_id + "\n").encode("ascii")
+            # Write only the per-computer machine-id under computer/system/etc/machine-id
+            # (mounted by craggemini exclusively for agy child processes via computer_system_dir).
+            # Top-level env_dir/machine-id is locked to CRAGM1 license binding and must never be modified here.
             _atomic_write_bytes_in_dir_fd(etc_fd, "machine-id", mid_bytes, mode=0o644)
-            # Keep top-level env machine-id aligned with the native computer identity.
-            _atomic_write_bytes_in_dir_fd(env_fd, "machine-id", mid_bytes, mode=0o644)
 
         tz = _valid_iana_timezone(sf.get("timezone")) or (
             _valid_iana_timezone(
@@ -3162,15 +3164,11 @@ class Agy:
             target.write_text(contents, encoding="ascii")
             target.chmod(0o644)
             identity += ["--ro-bind", str(target), "/etc/" + name]
-        sys_machine_id = system_dir / "etc" / "machine-id" if has_computer_system else None
-        if (
-            sys_machine_id is not None
-            and sys_machine_id.is_file()
-            and not sys_machine_id.is_symlink()
-        ):
-            machine_id = sys_machine_id
-        else:
-            machine_id = self.host.ensure_env_machine_id(self.environment)
+        # Outer bwrap runs craggemini itself; keep /etc/machine-id pinned to the
+        # host-locked env_dir/machine-id so CRAGM1 license binding never drifts.
+        # Per-computer machine-id stays under computer/system/etc/machine-id for
+        # agy child process isolation via computer_system_dir.
+        machine_id = self.host.ensure_env_machine_id(self.environment)
         identity += ["--ro-bind", str(machine_id), "/etc/machine-id"]
         if has_computer_system:
             tz_file = system_dir / "etc" / "timezone"
