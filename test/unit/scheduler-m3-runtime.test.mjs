@@ -23,6 +23,7 @@ import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import {
   PLATFORM_OWNER_SENTINEL,
@@ -1554,4 +1555,296 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
   assert.equal(acq.prompt_policy.preset, 'official')
   assert.equal(acq.prompt_policy.source, 'global')
   await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry to 2nd VM, commit vs release, bypasses, and 429 FailoverRunner mapping', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-dsg-')
+  const fx = makeFixtureState(tmp)
+  const gateConfig = {
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+  }
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+  dailySessionGate.hydrate()
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ quota: { daily_session_gate: gateConfig } }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    dailySessionGate,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'dsg.sock'),
+      tokenPath: path.join(tmp, 'dsg.token'),
+      capFile: path.join(tmp, 'dsg.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const baseReq = {
+    originPoolId: fx.poolAnth.id,
+    apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+    apiKeyKind: 'managed',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+  }
+
+  // 1. Pre-commit release frees reservation without counting and unblocks telemetry
+  const sess1 = '550e8400-e29b-41d4-a716-446655440101'
+  const preFail = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
+  assert.equal(preFail.selected_node.node_key, 'claude_vm:vm-c1')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  await runtime.releaseLease(preFail.lease_id, 'aborted')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 0)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
+
+  // 2. Commit records once and marks vm-c1 new_sessions_blocked=true (Codex stays false)
+  const acq1 = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
+  assert.equal(acq1.selected_node.node_key, 'claude_vm:vm-c1')
+  await runtime.commitLease(acq1.lease_id)
+  await runtime.releaseLease(acq1.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+
+  const telemetry = runtime.buildTelemetryBatch()
+  const c1Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c1')
+  const c2Tel = telemetry.find((u) => u.node_key === 'claude_vm:vm-c2')
+  const x1Tel = telemetry.find((u) => u.node_key === 'codex_vm:vm-x1')
+  assert.equal(c1Tel.new_sessions_blocked, true)
+  assert.equal(c2Tel.new_sessions_blocked, false)
+  assert.equal(x1Tel.new_sessions_blocked, false)
+  await runtime.pushTelemetryNow(telemetry)
+
+  // 3. Continuing session (session_hit), subagent, and ephemeral probe all bypass the gate on capped vm-c1
+  const cont = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
+  assert.equal(cont.selected_node.node_key, 'claude_vm:vm-c1')
+  assert.equal(cont.explain?.affinity?.why, 'session_hit')
+  await runtime.commitLease(cont.lease_id)
+  await runtime.releaseLease(cont.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'continuing session must not increment daily count')
+
+  const sub = await runtime.acquireNode({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440102',
+    parentSessionId: sess1,
+  })
+  assert.equal(sub.selected_node.node_key, 'claude_vm:vm-c1')
+  await runtime.commitLease(sub.lease_id)
+  await runtime.releaseLease(sub.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'subagent must not increment daily count')
+
+  const probe = await runtime.acquireNode({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440103',
+    isEphemeralProbe: true,
+    pinNodeKey: 'claude_vm:vm-c1',
+    isAdminDiagnostic: true,
+  })
+  assert.equal(probe.selected_node.node_key, 'claude_vm:vm-c1')
+  await runtime.releaseLease(probe.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'probe/admin-pin must not increment daily count')
+
+  // 4. Race-guard: even if Rust telemetry is briefly stale (new_sessions_blocked=false on vm-c1),
+  //    acquireNode aborts the capped vm-c1 lease and retries cleanly onto vm-c2!
+  await runtime.pushTelemetryNow([{ node_key: 'claude_vm:vm-c1', new_sessions_blocked: false }])
+  const sess2 = '550e8400-e29b-41d4-a716-446655440104'
+  const acq2 = await runtime.acquireNode({ ...baseReq, sessionId: sess2 })
+  assert.equal(acq2.selected_node.node_key, 'claude_vm:vm-c2')
+  await runtime.commitLease(acq2.lease_id)
+  await runtime.releaseLease(acq2.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).blocked, true)
+
+  // 5. All Claude VMs capped -> acquireNode throws 429 daily_session_limit, explainDispatch reports daily_session_limit, and FailoverRunner maps cleanly to 429
+  await runtime.pushTelemetryNow()
+  const sess3 = '550e8400-e29b-41d4-a716-446655440105'
+  const expCapped = await runtime.explainDispatch({ ...baseReq, sessionId: sess3 })
+  assert.equal(expCapped.ok, false)
+  assert.equal(expCapped.error_code, 'daily_session_limit')
+  assert.ok(Number(expCapped.retry_after_sec) >= 1)
+
+  await assert.rejects(
+    () => runtime.acquireNode({ ...baseReq, sessionId: sess3 }),
+    (err) =>
+      err instanceof SchedulerApiError &&
+      err.status === 429 &&
+      err.code === 'daily_session_limit' &&
+      Number(err.retryAfterSec) >= 1,
+  )
+
+  const runner = new FailoverRunner({
+    scheduler: { markCooldown() {}, markSuccess() {}, setSchedulerRuntime() {} },
+    schedulerRuntime: runtime,
+  })
+  const cappedRes = await runner.run({
+    requestId: 'req-dsg-capped',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    model: 'claude-sonnet-4-6',
+    stickyKey: '550e8400-e29b-41d4-a716-446655440106',
+    apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+    apiKeyKind: 'managed',
+    originPoolId: fx.poolAnth.id,
+    callAttempt: async () => {
+      throw new Error('upstream must not be called when daily session gate blocks all VMs')
+    },
+  })
+  assert.equal(cappedRes.ok, false)
+  assert.equal(cappedRes.status, 429)
+  assert.equal(cappedRes.body?.error?.type, 'rate_limit_error')
+  assert.equal(cappedRes.body?.error?.code, 'daily_session_limit')
+  assert.ok(Number(cappedRes.retryAfterSec) >= 1)
+  assert.equal(JSON.stringify(cappedRes.body).includes('explain'), false)
+})
+
+test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit release has zero leak & shared-account sibling telemetry pushes together', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-dsg-sib-')
+  const fx = makeFixtureState(tmp)
+  // Share account_uuid between vm-c1 and vm-c2 to verify sibling telemetry push
+  fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
+  fx.vms[1].claude = { ...(fx.vms[1].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
+
+  const gateConfig = {
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+  }
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+  dailySessionGate.hydrate()
+
+  const enqueuedTelemetry = []
+  let leaseSeq = 0
+  const fakeClient = {
+    stopped: false,
+    async acquire(req) {
+      leaseSeq += 1
+      return {
+        lease_id: `lease-dup-${leaseSeq}`,
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-c1', node_key: 'claude_vm:vm-c1' },
+        resolved_pool_id: fx.poolAnth.id,
+        explain: { affinity: { why: 'load_balanced' } },
+      }
+    },
+    async release() {
+      return { ok: true, released: true }
+    },
+    enqueueTelemetry(batch) {
+      enqueuedTelemetry.push(batch)
+    },
+  }
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ quota: { daily_session_gate: gateConfig } }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    dailySessionGate,
+    telemetryIntervalMs: 0,
+    client: fakeClient,
+  })
+  t.after(() => {
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  const baseReq = {
+    originPoolId: fx.poolAnth.id,
+    apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+    apiKeyKind: 'managed',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440201',
+  }
+
+  // 1. First acquire reserves slot -> newlyCapped pushes telemetry for BOTH vm-c1 and shared-account sibling vm-c2
+  const acq1 = await runtime.acquireNode(baseReq)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, true)
+  const capBatch = enqueuedTelemetry.at(-1) || []
+  assert.deepEqual(
+    capBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
+    [
+      ['claude_vm:vm-c1', true],
+      ['claude_vm:vm-c2', true],
+    ],
+    'shared-account sibling VM must immediately receive new_sessions_blocked=true',
+  )
+
+  // 2. Concurrent duplicate-session acquire registers lease-dup-2 (duplicate: true, tracked: true)
+  const acq2 = await runtime.acquireNode(baseReq)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+
+  // 3. Releasing BOTH pre-commit leases must NOT leak lease-dup-2; pending returns to 0 and unblocks both siblings
+  await runtime.releaseLease(acq1.lease_id, 'aborted')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 1)
+  await runtime.releaseLease(acq2.lease_id, 'aborted')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).pending, 0)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).blocked, false)
+  const uncapBatch = enqueuedTelemetry.at(-1) || []
+  assert.deepEqual(
+    uncapBatch.map((u) => [u.node_key, u.new_sessions_blocked]).sort(),
+    [
+      ['claude_vm:vm-c1', false],
+      ['claude_vm:vm-c2', false],
+    ],
+    'unblocking must push new_sessions_blocked=false to shared-account sibling VM too',
+  )
+})
+
+test('server.mjs production wiring instantiates, hydrates, and injects dailySessionGate into all consumers', () => {
+  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server.mjs'), 'utf8')
+  assert.match(serverSrc, /import\s*\{\s*createDailySessionGate\s*\}\s*from\s*'\.\/lib\/pool\/daily-session-gate\.mjs'/)
+  assert.match(serverSrc, /dailySessionGate\s*=\s*createDailySessionGate\(\{/)
+  assert.match(serverSrc, /await\s+dailySessionGate\.hydrateAsync\(\)/)
+  assert.match(serverSrc, /dailySessionGate\.hydrate\(\)/)
+
+  const routingRtBlock = serverSrc.slice(
+    serverSrc.indexOf('const routingRt = createRoutingRuntime('),
+    serverSrc.indexOf('const routingRt = createRoutingRuntime(') + 1200,
+  )
+  assert.match(routingRtBlock, /dailySessionGate/)
+
+  const agentBlock = serverSrc.slice(
+    serverSrc.indexOf('createHandleAgentSessions('),
+    serverSrc.indexOf('createHandleAgentSessions(') + 900,
+  )
+  assert.match(agentBlock, /dailySessionGate/)
+  assert.match(agentBlock, /onDailySessionGateChange/)
+
+  const schedBlock = serverSrc.slice(
+    serverSrc.indexOf('schedulerRuntime = createSchedulerRuntime('),
+    serverSrc.indexOf('schedulerRuntime = createSchedulerRuntime(') + 900,
+  )
+  assert.match(schedBlock, /dailySessionGate/)
+
+  const panelBlock = serverSrc.slice(
+    serverSrc.indexOf('const handlePanel = createPanelHandler('),
+    serverSrc.indexOf('const handlePanel = createPanelHandler(') + 1600,
+  )
+  assert.match(panelBlock, /dailySessionGate/)
+
+  const standbyBlock = serverSrc.slice(
+    serverSrc.indexOf('async function activateStandby('),
+    serverSrc.indexOf('async function activateStandby(') + 2500,
+  )
+  assert.match(standbyBlock, /dailySessionGate\.hydrateAsync\(\)/)
+  assert.match(standbyBlock, /dailySessionGate\.hydrate\(\)/)
+  assert.ok(
+    standbyBlock.indexOf('dailySessionGate.hydrate') < standbyBlock.indexOf('schedulerRuntime.promoteToLeader'),
+    'standby handover must re-hydrate dailySessionGate before promoting schedulerRuntime',
+  )
 })

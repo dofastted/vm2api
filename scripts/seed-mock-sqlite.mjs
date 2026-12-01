@@ -343,6 +343,15 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       nowIso,
     )
 
+    // 5c. vm_daily_session_creations (Anthropic per-account daily new session creation ledger)
+    const todayUtcKey = new Date(nowMs).toISOString().slice(0, 10)
+    const insDailySession = db.prepare(`
+      INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-01', 'vm-01', nowMs - hourMs)
+    insDailySession.run('anthropic', 'acct-mock-01', todayUtcKey, 'sess-daily-02', 'vm-01', nowMs - 10 * 60 * 1000)
+
     // 6. vm_pools & 7. vm_pool_members (often empty in prod!)
     const insPool = db.prepare(
       'INSERT INTO vm_pools (id, name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',

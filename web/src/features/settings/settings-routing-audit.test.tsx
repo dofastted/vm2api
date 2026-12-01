@@ -5,7 +5,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { OpenaiPane } from './openai-pane'
 import { ProtocolPane } from './protocol-pane'
+import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane } from './quota-tier-pane'
+import {
+  DAILY_SESSION_LIMIT_MAX,
+  formatDailySessionGateSummary,
+} from './quota-values'
 import { RedactionPane } from './redaction-pane'
 import {
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
@@ -17,9 +22,11 @@ import {
   codexCatalogVersionError,
   computePendingCards,
   computeSettingsBlockedReason,
+  dailySessionGateError,
   dirtySettingsTabLabels,
   effectiveSeatCap,
   exhaustionGuardOrderError,
+  normalizeDailySessionGate,
   settingsSaveToast,
   validateLoggingDraft,
   validateRedactionDraft,
@@ -434,7 +441,7 @@ describe('P2-13: LogsPane MiB labeling and retention/size validation', () => {
 })
 
 describe('P3-02: per-card pending badges reflect only the edited card slice', () => {
-  it('marks only the single edited card pending across all 13 cards', () => {
+  it('marks only the single edited card pending across all 14 cards', () => {
     const server = {
       sticky: {
         enabled: true,
@@ -479,7 +486,12 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
     expect(pending).toEqual({
       sticky: { binding: false, ttl: true, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
         gates: false,
         concurrency: false,
@@ -498,7 +510,12 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
     expect(computePendingCards(openaiDraft, server)).toEqual({
       sticky: { binding: false, ttl: false, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
         gates: false,
         concurrency: false,
@@ -506,5 +523,336 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         sessions: true,
       },
     })
+
+    // Editing only quota.daily_session_gate must ONLY flip quota.dailySessions (not quota.gates)
+    const dailySessionDraft = {
+      ...server,
+      quota: {
+        ...server.quota,
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'Asia/Shanghai',
+          tier_limits: {
+            default: 0,
+            pro: 20,
+            max_5x: 50,
+            max_20x: 100,
+            team: 0,
+            enterprise: 0,
+          },
+        },
+      },
+    }
+    expect(computePendingCards(dailySessionDraft, server)).toEqual({
+      sticky: { binding: false, ttl: false, outbound: false },
+      pool: { strategy: false, seats: false, queue: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: true,
+      },
+      openai: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        sessions: false,
+      },
+    })
+
+    // Editing only quota.block_on_5h must ONLY flip quota.gates (not quota.dailySessions)
+    const gatesOnlyDraft = {
+      ...server,
+      quota: { ...server.quota, block_on_5h: false },
+    }
+    expect(computePendingCards(gatesOnlyDraft, server).quota).toEqual({
+      gates: true,
+      concurrency: false,
+      rpm: false,
+      dailySessions: false,
+    })
+  })
+})
+
+describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
+  it('normalizes defaults, canonicalizes IANA timezone, and clamps tier limits', () => {
+    expect(normalizeDailySessionGate(undefined)).toEqual({
+      enabled: false,
+      reset_timezone: 'UTC',
+      tier_limits: {
+        default: 0,
+        pro: 0,
+        max_5x: 0,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+    expect(
+      normalizeDailySessionGate({
+        enabled: true,
+        reset_timezone: 'asia/shanghai',
+        tier_limits: {
+          pro: 25,
+          max_5x: -10,
+          max_20x: DAILY_SESSION_LIMIT_MAX + 500,
+        },
+      })
+    ).toEqual({
+      enabled: true,
+      reset_timezone: 'Asia/Shanghai',
+      tier_limits: {
+        default: 0,
+        pro: 25,
+        max_5x: 0,
+        max_20x: DAILY_SESSION_LIMIT_MAX,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+    expect(
+      normalizeDailySessionGate({ reset_timezone: 'Invalid/Zone' })
+        .reset_timezone
+    ).toBe('UTC')
+  })
+
+  it('validates every daily_session_gate rule individually', () => {
+    expect(dailySessionGateError({})).toBeNull()
+    expect(dailySessionGateError({ daily_session_gate: undefined })).toBeNull()
+    expect(dailySessionGateError({ daily_session_gate: null })).toContain(
+      '必须是对象'
+    )
+    expect(dailySessionGateError({ daily_session_gate: [] })).toContain(
+      '必须是对象'
+    )
+    expect(
+      dailySessionGateError({ daily_session_gate: { extra_key: 1 } })
+    ).toContain('未知字段')
+    expect(
+      dailySessionGateError({ daily_session_gate: { enabled: 'yes' } })
+    ).toContain('布尔值')
+    expect(
+      dailySessionGateError({ daily_session_gate: { reset_timezone: '' } })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { reset_timezone: '+08:00' },
+      })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { reset_timezone: 'Mars/Olympus' },
+      })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({ daily_session_gate: { tier_limits: null } })
+    ).toContain('分档上限必须是对象')
+    expect(
+      dailySessionGateError({ daily_session_gate: { tier_limits: [] } })
+    ).toContain('分档上限必须是对象')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max: 50 } },
+      })
+    ).toContain('未知账号等级')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { pro: -1 } },
+      })
+    ).toContain('Pro')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max_5x: 1.5 } },
+      })
+    ).toContain('Max 5x')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max_20x: '50' } },
+      })
+    ).toContain('Max 20x')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: {
+          tier_limits: { enterprise: DAILY_SESSION_LIMIT_MAX + 1 },
+        },
+      })
+    ).toContain('Enterprise')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'Asia/Shanghai',
+          tier_limits: {
+            default: 0,
+            pro: 20,
+            max_5x: 50,
+            max_20x: 100,
+            team: 30,
+            enterprise: 200,
+          },
+        },
+      })
+    ).toBeNull()
+  })
+
+  it('blocks saving invalid daily_session_gate and canonicalizes valid save payloads', () => {
+    const blocked = computeSettingsBlockedReason(
+      { quota: { daily_session_gate: { reset_timezone: 'Mars/Olympus' } } },
+      new Set(['quota'])
+    )
+    expect(blocked).toContain('IANA')
+
+    const server = {
+      quota: {
+        block_on_5h: true,
+        daily_session_gate: {
+          enabled: false,
+          reset_timezone: 'UTC',
+          tier_limits: {
+            default: 0,
+            pro: 0,
+            max_5x: 0,
+            max_20x: 0,
+            team: 0,
+            enterprise: 0,
+          },
+        },
+      },
+    }
+    const draft = {
+      quota: {
+        ...server.quota,
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'asia/shanghai',
+          tier_limits: { pro: 20, max_5x: 50 },
+        },
+      },
+    }
+    const { body, changedSections } = buildRoutingSavePayload(draft, server)
+    expect(changedSections.has('quota')).toBe(true)
+    expect((body.quota as Record<string, unknown>).block_on_5h).toBe(true)
+    expect((body.quota as Record<string, unknown>).daily_session_gate).toEqual({
+      enabled: true,
+      reset_timezone: 'Asia/Shanghai',
+      tier_limits: {
+        default: 0,
+        pro: 20,
+        max_5x: 50,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+  })
+
+  it('formats summaries and renders the 4th QuotaSummary card and PlatformAccountList daily usage', () => {
+    expect(formatDailySessionGateSummary(undefined)).toBe('已关闭')
+    expect(
+      formatDailySessionGateSummary({ enabled: true, reset_timezone: 'UTC' })
+    ).toBe('已开启 · 全部不限 · UTC')
+    expect(
+      formatDailySessionGateSummary({
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
+      })
+    ).toBe('Pro 20 · Max 5x 50 · Max 20x 100 · Asia/Shanghai')
+
+    const htmlOff = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{}}
+          failover={{}}
+          pendingCards={{
+            gates: false,
+            concurrency: false,
+            rpm: false,
+            dailySessions: true,
+          }}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+          onFailoverChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(htmlOff).toContain('每日新会话闸门')
+    expect(htmlOff).toContain('已关闭')
+    expect(htmlOff).toContain('待保存')
+
+    const htmlOn = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{
+            daily_session_gate: {
+              enabled: true,
+              reset_timezone: 'Asia/Shanghai',
+              tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
+            },
+          }}
+          failover={{}}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+          onFailoverChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(htmlOn).toContain('Pro 20 · Max 5x 50 · Max 20x 100 · Asia/Shanghai')
+
+    const listHtml = renderToStaticMarkup(
+      <PlatformAccountList
+        platform='claude'
+        loading={false}
+        error={null}
+        items={[
+          {
+            id: 'vm-01',
+            name: 'Claude 1',
+            quota_override: { daily_session_limit: 0 },
+            daily_sessions: {
+              enabled: true,
+              active: false,
+              used: 12,
+              pending: 0,
+              limit: 0,
+              remaining: null,
+              blocked: false,
+              day_key: '2026-12-01',
+              timezone: 'UTC',
+              reset_at: '2026-12-02T00:00:00.000Z',
+              reset_at_ms: Date.parse('2026-12-02T00:00:00.000Z'),
+              tier_key: 'pro',
+              source: 'override',
+            },
+          },
+          {
+            id: 'vm-02',
+            name: 'Claude 2',
+            quota_override: { daily_session_limit: null },
+            daily_sessions: {
+              enabled: true,
+              active: true,
+              used: 50,
+              pending: 0,
+              limit: 50,
+              remaining: 0,
+              blocked: true,
+              day_key: '2026-12-01',
+              timezone: 'UTC',
+              reset_at: '2026-12-02T00:00:00.000Z',
+              reset_at_ms: Date.parse('2026-12-02T00:00:00.000Z'),
+              tier_key: 'max_5x',
+              source: 'tier',
+            },
+          },
+        ]}
+      />
+    )
+    expect(listHtml).toContain('来源：本槽覆盖')
+    expect(listHtml).toContain('来源：跟随全局')
+    expect(listHtml).toContain('今日新会话：12/不限')
+    expect(listHtml).toContain('今日新会话：50/50')
   })
 })

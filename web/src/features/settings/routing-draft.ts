@@ -14,7 +14,15 @@ import {
   thinkingDisplayFromCompat,
   toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
-import { numberOf, openaiPolicy, recordOf } from './quota-values'
+import {
+  dailySessionGateError,
+  normalizeDailySessionGate,
+  numberOf,
+  openaiPolicy,
+  recordOf,
+} from './quota-values'
+
+export { dailySessionGateError, normalizeDailySessionGate }
 
 type Obj = Record<string, unknown>
 type RedactionRule = { kind?: string; prefix?: string; regex?: string }
@@ -436,6 +444,15 @@ export function buildRoutingSavePayload(
         !ua || ua.toLowerCase() === 'auto' ? DEFAULT_CODEX_USER_AGENT : ua,
     }
   }
+  if (changedSections.has('quota')) {
+    const quota = objOf(body, 'quota')
+    if (Object.prototype.hasOwnProperty.call(quota, 'daily_session_gate')) {
+      body.quota = {
+        ...quota,
+        daily_session_gate: normalizeDailySessionGate(quota.daily_session_gate),
+      }
+    }
+  }
 
   const telemetryOptIn =
     objOf(draft, 'telemetry').default_enabled === true &&
@@ -464,7 +481,8 @@ export function computeSettingsBlockedReason(
     if (err) return err
   }
   if (changedSections.has('quota')) {
-    const err = exhaustionGuardOrderError(objOf(draft, 'quota'))
+    const quota = objOf(draft, 'quota')
+    const err = exhaustionGuardOrderError(quota) || dailySessionGateError(quota)
     if (err) return err
   }
   return undefined
@@ -597,10 +615,20 @@ function quotaGatesSnapshot(source: Obj | undefined) {
   }
 }
 
+function dailySessionGateSnapshot(source: Obj | undefined) {
+  const quota = objOf(source, 'quota')
+  return normalizeDailySessionGate(quota.daily_session_gate)
+}
+
 export type SettingsPendingCards = {
   sticky: { binding: boolean; ttl: boolean; outbound: boolean }
   pool: { strategy: boolean; seats: boolean; queue: boolean }
-  quota: { gates: boolean; concurrency: boolean; rpm: boolean }
+  quota: {
+    gates: boolean
+    concurrency: boolean
+    rpm: boolean
+    dailySessions: boolean
+  }
   openai: {
     gates: boolean
     concurrency: boolean
@@ -609,7 +637,7 @@ export type SettingsPendingCards = {
   }
 }
 
-/** 按卡片管理的字段切片逐一计算 13 张摘要卡的「待保存」状态（P3-02）。 */
+/** 按卡片管理的字段切片逐一计算摘要卡的「待保存」状态（P3-02）。 */
 export function computePendingCards(
   draft: Obj,
   server: Obj | undefined
@@ -618,7 +646,12 @@ export function computePendingCards(
     return {
       sticky: { binding: false, ttl: false, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
         gates: false,
         concurrency: false,
@@ -720,6 +753,10 @@ export function computePendingCards(
         (['default', 'pro', 'max'] as const).map((k) =>
           tierField(st, k, 'max_rpm', CLAUDE_TIER_DEFAULTS[k].max_rpm)
         )
+      ),
+      dailySessions: !sameJson(
+        dailySessionGateSnapshot(draft),
+        dailySessionGateSnapshot(server)
       ),
     },
     openai: {

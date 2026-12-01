@@ -32,6 +32,7 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
 import { atomicWriteJson, setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import {
   flushVmDbSyncAsync,
@@ -676,4 +677,72 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   const watchUpserts = pgQueries.filter((q) => /INSERT INTO vms[\s\S]*UNNEST/i.test(q.sql))
   assert.equal(watchUpserts.length, 1, 'external edit should trigger a single async PG upsert')
   assert.deepEqual(watchUpserts[0].params[0], ['vm-02'], 'fs.watch must sync ONLY changed vm-02, not vm-01 or vm-03')
+})
+
+test('validateQuotaRoutingPatch validates quota.daily_session_gate alongside exhaustion guard', () => {
+  validateQuotaRoutingPatch({
+    quota: {
+      daily_session_gate: {
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { default: 10, pro: 20, max_5x: 50, max_20x: 100, team: 80, enterprise: 0 },
+      },
+    },
+  })
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { reset_timezone: 'Bad/Zone' } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { tier_limits: { pro: -1 } } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { unknown: 1 } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+})
+
+test('shouldGateSchedulerLease gates only new primary Claude leases and skips continuing/subagent/probe/admin-pin/codex', () => {
+  const baseReq = { session_id: 'sess-new-1' }
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+    explain: { affinity: { why } },
+  })
+
+  // New primary Claude session placements (normal, machine home, busy spill) are gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('tier_ranked')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('machine_home_hit')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_spill_busy')), true)
+
+  // Continuing sessions are NOT gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit')), false)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit_after_wait')), false)
+
+  // Subagents are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('tier_ranked')), false)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('subagent_follow_parent')), false)
+
+  // Ephemeral probes & admin diagnostic pins are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), false)
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_admin_diagnostic: true, pin_node_key: 'claude_vm:vm-01' },
+      claudeRes('tier_ranked'),
+    ),
+    false,
+  )
+  // Admin diagnostic without pin_node_key still follows normal gating
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), true)
+
+  // Missing session_id or non-claude_vm node types (Codex / API endpoint) are NOT gated
+  assert.equal(shouldGateSchedulerLease({ session_id: '' }, claudeRes('tier_ranked')), false)
+  assert.equal(shouldGateSchedulerLease({}, claudeRes('tier_ranked')), false)
+  assert.equal(
+    shouldGateSchedulerLease(baseReq, {
+      selected_node: { node_type: 'codex_vm', node_id: 'vm-codex' },
+      explain: { affinity: { why: 'tier_ranked' } },
+    }),
+    false,
+  )
 })

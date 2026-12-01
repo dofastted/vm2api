@@ -139,6 +139,9 @@ export function createHandleAgentSessions(deps = {}) {
     stats = { requests: 0, errors: 0 },
     getRoutingConfig = () => ({}),
     getPoolScheduler = () => null,
+    dailySessionGate = null,
+    getDailySessionGate = null,
+    onDailySessionGateChange = null,
     admitCragInference = null,
     resyncCragLicense = null,
     licenseInvalidRetryDelayMs = undefined,
@@ -153,6 +156,8 @@ export function createHandleAgentSessions(deps = {}) {
   let rrCursor = 0
 
   const getRouting = () => (typeof getRoutingConfig === 'function' ? getRoutingConfig() : deps.routingConfig) || {}
+  const resolveDailySessionGate = () =>
+    typeof getDailySessionGate === 'function' ? getDailySessionGate() : dailySessionGate || null
 
   function resolveGroupRate(req) {
     const projected = req?.apiKeyRecord?._authProjection?.groupRateMultiplier
@@ -448,26 +453,140 @@ export function createHandleAgentSessions(deps = {}) {
       } catch {}
     }
 
-    const selectedVm = (bound?.vmId && readySlots.find((vm) => vm.id === bound.vmId)) || pickSlot(readySlots)
+    const gate = resolveDailySessionGate()
+    const now = Date.now()
+    const sendDailySessionLimit429 = (statuses) => {
+      let earliestMs = null
+      let earliestIso = null
+      for (const st of statuses || []) {
+        const ms = Number(st?.reset_at_ms)
+        if (!Number.isFinite(ms) || ms <= 0) continue
+        if (earliestMs == null || ms < earliestMs) {
+          earliestMs = ms
+          earliestIso = st?.reset_at || new Date(ms).toISOString()
+        }
+      }
+      const retryAfterSec = earliestMs != null ? Math.max(1, Math.ceil((earliestMs - now) / 1000)) : 60
+      const message = earliestIso
+        ? `Anthropic accounts have reached their daily new session limit; resets at ${earliestIso}`
+        : 'Anthropic accounts have reached their daily new session limit'
+      stats.errors++
+      logBag.error_code = 'daily_session_limit'
+      logBag.error_message = message
+      logBag.final_state = 'rejected'
+      res.setHeader?.('retry-after', String(retryAfterSec))
+      return json(
+        res,
+        429,
+        makeError({
+          type: ErrorType.RATE_LIMIT,
+          code: 'daily_session_limit',
+          message,
+          status: 429,
+        }).body,
+      )
+    }
+
+    const boundVm = bound?.vmId ? readySlots.find((vm) => vm.id === bound.vmId) || null : null
+    const boundCommitted = Boolean(boundVm && (!gate || gate.hasCommittedSession(boundVm, kernelSessionId, now)))
+    const committedVm =
+      !boundCommitted && gate
+        ? readySlots.find((vm) => gate.hasCommittedSession(vm, kernelSessionId, now)) || null
+        : null
+    let selectedVm = boundCommitted ? boundVm : committedVm
+    let dailyLeaseToken = null
+    let dailyCommitted = false
+
+    const notifyDailyGateChange = (vm, event, status) => {
+      if (typeof onDailySessionGateChange !== 'function') return
+      try {
+        onDailySessionGateChange(vm, { event, status })
+      } catch {}
+    }
+
+    if (!selectedVm) {
+      if (gate) {
+        const eligibleSlots = []
+        const blockedStatuses = []
+        for (const vm of readySlots) {
+          const check = gate.canAcceptNewSession(vm, kernelSessionId, now)
+          if (check.ok) eligibleSlots.push(vm)
+          else if (check.status) blockedStatuses.push(check.status)
+        }
+        if (!eligibleSlots.length && blockedStatuses.length) {
+          return sendDailySessionLimit429(blockedStatuses)
+        }
+        let remaining = [...eligibleSlots]
+        while (remaining.length) {
+          const candidate = boundVm && remaining.some((vm) => vm.id === boundVm.id) ? boundVm : pickSlot(remaining)
+          const leaseToken = `agent:${logCtx.request_id}:${crypto.randomUUID()}`
+          const reserve = gate.tryReserveNewSession({ vm: candidate, sessionId: kernelSessionId, leaseToken, now })
+          if (reserve.ok) {
+            selectedVm = candidate
+            dailyLeaseToken = reserve.tracked ? reserve.leaseToken || leaseToken : null
+            if (reserve.newlyCapped) {
+              notifyDailyGateChange(candidate, 'newly_capped', reserve.status)
+            }
+            break
+          }
+          if (reserve.status) blockedStatuses.push(reserve.status)
+          notifyDailyGateChange(candidate, 'newly_capped', reserve.status)
+          remaining = remaining.filter((vm) => vm.id !== candidate.id)
+        }
+        if (!selectedVm) {
+          return sendDailySessionLimit429(blockedStatuses)
+        }
+      } else {
+        selectedVm = boundVm || pickSlot(readySlots)
+      }
+    }
+
     const accountId = selectedVm.claude?.account_uuid || selectedVm.account_uuid || selectedVm.id
     logBag.vm_id = selectedVm.id
     logBag.account_id = accountId
 
-    if (stickyRouter?.bind) {
+    let stickyBound = false
+    const bindStickySession = () => {
+      if (stickyBound || !stickyRouter?.bind) return
+      stickyBound = true
       try {
         stickyRouter.bind(stickyKey, { accountId, vmId: selectedVm.id, sessionId })
       } catch {}
     }
 
+    const commitDailySession = () => {
+      bindStickySession()
+      if (!gate || !dailyLeaseToken || dailyCommitted) return
+      dailyCommitted = true
+      const committed = gate.commitReservation(dailyLeaseToken, {
+        vm: selectedVm,
+        sessionId: kernelSessionId,
+        now: Date.now(),
+      })
+      if (committed?.newlyCapped) {
+        notifyDailyGateChange(selectedVm, 'newly_capped', committed.status)
+      }
+    }
+    const releaseDailySession = () => {
+      if (!gate || !dailyLeaseToken || dailyCommitted) return
+      const token = dailyLeaseToken
+      dailyLeaseToken = null
+      const released = gate.releaseReservation(token, Date.now())
+      if (released?.uncapped) {
+        notifyDailyGateChange(selectedVm, 'uncapped', released.status)
+      }
+    }
+
     const managedKey = req.apiKeyRecord || null
     if (managedKey) {
-      const gate = await acquireManagedKey(managedKey)
-      if (!gate.ok) {
+      const keyGate = await acquireManagedKey(managedKey)
+      if (!keyGate.ok) {
+        releaseDailySession()
         stats.errors++
-        logBag.error_code = gate.code
-        logBag.error_message = gate.message
+        logBag.error_code = keyGate.code
+        logBag.error_message = keyGate.message
         logBag.final_state = 'rejected'
-        const err = makeApiKeyGateError(gate)
+        const err = makeApiKeyGateError(keyGate)
         if (err.headers) {
           for (const [k, v] of Object.entries(err.headers)) {
             if (v != null) res.setHeader?.(k, v)
@@ -522,6 +641,7 @@ export function createHandleAgentSessions(deps = {}) {
           onHeaders: (status, upstreamHeaders) => {
             if (streamingHeadersSent || responseClosed(res)) return
             streamingHeadersSent = true
+            if ((status || 200) < 400) commitDailySession()
             const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
             streamingContentType = contentType
             const headers = corsHeaders(
@@ -569,6 +689,7 @@ export function createHandleAgentSessions(deps = {}) {
       }
 
       logBag.upstream_status = result?.status || null
+      if (result?.ok) commitDailySession()
       if (result?.terminalUsage) {
         recordTerminalBilling(result.terminalUsage)
       }
@@ -640,6 +761,7 @@ export function createHandleAgentSessions(deps = {}) {
       }
       if (!responseClosed(res)) res.end()
     } finally {
+      releaseDailySession()
       clientAbort.settle()
       releaseManagedKey(managedKey)
     }

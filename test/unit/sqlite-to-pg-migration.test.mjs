@@ -27,6 +27,7 @@ const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table including gemini_environment_owners', () => {
   assert.ok(MIGRATION_TABLES.includes('gemini_environment_owners'))
   assert.ok(MIGRATION_TABLES.includes('codex_slot_runtime'))
+  assert.ok(MIGRATION_TABLES.includes('vm_daily_session_creations'))
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-seed-check-'))
   try {
     const outPath = path.join(tmpDir, 'mock.db')
@@ -37,6 +38,7 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
     assert.deepEqual(empty, [])
     assert.ok(seeded.tableCounts.gemini_environment_owners >= 1)
     assert.ok(seeded.tableCounts.codex_slot_runtime >= 2)
+    assert.ok(seeded.tableCounts.vm_daily_session_creations >= 2)
     for (const table of Object.keys(seeded.tableCounts)) {
       if (table === 'schema_migrations') continue
       assert.ok(MIGRATION_TABLES.includes(table), `MIGRATION_TABLES missing active table: ${table}`)
@@ -143,6 +145,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
       )
     const usageCols = cols('usage_logs')
     const attemptCols = cols('request_attempts')
+    const dailyCols = cols('vm_daily_session_creations')
     db.close()
 
     const expectedUsage = ['upstream_type', 'error_details']
@@ -173,6 +176,17 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
       assert.ok(usageCols.has(col), `SQLite usage_logs missing ${col}`)
       assert.match(pgAdvisorSql, new RegExp(`ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS ${col}\\b`))
     }
+
+    const pgDailySql = fs.readFileSync(
+      path.join(root, 'src/lib/db/pg/pg-migrations/014_vm_daily_session_creations.sql'),
+      'utf8',
+    )
+    for (const col of ['platform', 'account_key', 'day_key', 'session_id', 'vm_id', 'created_at']) {
+      assert.ok(dailyCols.has(col), `SQLite vm_daily_session_creations missing ${col}`)
+      assert.match(pgDailySql, new RegExp(`\\b${col}\\b`))
+    }
+    assert.match(pgDailySql, /created_at\s+BIGINT\s+NOT\s+NULL/i)
+    assert.match(pgDailySql, /idx_vm_daily_session_creations_created/i)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

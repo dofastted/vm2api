@@ -551,8 +551,15 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || ''
     )
-    // 只拦新会话（席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日新会话上限 / 席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
     if (vm.restriction_scope === 'new_session') {
+      if (/daily_session/.test(reason)) {
+        return {
+          key: 'daily_session',
+          text: restrictionLabel(vm, '今日新会话上限'),
+          cls: 'caution',
+        }
+      }
       return {
         key: /draining/.test(reason) ? 'drain' : 'seats',
         text: restrictionLabel(vm, '席位满'),

@@ -578,6 +578,7 @@ export function resolveScheduleState({
   circuit = null,
   seats = null,
   sessions = null,
+  dailySessions = null,
   now = Date.now(),
 } = {}) {
   const record = vm || {
@@ -594,6 +595,7 @@ export function resolveScheduleState({
     circuit,
     seats,
     sessions,
+    dailySessions,
     now,
   })
 }

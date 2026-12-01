@@ -35,6 +35,7 @@ import { VmRack } from './vm-rack'
 import { bladeState, vmWindows, zoneCounts } from './vm-rack-model'
 import { VmRowDetail } from './vm-row-detail'
 import { VmSchedulingBlock, VmSchedulingEditor } from './vm-scheduling'
+import { draftOf, fmtQuota, patchOf } from './vm-scheduling-model'
 import { filterVms, sortVms } from './vm-table'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
@@ -57,7 +58,7 @@ function render(over: Partial<Vm> = {}) {
 describe('VM scheduling priority', () => {
   it('groups the three Claude seat PATCH fields under one VM type check', () => {
     const source = readFileSync(
-      new URL('./vm-scheduling.tsx', import.meta.url),
+      new URL('./vm-scheduling-model.ts', import.meta.url),
       'utf8'
     )
     const guards = [...source.matchAll(/if \(!isCodexVm\(vm\)\) \{([^}]+)\}/g)]
@@ -1334,6 +1335,166 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(legacyHtml).toContain('跟随全局')
     expect(legacyHtml).not.toContain('遥测关')
   })
+
+  it('handles 3-way daily_session_limit override (inherit null vs 0 unlimited vs positive cap)', () => {
+    expect(fmtQuota('daily_session_limit', 0)).toBe('不限')
+    expect(fmtQuota('daily_session_limit', undefined)).toBe('不限')
+    expect(fmtQuota('daily_session_limit', 50)).toBe('50 个/天')
+
+    const baseVm: Vm = {
+      id: 'vm-01',
+      platform: 'anthropic',
+      quota_inherited: {
+        limit_5h: 0.85,
+        limit_7d: 0.8,
+        block_on_5h: true,
+        block_on_7d: true,
+        weekly_split: false,
+        daily_session_limit: 50,
+      },
+      quota_policy: {
+        limit_5h: 0.85,
+        limit_7d: 0.8,
+        block_on_5h: true,
+        block_on_7d: true,
+        weekly_split: false,
+        daily_session_limit: 50,
+      },
+      daily_sessions: {
+        enabled: true,
+        active: true,
+        used: 12,
+        pending: 0,
+        limit: 50,
+        remaining: 38,
+        blocked: false,
+        day_key: '2026-12-01',
+        timezone: 'Asia/Shanghai',
+        reset_at: '2026-12-01T16:00:00.000Z',
+        reset_at_ms: Date.parse('2026-12-01T16:00:00.000Z'),
+        tier_key: 'max_5x',
+        source: 'tier',
+      },
+    }
+
+    // Inherit (absent override)
+    const inheritedDraft = draftOf(baseVm)
+    expect(inheritedDraft.quota.daily_session_limit).toEqual({
+      own: false,
+      value: 50,
+    })
+    expect(patchOf(baseVm, inheritedDraft)).toEqual({})
+
+    // Set explicit 0 (unlimited override)
+    const zeroOverrideDraft = {
+      ...inheritedDraft,
+      quota: {
+        ...inheritedDraft.quota,
+        daily_session_limit: { own: true, value: 0 },
+      },
+    }
+    expect(patchOf(baseVm, zeroOverrideDraft)).toEqual({
+      quota_override: { daily_session_limit: 0 },
+    })
+
+    // Set explicit positive integer override
+    const positiveOverrideDraft = {
+      ...inheritedDraft,
+      quota: {
+        ...inheritedDraft.quota,
+        daily_session_limit: { own: true, value: 120 },
+      },
+    }
+    expect(patchOf(baseVm, positiveOverrideDraft)).toEqual({
+      quota_override: { daily_session_limit: 120 },
+    })
+
+    // VM already has explicit 0 override: unchanged -> no patch; clear -> quota_override: null
+    const zeroVm: Vm = {
+      ...baseVm,
+      quota_override: { daily_session_limit: 0 },
+      quota_policy: { ...baseVm.quota_policy!, daily_session_limit: 0 },
+    }
+    const zeroVmDraft = draftOf(zeroVm)
+    expect(zeroVmDraft.quota.daily_session_limit).toEqual({
+      own: true,
+      value: 0,
+    })
+    expect(patchOf(zeroVm, zeroVmDraft)).toEqual({})
+    expect(
+      patchOf(zeroVm, {
+        ...zeroVmDraft,
+        quota: {
+          ...zeroVmDraft.quota,
+          daily_session_limit: { own: false, value: 0 },
+        },
+      })
+    ).toEqual({ quota_override: null })
+
+    // Block & editor SSR rendering
+    const blockHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={baseVm} />
+      </QueryClientProvider>
+    )
+    expect(blockHtml).toContain('每日新会话上限')
+    expect(blockHtml).toContain('>12/50</span>')
+
+    // Per-VM override stays active even when global daily_session_gate.enabled is false
+    const perVmActiveWhileGlobalOff: Vm = {
+      ...baseVm,
+      quota_override: { daily_session_limit: 20 },
+      quota_inherited: { ...baseVm.quota_inherited!, daily_session_limit: 0 },
+      quota_policy: { ...baseVm.quota_policy!, daily_session_limit: 20 },
+      daily_sessions: {
+        ...baseVm.daily_sessions!,
+        enabled: false,
+        active: true,
+        used: 5,
+        limit: 20,
+        remaining: 15,
+        source: 'override',
+      },
+    }
+    const perVmActiveHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={perVmActiveWhileGlobalOff} />
+      </QueryClientProvider>
+    )
+    expect(perVmActiveHtml).toContain('>5/20</span>')
+    expect(perVmActiveHtml).toContain('Asia/Shanghai')
+    expect(perVmActiveHtml).not.toContain('全局闸门未启用')
+
+    // Fully disabled (enabled: false, active: false) shows static policy + 全局闸门未启用 tooltip
+    const disabledGateVm: Vm = {
+      ...baseVm,
+      quota_inherited: { ...baseVm.quota_inherited!, daily_session_limit: 0 },
+      quota_policy: { ...baseVm.quota_policy!, daily_session_limit: 0 },
+      daily_sessions: {
+        ...baseVm.daily_sessions!,
+        enabled: false,
+        active: false,
+        used: 0,
+        limit: 0,
+        remaining: null,
+        source: 'disabled',
+      },
+    }
+    const disabledGateHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={disabledGateVm} />
+      </QueryClientProvider>
+    )
+    expect(disabledGateHtml).toContain('全局闸门未启用')
+
+    const editorHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingEditor vm={baseVm} />
+      </QueryClientProvider>
+    )
+    expect(editorHtml).toContain('每日新会话上限')
+    expect(editorHtml).toContain('跟随 · 50 个/天')
+  })
 })
 
 describe('VM table tail data-column resize', () => {
@@ -1395,9 +1556,7 @@ describe('VM table tail data-column resize', () => {
       `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 120px 40px 40px 80px 60px 62px 64px 56px`
     )
     // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
-    expect(
-      buildVmTableGridTemplate(true, 360, { today: 96 })
-    ).toBe(
+    expect(buildVmTableGridTemplate(true, 360, { today: 96 })).toBe(
       `34px 34px 360px minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 80px 40px 40px 80px 60px 62px 64px 56px`
     )
     // 最小宽度随覆盖同步增长。
@@ -1426,13 +1585,16 @@ describe('VM table tail data-column resize', () => {
         <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
       // 八个数据列各有一个把手（不含操作列与首列的 first 把手）。
-      const grips =
-        html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
+      const grips = html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
       expect(grips).toHaveLength(8)
       expect(html).toContain('data-col-resizer="today"')
-      expect(html).toContain('aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"')
+      expect(html).toContain(
+        'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
+      )
       // 持久化宽度渲染为固定轨道。
-      expect(html).toContain('grid-template-columns:34px minmax(240px,max-content)')
+      expect(html).toContain(
+        'grid-template-columns:34px minmax(240px,max-content)'
+      )
       expect(html).toMatch(/96px 80px 40px/)
       // 键盘步进与 Home 重置。
       expect(nextDataColWidthForKey('ArrowRight', 96, 76)).toEqual({

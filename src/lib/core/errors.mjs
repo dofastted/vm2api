@@ -92,6 +92,7 @@ export const ErrorCode = {
   NO_AVAILABLE_ACCOUNT: 'no_available_account',
   SCHEDULER_UNAVAILABLE: 'scheduler_unavailable',
   FABLE_REQUIRES_MAX: 'fable_requires_max',
+  DAILY_SESSION_LIMIT: 'daily_session_limit',
   NATIVE_HANDOFF_MISSING: 'native_handoff_missing',
   NATIVE_HANDOFF_INVALID: 'native_handoff_invalid',
   NATIVE_HANDOFF_CONFLICT: 'native_handoff_conflict',
@@ -1304,6 +1305,18 @@ export function mapUpstreamError(status, body, headers = {}) {
       status: 429,
     })
   }
+  if (inboundCode === ErrorCode.DAILY_SESSION_LIMIT) {
+    const retryAfterSec = retryAfterSeconds(headers['retry-after'])
+    return {
+      ...makeError({
+        type: ErrorType.RATE_LIMIT,
+        code: ErrorCode.DAILY_SESSION_LIMIT,
+        message: String(msg || 'Anthropic accounts have reached their daily new session limit'),
+        status: 429,
+      }),
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+    }
+  }
   if (inboundCode === ErrorCode.QUOTA_GUARD_REQUEST_TOO_LARGE) {
     return makeError({
       type: ErrorType.RATE_LIMIT,
@@ -1644,6 +1657,7 @@ export function mapUpstreamError(status, body, headers = {}) {
 
 const STRICT_LOCAL_GATEWAY_CODES = new Set([
   ErrorCode.FABLE_REQUIRES_MAX,
+  ErrorCode.DAILY_SESSION_LIMIT,
   ErrorCode.QUOTA_GUARD_REQUEST_TOO_LARGE,
   ErrorCode.SLOT_OAUTH_UNAVAILABLE,
   ErrorCode.CLUSTER_DELIVERY_UNCONFIRMED,

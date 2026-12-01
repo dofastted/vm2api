@@ -26,6 +26,7 @@ import {
 import { listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
 import { hardBlockOf } from './rate-limit-service.mjs'
 import { unitCircuit } from './unit-circuit.mjs'
+import { validateDailySessionGatePatch } from './daily-session-gate.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { setResetPriorityEnabled } from './credential-weight.mjs'
 import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
@@ -191,6 +192,9 @@ export function validateQuotaRoutingPatch(body = {}, currentQuota = {}) {
   const quota = body.quota
   if (!quota || typeof quota !== 'object' || Array.isArray(quota)) {
     throw quotaValidationError('quota 必须是对象')
+  }
+  if (Object.prototype.hasOwnProperty.call(quota, 'daily_session_gate')) {
+    validateDailySessionGatePatch(quota.daily_session_gate)
   }
   const hasNew = Object.prototype.hasOwnProperty.call(quota, 'exhaustion_guard_new_session')
   const hasStop = Object.prototype.hasOwnProperty.call(quota, 'exhaustion_guard_stop')

@@ -14,6 +14,8 @@ import {
   rustKernelNeedsRestart,
 } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { createHandleAgentSessions } from '../../src/lib/protocol/handle-agent-sessions.mjs'
+import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 
 test('toPublicKernelHealth keeps wrap cli-hop slot fields', () => {
   const out = toPublicKernelHealth(
@@ -629,11 +631,17 @@ function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
   return {
     logs,
     billing,
-    async request(body, signal = null, configureResponse = null) {
+    bindings,
+    async request(
+      body,
+      signal = null,
+      configureResponse = null,
+      apiKeyRecord = { id: 'key-allowed', group_type: 'all' },
+    ) {
       nextBody = body
       const res = makeAgentRes()
       configureResponse?.(res)
-      await handleAgentSessions(makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' }, signal }), res)
+      await handleAgentSessions(makeAgentReq({ apiKeyRecord, signal }), res)
       return res
     },
   }
@@ -1032,4 +1040,209 @@ test('agent sessions resync and retry once on CRAG license_invalid, and mask per
   assert.equal(hFail.logs[0].final_state, 'error')
   assert.equal(hFail.logs[0].error_code, 'license_invalid')
   assert.match(hFail.logs[0].error_message, /The license or encrypted package is invalid/)
+})
+
+test('handleAgentSessions enforces dailySessionGate: pre-header release, first-header commit, continuing bypass, and 429 when capped', async (t) => {
+  const root = temp(t)
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => db.close())
+
+  const dailySessionGate = createDailySessionGate({
+    config: {
+      enabled: true,
+      reset_timezone: 'UTC',
+      tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+    },
+    db,
+  })
+  dailySessionGate.hydrate()
+
+  let mode = 'fail'
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res, body) {
+      if (mode === 'fail') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'boom before stream' } }))
+      }
+      res.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': body.session_id })
+      res.end(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          usage: { input_tokens: 2, output_tokens: 1 },
+          total_cost_usd: 0.001,
+        }) + '\n',
+      )
+    },
+  })
+
+  const changeEvents = []
+  const h = makeHarness(root, slot, 1000, {
+    dailySessionGate,
+    onDailySessionGateChange: (vm, info) => changeEvents.push({ vmId: vm?.id, event: info?.event }),
+  })
+
+  // 1. Pre-header upstream error releases reservation without counting
+  const rFail = await h.request({ session_id: 'agent-fail-1', prompt: 'hello', stream: false })
+  assert.equal(rFail.statusCode, 500)
+  const vmObj = { id: 'vm-a', platform: 'anthropic' }
+  assert.equal(dailySessionGate.statusForVm(vmObj).used, 0)
+  assert.equal(dailySessionGate.statusForVm(vmObj).pending, 0)
+
+  // 2. First-header streaming success commits once and caps slot (1/1)
+  mode = 'ok'
+  const rOk = await h.request({ session_id: 'agent-sess-1', prompt: 'hello' })
+  assert.equal(rOk.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(vmObj).used, 1)
+  assert.equal(dailySessionGate.statusForVm(vmObj).blocked, true)
+  assert.ok(changeEvents.some((e) => e.vmId === 'vm-a' && e.event === 'newly_capped'))
+
+  // 3. Continuing sticky session bypasses dailySessionGate even when capped
+  const rCont = await h.request({ session_id: 'agent-sess-1', prompt: 'follow-up' })
+  assert.equal(rCont.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(vmObj).used, 1)
+
+  // 4. Brand-new session while all slots capped returns HTTP 429 daily_session_limit with Retry-After + reset_at
+  const rCapped = await h.request({ session_id: 'agent-sess-2', prompt: 'new session' })
+  assert.equal(rCapped.statusCode, 429)
+  const cappedBody = JSON.parse(Buffer.concat(rCapped.chunks).toString('utf8'))
+  assert.equal(cappedBody.error?.type, 'rate_limit_error')
+  assert.equal(cappedBody.error?.code, 'daily_session_limit')
+  assert.match(cappedBody.error?.message || '', /resets at/i)
+  assert.ok(Number(rCapped.headers['retry-after']) >= 1)
+  assert.equal(h.logs.at(-1)?.error_code, 'daily_session_limit')
+})
+
+test('handleAgentSessions dailySessionGate: pre-commit failure does not sticky-bypass cap or drop counting, and isolates tenants sharing session_id', async (t) => {
+  // Scenario A: pre-commit failure on attempt 1 must NOT leave a sticky bypass;
+  //   retry when capped is rejected with 429, and retry when uncapped counts used=1 on 200 OK.
+  {
+    const root = temp(t)
+    const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+    t.after(() => db.close())
+    const gate = createDailySessionGate({
+      config: {
+        enabled: true,
+        reset_timezone: 'UTC',
+        tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+      },
+      db,
+    })
+    gate.hydrate()
+
+    let mode = 'fail'
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res, body) {
+        if (mode === 'fail') {
+          res.writeHead(500, { 'content-type': 'application/json' })
+          return res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'pre-commit fail' } }))
+        }
+        res.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': body.session_id })
+        res.end(
+          JSON.stringify({
+            type: 'result',
+            subtype: 'success',
+            session_id: body.session_id,
+            usage: { input_tokens: 2, output_tokens: 1 },
+            total_cost_usd: 0.001,
+          }) + '\n',
+        )
+      },
+    })
+    const h = makeHarness(root, slot, 1000, { dailySessionGate: gate })
+    const vmObj = { id: 'vm-a', platform: 'anthropic' }
+
+    // Attempt 1 fails pre-commit: reservation released and sticky binding NOT persisted
+    const fail1 = await h.request({ session_id: 'retry-sess', prompt: 'try 1', stream: false })
+    assert.equal(fail1.statusCode, 500)
+    assert.equal(gate.statusForVm(vmObj).used, 0)
+    assert.equal(gate.statusForVm(vmObj).pending, 0)
+    assert.equal(h.bindings.size, 0, 'pre-commit failure must not bind stickyRouter')
+
+    // Even if a stale uncommitted sticky binding exists, retry must still reserve & count used=1 on success
+    h.bindings.set('agent_sess:key-allowed:retry-sess', { accountId: 'vm-a', vmId: 'vm-a', sessionId: 'retry-sess' })
+    mode = 'ok'
+    const retryOk = await h.request({ session_id: 'retry-sess', prompt: 'try 2' })
+    assert.equal(retryOk.statusCode, 200)
+    assert.equal(gate.statusForVm(vmObj).used, 1, 'retry after pre-commit failure must count used=1')
+    assert.equal(gate.statusForVm(vmObj).blocked, true)
+
+    // Another uncommitted session that even has a stale sticky binding MUST NOT bypass the 1/1 cap
+    h.bindings.set('agent_sess:key-allowed:stale-uncommitted', {
+      accountId: 'vm-a',
+      vmId: 'vm-a',
+      sessionId: 'stale-uncommitted',
+    })
+    const hitsBefore = slot.requests.length
+    const blockedRetry = await h.request({ session_id: 'stale-uncommitted', prompt: 'should block' })
+    assert.equal(blockedRetry.statusCode, 429)
+    assert.equal(JSON.parse(Buffer.concat(blockedRetry.chunks).toString('utf8')).error?.code, 'daily_session_limit')
+    assert.equal(slot.requests.length, hitsBefore, 'capped uncommitted sticky session must not reach upstream')
+  }
+
+  // Scenario B: cross-tenant isolation when Tenant A and Tenant B submit the exact same caller session_id ("default")
+  {
+    const root = temp(t)
+    const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+    t.after(() => db.close())
+    const gate = createDailySessionGate({
+      config: {
+        enabled: true,
+        reset_timezone: 'UTC',
+        tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+      },
+      db,
+    })
+    gate.hydrate()
+
+    const slot = await startMockCragSlot(t, root, 'vm-a', {
+      handler(_req, res, body) {
+        res.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': body.session_id })
+        res.end(
+          JSON.stringify({
+            type: 'result',
+            subtype: 'success',
+            session_id: body.session_id,
+            usage: { input_tokens: 2, output_tokens: 1 },
+            total_cost_usd: 0.001,
+          }) + '\n',
+        )
+      },
+    })
+    const h = makeHarness(root, slot, 1000, {
+      dailySessionGate: gate,
+      getRoutingConfig: () => ({
+        inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
+        agent_sessions: { allowed_key_ids: ['key-tenant-a', 'key-tenant-b'] },
+      }),
+    })
+    const vmObj = { id: 'vm-a', platform: 'anthropic' }
+    const tenantA = { id: 'key-tenant-a', group_type: 'all' }
+    const tenantB = { id: 'key-tenant-b', group_type: 'all' }
+
+    // Tenant A commits session_id "default" -> fills cap 1/1
+    const resA = await h.request({ session_id: 'default', prompt: 'hello from A' }, null, null, tenantA)
+    assert.equal(resA.statusCode, 200)
+    assert.equal(gate.statusForVm(vmObj).used, 1)
+    assert.equal(gate.statusForVm(vmObj).blocked, true)
+
+    // Tenant B sending the same raw session_id "default" MUST NOT bypass the gate
+    const hitsBeforeB = slot.requests.length
+    const resBBlocked = await h.request({ session_id: 'default', prompt: 'hello from B' }, null, null, tenantB)
+    assert.equal(resBBlocked.statusCode, 429)
+    assert.equal(JSON.parse(Buffer.concat(resBBlocked.chunks).toString('utf8')).error?.code, 'daily_session_limit')
+    assert.equal(slot.requests.length, hitsBeforeB, 'Tenant B must not bypass cap via Tenant A session_id')
+
+    // Raising limit to 2 allows Tenant B and counts it separately as used=2
+    gate.reloadConfig({
+      enabled: true,
+      reset_timezone: 'UTC',
+      tier_limits: { default: 2, pro: 2, max_5x: 2, max_20x: 2, team: 2, enterprise: 2 },
+    })
+    const resBOk = await h.request({ session_id: 'default', prompt: 'hello from B retry' }, null, null, tenantB)
+    assert.equal(resBOk.statusCode, 200)
+    assert.equal(gate.statusForVm(vmObj).used, 2)
+    assert.equal(gate.statusForVm(vmObj).blocked, true)
+  }
 })
