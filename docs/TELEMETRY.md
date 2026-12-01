@@ -253,3 +253,33 @@ isolation, refusal to claim success with a missing required file, and preservati
 of node machine ID, OAuth config, internal token, and credentials. No production
 account or telemetry switch was touched; real KVM and successful production-node
 publication remain separate verification boundaries.
+
+## Slot Machine Profile & Identity Controls
+
+- **Per-install HMAC pepper (`KIN_MACHINE_PROFILE_PEPPER`)**:
+  Account-bound 3-OS machine profiles (`darwin` / `win32` / `linux`) derive
+  seeds via HMAC-SHA256. Operators may set `KIN_MACHINE_PROFILE_PEPPER` (recommended
+  for multi-instance deployments so all control-plane replicas share the same
+  pepper). When unset, the control plane auto-generates a 32-byte random hex
+  secret on first use and persists it in the DB `settings` table under
+  `slot_machine_profile_pepper` (matching `panel_2fa_challenge_secret`), never
+  falling back to a hardcoded source constant.
+- **CRAG kernel capability gate (`slot_machine_profile_v1` / `>= 5.0.2`)**:
+  `run/kernel.json` top-level `machine_profile` and 3-OS `telemetry.identity`
+  overrides (which omit `dmi_dir`) are only emitted when the active CRAG v2
+  kernel advertises `slot_machine_profile_v1` or software version `>= 5.0.2`.
+  Older `crag-v2 <= 5.0.0` kernels retain legacy `telemetry.dmi_dir` and omit
+  `machine_profile`.
+- **Legacy slot preservation & traits rotation**:
+  Pre-existing slots with a legacy `fingerprint.device_id` / Linux identity are
+  never lazily overwritten on the request hot path unless explicitly opted in
+  (`machine_profile_opt_in: true` or `machine_profile_mode: "3os"`). Newly
+  created Claude slots opt in automatically, and `traits` rebuilds rotate
+  `profile_generation` + `profile_reseed_nonce` + persisted `slot_epoch`.
+- **One-way OS/Git persona rewrite (default OFF)**:
+  Reversible path/tool-ID/session-ID/commit-SHA isolation runs automatically on
+  slots with an active `machine_profile`, while one-way OS/Git persona text
+  rewriting (`Platform:`, `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`,
+  `user.email=`, `# userEmail`) is OFF by default and requires explicit opt-in
+  (`KIN_SLOT_PERSONA_REWRITE=1`, `routing.slot_persona_rewrite: true`, or
+  `vm.machine_profile.persona_rewrite: true`).

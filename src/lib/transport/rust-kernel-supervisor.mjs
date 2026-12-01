@@ -18,11 +18,7 @@ import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../
 import { vmNodeId } from '../cluster/placement.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
 import { resolveWorkstationProfile } from '../identity/workstation-profile.mjs'
-import {
-  buildTelemetryIdentityFromProfile,
-  deriveSlotMachineProfile,
-  toPublicSlotMachineProfile,
-} from '../identity/slot-machine-profile.mjs'
+import { buildTelemetryIdentityFromProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { cacheTtlFromRouting, normalizeCacheTtl } from '../protocol/cache-ttl.mjs'
 import { thinkingDisplayMode } from '../protocol/thinking.mjs'
 import { getModelPolicy } from '../protocol/model-policy.mjs'
@@ -60,6 +56,7 @@ import {
   resolveKernelDataplane,
   resolveSlotPersonaPreset,
   resolveSlotShmProfile,
+  supportsSlotMachineProfileKernel,
 } from '../vm/slot-engine.mjs'
 import {
   ensureOfficialCredentialLink,
@@ -1459,6 +1456,8 @@ export function writeKernelConfig(
     bridgeSocketDir,
     vsockEnabled,
     listenVsockPort,
+    capabilities = null,
+    cragVersion = null,
     existsSync = fs.existsSync,
   } = {},
 ) {
@@ -1536,19 +1535,19 @@ export function writeKernelConfig(
           ...(shmProfile ? { shmProfile } : {}),
         }
       : null
+  // Only emit 3-OS machine_profile when the slot actually has one (never lazily migrate
+  // legacy slots here) AND the active CRAG kernel advertises `slot_machine_profile_v1`
+  // or CRAG version >= 5.0.2 (preserves legacy `dmi_dir` on `crag-v2 <= 5.0.0`).
   const activeMachineProfile =
-    !host.native &&
-    !isCodexVm(record) &&
-    (target.machine_profile || target.claude?.account_uuid || target.claude?.email)
-      ? target.machine_profile && typeof target.machine_profile === 'object'
-        ? target.machine_profile
-        : deriveSlotMachineProfile({
-            accountUuid: target.claude?.account_uuid || '',
-            email: target.claude?.email || '',
-            orgUuid: target.claude?.org_uuid || '',
-            timezoneHint: timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || undefined,
-          })
+    !host.native && !isCodexVm(record) && target.machine_profile && typeof target.machine_profile === 'object'
+      ? target.machine_profile
       : null
+  const kernelSupportsMachineProfile = supportsSlotMachineProfileKernel({
+    manifest: activeCragManifest,
+    capabilities: capabilities || target?.workerStatus?.capabilities || null,
+    version: cragVersion || null,
+  })
+  const emitMachineProfileToKernel = Boolean(activeMachineProfile && kernelSupportsMachineProfile)
   const tz = String(
     timezone ||
       target.timezone ||
@@ -1694,7 +1693,7 @@ export function writeKernelConfig(
       isTelemetryEnabled(defaultSeedPolicy(target.seed_policy || {})) &&
       (!host.bakedKernel || kind !== 'kvm')
     ) {
-      if (activeMachineProfile) {
+      if (emitMachineProfileToKernel) {
         const { dmi_dir: _droppedDmiDir, ...telemetryBase } = config.telemetry
         config.telemetry = {
           ...telemetryBase,
@@ -1724,7 +1723,7 @@ export function writeKernelConfig(
     }
   }
 
-  if (activeMachineProfile) {
+  if (emitMachineProfileToKernel) {
     config.machine_profile = toPublicSlotMachineProfile(activeMachineProfile)
     if (config.telemetry && !config.telemetry.identity) {
       config.telemetry = {

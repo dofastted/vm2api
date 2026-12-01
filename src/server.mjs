@@ -1421,9 +1421,6 @@ const importCommit = createImportCommit({
   get poolScheduler() {
     return poolScheduler
   },
-  get stickyRouter() {
-    return stickyRouter
-  },
   get proxyPool() {
     return proxyPool
   },

@@ -27,7 +27,13 @@ import {
   rustKernelReachable,
   rustKernelBusy,
 } from '../transport/rust-kernel-client.mjs'
-import { restartRustKernel, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
+import {
+  requestKernelReloadWhenIdle,
+  restartRustKernel,
+  wrapHopInflight,
+  writeKernelConfig,
+} from '../transport/rust-kernel-supervisor.mjs'
+import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
 import {
   credentialModeFromOauth,
   canOfficialCc,
@@ -217,7 +223,6 @@ export function createImportCommit(ctx) {
       if (profileEnsured.profile) {
         if (profileEnsured.profile.timezone) existing.timezone = profileEnsured.profile.timezone
         if (profileEnsured.profile.locale) existing.locale = profileEnsured.profile.locale
-        importedCredential.machineProfile = toPublicSlotMachineProfile(profileEnsured.profile)
       }
     }
     const slotDir = path.join(ctx.cfg.paths.project, 'vms', vmId)
@@ -252,13 +257,14 @@ export function createImportCommit(ctx) {
     }
     // The native login terminal has already authenticated in the live guest. Saving its grant
     // must not depend on (or restart) an inference worker that may still be waiting for credentials.
+    let liveKernelHealth = null
     if (!fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
       const desynced = isSlotProxyDesynced(existing, ctx.cfg.paths.project)
       const legacy = slotHost(existing).native || isCodexVm(existing)
-      const health = legacy ? null : await rustKernelHealth(workerExec)
+      liveKernelHealth = legacy ? null : await rustKernelHealth(workerExec)
       const ready = legacy
         ? !!existing.runtime?.worker_socket && fs.existsSync(existing.runtime.worker_socket)
-        : rustKernelReachable(health) || rustKernelBusy(health)
+        : rustKernelReachable(liveKernelHealth) || rustKernelBusy(liveKernelHealth)
       if (desynced || !ready) {
         const prepare = desynced || legacy ? reloadSlotReady : startSlotReady
         const boot = await prepare(existing, ctx.cfg.paths.project, {
@@ -279,7 +285,22 @@ export function createImportCommit(ctx) {
           existing.status = 'running'
         }
         workerExec.vm = existing
+        if (!legacy) {
+          liveKernelHealth = await rustKernelHealth(workerExec).catch(() => liveKernelHealth)
+        }
       }
+    }
+    const activeCragManifest = !isCodexVm(existing)
+      ? activeCragManifestForSlot(ctx.cfg.paths.project, existing, workerExec.homeDir)
+      : null
+    const kernelSupportsMachineProfile = supportsSlotMachineProfileKernel({
+      manifest: activeCragManifest,
+      capabilities: liveKernelHealth?.capabilities || existing?.workerStatus?.capabilities || null,
+    })
+    if (!isCodexVm(existing) && existing.machine_profile && kernelSupportsMachineProfile) {
+      importedCredential.machineProfile = toPublicSlotMachineProfile(existing.machine_profile)
+    } else {
+      delete importedCredential.machineProfile
     }
     const importCred =
       typeof ctx.importWorkerCredential === 'function' ? ctx.importWorkerCredential : importWorkerCredential
@@ -388,11 +409,13 @@ export function createImportCommit(ctx) {
       try {
         writeSlotSeedFiles(ctx.cfg.paths.project, existing, null, { routing: routing() })
       } catch {}
+      let kernelCfgRes = null
       if (!slotHost(existing).native) {
         try {
-          writeKernelConfig(ctx.cfg.paths.project, existing, {
+          kernelCfgRes = writeKernelConfig(ctx.cfg.paths.project, existing, {
             routing: routing(),
             publish: !fromNativeLogin,
+            capabilities: liveKernelHealth?.capabilities || null,
           })
         } catch {}
       }
@@ -401,16 +424,105 @@ export function createImportCommit(ctx) {
       } catch (err) {
         console.warn(`[import-commit] vm=${vmId} syncClaudeProfile failed: ${err?.message || err}`)
       }
-    }
-    if (accountSwapped) {
-      try {
-        ctx.stickyRouter?.unbindByAccount?.({ accountId: prevUuid, vmId })
-      } catch {}
-      try {
-        const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
-        await rt?.deleteSticky?.({ node_type: 'claude_vm', node_id: vmId })
-      } catch {}
-      resetSlotSessionState({ vmId, accountId: prevUuid })
+      if (accountSwapped) {
+        const nextSlotEpoch = (Number(existing.slot_epoch) || 0) + 1
+        try {
+          const patchedEpoch = patchVmRecord(ctx.cfg.paths.project, vmId, { slot_epoch: nextSlotEpoch })
+          if (patchedEpoch) Object.assign(existing, patchedEpoch)
+          else existing.slot_epoch = nextSlotEpoch
+        } catch {
+          existing.slot_epoch = nextSlotEpoch
+        }
+        try {
+          const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+          await rt?.deleteSticky?.({ node_type: 'claude_vm', node_id: vmId })
+        } catch {}
+        resetSlotSessionState({ vmId, accountId: prevUuid, vmEpoch: existing.slot_epoch })
+      }
+      if (warmupStarted) {
+        try {
+          const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+          await rt?.syncConfigNow?.('warmup_start')
+        } catch {}
+      }
+      const clientSync = await syncClaudeClientCredentials(workerExec)
+      if (!clientSync.ok) return clientSync
+      if (accountSwapped && !fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
+        const notifyReset =
+          typeof ctx.notifyRustKernelSlotReset === 'function'
+            ? ctx.notifyRustKernelSlotReset
+            : notifyRustKernelSlotReset
+        const restartKernel = typeof ctx.restartRustKernel === 'function' ? ctx.restartRustKernel : restartRustKernel
+        try {
+          const resetRes = await notifyReset(workerExec, { wipeDisk: true, health: liveKernelHealth })
+          if (resetRes && resetRes.ok === false && !resetRes.skipped) {
+            console.warn(
+              `[import-commit] vm=${vmId} notifyRustKernelSlotReset failed after account swap: ${resetRes.error || resetRes.status || 'unknown'}`,
+            )
+          }
+        } catch (err) {
+          console.warn(
+            `[import-commit] vm=${vmId} notifyRustKernelSlotReset threw after account swap: ${err?.message || err}`,
+          )
+        }
+        const needsKernelRestart =
+          (kernelSupportsMachineProfile || kernelCfgRes?.changed === true) &&
+          (rustKernelReachable(liveKernelHealth) || rustKernelBusy(liveKernelHealth))
+        if (needsKernelRestart) {
+          const activeJobs =
+            wrapHopInflight(workerExec) +
+            Number(liveKernelHealth?.active || 0) +
+            Number(liveKernelHealth?.waiting || 0) +
+            Number(liveKernelHealth?.active_requests || 0)
+          if (rustKernelBusy(liveKernelHealth) || activeJobs > 0) {
+            requestKernelReloadWhenIdle(workerExec, {
+              restart: (exec) => restartKernel(exec, { routing: routing(), timeoutMs: 15_000 }),
+              requireLiveKernel: true,
+            })
+          } else {
+            try {
+              const restartRes = await restartKernel(workerExec, { routing: routing(), timeoutMs: 15_000 })
+              if (restartRes && restartRes.ok === false) {
+                console.warn(
+                  `[import-commit] vm=${vmId} restartRustKernel failed after account swap: ${restartRes.error || restartRes.reason || 'unknown'}`,
+                )
+              }
+            } catch (err) {
+              console.warn(
+                `[import-commit] vm=${vmId} restartRustKernel threw after account swap: ${err?.message || err}`,
+              )
+            }
+          }
+        }
+      }
+      const mode = importedCredential.mode || credentialModeFromOauth(oauth)
+      const ccUnsupported = !slotHost(existing).supports('official_cc')
+      const skipCc = skipOfficialCc || ccUnsupported || !canOfficialCc(mode)
+      const routingConfig = routing()
+      const officialCc = skipCc
+        ? {
+            scheduled: false,
+            reason: ccUnsupported
+              ? 'remote_unsupported'
+              : skipOfficialCc
+                ? 'credential_edit'
+                : 'credential_mode_unsupported',
+          }
+        : scheduleOfficialCcBootstrap({
+            vmId,
+            projectRoot: ctx.cfg.paths.project,
+            force: true,
+            collectIdentity: collectSlotIdentity,
+            onStats: officialCcStatsHandler(vmId, existing.claude?.account_uuid),
+            routingFile: ctx.routingConfigPath,
+            config: routingConfig.official_cc,
+            credentialMode: mode,
+            incomingOauth: {
+              account_uuid: importedCredential.account_uuid,
+              email: importedCredential.email,
+            },
+          })
+      return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
     }
     if (warmupStarted) {
       try {
@@ -420,63 +532,12 @@ export function createImportCommit(ctx) {
     }
     const clientSync = await syncClaudeClientCredentials(workerExec)
     if (!clientSync.ok) return clientSync
-    if (accountSwapped && !isCodexVm(existing) && !fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
-      const notifyReset =
-        typeof ctx.notifyRustKernelSlotReset === 'function' ? ctx.notifyRustKernelSlotReset : notifyRustKernelSlotReset
-      const restartKernel = typeof ctx.restartRustKernel === 'function' ? ctx.restartRustKernel : restartRustKernel
-      try {
-        const resetRes = await notifyReset(workerExec, { wipeDisk: true })
-        if (resetRes && resetRes.ok === false && !resetRes.skipped) {
-          console.warn(
-            `[import-commit] vm=${vmId} notifyRustKernelSlotReset failed after account swap: ${resetRes.error || resetRes.status || 'unknown'}`,
-          )
-        }
-      } catch (err) {
-        console.warn(
-          `[import-commit] vm=${vmId} notifyRustKernelSlotReset threw after account swap: ${err?.message || err}`,
-        )
-      }
-      try {
-        const restartRes = await restartKernel(workerExec, { routing: routing(), timeoutMs: 15_000 })
-        if (restartRes && restartRes.ok === false) {
-          console.warn(
-            `[import-commit] vm=${vmId} restartRustKernel failed after account swap: ${restartRes.error || restartRes.reason || 'unknown'}`,
-          )
-        }
-      } catch (err) {
-        console.warn(`[import-commit] vm=${vmId} restartRustKernel threw after account swap: ${err?.message || err}`)
-      }
+    return {
+      ok: true,
+      existing,
+      client_sync: clientSync,
+      official_cc_bootstrap: { scheduled: false, reason: 'gpt_slot' },
     }
-    const mode = importedCredential.mode || credentialModeFromOauth(oauth)
-    const ccUnsupported = !slotHost(existing).supports('official_cc')
-    const skipCc = skipOfficialCc || ccUnsupported || isCodexVm(existing) || !canOfficialCc(mode)
-    const routingConfig = routing()
-    const officialCc = skipCc
-      ? {
-          scheduled: false,
-          reason: ccUnsupported
-            ? 'remote_unsupported'
-            : isCodexVm(existing)
-              ? 'gpt_slot'
-              : skipOfficialCc
-                ? 'credential_edit'
-                : 'credential_mode_unsupported',
-        }
-      : scheduleOfficialCcBootstrap({
-          vmId,
-          projectRoot: ctx.cfg.paths.project,
-          force: true,
-          collectIdentity: collectSlotIdentity,
-          onStats: officialCcStatsHandler(vmId, existing.claude?.account_uuid),
-          routingFile: ctx.routingConfigPath,
-          config: routingConfig.official_cc,
-          credentialMode: mode,
-          incomingOauth: {
-            account_uuid: importedCredential.account_uuid,
-            email: importedCredential.email,
-          },
-        })
-    return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
   }
   async function commitImportedOauth(options) {
     let result

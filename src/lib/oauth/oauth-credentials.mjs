@@ -26,11 +26,8 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
-import {
-  deriveSlotMachineProfile,
-  ensureVmSlotMachineProfile,
-  toPublicSlotMachineProfile,
-} from '../identity/slot-machine-profile.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
 
 const credentialRefreshTail = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
@@ -646,15 +643,19 @@ export function sealWorkerCredentialFile(homeDir) {
 }
 
 function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {}) {
-  const explicit = options?.machineProfile || options?.machine_profile || cred?.machineProfile || cred?.machine_profile
+  if (options?.includeMachineProfile === false) return null
+  const explicit =
+    options?.machineProfile ||
+    options?.machine_profile ||
+    options?.vm?.machine_profile ||
+    options?.vm?.machineProfile ||
+    cred?.machineProfile ||
+    cred?.machine_profile
   if (explicit && typeof explicit === 'object') {
     return toPublicSlotMachineProfile(explicit)
   }
   const identity = flattenOauthIdentity(cred)
   const nextUuid = String(identity.account_uuid || cred?.account_uuid || cred?.accountUuid || '').trim()
-  const nextEmail = String(identity.email || cred?.email || '')
-    .trim()
-    .toLowerCase()
   const file = slotWorkerCredentialPath(homeDir)
   if (file) {
     try {
@@ -671,25 +672,26 @@ function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {})
       const slotDir = path.dirname(path.resolve(homeDir))
       const vmsDir = path.dirname(slotDir)
       if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
+        const projectRoot = path.dirname(vmsDir)
         const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
         if (fs.existsSync(vmPath)) {
           const vmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           const vmUuid = String(vmDoc?.claude?.account_uuid || vmDoc?.account_uuid || '').trim()
           if (vmDoc?.machine_profile && (!nextUuid || !vmUuid || vmUuid === nextUuid)) {
-            return toPublicSlotMachineProfile(vmDoc.machine_profile)
+            const manifest = activeCragManifestForSlot(projectRoot, vmDoc, homeDir)
+            if (
+              supportsSlotMachineProfileKernel({
+                manifest,
+                capabilities: options?.capabilities || vmDoc?.workerStatus?.capabilities || null,
+                version: options?.cragVersion || null,
+              })
+            ) {
+              return toPublicSlotMachineProfile(vmDoc.machine_profile)
+            }
           }
         }
       }
     } catch {}
-  }
-  if (nextUuid || nextEmail) {
-    return toPublicSlotMachineProfile(
-      deriveSlotMachineProfile({
-        accountUuid: nextUuid,
-        email: nextEmail,
-        orgUuid: identity.org_uuid || cred?.org_uuid || cred?.orgUuid || '',
-      }),
-    )
   }
   return null
 }

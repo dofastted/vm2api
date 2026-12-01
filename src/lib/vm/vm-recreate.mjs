@@ -3,6 +3,7 @@
  * timezone / proxy / seed / concurrency), wipe guest home + credentials,
  * then the caller destroys the container and starts a new one.
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
@@ -37,7 +38,7 @@ import {
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
 import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
-import { projectProfileToVmFingerprint } from '../identity/slot-machine-profile.mjs'
+import { deriveSlotMachineProfile, projectProfileToVmFingerprint } from '../identity/slot-machine-profile.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
 
@@ -210,6 +211,37 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
   const timezone = validTimezone(prev.timezone) || validTimezone(pack.timezone) || null
   const locale = prev.locale || pack.locale
   const account = keep ? keptAccount(prev) : { claude: {}, codex: null }
+  const prevGeneration = Number.isInteger(Number(prev?.profile_generation))
+    ? Math.max(0, Number(prev.profile_generation))
+    : 0
+  const nextGeneration = keep ? prevGeneration : prevGeneration + 1
+  const prevSlotEpoch = Number.isInteger(Number(prev?.slot_epoch)) ? Math.max(0, Number(prev.slot_epoch)) : 0
+  const nextSlotEpoch = keep ? prevSlotEpoch : prevSlotEpoch + 1
+  const had3OsProfile =
+    !isCodexVm(prev) &&
+    Boolean(
+      (prev?.machine_profile && typeof prev.machine_profile === 'object') ||
+        prev?.machine_profile_opt_in === true ||
+        prev?.machine_profile_mode === '3os',
+    )
+  const nextReseedNonce = keep
+    ? typeof prev?.profile_reseed_nonce === 'string' && prev.profile_reseed_nonce.trim()
+      ? prev.profile_reseed_nonce.trim()
+      : null
+    : had3OsProfile
+      ? `gen-${nextGeneration}-${crypto.randomBytes(8).toString('hex')}`
+      : null
+  const rotatedMachineProfile =
+    !keep && had3OsProfile
+      ? deriveSlotMachineProfile({
+          accountUuid: '',
+          email: '',
+          reseedNonce: nextReseedNonce,
+          fallbackSeed: `${prev.id}:${nextReseedNonce}`,
+          timezoneHint: timezone || undefined,
+          locale: locale || undefined,
+        })
+      : null
   const next = {
     id: prev.id,
     name: prev.name,
@@ -233,11 +265,23 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
       ...(activeHours ? { active_hours: activeHours } : {}),
     },
     claude: account.claude,
+    ...(had3OsProfile ? { machine_profile_opt_in: true } : {}),
+    ...(nextGeneration > 0 ? { profile_generation: nextGeneration } : {}),
+    ...(nextReseedNonce ? { profile_reseed_nonce: nextReseedNonce } : {}),
+    ...(nextSlotEpoch > 0 ? { slot_epoch: nextSlotEpoch } : {}),
     ...(keep && !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
       ? { machine_profile: structuredClone(prev.machine_profile) }
-      : {}),
+      : rotatedMachineProfile
+        ? { machine_profile: rotatedMachineProfile }
+        : {}),
     fingerprint: (() => {
-      if (!keep) return applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now })
+      if (!keep) {
+        const freshFp = applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now })
+        if (rotatedMachineProfile) {
+          return projectProfileToVmFingerprint(rotatedMachineProfile, freshFp)
+        }
+        return freshFp
+      }
       const projected =
         !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
           ? projectProfileToVmFingerprint(prev.machine_profile, { ...pack, timezone, locale })
@@ -280,12 +324,6 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
 export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtimeOptions } = {}) {
   if (!projectRoot || !prev?.id) throw new Error('projectRoot and vm id required')
   const keep = mode === 'keep'
-  if (!keep) {
-    resetSlotSessionState({
-      vmId: prev.id,
-      accountId: prev?.claude?.account_uuid || prev?.account_uuid || null,
-    })
-  }
   wipeSlotHome(projectRoot, prev.id, { keepData: keep })
   const generated = keep
     ? null
@@ -293,6 +331,13 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
         taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
       })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
+  if (!keep) {
+    resetSlotSessionState({
+      vmId: prev.id,
+      accountId: prev?.claude?.account_uuid || prev?.account_uuid || null,
+      vmEpoch: vm.slot_epoch,
+    })
+  }
   const vmPath = path.join(projectRoot, 'vms', `${prev.id}.json`)
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   const machineIdPath = path.join(projectRoot, 'vms', prev.id, 'machine-id')

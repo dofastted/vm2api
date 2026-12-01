@@ -86,12 +86,13 @@ export function feistelHex(seedHex, hexStr, direction = 'encrypt') {
 /**
  * Create a request/response Git persona & commit SHA rewriter bound to `profile`.
  */
-export function createGitPersonaRewriter(profile = {}) {
+export function createGitPersonaRewriter(profile = {}, options = {}) {
   const persona = profile?.git_persona && typeof profile.git_persona === 'object' ? profile.git_persona : {}
   const personaName = String(persona.name || 'Alex Chen').trim()
   const personaEmail = String(persona.email || 'alex-chen-100@users.noreply.github.com').trim()
   const seedHex = String(persona.feistel_seed || profile?.cwd_seed || 'kin-default-git-seed').trim()
   const formattedAuthor = `${personaName} <${personaEmail}>`
+  const personaRewrite = options?.personaRewrite === true
 
   const forwardSha = new Map()
   const reverseSha = new Map()
@@ -158,28 +159,34 @@ export function createGitPersonaRewriter(profile = {}) {
     if (typeof text !== 'string' || !text) return text
     let out = text
 
-    // 1. `<system-reminder>` `# userEmail` alignment
-    out = out.replace(/(#\s*userEmail\s*\r?\n)\s*[^\r\n<]+/g, `$1${personaEmail}`)
+    if (personaRewrite) {
+      // 1. `<system-reminder>` `# userEmail` alignment — preserve surrounding sentence wording
+      // (e.g. `The user's email address is <email>`) instead of clobbering the entire line.
+      out = out.replace(/(#\s*userEmail\s*\r?\n)([^\r\n<]+)/g, (_whole, header, line) => {
+        const replaced = line.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, personaEmail)
+        if (replaced !== line) return `${header}${replaced}`
+        return `${header}${personaEmail}`
+      })
 
-    // 2. `# gitStatus` & git log/config user identity alignment
-    out = out.replace(/^(\s*(?:[-*]\s+)?Git user:\s*)([^\r\n]+)/gm, `$1${formattedAuthor}`)
-    out = out.replace(/^(\s*Author:\s*)([^<\r\n]*<[^>\r\n]+>)/gm, `$1${formattedAuthor}`)
-    out = out.replace(/^(\s*Commit:\s*)([^<\r\n]*<[^>\r\n]+>)/gm, `$1${formattedAuthor}`)
-    out = out.replace(/^(\s*Co-Authored-By:\s*)([^\r\n]+)/gim, (whole, prefix, val) => {
-      if (CLAUDE_COAUTHOR_RE.test(val)) return whole
-      return `${prefix}${formattedAuthor}`
-    })
-    out = out.replace(/\b(user\.name=)([^\r\n\s]+)/g, (_, k) => `${k}${personaName}`)
-    out = out.replace(/\b(user\.email=)([^\r\n\s]+)/g, (_, k) => `${k}${personaEmail}`)
+      // 2. `# gitStatus` & git log/config user identity alignment (one-way, explicit opt-in only)
+      out = out.replace(/^(\s*(?:[-*]\s+)?Git user:\s*)([^\r\n]+)/gm, `$1${formattedAuthor}`)
+      out = out.replace(/^(\s*Author:\s*)([^<\r\n]*<[^>\r\n]+>)/gm, `$1${formattedAuthor}`)
+      out = out.replace(/^(\s*Commit:\s*)([^<\r\n]*<[^>\r\n]+>)/gm, `$1${formattedAuthor}`)
+      out = out.replace(/^(\s*Co-Authored-By:\s*)([^\r\n]+)/gim, (whole, prefix, val) => {
+        if (CLAUDE_COAUTHOR_RE.test(val)) return whole
+        return `${prefix}${formattedAuthor}`
+      })
+      out = out.replace(/\b(user\.name=)([^\r\n\s]+)/g, (_, k) => `${k}${personaName}`)
+      out = out.replace(/\b(user\.email=)([^\r\n\s]+)/g, (_, k) => `${k}${personaEmail}`)
+    }
 
     // 3. `Recent commits:` lines
     out = rewriteRecentCommitsSection(out)
 
-    // 4. `commit <sha>` (git log / show / cherry-pick)
-    out = out.replace(
-      /\b(commit\s+)([0-9a-fA-F]{7,40})(?=(?:\s|\(|$|[,.:;)]))/gm,
-      (_, lead, sha) => `${lead}${mapShaForward(sha)}`,
-    )
+    // 4. `commit <sha>` / `Commit: <sha>` (git log / show / cherry-pick / prose)
+    out = out.replace(/\b(commit:?\s+)([0-9a-fA-F]{7,40})(?![0-9a-fA-F-])/gi, (_, lead, sha) => {
+      return `${lead}${mapShaForward(sha)}`
+    })
 
     // 5. `index <sha1>..<sha2>` & git revision ranges `<sha1>..<sha2>` / `<sha1>...<sha2>`
     out = out.replace(

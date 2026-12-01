@@ -642,7 +642,7 @@ test('4-module single-slot pipeline rewrites CWD, gitStatus, toolu_*, and sessio
 
   try {
     const routing = {
-      compatibility: { crag_drop_foreign_thinking: 'foreign_only' },
+      compatibility: { crag_drop_foreign_thinking: 'foreign_only', slot_persona_rewrite: true },
       failover: { max_same_account_retries: 0, max_account_switches: 2 },
       sticky: { enabled: true, outbound_session: 'rebuild' },
     }

@@ -30,6 +30,7 @@
  * top-level system and the hop lifts any remaining turns.
  */
 import { createHash } from 'node:crypto'
+import { nativeCcProjectSlug } from './slot-machine-profile.mjs'
 import { resolveWorkstationProfile } from './workstation-profile.mjs'
 import fs from 'node:fs'
 import { readJsonParsedCached } from '../vm/vm-file.mjs'
@@ -844,8 +845,15 @@ export function requiredTimezone(identity = {}, facts = {}) {
 export function configuredTimezone(identity = {}, facts = {}) {
   const src = identity && typeof identity === 'object' ? identity : {}
   const fp = src.fingerprint || {}
+  const mp = src.machine_profile || {}
   const inbound = facts && typeof facts === 'object' ? facts : {}
-  return validTimezone(src.timezone) || validTimezone(fp.timezone) || validTimezone(inbound.timezone) || ''
+  return (
+    validTimezone(src.timezone) ||
+    validTimezone(fp.timezone) ||
+    validTimezone(mp.timezone) ||
+    validTimezone(inbound.timezone) ||
+    ''
+  )
 }
 
 export function buildZeroBillingText(
@@ -930,11 +938,13 @@ export function personaTemplateVars({
     keep_dynamic_boundary: ['official', 'official_full', OFFICIAL_303_PRESET].includes(preset),
     main_prompt_303: () =>
       isPresetGuidanceEnabled(compat, preset)
-        ? renderOfficial303MainPrompt({ cwd: env?.cwd, entrypoint })
+        ? renderOfficial303MainPrompt({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
         : OFFICIAL_303_HARNESS,
     harness_303: OFFICIAL_303_HARNESS,
     guidance_303: () =>
-      isPresetGuidanceEnabled(compat, preset) ? renderOfficial303Guidance({ cwd: env?.cwd, entrypoint }) : '',
+      isPresetGuidanceEnabled(compat, preset)
+        ? renderOfficial303Guidance({ cwd: env?.cwd, memoryDir: env?.memoryDir, entrypoint })
+        : '',
     env_303: () => (withEnv ? buildOfficial303Environment(env, { model: model || env?.modelId }) : ''),
     env_instructions_303: () =>
       withEnv && presetFlagEnabled(compat, 'persona_env_instructions_presets', preset)
@@ -997,13 +1007,38 @@ export function personaPreviewVars({ timezone = 'UTC', model = 'claude-sonnet-5'
 export function officialSystemEnvFromIdentity(identity = {}, modelId = '', facts = {}, { overwrite = false } = {}) {
   const src = identity && typeof identity === 'object' ? identity : {}
   const fp = src.fingerprint || {}
+  const mp = src.machine_profile && typeof src.machine_profile === 'object' ? src.machine_profile : null
   const inbound = facts && typeof facts === 'object' ? facts : {}
   const ws = resolveWorkstationProfile({
     id: src.vmId || src.id,
     kernel: src.kernel || '',
     fingerprint: fp,
+    machine_profile: mp,
   })
   if (overwrite) {
+    if (mp) {
+      const sep = mp.path_sep || (mp.os_family === 'win32' ? '\\' : '/')
+      const defaultCwd = mp.work_root ? `${mp.work_root}${sep}workspace` : ''
+      const resolvedCwd = sanitizeInboundCwd(inbound.cwd) || defaultCwd
+      const memoryDir =
+        mp.claude_config_dir && resolvedCwd
+          ? `${mp.claude_config_dir}${sep}projects${sep}${nativeCcProjectSlug(resolvedCwd)}${sep}memory${sep}`
+          : ''
+      return {
+        cwd: resolvedCwd,
+        memoryDir,
+        machineProfile: mp,
+        git: inbound.git === true,
+        shell: mp.shell || ws.shell,
+        platform: mp.platform_raw || mp.os_family || 'linux',
+        osVersion: mp.os_version || ws.os_version,
+        kernel: mp.os_family === 'linux' ? mp.linux_kernel || mp.kernel_release || '' : '',
+        osPretty: '',
+        modelId: modelId || 'claude-sonnet-5-5',
+        timezone: src.timezone || fp.timezone || mp.timezone || '',
+        locale: src.locale || fp.locale || mp.locale || inbound.locale || '',
+      }
+    }
     return {
       cwd: sanitizeInboundCwd(inbound.cwd),
       git: inbound.git === true,
@@ -1025,8 +1060,8 @@ export function officialSystemEnvFromIdentity(identity = {}, modelId = '', facts
     osVersion: inbound.osVersion || '',
     kernel: inbound.kernel || '',
     modelId: modelId || 'claude-sonnet-5-5',
-    timezone: src.timezone || fp.timezone || '',
-    locale: src.locale || fp.locale || inbound.locale || '',
+    timezone: src.timezone || fp.timezone || mp?.timezone || '',
+    locale: src.locale || fp.locale || mp?.locale || inbound.locale || '',
   }
 }
 

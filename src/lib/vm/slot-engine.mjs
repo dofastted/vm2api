@@ -57,6 +57,44 @@ export function isNativeMultisessionCaps(caps) {
   return Array.isArray(caps) && caps.includes('native_multisession_v51')
 }
 
+export function isSlotMachineProfileCaps(caps) {
+  return Array.isArray(caps) && caps.includes('slot_machine_profile_v1')
+}
+
+function parseCragSemverTuple(raw) {
+  const m = String(raw ?? '')
+    .trim()
+    .match(/^v?(\d+)\.(\d+)\.(\d+)/)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3])]
+}
+
+/**
+ * Capability/version gate for `run/kernel.json` `machine_profile` & 3-OS
+ * `telemetry.identity` fields (protects `crag-v2 <= 5.0.0` kernels that may
+ * reject unknown keys or expect legacy `dmi_dir`).
+ */
+export function supportsSlotMachineProfileKernel({ manifest = null, capabilities = null, version = null } = {}) {
+  const caps = Array.isArray(capabilities)
+    ? capabilities
+    : Array.isArray(manifest?.capabilities)
+      ? manifest.capabilities
+      : null
+  if (isSlotMachineProfileCaps(caps)) return true
+  const rawVer =
+    version ??
+    manifest?.software_version ??
+    manifest?.version ??
+    manifest?.crag_version ??
+    manifest?.kernel_version ??
+    manifest?.release_version ??
+    ''
+  const tuple = parseCragSemverTuple(rawVer)
+  if (!tuple) return false
+  const [maj, min, pat] = tuple
+  return maj > 5 || (maj === 5 && (min > 0 || pat >= 2))
+}
+
 /**
  * Native CRAG v3+ kernel where the official Claude CLI / Headless Bridge owns
  * outbound beta & header assembly. Recognizes both legacy 3.1.24 TUI queue

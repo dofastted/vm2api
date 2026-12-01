@@ -3008,3 +3008,69 @@ test('slotEpoch explicit threading, count_tokens 4-module isolation, and SSE spl
     .join('')
   assert.equal(assembledText, `Commit ${rawSha} at /Users/realdev/work/demo/src/index.js`)
 })
+
+test('M3: prepareWorkerPayload derives x-claude-code-session-id ONCE so CLI hop header === body metadata.user_id.session_id', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+
+  const profile = deriveSlotMachineProfile({
+    accountUuid: 'acct-m3-single-derive-1',
+    email: 'm3@example.com',
+    osFamily: 'darwin',
+    pepper: 'test-pepper-m3',
+  })
+  const vm = {
+    id: 'vm-m3-cli-hop',
+    dataplane: 'wrap',
+    claude: { account_uuid: 'acct-m3-single-derive-1' },
+    machine_profile: profile,
+  }
+  const rawCallerSession = 'aaaaaaaa-1111-4222-8333-444444444444'
+  const expectedD1 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: rawCallerSession,
+    vmId: vm.id,
+    slotEpoch: 0,
+  })
+  const body = {
+    model: 'claude-sonnet-4-6',
+    max_tokens: 128,
+    metadata: {
+      user_id: JSON.stringify({
+        device_id: profile.device_id,
+        account_uuid: 'acct-m3-single-derive-1',
+        session_id: expectedD1,
+      }),
+    },
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const identity = {
+    deviceId: profile.device_id,
+    machineId: profile.machine_id,
+    callerSessionId: expectedD1,
+    fingerprint: { locale: 'en_US.UTF-8' },
+  }
+  const prepared = prepareWorkerPayload({
+    body,
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli)',
+      'x-app': 'cli',
+      'x-claude-code-session-id': rawCallerSession,
+    },
+    exec: { vmId: vm.id, homeDir: '/tmp/vm-m3-nonexistent', vm },
+    identity,
+    routing: {},
+    cliHop: true,
+    cragPrint: false,
+    officialTraffic: true,
+    slotEpoch: 0,
+  })
+  const headerSid = prepared.headers['x-claude-code-session-id']
+  const bodyMeta = JSON.parse(prepared.gated.metadata.user_id)
+  assert.equal(headerSid, expectedD1, 'CLI hop x-claude-code-session-id must NOT be double-derived')
+  assert.equal(
+    headerSid,
+    bodyMeta.session_id,
+    'outbound header x-claude-code-session-id must equal body metadata.user_id.session_id',
+  )
+})
