@@ -59,13 +59,11 @@ test('saving gemini.pool.circuit_* changes how Gemini environments trip', async 
   })
   const saved = { ...unitCircuit }
   const env = 'gemini:env-config'
-  const vm = 'vm-config'
   t.after(() => {
     unitCircuit.failureThreshold = saved.failureThreshold
     unitCircuit.openMs = saved.openMs
     unitCircuit.clearScope('gemini:')
     unitCircuit.reset(env)
-    unitCircuit.reset(vm)
     fs.rmSync(root, { recursive: true, force: true })
   })
   const t0 = Date.now()
@@ -79,17 +77,15 @@ test('saving gemini.pool.circuit_* changes how Gemini environments trip', async 
   unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).reason, 'circuit_open')
   assert.equal(unitCircuit.view(env, t0).open_until, t0 + 5_000)
-  unitCircuit.recordFailure(vm, t0)
-  assert.equal(unitCircuit.inspect(vm, t0).ok, true, 'Claude pool.circuit_failure_threshold still applies')
 
   unitCircuit.reset(env)
   await runtime.persistRoutingPatch({ gemini: { pool: { circuit_failure_threshold: 0 } } })
   for (let i = 0; i < 5; i++) unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).ok, true)
 
-  // A Claude-only save must not drop the Gemini scope back to Claude's numbers.
-  await runtime.persistRoutingPatch({ pool: { circuit_failure_threshold: 1 } })
+  // A pool-only save strips retired Claude circuit_* and leaves Gemini scope untouched.
+  const patchRes = await runtime.persistRoutingPatch({ pool: { circuit_failure_threshold: 1 } })
+  assert.equal('circuit_failure_threshold' in (patchRes.routing?.pool || {}), false)
   unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).ok, true)
-  assert.equal(unitCircuit.view(vm, t0).threshold, 1)
 })

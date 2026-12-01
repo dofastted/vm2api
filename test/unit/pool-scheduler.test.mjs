@@ -11,7 +11,6 @@ import {
   adoptProviderResponseHeaders,
   opaque429Tracker,
   poolOverloadedError,
-  sessionCircuitDedupe,
   vmTimeoutTracker,
 } from '../../src/lib/pool/failover-runner.mjs'
 import {
@@ -281,7 +280,6 @@ test('FailoverRunner helper exports remain intact and legacy sessionTails is per
 
   assert.equal(typeof vmTimeoutTracker.recordTimeout, 'function')
   assert.equal(typeof opaque429Tracker.record, 'function')
-  assert.equal(typeof sessionCircuitDedupe.clear, 'function')
 })
 
 // ---------------------------------------------------------------------------

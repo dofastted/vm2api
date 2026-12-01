@@ -46,8 +46,6 @@ import {
 import { initializeSlotSeedFiles } from './slot-seed.mjs'
 import { slotHost } from './slot-host.mjs'
 import { pushKernelSelection } from '../cluster/remote-slot-files.mjs'
-import { accountIdOf } from '../pool/pool-scheduler.mjs'
-import { unitCircuit } from '../pool/unit-circuit.mjs'
 import { clearRustHealthCache } from '../transport/kernel-router.mjs'
 import { rustKernelHealth, rustKernelReachable } from '../transport/rust-kernel-client.mjs'
 
@@ -562,7 +560,7 @@ export async function installKernelTargets({
             watchdog?.reset?.(target.id)
             clearRustHealthCache(target.id)
             poolScheduler?.healthCache?.delete?.(target.id)
-            unitCircuit.reset(accountIdOf(running, projectRoot))
+            poolScheduler?.unrestVmNode?.(running?.id || target.id)
           }
           const switchKernel = async () => {
             phase = 'kernel_operation_persist_failed'

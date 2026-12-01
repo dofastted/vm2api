@@ -13,6 +13,7 @@ import {
   mirrorWorkerCredentialsToVm,
   markVmAuthCooldown,
   clearVmAuthCooldown,
+  clearRecoverableVmCooldown,
   markVmRestriction,
   clearVmQuotaRestriction,
 } from '../oauth/oauth-credentials.mjs'
@@ -48,8 +49,6 @@ const WAIT_TIMEOUT_MAX_MS = 120000
 
 export const QUEUE_MAX_MIN = 1
 export const QUEUE_MAX_MAX = 999
-export const CIRCUIT_THRESHOLD_MAX = 20
-export const CIRCUIT_OPEN_MIN_MS = 1000
 
 /** routing.pool defaults (shared by panel & routing-runtime normalization). */
 export const DEFAULT_POOL_ROUTING = Object.freeze({
@@ -58,8 +57,6 @@ export const DEFAULT_POOL_ROUTING = Object.freeze({
   max_subagents_per_session: null,
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
-  circuit_failure_threshold: 3,
-  circuit_open_ms: 30000,
   session_affinity_first: false,
   fresh_account_isolation_ms: 0,
 })
@@ -87,14 +84,11 @@ function sessionLimit(value, min) {
   return Number.isInteger(value) && value >= min && value <= 20 ? value : null
 }
 
-function circuitSetting(value, fallback, min, max) {
-  if (!Number(value)) return fallback
-  return clampNumber(value, fallback, min, max)
-}
-
 export function normalizePoolRouting(pool = {}) {
   const next = { ...(pool && typeof pool === 'object' ? pool : {}) }
   delete next.max_waiters_per_account
+  delete next.circuit_failure_threshold
+  delete next.circuit_open_ms
   next.strategy = next.strategy === 'fill' ? 'fill' : 'balanced'
   next.max_primary_sessions = sessionLimit(next.max_primary_sessions, 1)
   next.max_subagents_per_session = sessionLimit(next.max_subagents_per_session, 0)
@@ -114,18 +108,6 @@ export function normalizePoolRouting(pool = {}) {
   next.fallback_wait_timeout_ms = clampWaitTimeoutMs(
     next.fallback_wait_timeout_ms,
     DEFAULT_POOL_ROUTING.fallback_wait_timeout_ms,
-  )
-  next.circuit_failure_threshold = circuitSetting(
-    next.circuit_failure_threshold,
-    DEFAULT_POOL_ROUTING.circuit_failure_threshold,
-    1,
-    CIRCUIT_THRESHOLD_MAX,
-  )
-  next.circuit_open_ms = circuitSetting(
-    next.circuit_open_ms,
-    DEFAULT_POOL_ROUTING.circuit_open_ms,
-    CIRCUIT_OPEN_MIN_MS,
-    Number.MAX_SAFE_INTEGER,
   )
   return next
 }
@@ -464,7 +446,6 @@ export class PoolScheduler extends EventEmitter {
     this.maintenanceStopped = false
     this.lastUsed = new Map()
     this.unitCircuit = unitCircuit
-    if (runtimeRepo) this.unitCircuit.bindRepo(runtimeRepo)
   }
 
   _resolvePgPool() {
@@ -1215,6 +1196,44 @@ export class PoolScheduler extends EventEmitter {
     notifyDbTablesMutated(['accounts', 'account_runtime'])
   }
 
+  async _rollbackCooldownPgAsync(pgPool, accountId, { vmId, model = null, reason = null } = {}) {
+    const nowIso = new Date().toISOString()
+    const effectiveVmId = vmId || accountId
+    if (model) {
+      const cur = await pgPool.query('SELECT model_states_json FROM account_runtime WHERE account_id = $1', [accountId])
+      const models = parseJsonSafe(cur?.rows?.[0]?.model_states_json, {}) || {}
+      if (!models[model]) return
+      if (reason && models[model].reason && models[model].reason !== reason) return
+      delete models[model]
+      await pgPool.query(
+        `UPDATE account_runtime
+        SET vm_id = COALESCE($2, vm_id), model_states_json = $3, updated_at = $4
+        WHERE account_id = $1`,
+        [accountId, effectiveVmId, JSON.stringify(models), nowIso],
+      )
+    } else {
+      await pgPool.query(
+        `UPDATE accounts
+        SET
+          vm_id = COALESCE($2, vm_id),
+          temp_unschedulable_until = NULL,
+          temp_unschedulable_reason = NULL,
+          updated_at = $4
+        WHERE id = $1
+          AND ($3::text IS NULL OR temp_unschedulable_reason IS NULL OR temp_unschedulable_reason = $3::text)
+          AND COALESCE(temp_unschedulable_reason, '') !~* 'oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|oauth_no_refresh'`,
+        [accountId, effectiveVmId, reason || null, nowIso],
+      )
+      await pgPool.query(
+        `UPDATE account_runtime
+        SET status = 'ready', updated_at = $2
+        WHERE account_id = $1 AND status = 'cooldown'`,
+        [accountId, nowIso],
+      )
+    }
+    notifyDbTablesMutated(['accounts', 'account_runtime'])
+  }
+
   async flushHealthWrites() {
     if (this.maintenanceStopped || (!this.runtimeRepo && !this._resolvePgPool())) return
     const quietMs = Math.max(0, Number(this.heartbeatQuietWindowMs) || 0)
@@ -1259,11 +1278,6 @@ export class PoolScheduler extends EventEmitter {
         await this._clearExpiredPgAsync(pgPool, now)
       } else {
         await this.runtimeRepo?.clearExpired?.(now)
-      }
-      if (typeof this.stickyRouter?.purgeExpiredAsync === 'function') {
-        await this.stickyRouter.purgeExpiredAsync(now)
-      } else {
-        await this.stickyRouter?.repo?.purgeExpired?.(now)
       }
       this.lastCleanupAt = now
     }
@@ -1354,10 +1368,14 @@ export class PoolScheduler extends EventEmitter {
   }
 
   releaseSticky(bound, stickyKey, stickyKeys) {
-    const keys = Array.isArray(stickyKeys) && stickyKeys.length ? stickyKeys : stickyKey ? [stickyKey] : []
-    for (const key of keys) this.stickyRouter?.unbind?.(key)
-    if (bound?.vmId && this.schedulerRuntime?.deleteSticky) {
+    if (!this.schedulerRuntime?.deleteSticky) return
+    if (bound?.vmId) {
       void this.schedulerRuntime.deleteSticky({ node_key: formatNodeKey('claude_vm', bound.vmId) }).catch(() => {})
+      return
+    }
+    const keys = Array.isArray(stickyKeys) && stickyKeys.length ? stickyKeys : stickyKey ? [stickyKey] : []
+    for (const key of keys) {
+      void this.schedulerRuntime.deleteSticky({ scope_kind: 'session', session_id: key }).catch(() => {})
     }
   }
 
@@ -1365,8 +1383,9 @@ export class PoolScheduler extends EventEmitter {
     if (!accountId && !vmId) return 0
     if (vmId && this.schedulerRuntime?.deleteSticky) {
       void this.schedulerRuntime.deleteSticky({ node_key: formatNodeKey('claude_vm', vmId) }).catch(() => {})
+      return 1
     }
-    return this.stickyRouter?.unbindByAccount?.({ accountId, vmId }) || 0
+    return 0
   }
 
   effectiveMaxConcurrency(vm, account, fallback = 2) {
@@ -1577,6 +1596,64 @@ export class PoolScheduler extends EventEmitter {
       } catch {}
     }
     this.healthCache.delete(candidate.vmId)
+  }
+
+  /** Roll back speculative local cooldown state (e.g. on Rust PoisonAbort). */
+  rollbackCooldown(candidate, { model = null, reason = null } = {}) {
+    if (!candidate?.accountId && !candidate?.vmId) return false
+    const accountId = candidate.accountId || candidate.vmId
+    const normModel = model ? normalizeModel(model) : null
+    this._lastWrittenHeartbeats.delete(accountId)
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const prev = this._pgRuntimeStateCache.get(accountId)
+      if (prev) {
+        if (normModel) {
+          const models = { ...(prev.model_states || {}) }
+          if (models[normModel] && (!reason || !models[normModel].reason || models[normModel].reason === reason)) {
+            delete models[normModel]
+            this._pgRuntimeStateCache.set(accountId, { ...prev, model_states: models })
+          }
+        } else {
+          const isGrantRevoke =
+            /oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|oauth_no_refresh/i.test(
+              String(prev.cooldown_reason || ''),
+            )
+          if (!isGrantRevoke && (!reason || !prev.cooldown_reason || prev.cooldown_reason === reason)) {
+            this._pgRuntimeStateCache.set(accountId, {
+              ...prev,
+              status: prev.status === 'cooldown' ? 'ready' : prev.status,
+              cooldown_until: null,
+              cooldown_reason: null,
+            })
+          }
+        }
+      }
+      void this._rollbackCooldownPgAsync(pgPool, accountId, {
+        vmId: candidate.vmId,
+        model: normModel,
+        reason,
+      }).catch(() => {})
+    } else {
+      this.runtimeRepo?.rollbackCooldown?.(accountId, {
+        vmId: candidate.vmId,
+        model: normModel,
+        reason,
+      })
+    }
+    if (this.projectRoot && candidate.vmId) {
+      try {
+        const file = vmJsonPath(this.projectRoot, candidate.vmId)
+        if (isAuthCooldownReason(reason)) {
+          clearVmAuthCooldown(file)
+          this._vmAuthCooldownActive.delete(candidate.vmId)
+        } else if (!normModel) {
+          clearRecoverableVmCooldown(file)
+        }
+      } catch {}
+    }
+    this.healthCache.delete(candidate.vmId)
+    return true
   }
 
   notifyCapacity() {

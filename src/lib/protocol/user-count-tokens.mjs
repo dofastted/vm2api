@@ -132,13 +132,10 @@ export async function peekCurrentAccount({
   const platform = detected.ok ? detected.platform : undefined
   const identity = resolveInboundIdentity({ inbound, body: inbound, headers: req?.headers || {} })
   const stickyKey =
-    (platform === 'anthropic' && identity.sessionId && stickyRouter?.sessionPoolKeys
-      ? stickyRouter.sessionPoolKeys(req, inbound, {
-          sessionId: identity.sessionId,
-          deviceId: identity.deviceId,
-          migrate: false,
-        }).stickyKey
-      : stickyRouter?.extractPoolKey?.(req, inbound, { platform })) || null
+    (stickyRouter?.config?.enabled !== false
+      ? (platform === 'anthropic' && identity.sessionId && stickyRouter?.canonicalSessionKey?.(identity.sessionId)) ||
+        stickyRouter?.extractPoolKey?.(req, inbound, { platform })
+      : null) || null
   if (!poolScheduler?.peekAccount) {
     return { ok: false, code: 'no_eligible_accounts' }
   }

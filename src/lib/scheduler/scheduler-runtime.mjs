@@ -1113,6 +1113,7 @@ export class SchedulerRuntime {
   #activePenaltiesCache = null
   #activePenaltiesInflight = null
   #activePenaltiesObserved = false
+  #liveStickyBindings = new Map()
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -1242,6 +1243,50 @@ export class SchedulerRuntime {
         const client = getCacheRuntime()?.client
         client?.invalidate?.({ prefixes: [AUX_CACHE_PREFIX], broadcast: true })?.catch?.(() => {})
       } catch {}
+    }
+  }
+
+  #stickyMapKey(binding) {
+    return `${binding?.scope_kind || ''}\0${binding?.pool_id || ''}\0${binding?.model_family || ''}\0${binding?.identity_id || ''}`
+  }
+
+  #applyStickyCacheBatch(batch) {
+    for (const s of batch?.sticky_upserts || []) {
+      const nodeKey = s.node_key || formatNodeKey(s.node_type, s.node_id)
+      this.#liveStickyBindings.set(this.#stickyMapKey(s), {
+        ...s,
+        node_key: nodeKey,
+      })
+    }
+    for (const d of batch?.sticky_deletes || []) {
+      this.#liveStickyBindings.delete(this.#stickyMapKey(d))
+    }
+  }
+
+  #pruneStickyCache(filter = {}) {
+    if (filter.allowAll || filter.all) {
+      this.#liveStickyBindings.clear()
+      return
+    }
+    const nodeKey =
+      filter.node_key || (filter.node_type && filter.node_id ? formatNodeKey(filter.node_type, filter.node_id) : null)
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      if (filter.pool_id && b.pool_id !== String(filter.pool_id)) continue
+      if (filter.scope_kind && b.scope_kind !== String(filter.scope_kind)) continue
+      if (filter.model_family && b.model_family !== String(filter.model_family)) continue
+      if (filter.identity_id && String(b.identity_id || '') !== String(filter.identity_id)) continue
+      if (
+        filter.machine_id &&
+        !(
+          b.machine_id === String(filter.machine_id) ||
+          (b.scope_kind === 'machine' && b.identity_id === String(filter.machine_id))
+        )
+      ) {
+        continue
+      }
+      if (filter.session_id && !(b.scope_kind === 'session' && b.identity_id === String(filter.session_id))) continue
+      if (nodeKey && (b.node_key || formatNodeKey(b.node_type, b.node_id)) !== String(nodeKey)) continue
+      this.#liveStickyBindings.delete(k)
     }
   }
 
@@ -2636,6 +2681,10 @@ export class SchedulerRuntime {
       snapshot: schedSnap,
       riskAuditPolicy,
     })
+    this.#liveStickyBindings.clear()
+    for (const b of active_sticky_bindings) {
+      this.#liveStickyBindings.set(this.#stickyMapKey(b), b)
+    }
     const initial_telemetry = this.buildTelemetryBatch({ now, snapshot: schedSnap })
     return {
       controller_epoch: controllerEpoch,
@@ -2649,6 +2698,7 @@ export class SchedulerRuntime {
   }
 
   async #persistDrainBatch(batch) {
+    this.#applyStickyCacheBatch(batch)
     if (this.isStandby) return
     const touchedPenalties =
       (Array.isArray(batch?.penalty_upserts) && batch.penalty_upserts.length > 0) ||
@@ -3618,6 +3668,83 @@ export class SchedulerRuntime {
     return { ok: true, bindings, total: bindings.length }
   }
 
+  hasLiveStickyForNode(nodeKey, now = Date.now()) {
+    const want = String(nodeKey || '').trim()
+    if (!want) return false
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      const expiresAt = Number(b?.expires_at_ms || 0)
+      if (expiresAt <= now) {
+        this.#liveStickyBindings.delete(k)
+        continue
+      }
+      const key = b.node_key || formatNodeKey(b.node_type, b.node_id)
+      if (key === want) return true
+    }
+    return false
+  }
+
+  async stickyStats({ includeSessions = false, routingConfig = null, limit = 1000 } = {}) {
+    const now = Date.now()
+    const queryLimit = includeSessions ? Number(limit) || 1000 : Math.max(Number(limit) || 1000, 10_000)
+    let bindings
+    try {
+      const res = await this.querySticky({ limit: queryLimit })
+      bindings = Array.isArray(res?.bindings) ? res.bindings : []
+      if (bindings.length < queryLimit) {
+        this.#liveStickyBindings.clear()
+        for (const b of bindings) {
+          if (Number(b?.expires_at_ms || 0) > now) {
+            this.#liveStickyBindings.set(this.#stickyMapKey(b), {
+              ...b,
+              node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            })
+          }
+        }
+      }
+    } catch {
+      bindings = [...this.#liveStickyBindings.values()]
+    }
+    const sessions = {}
+    let activeSessions = 0
+    let activeMachines = 0
+    let totalHits = 0
+    for (const b of bindings) {
+      if (Number(b?.expires_at_ms || 0) <= now) continue
+      totalHits += Number(b.hits) || 0
+      if (b.scope_kind === 'machine') {
+        activeMachines += 1
+        continue
+      }
+      if (b.scope_kind === 'session') {
+        activeSessions += 1
+        if (includeSessions) {
+          const key = `${b.model_family || 'default'}:${b.identity_id}`
+          sessions[key] = {
+            vm_id: b.node_id,
+            node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            pool_id: b.pool_id,
+            model_family: b.model_family,
+            bound_at: b.bound_at_ms,
+            last_seen: b.last_seen_ms,
+            expires_at: b.expires_at_ms,
+            hits: b.hits,
+            generation: b.generation,
+            stood_in: Boolean(b.stood_in),
+          }
+        }
+      }
+    }
+    return {
+      enabled: routingConfig?.sticky?.enabled !== false,
+      mode: routingConfig?.sticky?.mode || 'conversation',
+      source: 'rust_scheduler',
+      active_sessions: activeSessions,
+      active_machines: activeMachines,
+      total_hits: totalHits,
+      sessions,
+    }
+  }
+
   async deleteSticky(filter = {}, opts = {}) {
     const rustFilter = {}
     if (filter.pool_id) rustFilter.pool_id = String(filter.pool_id)
@@ -3675,6 +3802,8 @@ export class SchedulerRuntime {
         }
       }
     }
+
+    this.#pruneStickyCache(filter)
 
     return {
       ok: true,

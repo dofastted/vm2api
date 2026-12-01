@@ -323,29 +323,40 @@ test('GPT vm detail exposes codex_health and hides Claude kernel/official_cc', a
   })
 })
 
-test('VM list exposes the Claude unit circuit and reset closes it', async (t) => {
-  const { unitCircuit } = await import('../../src/lib/pool/unit-circuit.mjs')
+test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unrests the Rust node', async (t) => {
   const { resetVmCircuit } = await import('../../src/lib/admin/panel-api.mjs')
   const project = tmpDir()
-  t.after(() => {
-    unitCircuit.reset('acct-circuit')
-    fs.rmSync(project, { recursive: true, force: true })
-  })
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
   writeVm(project, { id: 'vm-c1', name: 'c1', claude: { account_uuid: 'acct-circuit' } })
   writeVm(project, { id: 'vm-x1', name: 'x1', platform: 'openai', family: 'codex' })
-  for (let i = 0; i < unitCircuit.failureThreshold; i++) unitCircuit.recordFailure('acct-circuit')
   const cfg = { paths: { project } }
-  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig: {} })
+  const until = Date.now() + 45_000
+  const nodePenalties = new Map([['vm-c1', { until, reason: 'upstream_500', ladder_step: 2 }]])
+  const unrested = []
+  const poolScheduler = {
+    nodePenalties: () => nodePenalties,
+    unrestVmNode: (vmId) => {
+      unrested.push(vmId)
+      nodePenalties.delete(vmId)
+      return true
+    },
+  }
+  const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), poolScheduler, routingConfig: {} })
   const claude = listed.data.items.find((item) => item.id === 'vm-c1')
   assert.equal(claude.circuit.state, 'open')
+  assert.equal(claude.circuit.source, 'rust_scheduler')
   assert.equal(claude.circuit.account_id, 'acct-circuit')
-  assert.ok(claude.circuit.open_until > Date.now())
+  assert.equal(claude.circuit.failures, 2)
+  assert.equal(claude.circuit.open_until, until)
   assert.equal(listed.data.items.find((item) => item.id === 'vm-x1').circuit, null)
 
-  const reset = resetVmCircuit({ cfg, id: 'vm-c1' })
+  const reset = resetVmCircuit({ cfg, poolScheduler, id: 'vm-c1' })
   assert.equal(reset.ok, true)
+  assert.deepEqual(unrested, ['vm-c1'])
+  assert.equal(reset.data.unrested, true)
   assert.equal(reset.data.circuit.state, 'closed')
   assert.equal(reset.data.circuit.failures, 0)
+  assert.equal(reset.data.circuit.source, 'rust_scheduler')
   assert.equal(resetVmCircuit({ cfg, id: 'nope' }).status, 404)
 })
 

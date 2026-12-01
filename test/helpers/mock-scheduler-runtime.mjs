@@ -1,6 +1,5 @@
 import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-hours.mjs'
 import { codexSlotAllowsModel } from '../../src/lib/pool/codex-slot-pool.mjs'
-import { openAIAccountHold } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 
@@ -319,7 +318,7 @@ export function createMockSchedulerRuntime({
         if (allowedSet && !allowedSet.has(key) && !allowedSet.has(v.id)) return false
         if (excluded.has(key) || excluded.has(v.id)) return false
         if (unschedulableNodes.has(key)) return false
-        if (openAIAccountHold(v.id, ts) || heldVms.has(v.id) || heldVms.has(key)) return false
+        if (heldVms.has(v.id) || heldVms.has(key)) return false
         return true
       })
       if (!scoped.length) {
