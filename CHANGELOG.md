@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.001 — 2026-12-01 · Claude 池：上游已确认完整终态后，客户端晚到的断开不再把请求改记成取消
+
+- **`FailoverRunner` 拿到结果后，只在“结果没有确认完整终态”时才因 abort 记 499（#2374，Refs #2369；作者 dofastted，Codex 施工、我复核并退回过一次）**：
+  - **问题**（读源码并用用例复现，报告者现场我没有复现）：`src/lib/pool/failover-runner.mjs` 在 `await` 拿到本次尝试的结果后，只要此刻 `signal.aborted` 就把请求和 attempt 记成 `499 / cancelled`，不看结果本身是否已经是完整终态。客户端（例如读到 `message_stop` 就关流的中继）在上游已经成功结束的同一时刻断开，这次请求就被记成取消，已观察到的 usage 和 `200 / verified` 都丢了。
+  - **改动**（读自合并后的代码）：新增 `shouldCancelAttempt(result, signal)`：结果自带 `clientCancelled` / `terminalState: 'cancelled'` 仍是取消；`signal.aborted` 时，只有结果 `ok !== false` 且 `isCompleteAssistantMessage(result)`（沿用现成的完整助手消息判定）才忽略这次晚到的 abort，保留 `200 / verified`、usage，租约按 `ok` 释放、结算一次。唯一改动点是结果回收处那一行判断。
+  - **没有改**：没有确认终态的 abort 仍是 499；`ok:false` 的结果、上游已观察到的拒绝（例如 400）不被改写；异常路径（`isAbortErr`）的取消语义、选号阶段的 `selection_cancelled`、其它 runner、计费金额逻辑。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`failover-runner` 117/117（新增 9 个用例：3 个“晚到 abort 仍保持 200 / verified”，6 个对照保持原行为）；`npm run test:ci` 13 个文件 233/233；37 个引用相关函数的测试文件整批 863/865，2 个失败在 `origin/dev` 基线同样失败（`routing-runtime-load` 的一例只在 `--network none` 容器里失败，`scoped-intercept-session` 的 `Claude scoped intercept reaches upstream` 是 `dev` 上已有的红用例、不在 `test:ci`）。撤掉源码补丁后 3 个用例变红，四处手破各被拦下。
+  - **已知边界**：
+    - **只修 Claude 池（`FailoverRunner`）这条路径**。走 API 渠道（`runApiInference`）的请求是另一条路径，不在这个版本里，由 #2370 单独处理。
+    - 验证只到 runner 边界（注入的 `callAttempt` 模拟“流已提交、收尾时 signal 已 abort”）：断言 attempt 记录、租约 commit / release、`markSuccess` 各一次；没有真实 HTTP 连接、没有真实 Claude，也没有跑到计费库核对扣款次数与金额。
+    - 报告者在他自己的下游分支上遇到的问题，没有在他的环境验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.000 — 2026-12-01 · 默认钉选 CRAG 5.0.0（授权字段 AAD 绑定与兼容桥），版本号进入 1.5 线
 
 - **版本号**：按你的指示，从含 CRAG 5.0.0 与 CRAGGemini 0.5 的版本起，vm2api 版本号进入 `1.5.x`，补丁位三位补零（`1.5.000`、`1.5.001`…；仓库历史上本来就有 `v1.4.005` 这类补零 tag）。我核对过：`release.yml` 只校验 tag 等于 `VERSION`；`install.sh` 的 tag 正则 `^v[0-9]+\.[0-9]+\.[0-9]+$` 和按 `sort -k2,2n -k3,3n` 取最新 tag 都认 `1.5.000`；面板与前端的版本比较用 `Number.parseInt(x, 10)`，`1.5.000` 大于 `1.4.329`、`1.5.001` 大于 `1.5.000`。CRAGGemini 0.5.11 已在 1.4.326 钉选。
