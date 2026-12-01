@@ -1323,6 +1323,7 @@ export function createHandleProtocol(deps) {
     }
     if (typeof res?.on === 'function') res.on('finish', wrapped)
     else if (typeof res?.once === 'function') res.once('finish', wrapped)
+    return wrapped
   }
 
   async function handleProtocol(req, res, protocol, pathName, routeMeta = null) {
@@ -1338,6 +1339,12 @@ export function createHandleProtocol(deps) {
       if (req && typeof req === 'object') {
         if ('rawBodyBytes' in req) req.rawBodyBytes = null
         if ('rawBody' in req) req.rawBody = null
+      }
+      // The client can hang up before `finish` fires (a relay closes as soon as it reads the terminal event);
+      // `writableFinished` is no evidence either way once the socket is gone. The handler returned normally, so
+      // the record is final: persist it instead of dropping a billed request. The callback runs at most once.
+      if (!threw && typeof logCtx?._persistLogOnGone === 'function' && (res?.destroyed || res?.closed)) {
+        logCtx._persistLogOnGone()
       }
       settleProtocolLogOnExit(res, logCtx, threw)
     }
@@ -1390,7 +1397,7 @@ export function createHandleProtocol(deps) {
     }
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
-    onResponseFinishOnce(res, () => {
+    logCtx._persistLogOnGone = onResponseFinishOnce(res, () => {
       try {
         const usage = logBag.usage || {}
         toolPruneAttempt?.commit({

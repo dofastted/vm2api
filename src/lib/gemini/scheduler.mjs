@@ -53,7 +53,7 @@ import {
   RECOVERABLE_GEMINI_SEAT_CODES,
 } from './subscription.mjs'
 import { PLATFORM_SCOPE, geminiEnvMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode } from '../core/errors.mjs'
+import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode, sanitizeErrorDetailsForLog } from '../core/errors.mjs'
 import { AttemptCoordinator } from '../pool/unit-decision.mjs'
 import { classifyUpstreamResult, shouldContinue } from '../pool/upstream-error-policy.mjs'
 import {
@@ -74,7 +74,9 @@ const DEFAULT_CONCURRENCY = 20
 const POLL_MS = 250
 const TURN_MS = 300_000
 const STREAM_TURN_MS = 300_000
-const THINKING_COMMIT_GRACE_MS = 15_000
+const THINKING_COMMIT_GRACE_MS = 250
+const MAX_THINKING_COMMIT_GRACE_MS = 60_000
+const STREAM_SILENCE_GRACE_MS = 15_000
 const TOOL_CONTINUATION_TTL_MS = 10 * 60_000
 const TOOL_CONTINUATION_MAX = 2048
 const MAX_TRACKED_CONVERSATION_IDS = 32
@@ -128,6 +130,20 @@ function nextRecoveryConversationId(baseScopedId, avoidSet = null, startEpoch = 
 function normalizeConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
   if (Number.isSafeInteger(value) && value >= 1 && value <= MAX_CONCURRENCY) return value
   return Number.isSafeInteger(fallback) && fallback >= 1 && fallback <= MAX_CONCURRENCY ? fallback : DEFAULT_CONCURRENCY
+}
+
+function resolveThinkingCommitGraceMs(explicitValue) {
+  if (typeof explicitValue === 'number' && Number.isFinite(explicitValue)) {
+    return explicitValue < 0 ? -1 : Math.min(MAX_THINKING_COMMIT_GRACE_MS, Math.round(explicitValue))
+  }
+  const envRaw = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+    const parsed = Number(envRaw.trim())
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(MAX_THINKING_COMMIT_GRACE_MS, Math.round(parsed))
+    }
+  }
+  return THINKING_COMMIT_GRACE_MS
 }
 
 const FAILURES = {
@@ -443,6 +459,32 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
   if (!err.upstreamReason && streamError?.reason) err.upstreamReason = streamError.reason
   if (streamError?.code) err.upstreamCode = streamError.code
   return err
+}
+
+function createStreamSilenceWatchdog(response, pool = DEFAULT_GEMINI_ROUTING.pool, graceMs = STREAM_SILENCE_GRACE_MS) {
+  const firstByteMs = pool?.first_byte_timeout_ms ?? DEFAULT_GEMINI_ROUTING.pool.first_byte_timeout_ms
+  const idleMs = pool?.idle_timeout_ms ?? DEFAULT_GEMINI_ROUTING.pool.idle_timeout_ms
+  let timer
+  const arm = (timeoutMs) => {
+    clearTimeout(timer)
+    // Leave time for the payload to report its own deadline through the same
+    // error mapper. Only silence is bounded; active streams have no time limit.
+    timer = setTimeout(() => {
+      response.destroy(
+        mapStreamFailure({
+          status: 504,
+          code: 'idle_timeout',
+          reason: 'idle_timeout',
+          message: FAILURES.gemini_inference_timeout[1],
+        }),
+      )
+    }, timeoutMs + graceMs)
+  }
+  arm(Math.max(firstByteMs, idleMs))
+  return {
+    activity: () => arm(idleMs),
+    clear: () => clearTimeout(timer),
+  }
 }
 
 function parseGoDurationMs(raw) {
@@ -1237,7 +1279,9 @@ async function consumePassthroughStreamResponse(
     signal,
     startedAt = null,
     now = () => Date.now(),
-    thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
+    thinkingCommitGraceMs = undefined,
+    streamPoolPolicy,
+    streamSilenceGraceMs,
   },
 ) {
   const timing = createStreamTiming(Number.isFinite(startedAt) ? startedAt : now())
@@ -1276,7 +1320,10 @@ async function consumePassthroughStreamResponse(
   let wireAbnormalFinish = null
   let sawChunk = false
   let committed = false
-  let firstThinkingAt = 0
+  const effectiveThinkingCommitGraceMs = resolveThinkingCommitGraceMs(thinkingCommitGraceMs)
+  let firstThinkingAt = null
+  let thinkingFlushTimer = null
+  let streamClosed = false
   let streamError = null
   let sawVisibleText = false
   let sawImage = false
@@ -1404,19 +1451,45 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const clearThinkingFlushTimer = () => {
+    if (thinkingFlushTimer !== null) {
+      clearTimeout(thinkingFlushTimer)
+      thinkingFlushTimer = null
+    }
+  }
+
   const flushCommit = () => {
+    clearThinkingFlushTimer()
     if (!wantStream) return
     if (!committed) {
       committed = true
-      for (const f of pendingFrames) onRawSseFrame?.(f)
-      pendingFrames.length = 0
+      const frames = pendingFrames.splice(0, pendingFrames.length)
+      for (const f of frames) onRawSseFrame?.(f)
       onCommit?.()
     }
+  }
+
+  const armThinkingFlushTimer = (delayMs) => {
+    if (thinkingFlushTimer !== null || streamClosed || committed || streamError || sawFinish || signal?.aborted) return
+    // Keep ref-ed (never .unref()) so Node 22 never drops an active thinking flush wait;
+    // deterministically cleared on commit, error, terminal frame, abort, and stream exit.
+    thinkingFlushTimer = setTimeout(() => {
+      thinkingFlushTimer = null
+      if (streamClosed || committed || streamError || sawFinish || signal?.aborted) return
+      try {
+        flushCommit()
+      } catch (err) {
+        try {
+          response.destroy(err)
+        } catch {}
+      }
+    }, delayMs)
   }
 
   const pushDownstreamFrame = (frameText, { isTerminal = false, substantive = false, isThinking = false } = {}) => {
     if (!wantStream || !frameText) return
     if (isTerminal) {
+      clearThinkingFlushTimer()
       terminalFrames.push(frameText)
       return
     }
@@ -1429,11 +1502,14 @@ async function consumePassthroughStreamResponse(
       flushCommit()
       return
     }
-    if (isThinking) {
+    if (isThinking && effectiveThinkingCommitGraceMs >= 0) {
       const ts = now()
-      if (!firstThinkingAt) firstThinkingAt = ts
-      if (thinkingCommitGraceMs >= 0 && ts - firstThinkingAt >= thinkingCommitGraceMs) {
+      if (firstThinkingAt === null) firstThinkingAt = ts
+      const elapsed = Math.max(0, ts - firstThinkingAt)
+      if (elapsed >= effectiveThinkingCommitGraceMs) {
         flushCommit()
+      } else {
+        armThinkingFlushTimer(effectiveThinkingCommitGraceMs - elapsed)
       }
     }
   }
@@ -2634,15 +2710,22 @@ async function consumePassthroughStreamResponse(
     })
   }
 
-  const splitter = createSseFrameSplitter(handleFrame)
+  const splitter = createSseFrameSplitter((rawFrame) => {
+    handleFrame(rawFrame)
+    if (streamError || sawFinish) clearThinkingFlushTimer()
+  })
   const onAbort = () => {
+    streamClosed = true
+    clearThinkingFlushTimer()
     try {
       response.destroy()
     } catch {}
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
     for await (const chunk of response) {
+      silenceWatchdog.activity()
       signal?.throwIfAborted()
       if (!sawChunk) {
         sawChunk = true
@@ -2666,6 +2749,9 @@ async function consumePassthroughStreamResponse(
       throw err
     }
   } finally {
+    streamClosed = true
+    clearThinkingFlushTimer()
+    silenceWatchdog.clear()
     signal?.removeEventListener('abort', onAbort)
   }
 
@@ -3136,6 +3222,8 @@ async function consumeStreamResponse(
     onEarlyStop = null,
     startedAt = null,
     now = () => Date.now(),
+    streamPoolPolicy,
+    streamSilenceGraceMs,
   },
 ) {
   const decoder = createGeminiEventDecoder({ fallbackModel: model })
@@ -3202,8 +3290,10 @@ async function consumeStreamResponse(
     } catch {}
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  const silenceWatchdog = createStreamSilenceWatchdog(response, streamPoolPolicy, streamSilenceGraceMs)
   try {
     for await (const chunk of response) {
+      silenceWatchdog.activity()
       if (earlyStopped) break
       signal?.throwIfAborted()
       if (!sawChunk) {
@@ -3229,6 +3319,7 @@ async function consumeStreamResponse(
       throw err
     }
   } finally {
+    silenceWatchdog.clear()
     signal?.removeEventListener('abort', onAbort)
   }
   const result = collector.result()
@@ -3364,6 +3455,8 @@ export function createGeminiScheduler({
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
+  streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
+  thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
   directClient = undefined,
   initialEnvironments = null,
@@ -4045,7 +4138,7 @@ export function createGeminiScheduler({
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
-      thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
+      thinkingCommitGraceMs = defaultThinkingCommitGraceMs,
       onEvent = null,
     }) {
       const rt = resolveSchedulerRuntime(callSchedulerRuntime)
@@ -4987,6 +5080,8 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 thinkingCommitGraceMs,
+                streamPoolPolicy: policy.pool,
+                streamSilenceGraceMs,
               })
               activeInfer = null
             } else if (streamResponse) {
@@ -4998,6 +5093,8 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                streamPoolPolicy: policy.pool,
+                streamSilenceGraceMs,
                 onEvent: (event) => {
                   const committed = onEvent?.(event)
                   if (typeof committed === 'boolean') {
@@ -5568,18 +5665,19 @@ export function createGeminiScheduler({
                   ? 'quota'
                   : classifiedPolicy.scope || 'upstream'
             const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
+            const attemptResult = {
+              upstreamStatus: attemptUpstreamStatus,
+              errorScope,
+              action,
+              cooldownUntil: classifiedPolicy.cooldownUntil ?? null,
+              downstreamCommitted: emittedOutput,
+              terminalState: willRetryOrFailover ? 'failed_retryable' : 'failed',
+              usage: error?.usage || null,
+              ttftMs: error?.timing?.ttftMs ?? null,
+              latencyMs: attemptLatencyMs,
+            }
             try {
-              attemptsRepoRef?.complete?.(requestId, attempts, {
-                upstreamStatus: attemptUpstreamStatus,
-                errorScope,
-                action,
-                cooldownUntil: classifiedPolicy.cooldownUntil ?? null,
-                downstreamCommitted: emittedOutput,
-                terminalState: willRetryOrFailover ? 'failed_retryable' : 'failed',
-                usage: error?.usage || null,
-                ttftMs: error?.timing?.ttftMs ?? null,
-                latencyMs: attemptLatencyMs,
-              })
+              attemptsRepoRef?.complete?.(requestId, attempts, attemptResult)
             } catch {}
             attemptRecords.push({
               attempt_no: attempts,
@@ -5631,10 +5729,49 @@ export function createGeminiScheduler({
                   { signal },
                 )
               } catch (switchErr) {
+                // Diagnostic failures must not replace the error already chosen for the client.
+                const recordSwitchFailure = (exitError, errorCode = 'scheduler_switch_failed') => {
+                  if (signal?.aborted || exitError?.name === 'AbortError' || exitError?.code === 'ABORT_ERR') return
+                  const switchStatus = Number.isInteger(exitError?.status) ? exitError.status : null
+                  // Use the existing diagnostic allowlist; never persist a raw proxy URL.
+                  const errorDetails = sanitizeErrorDetailsForLog({
+                    source: 'scheduler_switch',
+                    upstream_code: exitError?.code,
+                    reason: switchStatus == null ? null : `switch_error_status_${switchStatus}`,
+                    root_cause:
+                      typeof exitError?.message === 'string'
+                        ? exitError.message.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[REDACTED_URL]')
+                        : null,
+                  })
+                  try {
+                    attemptsRepoRef?.complete?.(requestId, attempts, {
+                      ...attemptResult,
+                      action: 'stop',
+                      terminalState: 'failed',
+                      errorCode,
+                      errorDetails,
+                    })
+                  } catch {}
+                  try {
+                    console.error(
+                      JSON.stringify({
+                        event: 'gemini-scheduler-switch-failed',
+                        request_id: requestId,
+                        attempt_no: attempts,
+                        node_key: currentNodeKey,
+                        account_id: accountKey,
+                        switch_error_code: errorDetails?.upstream_code ?? null,
+                        switch_error_status: switchStatus,
+                      }),
+                    )
+                  } catch {}
+                }
                 if (switchErr instanceof SchedulerUnavailableError || switchErr?.code === 'scheduler_unavailable') {
+                  recordSwitchFailure(switchErr, 'scheduler_unavailable')
                   throw switchErr
                 }
                 if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
+                  recordSwitchFailure(switchErr, switchErr.code)
                   throw attachAttemptMeta(known(switchErr))
                 }
                 const isTerminalSwitch =
@@ -5644,6 +5781,7 @@ export function createGeminiScheduler({
                     switchErr.code === 'poison_abort' ||
                     switchErr.code === 'pool_forbidden')
                 if (isTerminalSwitch) {
+                  recordSwitchFailure(switchErr, switchErr.code)
                   throw switchErr
                 }
                 // Anthropic parity: when no alternate free node is available, fall back to a
@@ -5670,13 +5808,22 @@ export function createGeminiScheduler({
                     )
                   } catch (reErr) {
                     if (reErr instanceof SchedulerUnavailableError || reErr?.code === 'scheduler_unavailable') {
+                      recordSwitchFailure(reErr, 'scheduler_unavailable')
                       throw reErr
                     }
                     if (reErr instanceof SchedulerApiError) {
-                      if (reErr.code === 'gemini_quota_exhausted') throw attachAttemptMeta(known(reErr))
-                      if (reErr.code === 'poison_abort' || reErr.status === 422) throw reErr
+                      if (reErr.code === 'gemini_quota_exhausted') {
+                        recordSwitchFailure(reErr, reErr.code)
+                        throw attachAttemptMeta(known(reErr))
+                      }
+                      if (reErr.code === 'poison_abort' || reErr.status === 422) {
+                        recordSwitchFailure(reErr, reErr.code)
+                        throw reErr
+                      }
+                      recordSwitchFailure(reErr)
                       throw lastError
                     }
+                    recordSwitchFailure(reErr)
                     throw reErr
                   }
                   activeLeaseId = reacquired.lease_id
@@ -5687,8 +5834,10 @@ export function createGeminiScheduler({
                   continue
                 }
                 if (switchErr instanceof SchedulerApiError) {
+                  recordSwitchFailure(switchErr)
                   throw lastError
                 }
+                recordSwitchFailure(switchErr)
                 throw switchErr
               }
               excludedNodeKeys.add(currentNodeKey)

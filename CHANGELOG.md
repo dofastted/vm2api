@@ -1,5 +1,118 @@
 # Changelog
 
+## 1.5.004 — 2026-12-01 · Codex：`stood_in` 溢出的会话补建粘性账本，并给存量主槽绑定续期
+
+- **Codex `stood_in` 溢出路径：没有有效主槽绑定时补建 `sticky_sessions`，已有主槽绑定时限频续期（#2377，作者 Gooda-git，外部贡献者；我验收）**：
+  - **问题**（读 PR 与源码，真实 Codex 槽位我没有复现）：多优先级 OpenAI / Codex 池里，高优先级槽位满载溢出时，Rust 调度器把绑定标成 `stood_in` 并持续续期 `scheduler_sticky_bindings`；而 `handle-codex.mjs` 在 `activeStoodIn` 为真时一律不写 `sticky_sessions`，`StickyRouter.resolve()` 又只读不续期。结果有两种：会话首轮就 `stood_in`，或长会话跨过 24h 后 `sticky_sessions` 先过期，之后每一轮 `resolve()` 都是 `null`，出站 `session_id` / `prompt_cache_key` 每轮重铸，上游缓存只能命中公共前缀；另外 `StickyRepo.get()` 不过滤过期行，同槽 `bind()` 又没有传 `replaceSession`，过期行里的旧 `session_id` 会被复用。
+  - **改动**（读自合并后的 `src/lib/protocol/handle-codex.mjs`）：请求开始时记录各粘性键是否已有有效绑定（`hadLiveHomeAtStart`）。没有有效绑定时（首次 `stood_in` 溢出，或原记录已过期）按当前槽位与新出站会话建账，并显式 `replaceSession` 覆盖过期行；同一次请求内首跳失败后换槽，账本会更新到最终成功的槽位。请求开始时已有有效主槽绑定时，保持原主槽 `vm_id` / `session_id` / `generation` 不被覆盖（跨槽仍走 `codex-borrow` 稳定派生），并在 TTL 已消耗到 `min(60s, ttl / 2)` 时原地续期。
+  - **没有改**：协议、配置、数据库迁移、`StickyRouter` 本身、Rust 调度器。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，在合入最新 `dev` 的树上：`npm run test:ci` 13 个文件 239/239；63 个引用 `handle-codex` / `sticky-router` 的测试文件整批 1305 个用例、1298 通过，失败的 4 个文件都与本改动无关（`scoped-intercept-session` 与 `issue-1776-active-usage-reconcile` 在 `dev` 基线同样失败，`routing-runtime-load` 与 `routing-redaction-budget` 只在 `--network none` 容器里失败）。新增 4 个用例（首次 `stood_in` 建账并跨轮复用出站会话、过期行被替换不复活旧会话、跨日 `stood_in` 原主槽限频续期、首跳失败后账本落到成功槽位）并入既有的 `handle-codex.test.mjs`；换回合并前的 `handle-codex.mjs` 后 4 个全部变红；我独立做的 6 处手破里 4 处被拦下。
+  - **已知边界**：
+    - 手破里有 **2 处没有被拦下**：续期去掉节流（每轮都写一次 `sticky_sessions`）仍全绿，所以“最多每 `min(60s, ttl / 2)` 续期一次”这个性能性质没有用例证明；另一处续期时改 `replaceSession` / `allowMove` 是等价变更，不算缺口。
+    - 续期时读的是 `StickyRouter._l1`（私有缓存）里的 `expires_at`，因为 `resolve()` 的返回值不带它；现在 `resolve()` 成功返回时 `_l1` 里一定有该项，不会漏续，但这是对私有字段的耦合，以后改缓存结构时要一起改。
+    - PG + Redis 后端下（`resolve()` 在 PG 模式 L1 未命中时返回 `null`，走 `resolveAsync`）`hadLiveHomeAtStart` 可能把“其实已有绑定”当成“没有”而重新建账，我没有构造这个场景。
+    - 没有真实 Codex 槽位、没有真实 Rust `stood_in` 溢出、没有上游缓存命中率数据，没有 `ph24`。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.003 — 2026-12-01 · Gemini 直通流：思考帧的提交宽限由 15s 收紧到 250ms，并补真实冲刷定时器
+
+- **`consumePassthroughStreamResponse` 的 `THINKING_COMMIT_GRACE_MS` 默认从 `15_000` 改为 `250`，并增加真实 `setTimeout` 冲刷定时器（#2382；作者 dofastted，另一个会话施工、我验收）**：
+  - **问题**（读 PR 与源码，我没有真机 TTFT 数据）：CRAGGemini 自身已有预提交的思考缓冲，Node 这边再叠一层 15s 宽限，形成第二次首字冻结；而且旧实现只在收到**下一条**思考帧时才比较 `ts - firstThinkingAt`，没有定时器，上游发出一条思考帧后沉默，已缓冲的帧一直不提交。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：默认宽限 `250ms`；`armThinkingFlushTimer` 用真实 `setTimeout`（不 `unref`），宽限满后按原顺序冲刷缓冲帧并提交，在提交、流错误、终态帧、客户端中止、流退出时清除；新增环境变量 `KIN_GEMINI_THINKING_COMMIT_GRACE_MS`（`0` 即时提交，上限 `60000`，非法值回落默认 `250`）和 `createGeminiScheduler({ thinkingCommitGraceMs })` 注入点；显式负值仍表示关闭“思考提前提交”。
+  - **行为取舍（请注意）**：只要上游思考超过 250ms，思考帧就会先提交给客户端。提交之后才出现的“未声明 / 不允许的工具调用”（`gemini_inference_invalid_output`）、瞬时 SSE 错误、空 STOP，都不能再静默换号（调度策略对已提交的流是 `stop`，原因 `downstream_committed_or_incomplete`）。15s 宽限当初（#2121）就是为这类预提交切号加的；PR 里“仍保持未提交”只在 250ms 窗口内成立。这是首字延迟换预提交切号覆盖面，没有线上数据衡量哪边更值。**要恢复旧行为：设置 `KIN_GEMINI_THINKING_COMMIT_GRACE_MS=15000`。**
+  - **没有改**：旧的非直通路径 `src/lib/gemini/routes.mjs` 里的 `15_000` 常量、`subscription.mjs`、`scripts/gemini-host.py`、`deploy/payload.json`、Rust `scheduler/`、前端。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，在合入最新 `dev` 的树上：`gemini-native-tool-contract` 150/150（新增 8 个真实时钟用例：4 协议默认 250ms 定时冲刷、预提交错误 / 空终态取消定时器并切号、正文 / 中止 / 传输错误清理、环境变量覆盖，并用 `async_hooks` 断言没有定时器泄漏、都保持 `ref`）；`npm run test:ci` 13 个文件 239/239；37 个引用 Gemini 调度器的测试文件整批 583 个用例，6 个失败都落在 4 个缺 `python3` 的文件（容器无 python，本机重跑通过）。我独立做了 5 处手破：默认值改回 15_000、不 arm 定时器各让 5 个用例变红，忽略环境变量让 1 个变红。
+  - **已知边界**：
+    - 手破里有 **2 处没有被拦下**：`finally` 里的 `clearThinkingFlushTimer()`，以及定时器回调里的 `committed / streamError / sawFinish / aborted` 守卫。其它路径本来就清定时器，这两处是重复的兜底，没有独立用例证明必要。
+    - 没有真实 `craggemini` / `agy` 进程，没有真机 TTFT 数据，没有 `ph24`；未验证 ARM64。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。**升级后 Gemini 思考类请求的提交时机会变（见上）**；是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.002 — 2026-12-01 · API 渠道：客户端读到终态事件就断开时，不再报错丢请求日志行
+
+- **API 渠道（`runApiInference`）流式请求：客户端或中继在读到终态事件时断开，处理函数不再抛 `aborted`，`usage_logs` 保留这条已完成请求的一行（#2381，Refs #2370；作者 dofastted，我实现——Codex 的沙箱不能监听本地 socket，复现不了）**：
+  - **问题**（用真实 HTTP 服务、真实 socket 的用例复现；报告者现场我没有复现）：Claude Messages 与 OpenAI Responses 两种上游的流，客户端读到终态事件（`message_stop` / `response.completed`）就断开时，上游响应随之被销毁，读流抛出的 `aborted` / `ECONNRESET` 一路冒出 `handleProtocol`（修复前用例里 `thrown` 为 `['aborted']`）；另一方面日志行只在响应的 `finish` 事件上落盘，响应已 close 而没有 `finish` 时，这条已完成、已计费的请求在 `usage_logs` 里没有行。
+  - **改动**（读自合并后的代码）：(1) `src/lib/pool/api-protocol.mjs` 新增 `readLinesUntilAbort`：只有 `signal.aborted` 且错误是 `AbortError` / `ECONNRESET` / `ABORT_ERR` / `ERR_STREAM_PREMATURE_CLOSE` 时才吞掉读流错误，Claude 与 Responses 两个读流点都改用它，其余读错误照旧抛出；(2) `src/lib/protocol/handle-protocol.mjs`：`onResponseFinishOnce` 返回它的一次性包装函数并登记为 `logCtx._persistLogOnGone`，`handleProtocol` 的 `finally` 里，处理函数正常返回且 `res.destroyed || res.closed` 时调用它落盘；包装函数只触发一次，正常 `finish` 与这里不会重复写行。
+  - **没有改**：计费金额与 `bill` 判定、状态码 / 错误码、重试与冷却判定、`FailoverRunner`（Claude 池那条路径在 1.5.001 已修）。终态前真正断开的流（`ok:true`、`terminalState:'incomplete'`）仍记 `incomplete`、保持原有计费口径，只保证它不被重试、不丢行、不被记成 `verified`。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`api-channel-routing` 45/45（新增 6 个用例，Claude Messages 与 OpenAI Responses 各 3 个：读完整个响应、读到终态事件就断开、终态前被切断；断言 `usage_logs` 恰好一行，终态后断开为 `200 / verified` 且 token 与上游一致，上游只被请求 1 次）；`npm run test:ci` 13 个文件 239/239；74 个关联测试文件整批 1488 个用例、1474 通过，4 个失败文件都与本改动无关（`pg-log-writer` 与 `scoped-intercept-session` 在 `origin/dev` 基线同样失败；`gemini-host` 在容器里缺 `python3`、本机通过；`bench-20k` 换成 HEAD 版源码后同样失败）。用 HEAD 版源码跑新用例，6 个里 4 个变红；手破“去掉落盘调用”与“不再吞 abort 读错误”各让 4 个变红。
+  - **已知边界**：
+    - **`res.destroyed` 先于 `close` 事件的竞态没有被用例拦下**：把条件 `res.destroyed || res.closed` 改成只看 `res.closed`，测试仍全绿，我保留了 `destroyed`，但没有确定性用例覆盖它。
+    - 真实计费库的扣款次数与金额没有核对（这次不改计费）；上游是真实 unix-socket SSE 桩，不是真实 Claude / OpenAI 中继；没有 `ph24`。
+    - Responses 经 `handleCodexProtocol` 委派的 Codex 槽位路径与这里不是同一入口，没有覆盖。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.001 — 2026-12-01 · Claude 池：上游已确认完整终态后，客户端晚到的断开不再把请求改记成取消
+
+- **`FailoverRunner` 拿到结果后，只在“结果没有确认完整终态”时才因 abort 记 499（#2374，Refs #2369；作者 dofastted，Codex 施工、我复核并退回过一次）**：
+  - **问题**（读源码并用用例复现，报告者现场我没有复现）：`src/lib/pool/failover-runner.mjs` 在 `await` 拿到本次尝试的结果后，只要此刻 `signal.aborted` 就把请求和 attempt 记成 `499 / cancelled`，不看结果本身是否已经是完整终态。客户端（例如读到 `message_stop` 就关流的中继）在上游已经成功结束的同一时刻断开，这次请求就被记成取消，已观察到的 usage 和 `200 / verified` 都丢了。
+  - **改动**（读自合并后的代码）：新增 `shouldCancelAttempt(result, signal)`：结果自带 `clientCancelled` / `terminalState: 'cancelled'` 仍是取消；`signal.aborted` 时，只有结果 `ok !== false` 且 `isCompleteAssistantMessage(result)`（沿用现成的完整助手消息判定）才忽略这次晚到的 abort，保留 `200 / verified`、usage，租约按 `ok` 释放、结算一次。唯一改动点是结果回收处那一行判断。
+  - **没有改**：没有确认终态的 abort 仍是 499；`ok:false` 的结果、上游已观察到的拒绝（例如 400）不被改写；异常路径（`isAbortErr`）的取消语义、选号阶段的 `selection_cancelled`、其它 runner、计费金额逻辑。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`failover-runner` 117/117（新增 9 个用例：3 个“晚到 abort 仍保持 200 / verified”，6 个对照保持原行为）；`npm run test:ci` 13 个文件 233/233；37 个引用相关函数的测试文件整批 863/865，2 个失败在 `origin/dev` 基线同样失败（`routing-runtime-load` 的一例只在 `--network none` 容器里失败，`scoped-intercept-session` 的 `Claude scoped intercept reaches upstream` 是 `dev` 上已有的红用例、不在 `test:ci`）。撤掉源码补丁后 3 个用例变红，四处手破各被拦下。
+  - **已知边界**：
+    - **只修 Claude 池（`FailoverRunner`）这条路径**。走 API 渠道（`runApiInference`）的请求是另一条路径，不在这个版本里，由 #2370 单独处理。
+    - 验证只到 runner 边界（注入的 `callAttempt` 模拟“流已提交、收尾时 signal 已 abort”）：断言 attempt 记录、租约 commit / release、`markSuccess` 各一次；没有真实 HTTP 连接、没有真实 Claude，也没有跑到计费库核对扣款次数与金额。
+    - 报告者在他自己的下游分支上遇到的问题，没有在他的环境验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.000 — 2026-12-01 · 默认钉选 CRAG 5.0.0（授权字段 AAD 绑定与兼容桥），版本号进入 1.5 线
+
+- **版本号**：按你的指示，从含 CRAG 5.0.0 与 CRAGGemini 0.5 的版本起，vm2api 版本号进入 `1.5.x`，补丁位三位补零（`1.5.000`、`1.5.001`…；仓库历史上本来就有 `v1.4.005` 这类补零 tag）。我核对过：`release.yml` 只校验 tag 等于 `VERSION`；`install.sh` 的 tag 正则 `^v[0-9]+\.[0-9]+\.[0-9]+$` 和按 `sort -k2,2n -k3,3n` 取最新 tag 都认 `1.5.000`；面板与前端的版本比较用 `Number.parseInt(x, 10)`，`1.5.000` 大于 `1.4.329`、`1.5.001` 大于 `1.5.000`。CRAGGemini 0.5.11 已在 1.4.326 钉选。
+- **钉选 CRAG v5.0.0，并发布对应的 payload release `payload-2026.12.01-crag-5.0.0`（#2371，作者 dofastted）**：
+  - **背景**：内核 5.0.0 已构建好，也已经在 `ph24` 的 KVM 槽上线（据内核仓指引），但 GitHub 上没有对应的 payload release，新装和面板“从 Release 装”仍拉 4.0.5。
+  - **5.0.0 是什么**（据内核仓 `docs/CRAG-5.0.0-GUIDE.md`，我没有审内核源码）：4.0.5 业务线 + 授权字段 AAD 绑定与兼容桥（`Claims::version`：1 = legacy AAD，2 = bound AAD；`crag-auth` 默认签 legacy，存量授权不设失效日，不需要用户重兑）+ crate 级定向 VMP + fat LTO；`kernel_generation=5`；密钥零轮换（issuer `9dbb4bc2…b902`、payload `835451e2…333a` 与 4.0.5 相同）。
+  - **改动**（读自合并后的代码）：`deploy/payload.json` 的 `crag_release` 改为 `payload-2026.12.01-crag-5.0.0`，并更新 5 条会变的记录（`crag-v2` 加载器、`crag-v2.payload.enc`、`manifest.json`、`unpack-note.md`、`crag-v2-licensed-amd64.tar.gz`）的资产名 / 大小 / sha256；`CRAG_PINNED_RELEASES` 新增 5.0.0 为推荐条目，4.0.5 改标“历史·建议改用 5.0.0”。claude 2.1.321、LICENSE、公钥、`kernel.json.example`、`LICENSES.txt`、`kin-kernel-crag` 与 4.0.5 逐字节相同。新增一条测试：加载器 / 加密载荷 / manifest 三个带版本号的资产名必须和 `crag_release` 的版本一致（原有测试只比对 tag、tarball、manifest 摘要，漏改一个资产名拦不住）。
+  - **payload release**：`payload-2026.12.01-crag-5.0.0` 是 prerelease、`--latest=false`，12 个资产，和 4.0.5 同一组合；先建草稿，12 个资产在 GitHub 上的大小 / 状态 / sha256 与本地逐个相等才公开。**没有覆写任何已发布的 payload 资产**，4.0.5 及更早的 release 原样保留。
+  - **验证**：同一份归档解包后 `crag-v2 --version` = `5.0.0-native-v4`，GLIBC 最高 2.34，`manifest.sha256` 8 项逐项相符，`verifyCragV2Tree ok:true`，换错 payload / issuer 密钥 id 被拒；按 `fetch-payload.mjs` 默认路径同样的公开下载 URL，`payload.json` 里 11 条 CRAG 记录逐个下载，大小与 sha256 11/11 相符；Node 22 容器加真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233，`kernel-catalog` 48/48；八处手破（大小 / 摘要各改一位、`crag_release` 退回、资产名漏改、4.0.5 仍标“推荐”等）各被测试拦下。
+  - **运行环境证据（每种一行）**：KVM 客机（`ph24`，`crag-debian13`）——据内核仓指引与你的说明，7/7 个 KVM 槽经 `restart_crag` 热重载到 5.0.0 且健康，**我没有登录核对**；Docker 槽——没有运行证据；custom-os 客机——没有运行证据；新装 / 面板安装 / `install.sh upgrade` 拉包路径——只验证了公开下载，没有真正跑安装流程。
+  - **已知边界**：
+    - **默认升级会把活跃 CRAG 槽同步到 5.0.0**：`install.sh` 的 `SYNC_WRAP` 默认为 1（见 LESSONS 里 4.0.0 那次的记录）。在没有 Docker / custom-os 运行证据的环境，升级前请先用金丝雀槽确认。
+    - **授权兼容边界**：vm2api 的 `crag-license.mjs` 只认授权 `version 1`（旧 AAD）。`crag-auth` 默认签 legacy，所以现在兼容；**在 vm2api 支持 version 2 之前，不要把 `crag-auth` 的 `CRAG_WRAP_DEFAULT` 切成 `bound`，也不要让客户端带 `x-crag-wrap: 2` 去换新授权**，否则 vm2api 会拒绝这些授权（`CRAGL1` / `CRAGS1`）。内核仓指引称“`CRAGS1` 席位签发固定 bound”，但源码里固定 Bound 的入口只在测试里，HTTP 入口按 `x-crag-wrap` 选档，我没有用真实 `crag-auth` 实例核对，未证实。
+    - 载荷的实际解密与授权激活需要 vault 里的密钥，我没有碰；依据是摘要链、`verifyCragV2Tree` 和你的 `ph24` 验证。
+    - 内核仓里的 5.0.0 源码 release（`v5.0.0`）仍未打。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `crag_release` 与 5 条 CRAG 记录）；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署；升级时的 `SYNC_WRAP` 影响见上。
+
+## 1.4.329 — 2026-12-01 · Gemini 换号失败后，attempt 记录写入真实结局并打日志
+
+- **`switchNode` 失败且请求随即失败退出时，把结局写回那条 attempt 记录，并打一条结构化日志（#2366，Refs #2289；作者 dofastted，Codex 施工、我评审并退回过一次）**：
+  - **问题**（读源码得出，报告者现场我没有复现）：`src/lib/gemini/scheduler.mjs` 在调用 `switchNode` 之前就把本次尝试写成 `action=failover`、`terminal_state=failed_retryable`（并且没有传 `errorCode` / `errorDetails`）。如果随后的换号请求失败（非终态 `SchedulerApiError`），而同账号短重试又被禁止（本地工具契约失败，例如 `undeclared_tool_call`，就是这种），代码会原样重抛原来的 502，不写日志，也不更新记录——记录于是停在“打算换号、结果没有第 2 次”，也就是 #2289 报告者看到的“`attempt_count=1`、`failover`、`failed_retryable`、没有 #2”。
+  - **改动**（读自合并后的代码）：在 `switchNode` 失败且不会再有第 2 次尝试的各个出口（非终态错误、终态 422 / 403 / `poison_abort` / `pool_forbidden`、配额耗尽、调度器不可用、其它异常，以及同账号重试后重新 acquire 失败的各出口）抛出前，带全量原字段再 `complete` 一次：`action=stop`、`terminal_state=failed`、`error_code=scheduler_switch_failed`（出口上已有更具体的 code 时用它），`error_details_json` 经现有 `sanitizeErrorDetailsForLog` 白名单带 `source=scheduler_switch`、`upstream_code`、`reason=switch_error_status_<N>` 和去掉 URL 后截断的 `root_cause`；同时打一条 `gemini-scheduler-switch-failed` 日志（`request_id`、`attempt_no`、`node_key`、`account_id`、switch 错误码与状态，不含错误文案和代理 URL）。**客户端取消不算换号失败**（`signal` 已中止、`AbortError`、`ABORT_ERR`）：不写回、不打日志。
+  - **没有改**：返回给客户端的错误码 / 状态 / 文案（本地工具契约失败仍是 502 `upstream_empty_stream`）；`canSwitchToOther` / `canSameAccountTransient` 的判定、重试预算、冷却、健康惩罚、尝试次数；`request-attempts-repo.mjs` 与 `pg-log-writer.mjs` 的 SQL、sanitizer 白名单；成功换号或同账号重试成功进入第 2 次尝试的路径（首条记录仍是 `failover` / `failed_retryable`）。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233，`gemini-native-tool-contract` 整个文件 142/142（新增 18 个用例，用真实内存 SQLite 仓储断言落盘的行）；28 个关联测试文件里无 `python3` 的 4 个文件在本机重跑 64/64。真实 PostgreSQL 18.7 上用探针验证了第二次写入在同批次和跨批次都会覆盖 `action` / `terminal_state` / `error_code` / `error_details_json` 并保留首次写入的字段，没有 PG 21000。撤掉源码补丁后 14 个用例变红，七处手破各被拦下。
+  - **已知边界**：
+    - **只补可观测性**：这个版本不改任何重试行为，也不声称解决了报告者的 502；报告者现场一直没能复现，我不知道他那三条是不是走了这条路径。已经写成 `failover` 的历史记录不会被回写。
+    - 换号失败频繁时，每次出口会多打一行 `console.error`，没有估算量级，也没有限流。
+    - 面板对 `action=stop` 加 `scheduler_switch_failed` 的显示我没有看截图；`src` / `web` / `test` / `docs` 里没有发现依赖“这类记录 `action` 恒为 `failover`”的消费者。
+    - PG 探针是一次性的，不是入库测试（PG 用例需要外置 PG）。同一 PG 下 `pg-log-writer.test.mjs` 里有 1 个既有失败 `PG migrations 011 and 012 …`（断言最后一个迁移是 012，现在是 013；`origin/dev` 基线同样失败，不需要 PG 也会红，来自 `292743b1f`），与本版无关，后续单独修。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.4.328 — 2026-12-01 · Gemini 流在响应头之后长时间无字节时由 Node 取消，停滞的流不再无限占住会话门禁
+
+- **Gemini SSE 读流循环增加 Node 侧“静默”看门狗（#2361，Refs #2288；作者 dofastted，Codex 施工、我复核）**：
+  - **问题**：直连客户端的 `timeoutMs` 计时器在收到 200 + `text/event-stream` 响应头时就被清掉，`scheduler.mjs` 里两个读流循环（`consumePassthroughStreamResponse`、`consumeStreamResponse`）也没有任何 Node 侧计时；池策略 `first_byte_timeout_ms` / `idle_timeout_ms` 只作为 `gatewayPolicy` 下传给载荷，Node 自己不执行。载荷或桥在发完响应头后停滞（连接不关、不再出字节）时，Node 会一直等下去，而 Rust 同会话门禁的租约由 `scheduler-client.mjs` 每 30s 续租，门禁因此被一直占住，同会话的后续请求各等 `session_queue_timeout_ms`（默认 60s）后返回 429 `session_queue_timeout`。这是 #2288 里“一条 934 秒的工具调用占住门禁”的一个可证实的缺口；**那条请求是不是停滞流、是不是就因为这个缺口，我没有证实**。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：两个读流循环各接一个 `createStreamSilenceWatchdog`：收到任何 chunk（包括 `: keepalive` 注释帧）就重置；响应头之后、首个 chunk 之前用 `max(first_byte_timeout_ms, idle_timeout_ms)`，之后用 `idle_timeout_ms`，再加 `STREAM_SILENCE_GRACE_MS = 15s` 宽限，让载荷自己上报的超时（带正确的错误映射）总是先触发。触发时 `response.destroy(mapStreamFailure({ status: 504, code: 'idle_timeout', … }))`，与载荷上报的 idle 超时同一形态（504 `gemini_inference_timeout`，`upstreamReason=idle_timeout`），重试 / 换号 / 健康惩罚沿用既有分支，租约经既有 `finally` 路径释放。**只限制静默，不限制总时长**：持续有数据的长流不会被截断。宽限期可经 `createGeminiScheduler({ streamSilenceGraceMs })` 注入（测试用）。
+  - **没有改**：Rust 调度器、租约续租、`session_gate` 语义（同会话严格串行是调度器的架构不变量）、`direct-client.mjs`、正常结束 / 客户端中止 / 提前停止路径。
+  - **验证**：Node 22.23.5 容器 + 真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233；合并最新 `dev` 后 8 个相关测试文件 301/301；21 个关联测试文件里无 `python3` 的 4 个文件在本机重跑 64/64。新增 16 个用例（并入既有测试文件，`native=false/true` 各 8 个，全部用真实定时器）：停滞被取消且响应被销毁、租约只释放一次；每 80ms 一帧、总长超过 3 个 idle 窗口的长流完整结束；只有注释帧的长流不被取消；首字节前用 `max(first_byte, idle)`；仅响应头的静默被界定；载荷自己上报的超时先触发且错误不变；客户端中止与提前停止时定时器被清除，且所有定时器保持 ref。撤掉源码补丁后“停滞”“仅响应头静默”4 个用例变红，其余 12 个本来就绿，所以两侧都有覆盖；六处手破（活动不重置、首字节不计入、`clear` 不清定时器、状态改 502、不销毁响应、宽限不计入）各被拦下。
+  - **已知边界**：
+    - **行为变化**：载荷在响应头之后合法地静默超过 `idle_timeout_ms + 15s`（默认约 195s，池配置范围 100–600000ms）时，升级后会被 Node 以 504 `gemini_inference_timeout` 切断。CRAGGemini 0.5.x 自己是否强制 idle、思考期间是否发心跳，仓库里没有证据，我没有在真实载荷上验证；如果有载荷依赖更长的静默，需要调大池的 `idle_timeout_ms`。
+    - 这只补了“停滞流”的兜底：门禁本身仍没有总时长上限，续租也不检查推理进展；一条一直有字节的长请求仍可长时间占住门禁。
+    - **#2288 的主因（多个终端用户共用一个 key、首条消息相同被派生成同一个会话，再被同会话严格串行排队）没有改**，会话派生与门禁超时策略是调度器的架构取舍，仍在 issue 里由维护者决定；客户端带 `prompt_cache_key` / `conversation_id` 等显式会话标识可以规避。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.4.327 — 2026-12-01 · Gemini「未声明函数调用」的 502 错误里带上上游返回的函数名
+
+- **`undeclared_tool_call` 的错误信息追加 `rawName` / `cleanName`，有历史映射时再带 `wireName`（#2360，Refs #2289；作者 dofastted，Codex 施工、我复核并退回过一次）**：
+  - **问题**（来自 #2289 报告者 liu-collab 的现场，我没有复现）：上游返回本次请求没有声明的函数调用时，错误信息是固定的 `Upstream returned an undeclared function call.`，看不出是“上游凭空生成了一个函数调用”，还是“名字变体没匹配上”（大小写、`mcp__` 前缀、`gemini_ns:` 命名空间）。报告者明确同意带完整工具名。
+  - **改动**（读自合并后的代码，`src/lib/protocol/gemini-convert.mjs`）：message 变成 `Upstream returned an undeclared function call. rawName="…", cleanName="…"`，仅当该名字在历史映射里存在时追加 `, wireName="…"`。名字先去掉控制字符、格式字符和行 / 段分隔符，再按 JSON 转义；名字本身超过 120 个字符时截成 119 个字符加 `…`。原始名保存在模块私有的 `WeakMap` 里（键是 decoder 产生的事件对象），不给公共事件加字段；拿不到时回退到清洗后的名字。我用真实 HTTP 链路核对过：stream 与非 stream 的响应体里 `error.message` 都带这些名字，请求日志的 `error_message` 也带。
+  - **没有改**：状态码 502、`code`、`reason=undeclared_tool_call`、`localError`；`scheduler.mjs` 里按 `upstreamReason` 做的熔断 / 重试 / 健康惩罚分类；“首个未声明调用只发一次错误、之后的事件被忽略”的原流程（所以一个响应里有多个未声明调用时只报第一个）；`tool_choice=none` 的 `disallowed_tool_call` 路径。
+  - **验证**：Node 22 容器加真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233；27 个关联测试文件整批跑，其中 6 个文件共 12 个用例失败，全是容器环境（无 `python3`、只读挂载），这 6 个文件在有 `python3` 的本机重跑 73/73。新增 6 个用例（并入既有测试文件）；撤掉源码补丁后 4 个变红；六处手破（不清洗、不截断、`wireName` 总是追加、改掉 `reason`、`rawName` 漏进公共事件、首错后事件不再被忽略）各被拦下。
+  - **已知边界**：
+    - **只补了可观测性，没有修任何行为**。报告者在 1.4.308 上一直没能再复现，所以这个版本不解决他遇到的 502，只是下次出现时能看到名字。
+    - 响应体里的 `message` 变长，并且会带上上游返回的名字（可能是模型自己编的）；已做清洗和长度限制，但依赖 `message` 全文匹配的客户端要留意。
+    - 没有用真实 CRAGGemini 载荷或 `ph24` 验证；容器里缺 `python3` 的 6 个文件靠本机 Node 24 补跑，没有在 Node 22 加 `python3` 的组合下跑。
+    - **#2289 里“`failed_retryable` 却没有第二次尝试”不在这个版本**：我读代码发现 `action=failover` 在换号之前就写进了记录，换号失败且同账号重试被禁止时会原样重抛 502、不写日志；下一步单独补这条路径的可观测性，不改重试行为。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.4.326 — 2026-12-01 · 指纹重置不再破坏 CRAGM1 许可绑定，`installation_id` 写 36 字节，并钉选 CRAGGemini 0.5.11
 
 - **`fingerprint/reset` 保留顶层 `machine-id`，`installation_id` 不再带换行，钉选 `payload-2026.11.30-gemini-0.5.11`（#2353，作者 dofastted）**：

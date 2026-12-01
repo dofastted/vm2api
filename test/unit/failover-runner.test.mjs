@@ -1551,6 +1551,157 @@ test('aborted signal stops before another account is tried', async () => {
   assert.equal(scheduler.cooldowns.length, 0)
 })
 
+for (const { name, stream, toolUse } of [
+  { name: 'message_stop', stream: true },
+  { name: 'tool_use message_stop', stream: true, toolUse: true },
+  { name: 'non-stream assistant message', stream: false },
+]) {
+  test(`late client abort preserves completed ${name} and settles once`, async () => {
+    const scheduler = new Scheduler([candidate(1)])
+    const attempts = new Attempts()
+    const runtime = makeMockFailoverRuntime({ scheduler })
+    const releases = []
+    const commits = []
+    const settlements = []
+    const completions = []
+    const releaseLease = runtime.releaseLease.bind(runtime)
+    runtime.releaseLease = async (leaseId, payload) => {
+      releases.push({ leaseId, ...payload })
+      await releaseLease(leaseId, payload)
+    }
+    runtime.commitLease = async (leaseId) => commits.push(leaseId)
+    const complete = attempts.complete.bind(attempts)
+    attempts.complete = (...args) => {
+      completions.push(args)
+      complete(...args)
+    }
+    const controller = new AbortController()
+    const upstream = success()
+    if (stream) upstream.sawMessageStop = true
+    if (toolUse) {
+      upstream.body.stop_reason = 'tool_use'
+      upstream.body.content = [{ type: 'tool_use', id: 'tool_1', name: 'Read', input: { path: 'example.txt' } }]
+    }
+    const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts, schedulerRuntime: runtime })
+    const result = await runner.run({
+      requestId: `late-abort-${name}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      stream,
+      signal: controller.signal,
+      onAttempt: ({ result }) => settlements.push(result.body.usage),
+      callAttempt: ({ onCommit }) => {
+        onCommit()
+        controller.abort()
+        return upstream
+      },
+    })
+    assert.equal(result.status, 200)
+    assert.equal(result.ok, true)
+    assert.equal(result.finalState, 'verified')
+    assert.deepEqual(result.body, upstream.body)
+    assert.equal(result.attemptCount, 1)
+    assert.equal(attempts.items.length, 1)
+    assert.equal(attempts.items[0].terminalState, 'verified')
+    assert.deepEqual(attempts.items[0].usage, upstream.body.usage)
+    assert.equal(completions.length, 1)
+    assert.deepEqual(settlements, [upstream.body.usage])
+    assert.deepEqual(commits, ['mock-lease-1'])
+    assert.deepEqual(releases, [{ leaseId: 'mock-lease-1', outcome: 'ok', http_status: 200, tokens_used: 2 }])
+    assert.equal(scheduler.successes.length, 1)
+    assert.equal(scheduler.selectCalls, 1)
+  })
+}
+
+for (const { name, upstream } of [
+  {
+    name: 'unfinished assistant message',
+    upstream: {
+      ...success(),
+      terminalState: 'incomplete',
+      body: { ...success().body, stop_reason: null },
+    },
+  },
+  { name: 'explicit clientCancelled', upstream: { ...success(), sawMessageStop: true, clientCancelled: true } },
+  {
+    name: 'explicit cancelled terminalState',
+    upstream: { ...success(), sawMessageStop: true, terminalState: 'cancelled' },
+  },
+  {
+    name: 'upstream rejection returned after abort',
+    upstream: {
+      ok: false,
+      status: 400,
+      terminalState: 'rejected',
+      body: { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid request' } },
+    },
+  },
+  { name: 'failed result with message_stop', upstream: { ...success(), ok: false, sawMessageStop: true } },
+]) {
+  test(`late client abort still cancels ${name}`, async () => {
+    const scheduler = new Scheduler([candidate(1)])
+    const attempts = new Attempts()
+    const runtime = makeMockFailoverRuntime({ scheduler })
+    const releases = []
+    const releaseLease = runtime.releaseLease.bind(runtime)
+    runtime.releaseLease = async (leaseId, payload) => {
+      releases.push(payload)
+      await releaseLease(leaseId, payload)
+    }
+    let settlements = 0
+    const controller = new AbortController()
+    const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts, schedulerRuntime: runtime })
+    const result = await runner.run({
+      requestId: `late-abort-${name}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      stream: true,
+      signal: controller.signal,
+      onAttempt: () => settlements++,
+      callAttempt: ({ onCommit }) => {
+        onCommit()
+        controller.abort()
+        return upstream
+      },
+    })
+    assert.equal(result.status, 499)
+    assert.equal(result.finalState, 'cancelled')
+    assert.equal(result.body.error.code, 'client_cancelled')
+    assert.equal(attempts.items.length, 1)
+    assert.equal(attempts.items[0].terminalState, 'cancelled')
+    assert.deepEqual(releases, [{ outcome: 'aborted' }])
+    assert.equal(settlements, 0)
+    assert.equal(scheduler.selectCalls, 1)
+  })
+}
+
+test('late client abort after observing an upstream rejection preserves that error', async () => {
+  const scheduler = new Scheduler([candidate(1)])
+  const attempts = new Attempts()
+  const controller = new AbortController()
+  const upstream = {
+    ok: false,
+    status: 400,
+    terminalState: 'rejected',
+    body: { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid request' } },
+  }
+  const runner = new FailoverRunner({ scheduler, attemptsRepo: attempts })
+  const result = await runner.run({
+    requestId: 'late-abort-observed-rejection',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    model: 'claude-sonnet-test',
+    stream: true,
+    signal: controller.signal,
+    callAttempt: () => upstream,
+    onAttempt: () => controller.abort(),
+  })
+  assert.equal(result.status, 400)
+  assert.equal(result.finalState, 'rejected')
+  assert.deepEqual(result.body, upstream.body)
+  assert.equal(attempts.items.length, 1)
+  assert.equal(attempts.items[0].terminalState, 'rejected')
+})
+
 test('streamed plan limit writes the hard block and rotates to another account', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2)])
   const blocks = []

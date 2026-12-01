@@ -1,13 +1,18 @@
 import { createGeminiInferenceEvidence } from '../../src/lib/gemini/inference-evidence.mjs'
 import assert from 'node:assert/strict'
+import { createHook } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { DatabaseSync } from 'node:sqlite'
+import { setImmediate as immediate } from 'node:timers/promises'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
+import { applyMigrations } from '../../src/lib/db/database.mjs'
+import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
@@ -21,10 +26,231 @@ import {
   parseInboundToGemini,
 } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
-import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+import { SchedulerApiError, SchedulerUnavailableError } from '../../src/lib/transport/scheduler-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 const model = 'gemini-4-neon-xhigh'
 const frame = (body) => `data: ${JSON.stringify(body)}\n\n`
+
+// Real timers and an open Readable model a bridge that sends headers, then
+// stays connected. The abort is only a test safety net for the unfixed baseline.
+function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = idle, grace = 20 } = {}) {
+  const controller = new AbortController()
+  const releases = []
+  const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) })
+  let openedAt
+  let lastByteAt
+  let transportDestroys = 0
+  let response
+  const f = fixture({
+    native,
+    runtime,
+    onCancel: () => response?.destroy(),
+    streamSilenceGraceMs: grace,
+    getRoutingConfig: () => ({
+      gemini: {
+        pool: { idle_timeout_ms: idle, first_byte_timeout_ms: firstByte },
+        failover: { max_account_switches: 0 },
+      },
+      failover: { max_same_account_retries: 0 },
+    }),
+    responseFactory: () => {
+      const timers = []
+      openedAt = Date.now()
+      response = new Readable({
+        read() {},
+        destroy(err, cb) {
+          transportDestroys++
+          for (const timer of timers) clearTimeout(timer)
+          cb(err)
+        },
+      })
+      for (const [delay, bytes] of plan) {
+        timers.push(
+          setTimeout(() => {
+            lastByteAt = Date.now()
+            response.push(bytes)
+          }, delay),
+        )
+      }
+      if (end) timers.push(setTimeout(() => response.push(null), (plan.at(-1)?.[0] || 0) + 5))
+      return response
+    },
+  })
+  const safety = setTimeout(() => controller.abort(new Error('test safety deadline: stream remained open')), 1800)
+  const schedulerTimers = new Map()
+  const recordedTimers = []
+  const hook = createHook({
+    init: function initSchedulerTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initSchedulerTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/scheduler.mjs:')) {
+        schedulerTimers.set(id, resource)
+        recordedTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      schedulerTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    clearTimeout(safety)
+    controller.abort()
+    for (const response of f.responses) response.destroy()
+    await immediate()
+    hook.disable()
+    assert.equal(schedulerTimers.size, 0, 'all scheduler timers must be cleared on reader exit')
+    assert.ok(
+      recordedTimers.every((timer) => timer.hasRef()),
+      'scheduler timers must stay ref-ed',
+    )
+  })
+  return {
+    ...f,
+    releases,
+    controller,
+    elapsed: () => Date.now() - openedAt,
+    silence: () => Date.now() - (lastByteAt || openedAt),
+    transportDestroys: () => transportDestroys,
+    run: (opts = {}) =>
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        wantStream: false,
+        signal: controller.signal,
+        ...opts,
+      }),
+    cancellations: () => f.cancellations,
+  }
+}
+
+const silenceText = frame({ candidates: [{ content: { parts: [{ text: 'x' }] } }] })
+const silenceDone = frame({
+  candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+  usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+})
+
+for (const native of [false, true]) {
+  test(`silence watchdog destroys stalled response and releases once (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[0, silenceText]], end: false })
+    await assert.rejects(f.run(), (err) => {
+      assert.equal(err.status, 504)
+      assert.equal(err.code, 'gemini_inference_timeout')
+      assert.equal(err.upstreamReason, 'idle_timeout')
+      assert.equal(err.upstreamStatus, 504)
+      assert.equal(err.workerCode, 'idle_timeout')
+      return true
+    })
+    assert.ok(f.silence() >= 220, `fired before idle + grace: ${f.silence()}ms`)
+    assert.ok(f.silence() < 700, `stalled for ${f.silence()}ms`)
+    assert.equal(f.responses[0].destroyed, true, 'stalled response must be destroyed')
+    assert.equal(f.transportDestroys(), 1)
+    assert.equal(f.cancellations(), 1)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'timeout')
+    assert.equal(f.releases[0].http_status, 504)
+    assert.equal(f.releases[0].error_class, 'timeout')
+    assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+  })
+
+  test(`silence watchdog allows active stream beyond three idle windows (native=${native})`, async (t) => {
+    const plan = Array.from({ length: 9 }, (_, i) => [i * 80, silenceText])
+    plan.push([720, silenceDone])
+    const f = silenceFixture(t, { native, plan })
+    const result = await f.run()
+    assert.equal(result.text, 'xxxxxxxxxdone')
+    assert.equal(result.usage.output_tokens, 5)
+    assert.ok(f.elapsed() > 600)
+    assert.equal(f.cancellations(), 0)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'ok')
+  })
+
+  test(`silence watchdog counts comment keepalives as activity (native=${native})`, async (t) => {
+    const plan = Array.from({ length: 8 }, (_, i) => [i * 80, ': keepalive\n\n'])
+    plan.push([640, silenceDone])
+    const f = silenceFixture(t, { native, plan })
+    const result = await f.run()
+    assert.equal(result.text, 'done')
+    assert.ok(f.elapsed() > 400)
+    assert.equal(f.cancellations(), 0)
+    assert.equal(f.releases.length, 1)
+  })
+
+  test(`silence watchdog includes first-byte policy before first chunk (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[280, silenceDone]], idle: 100, firstByte: 400 })
+    assert.equal((await f.run()).text, 'done')
+    assert.ok(f.elapsed() >= 280)
+  })
+
+  test(`silence watchdog bounds headers-only silence (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [], end: false, idle: 100, firstByte: 300 })
+    await assert.rejects(f.run(), { status: 504, code: 'gemini_inference_timeout', upstreamReason: 'idle_timeout' })
+    assert.ok(f.elapsed() >= 320)
+    assert.ok(f.elapsed() < 800)
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.releases.length, 1)
+  })
+
+  test(`silence watchdog yields to payload idle error during grace (native=${native})`, async (t) => {
+    const payloadError = frame({
+      error: {
+        code: 504,
+        status: 'idle_timeout',
+        message: 'payload idle deadline',
+        details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'idle_timeout' }],
+      },
+    })
+    const f = silenceFixture(t, {
+      native,
+      plan: [
+        [0, silenceText],
+        [220, payloadError],
+      ],
+      grace: 80,
+    })
+    await assert.rejects(f.run(), {
+      status: 504,
+      code: 'gemini_inference_timeout',
+      message: 'payload idle deadline',
+      upstreamStatus: 504,
+      upstreamReason: 'idle_timeout',
+      workerCode: 'idle_timeout',
+    })
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].error_class, 'timeout')
+  })
+
+  test(`silence watchdog clears on client abort (native=${native})`, async (t) => {
+    const f = silenceFixture(t, { native, plan: [[0, silenceText]], end: false })
+    const abort = setTimeout(() => f.controller.abort(new Error('client cancelled')), 50)
+    try {
+      await assert.rejects(f.run(), { code: 'ERR_STREAM_PREMATURE_CLOSE' })
+    } finally {
+      clearTimeout(abort)
+    }
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.releases.length, 1)
+    assert.equal(f.releases[0].outcome, 'aborted')
+  })
+
+  test(`silence watchdog clears on intentional early stop (native=${native})`, async (t) => {
+    const f = silenceFixture(t, {
+      native,
+      plan: [[0, frame({ candidates: [{ content: { parts: [{ text: 'abcdefgh' }] } }] })]],
+      end: false,
+    })
+    const result = await f.run({ restoreContext: { maxOutputTokens: 1 } })
+    assert.equal(result.stopReason, 'length')
+    assert.equal(f.responses[0].destroyed, true)
+    assert.equal(f.cancellations(), 1)
+    assert.equal(f.releases.length, 1)
+  })
+}
+
 function fixture({
   frames = [],
   runtime = createMockSchedulerRuntime(),
@@ -40,17 +266,25 @@ function fixture({
   inferenceEvidence,
   onDispatch,
   responseHeaders = {},
+  responseFactory = () => Readable.from(frames),
+  streamSilenceGraceMs,
+  thinkingCommitGraceMs,
+  onCancel,
 } = {}) {
   let calls = 0
+  let cancellations = 0
   const logs = []
   const directCalls = []
+  const responses = []
   const openStream = () => {
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
-    return Object.assign(Readable.from(frames), {
+    const response = Object.assign(responseFactory(calls), {
       statusCode: 200,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
+    responses.push(response)
+    return response
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
@@ -66,7 +300,10 @@ function fixture({
             directCalls.push(opts)
             return { ok: true, res: openStream() }
           },
-          cancelDirectTurn: async () => {},
+          cancelDirectTurn: async () => {
+            cancellations++
+            onCancel?.()
+          },
           invalidate() {},
         }
       : undefined,
@@ -75,6 +312,8 @@ function fixture({
     poolScheduler,
     attemptsRepo,
     getRoutingConfig,
+    streamSilenceGraceMs,
+    ...(thinkingCommitGraceMs !== undefined ? { thinkingCommitGraceMs } : {}),
     callHost: async (op, args) => {
       const env = {
         id: args?.id || envIds[0],
@@ -88,16 +327,14 @@ function fixture({
       }
       if (op === 'list') return { payload_state: 'installed', environments: envIds.map((id) => ({ ...env, id })) }
       if (op === 'get') return env
+      if (op === 'infer-cancel') {
+        cancellations++
+        onCancel?.()
+        return { cancelled: true }
+      }
       throw new Error(`unexpected host operation: ${op}`)
     },
-    callHostStream: async () => {
-      calls++
-      onDispatch?.(scheduler.inflightOf(envIds[0]))
-      return Object.assign(Readable.from(frames), {
-        statusCode: 200,
-        headers: { 'content-type': 'text/event-stream', ...responseHeaders },
-      })
-    },
+    callHostStream: async () => openStream(),
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
   })
   const handler = createGeminiPublicHandler({
@@ -116,6 +353,10 @@ function fixture({
     logs,
     directCalls,
     scheduler,
+    responses,
+    get cancellations() {
+      return cancellations
+    },
     get calls() {
       return calls
     },
@@ -677,6 +918,120 @@ test('only current declarations authorize emitted calls; history names do not gr
   assert.equal(restore(parse({ tools: [] }), chunk(['unknown'])).error?.code, 'gemini_inference_invalid_output')
 })
 
+test('undeclared diagnostics retain raw names and the tools=0 error contract', async () => {
+  const name = 'mcp__craggemini__default_api.UnKnown'
+  const body = chunk([name])
+  const result = restore(parse({ tools: [] }), body)
+  assert.deepEqual(result.error, {
+    kind: 'error',
+    status: 502,
+    code: 'gemini_inference_invalid_output',
+    reason: 'undeclared_tool_call',
+    localError: true,
+    message: `Upstream returned an undeclared function call. rawName="${name}", cleanName="UnKnown"`,
+  })
+  for (const stream of [false, true]) {
+    const failures = []
+    const f = requiredToolFixture({
+      frames: [frame(body)],
+      runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => failures.push(payload) }),
+    })
+    const res = await f.call(requestBody({ tools: [], stream }))
+    assert.equal(res.status, 502, res.text)
+    assert.equal(f.logs[0].error_code, 'gemini_inference_invalid_output')
+    assert.ok(f.logs[0].error_message.includes(name), 'request log retains the upstream name')
+    assert.equal(failures[0].http_status, 200)
+    assert.equal(failures[0].error_class, 'request_protocol', 'upstreamReason still drives local failure attribution')
+    assert.ok(failures[0].error_message.includes(name), 'scheduler failure retains the upstream name')
+  }
+})
+
+test('undeclared diagnostics sanitize controls and bound each name including the ellipsis', () => {
+  for (const name of [
+    `bad\n\r\t\u0000\u001b\u007f\u0085\u2028\u2029\u202e${'x'.repeat(200)}`,
+    'x'.repeat(120),
+    'x'.repeat(121),
+    'quote"back\\slash',
+  ]) {
+    const result = restore(parse({ tools: [] }), chunk([name]))
+    const message = result.error.message
+    assert.doesNotMatch(message, /[\p{Cc}\p{Cf}\u2028\u2029]/u, 'diagnostic message has no control or line characters')
+    const values = [...message.matchAll(/(?:rawName|cleanName)=("(?:\\.|[^"\\])*")/g)].map((m) => JSON.parse(m[1]))
+    assert.equal(values.length, 2)
+    const clean = name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
+    for (const value of values) {
+      assert.doesNotMatch(value, /[\p{Cc}\p{Cf}\u2028\u2029]/u, 'diagnostic names have no controls after JSON decoding')
+      assert.ok(value.length <= 120, 'each diagnostic name is at most 120 characters')
+      assert.equal(value, clean.length > 120 ? `${clean.slice(0, 119)}…` : clean, 'names preserve the bounded prefix')
+    }
+  }
+})
+
+test('undeclared diagnostics include a wire name only when a history mapping exists', () => {
+  const name = `old\n${'x'.repeat(150)}`
+  const ir = parse({
+    input: [
+      { type: 'function_call', call_id: 'old', name, arguments: '{}' },
+      { type: 'function_call_output', call_id: 'old', output: 'done' },
+      { role: 'user', content: 'continue' },
+    ],
+  })
+  buildGeminiRequest(ir, { target: 'antigravity' })
+  const entry = [...ir.restoreContext.toolMap.values()].find((item) => item.origName === name)
+  assert.ok(entry)
+  const rawName = `mcp_crag_${entry.wireName}`
+  const result = restore(ir, chunk([rawName]))
+  assert.equal(
+    result.error.message,
+    `Upstream returned an undeclared function call. rawName=${JSON.stringify(rawName)}, cleanName=${JSON.stringify(entry.wireName)}, wireName=${JSON.stringify(entry.wireName)}`,
+  )
+})
+
+test('undeclared diagnostics report only the first call and ignore later content', () => {
+  const ir = parse()
+  const decoder = createGeminiEventDecoder()
+  const transform = createGeminiRestoreTransform(ir.restoreContext)
+  const outputs = []
+  const emit = (event) => outputs.push(event)
+  decoder.decodeChunk(chunk(['first_missing', 'second_missing']), (event) => transform.push(event, emit))
+  const errors = outputs.filter((event) => event.kind === 'error')
+  assert.equal(errors.length, 1, 'first invalid call emits an immediate error')
+  const firstMessage = errors[0].message
+  decoder.decodeChunk(chunk(['known', 'third_missing']), (event) => transform.push(event, emit))
+  transform.push({ kind: 'text', text: 'after_failure' }, emit)
+  transform.push({ kind: 'thinking', text: 'after_failure' }, emit)
+  transform.flush(emit)
+  assert.equal(outputs.filter((event) => event.kind === 'error').length, 1)
+  assert.equal(
+    outputs.filter((event) => ['tool_call', 'text', 'thinking', 'stop'].includes(event.kind)).length,
+    0,
+    'later declared calls and content remain suppressed',
+  )
+  assert.equal(errors[0].message, firstMessage, 'emitted errors must not be mutated')
+  assert.equal(
+    firstMessage,
+    'Upstream returned an undeclared function call. rawName="first_missing", cleanName="first_missing"',
+  )
+})
+
+test('declared calls expose no rawName on decoder or restored events', () => {
+  const ir = parse()
+  const decoder = createGeminiEventDecoder()
+  const transform = createGeminiRestoreTransform(ir.restoreContext)
+  const decoded = []
+  const restored = []
+  decoder.decodeChunk(chunk(['mcp_crag_known']), (event) => {
+    decoded.push(event)
+    transform.push(event, (out) => restored.push(out))
+  })
+  transform.flush((event) => restored.push(event))
+  for (const events of [decoded, restored]) {
+    assert.equal(events.filter((event) => event.kind === 'tool_call').length, 1)
+    for (const event of events) assert.equal(Object.hasOwn(event, 'rawName'), false)
+  }
+  assert.equal(restored.find((event) => event.kind === 'tool_call').name, 'known')
+})
+
 test('valid declared, namespaced and collision-disambiguated tools still round-trip', () => {
   const ir = parse({
     tools: [
@@ -806,6 +1161,257 @@ test('local tool validation is request-scoped for release and failover without t
     assert.equal(completed.length, switches + 1)
     assert.ok(completed.every((result) => result.errorScope === 'request'))
   }
+})
+
+function switchAttemptFixture(
+  t,
+  { switchError, reacquireError, transient = false, abortWait = false, abortSwitch = false } = {},
+) {
+  const db = new DatabaseSync(':memory:')
+  applyMigrations(db)
+  t.after(() => db.close())
+  const attemptsRepo = new RequestAttemptsRepo(db)
+  const snapshots = []
+  const complete = attemptsRepo.complete.bind(attemptsRepo)
+  t.mock.method(attemptsRepo, 'complete', (...args) => {
+    const row = complete(...args)
+    snapshots.push(row)
+    return row
+  })
+  const logs = []
+  t.mock.method(console, 'error', (line) => {
+    if (String(line).includes('gemini-scheduler-switch-failed')) logs.push(String(line))
+  })
+  const controller = new AbortController()
+  const aborted = Object.assign(new Error('cancelled during switch recovery'), { name: 'AbortError' })
+  let acquisitions = 0
+  let switches = 0
+  let firstRow
+  const runtime = createMockSchedulerRuntime({
+    onAcquire: () => {
+      acquisitions++
+      if (acquisitions > 1 && reacquireError) throw reacquireError
+    },
+    onSwitch: ({ body }) => {
+      switches++
+      firstRow = attemptsRepo.list('validation-0')[0]
+      assert.equal(body.next_attempt.attemptNo, 2)
+      if (abortSwitch) {
+        controller.abort(aborted)
+        throw aborted
+      }
+      if (abortWait) setImmediate(() => controller.abort(aborted))
+      if (switchError) throw switchError
+    },
+  })
+  let responses = 0
+  const f = fixture({
+    runtime,
+    attemptsRepo,
+    envIds: ['a', 'b'],
+    getRoutingConfig: () => ({
+      gemini: { failover: { max_account_switches: 1 } },
+      failover: { same_account_retry_delay_ms: abortWait ? 10 : 0 },
+    }),
+    responseFactory: () => {
+      const usageMetadata = { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }
+      const body =
+        responses++ === 0
+          ? transient
+            ? { error: { code: 502, status: 'BAD_GATEWAY', message: 'upstream failure' }, usageMetadata }
+            : chunk(['not_declared'], { usageMetadata })
+          : chunk(['known'], { usageMetadata })
+      return Readable.from([frame(body)])
+    },
+  })
+  let thrown
+  const stream = f.scheduler.stream.bind(f.scheduler)
+  t.mock.method(f.scheduler, 'stream', async (opts) => {
+    try {
+      return await stream({ ...opts, ...(abortWait || abortSwitch ? { signal: controller.signal } : {}) })
+    } catch (err) {
+      thrown = err
+      throw err
+    }
+  })
+  return {
+    ...f,
+    run: () => f.call(requestBody()),
+    rows: () => attemptsRepo.list('validation-0'),
+    snapshots,
+    switchLogs: logs,
+    firstRow: () => firstRow,
+    thrown: () => thrown,
+    calls: () => f.calls,
+    acquisitions: () => acquisitions,
+    switches: () => switches,
+    aborted,
+  }
+}
+
+const switchApiError = (status, code) =>
+  new SchedulerApiError({
+    status,
+    code,
+    message: `switch failed sk-ant-secret123 https://proxy-user:proxy-password@192.0.2.1:1080 ${'x'.repeat(300)}`,
+  })
+
+for (const [label, makeError, specificCode] of [
+  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
+  ['422', () => switchApiError(422, 'invalid_selection'), 'invalid_selection'],
+  ['403', () => switchApiError(403, 'access_denied'), 'access_denied'],
+  ['poison', () => switchApiError(409, 'poison_abort'), 'poison_abort'],
+  ['forbidden', () => switchApiError(409, 'pool_forbidden'), 'pool_forbidden'],
+  ['quota', () => switchApiError(429, 'gemini_quota_exhausted'), 'gemini_quota_exhausted'],
+  ['unavailable', () => new SchedulerUnavailableError('scheduler offline'), 'scheduler_unavailable'],
+  ['other', () => Object.assign(new Error('unexpected switch failure'), { code: 'EIO', status: 500 })],
+]) {
+  test(`switch failure persists final attempt: ${label}`, async (t) => {
+    const switchError = makeError()
+    const f = switchAttemptFixture(t, { switchError })
+    const response = await f.run()
+    if (label === 'nonterminal') {
+      assert.equal(response.status, 502)
+      assert.equal(JSON.parse(response.text).error.code, 'upstream_empty_stream')
+      assert.equal(f.thrown().code, 'gemini_inference_invalid_output')
+      assert.equal(
+        f.thrown().message,
+        'Upstream returned an undeclared function call. rawName="not_declared", cleanName="not_declared"',
+      )
+    } else if (label !== 'quota') {
+      assert.equal(f.thrown(), switchError, 'preserve the exact thrown error and its cause chain')
+    } else {
+      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
+      assert.equal(f.thrown().status, 429)
+    }
+    const rows = f.rows()
+    assert.equal(rows.length, 1)
+    assert.equal(f.calls(), 1)
+    assert.equal(f.acquisitions(), 1, 'local tool failure must not retry the same account')
+    assert.equal(rows[0].action, 'stop')
+    assert.equal(rows[0].terminal_state, 'failed')
+    assert.equal(rows[0].error_code, specificCode || 'scheduler_switch_failed')
+    assert.equal(rows[0].error_details.upstream_code, switchError.code)
+    assert.equal(rows[0].error_details.reason, `switch_error_status_${switchError.status}`)
+    assert.ok(rows[0].error_details.root_cause.length <= 200)
+    assert.doesNotMatch(JSON.stringify(rows[0].error_details), /secret123|proxy-user|proxy-password|192\.0\.2\.1/)
+    const preserved = (row) => {
+      const { completed_at, action, terminal_state, error_code, error_details, ...rest } = row
+      return rest
+    }
+    assert.equal(f.snapshots.length, 2)
+    assert.equal(f.firstRow().upstream_status, 200)
+    assert.equal(f.firstRow().downstream_committed, false)
+    assert.equal(f.firstRow().usage.output_tokens, 5)
+    assert.ok(Number.isFinite(f.firstRow().latency_ms))
+    assert.deepEqual(
+      preserved(rows[0]),
+      preserved(f.firstRow()),
+      'second SQLite update preserves all original result fields',
+    )
+    assert.equal(f.switchLogs.length, 1)
+    const log = JSON.parse(f.switchLogs[0])
+    assert.equal(log.event, 'gemini-scheduler-switch-failed')
+    assert.equal(log.request_id, 'validation-0')
+    assert.equal(log.attempt_no, 1)
+    assert.equal(log.node_key, 'gemini_env:a')
+    assert.equal(log.account_id, 'gemini:a')
+    assert.equal(log.switch_error_code, switchError.code)
+    assert.equal(log.switch_error_status, switchError.status)
+    assert.doesNotMatch(f.switchLogs[0], /secret123|proxy-user|proxy-password|192\.0\.2\.1/)
+  })
+}
+
+for (const sameAccount of [false, true]) {
+  test(`switch recovery retains failover attempt when retry proceeds (sameAccount=${sameAccount})`, async (t) => {
+    const f = switchAttemptFixture(t, {
+      transient: sameAccount,
+      ...(sameAccount ? { switchError: switchApiError(429, 'pool_exhausted') } : {}),
+    })
+    const response = await f.run()
+    assert.equal(response.status, 200, response.text)
+    const rows = f.rows()
+    assert.equal(rows.length, 2)
+    assert.equal(f.calls(), 2)
+    assert.equal(f.switches(), 1)
+    assert.equal(rows[0].action, 'failover')
+    assert.equal(rows[0].terminal_state, 'failed_retryable')
+    assert.equal(rows[0].error_code, null)
+    assert.deepEqual(rows[0], f.firstRow())
+    assert.equal(rows[1].account_id, sameAccount ? 'gemini:a' : 'gemini:b')
+    assert.equal(rows[1].terminal_state, 'verified')
+    assert.equal(f.switchLogs.length, 0)
+  })
+}
+
+for (const [label, makeError] of [
+  ['unavailable', () => new SchedulerUnavailableError('reacquire offline')],
+  ['quota', () => switchApiError(429, 'gemini_quota_exhausted')],
+  ['poison', () => switchApiError(409, 'poison_abort')],
+  ['422', () => switchApiError(422, 'invalid_selection')],
+  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
+  ['other', () => new Error('reacquire failed')],
+]) {
+  test(`switch recovery failure persists final attempt: ${label}`, async (t) => {
+    const reacquireError = makeError()
+    const f = switchAttemptFixture(t, {
+      transient: true,
+      switchError: switchApiError(429, 'pool_exhausted'),
+      reacquireError,
+    })
+    await f.run()
+    assert.equal(f.rows().length, 1)
+    assert.equal(f.calls(), 1)
+    assert.equal(f.rows()[0].action, 'stop')
+    assert.equal(f.rows()[0].terminal_state, 'failed')
+    assert.equal(f.switchLogs.length, 1)
+    if (label === 'nonterminal') {
+      assert.equal(f.thrown().status, 502)
+      assert.equal(f.thrown().code, 'gemini_inference_failed')
+    } else if (label === 'quota') {
+      assert.equal(f.thrown().status, 429)
+      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
+    } else {
+      assert.equal(f.thrown(), reacquireError)
+    }
+  })
+}
+
+test('switch cancellation retains failover attempt when switchNode throws AbortError', async (t) => {
+  const f = switchAttemptFixture(t, { abortSwitch: true })
+  await f.run()
+  assert.equal(f.thrown(), f.aborted)
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1)
+  assert.equal(f.rows()[0].action, 'failover')
+  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
+  assert.equal(f.rows()[0].error_code, null)
+  assert.deepEqual(f.rows()[0], f.firstRow())
+  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
+  assert.equal(f.switchLogs.length, 0)
+})
+
+test('switch cancellation retains failover attempt when same-account retry sleep aborts', async (t) => {
+  const f = switchAttemptFixture(t, {
+    transient: true,
+    switchError: switchApiError(429, 'pool_exhausted'),
+    abortWait: true,
+  })
+  await f.run()
+  assert.equal(f.thrown().code, 'ABORT_ERR')
+  assert.equal(f.thrown().cause, f.aborted)
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1, 'cancelled sleep must not reacquire a node')
+  assert.equal(f.rows()[0].action, 'failover')
+  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
+  assert.equal(f.rows()[0].error_code, null)
+  assert.deepEqual(f.rows()[0], f.firstRow())
+  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
+  assert.equal(f.switchLogs.length, 0)
 })
 
 test('local tool failure after streamed output releases the lease without retry or health penalty', async () => {
@@ -1883,5 +2489,471 @@ test('Responses synthesized output retains reasoning, message identity and tool 
       assert.equal(result.output[1].content[0].text, 'answer')
       assert.deepEqual(JSON.parse(result.output[2].arguments), { q: 'test' })
     }
+  }
+})
+
+function trackSchedulerTimers(t) {
+  const activeTimers = new Map()
+  const recordedTimers = []
+  const hook = createHook({
+    init: function initThinkingTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initThinkingTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/scheduler.mjs:')) {
+        activeTimers.set(id, resource)
+        recordedTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      activeTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    await immediate()
+    hook.disable()
+    assert.equal(activeTimers.size, 0, 'all scheduler timers must be cleared on reader exit')
+    assert.ok(
+      recordedTimers.every((timer) => timer.hasRef()),
+      'scheduler timers must stay ref-ed (no .unref() trap in Node 22)',
+    )
+  })
+  return { activeTimers, recordedTimers }
+}
+
+function timedStream(plan, { endAt = null, errorAt = null } = {}) {
+  const timers = []
+  const stream = new Readable({
+    read() {},
+    destroy(err, cb) {
+      for (const timer of timers) clearTimeout(timer)
+      cb(err)
+    },
+  })
+  for (const [delay, chunk] of plan) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(chunk)
+      }, delay),
+    )
+  }
+  if (errorAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.destroy(new Error('simulated upstream reset'))
+      }, errorAt),
+    )
+  } else if (endAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(null)
+      }, endAt),
+    )
+  }
+  return stream
+}
+
+for (const spec of [
+  {
+    protocol: 'anthropic',
+    path: '/v1/messages',
+    body: { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_t1', model, usage: { input_tokens: 10, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'step one' } })}\n\n`,
+    ],
+    thinkingMatch: /"thinking":"step one"/,
+    finalChunks: [
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: 'final answer' } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ],
+  },
+  {
+    protocol: 'gemini',
+    path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'think then answer' }] }] },
+    thinkingChunks: [
+      frame({ candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'step one' }] } }] }),
+    ],
+    thinkingMatch: /"thought":true/,
+    finalChunks: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'final answer' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+      }),
+    ],
+  },
+  {
+    protocol: 'openai-chat',
+    path: '/v1/chat/completions',
+    body: { model, stream: true, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'step one' }, finish_reason: null }],
+      }),
+    ],
+    thinkingMatch: /"reasoning_content":"step one"/,
+    finalChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { content: 'final answer' }, finish_reason: 'stop' }],
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+  {
+    protocol: 'openai-responses',
+    path: '/v1/responses',
+    body: { model, stream: true, input: 'think then answer' },
+    thinkingChunks: [
+      frame({ type: 'response.created', response: { id: 'resp_t1', model, status: 'in_progress' } }),
+      frame({ type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'step one' }),
+    ],
+    thinkingMatch: /"delta":"step one"/,
+    finalChunks: [
+      frame({ type: 'response.output_text.delta', output_index: 1, delta: 'final answer' }),
+      frame({
+        type: 'response.completed',
+        response: {
+          id: 'resp_t1',
+          model,
+          status: 'completed',
+          output: [
+            {
+              id: 'msg_1',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'final answer' }],
+            },
+          ],
+        },
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+]) {
+  test(`thinking flush timer commits a single thinking chunk after default grace without a second frame (${spec.protocol})`, async (t) => {
+    trackSchedulerTimers(t)
+    const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    try {
+      let openedAt = 0
+      const commitTimes = []
+      const writes = []
+      const runtime = createMockSchedulerRuntime({
+        onCommit: () => commitTimes.push(Date.now() - openedAt),
+      })
+      const f = fixture({
+        native: true,
+        runtime,
+        responseFactory: () => {
+          openedAt = Date.now()
+          return timedStream(
+            [
+              [0, spec.thinkingChunks.join('')],
+              [550, spec.finalChunks.join('')],
+            ],
+            { endAt: 560 },
+          )
+        },
+      })
+      const res = await f.call(spec.body, {
+        path: spec.path,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      })
+      assert.equal(res.status, 200, res.text)
+      assert.equal(f.logs[0].final_state, 'verified')
+      const firstThinkingWrite = writes.find((w) => spec.thinkingMatch.test(w.chunk))
+      assert.ok(firstThinkingWrite, `expected thinking write in ${JSON.stringify(writes)}`)
+      assert.ok(
+        firstThinkingWrite.at >= 200 && firstThinkingWrite.at < 500,
+        `expected default 250ms timer flush before 550ms text arrival, got ${firstThinkingWrite.at}ms`,
+      )
+      assert.equal(commitTimes.length, 1, 'lease must commit once when thinking flushes')
+      assert.ok(commitTimes[0] < 500, `expected lease commit before 550ms text arrival, got ${commitTimes[0]}ms`)
+      assert.match(res.text, /final answer/)
+      assert.equal(
+        res.text.match(new RegExp(spec.thinkingMatch.source, 'g'))?.length,
+        1,
+        'thinking chunk must not be duplicated',
+      )
+    } finally {
+      if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+      else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+    }
+  })
+}
+
+test('thinking flush timer cancels on pre-commit stream error and fails over without leaking attempt 1 thinking', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Single thinking frame at t=0, retryable SSE error at t=30ms, socket held open
+          // past the 250ms grace window until t=360ms: timer must already be cleared!
+          return timedStream(
+            [
+              [
+                0,
+                `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_fail', model } })}\n\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'attempt-1-secret-thought' } })}\n\n`,
+              ],
+              [
+                30,
+                `event: error\ndata: ${JSON.stringify({ type: 'error', status: 503, error: { type: 'api_error', code: 'gemini_upstream_unavailable', message: 'transient upstream failure' } })}\n\n`,
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', model } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'recovered on env-2' } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        ])
+      },
+    })
+    const res = await f.call(
+      { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] },
+      { path: '/v1/messages' },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'pre-commit error must fail over to env-2')
+    assert.match(res.text, /recovered on env-2/)
+    assert.doesNotMatch(res.text, /attempt-1-secret-thought/, 'cancelled timer must not leak attempt 1 thinking')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer cancels on thinking-only empty terminal before EOF and fails over cleanly', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Thinking frame at t=0, empty STOP terminal at t=30ms, socket held open past 250ms grace until t=360ms.
+          return timedStream(
+            [
+              [
+                0,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'empty-stop-thought' }] } }],
+                }),
+              ],
+              [
+                30,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }],
+                  usageMetadata: { promptTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 15 },
+                }),
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          frame({
+            candidates: [
+              { content: { role: 'model', parts: [{ text: 'recovered after empty stop' }] }, finishReason: 'STOP' },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+        ])
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'thinking-only empty STOP must fail over to env-2')
+    assert.match(res.text, /recovered after empty stop/)
+    assert.doesNotMatch(res.text, /empty-stop-thought/, 'terminal frame must cancel thinking flush timer')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer clears cleanly on substantive frame, client abort, and transport error', async (t) => {
+  trackSchedulerTimers(t)
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'pondering' }] } }],
+  })
+
+  // 1. Substantive frame before grace flushes immediately and clears timer.
+  {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 250,
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [30, frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'fast answer' }] } }] })],
+            [40, frame({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }] })],
+          ],
+          { endAt: 45 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.ok(writes[0].at < 200, `substantive frame must flush immediately, got ${writes[0].at}ms`)
+    assert.match(res.text, /pondering/)
+    assert.match(res.text, /fast answer/)
+  }
+
+  // 2. Client abort before grace clears timer so no frame ever emits later.
+  {
+    const controller = new AbortController()
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      responseFactory: () => timedStream([[0, thinkingFrame]], { endAt: 500 }),
+    })
+    const abortTimer = setTimeout(() => controller.abort(new Error('client closed')), 30)
+    try {
+      await assert.rejects(
+        f.scheduler.stream({
+          model,
+          inboundProtocol: 'gemini',
+          rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          wantStream: true,
+          signal: controller.signal,
+          onRawSseFrame: (chunk) => emitted.push(chunk),
+        }),
+      )
+    } finally {
+      clearTimeout(abortTimer)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'aborted stream must never flush thinking after abort')
+  }
+
+  // 3. Transport error before grace clears timer so no frame ever emits later.
+  {
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      getRoutingConfig: () => ({
+        gemini: { failover: { max_account_switches: 0 } },
+        failover: { max_same_account_retries: 0 },
+      }),
+      responseFactory: () => timedStream([[0, thinkingFrame]], { errorAt: 30 }),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        wantStream: true,
+        onRawSseFrame: (chunk) => emitted.push(chunk),
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'errored stream must never flush thinking after transport error')
+  }
+})
+
+test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate commit, custom window, fallback, and negative opt-out', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'env-thought' }] } }],
+  })
+  const doneFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'env-answer' }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 },
+  })
+  const runTimed = async ({ pauseMs, explicitGrace } = {}) => {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      ...(explicitGrace !== undefined ? { thinkingCommitGraceMs: explicitGrace } : {}),
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [pauseMs, doneFrame],
+          ],
+          { endAt: pauseMs + 10 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    return writes.find((w) => w.chunk.includes('env-thought'))?.at ?? -1
+  }
+
+  try {
+    // 1. Env = 0 -> immediate flush on first thinking chunk (no wait for pauseMs).
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '0'
+    const zeroMs = await runTimed({ pauseMs: 180 })
+    assert.ok(zeroMs >= 0 && zeroMs < 80, `expected immediate flush for env=0, got ${zeroMs}ms`)
+
+    // 2. Env = 70 -> timer flushes around 70ms before 280ms text arrival.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '70'
+    const customMs = await runTimed({ pauseMs: 280 })
+    assert.ok(customMs >= 50 && customMs < 230, `expected ~70ms timer flush for env=70, got ${customMs}ms`)
+
+    // 3. Invalid env falls back safely to default 250ms.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = 'not-a-number'
+    const fallbackMs = await runTimed({ pauseMs: 480 })
+    assert.ok(fallbackMs >= 200 && fallbackMs < 430, `expected default 250ms fallback, got ${fallbackMs}ms`)
+
+    // 4. Explicit negative grace disables thinking-triggered commit until substantive text arrives.
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    const optOutMs = await runTimed({ pauseMs: 320, explicitGrace: -1 })
+    assert.ok(optOutMs >= 290, `expected negative grace to hold until 320ms text, got ${optOutMs}ms`)
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
   }
 })
