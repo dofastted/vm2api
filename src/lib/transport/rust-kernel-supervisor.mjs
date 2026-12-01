@@ -392,31 +392,6 @@ export async function reconcileCliHopRuntime(exec, { runDockerExec = runDocker }
   return { ok: true, actions, reason: 'transparent_egress' }
 }
 
-export function stopRustKernel(exec = {}) {
-  const container = slotContainerName(exec)
-  if (!container) return { ok: false, reason: 'container_missing' }
-  if (slotHost(exec?.vm).native) return { ok: false, reason: 'native_node' }
-  const env = slotHost(exec?.vm).dockerEnv()
-  const result = spawnSync(
-    process.env.KIN_DOCKER_BIN || 'docker',
-    execArgv(exec, [
-      'sh',
-      '-lc',
-      [
-        'for p in $(pidof crag-v2 2>/dev/null); do',
-        '  case "$(tr "\\000" " " < "/proc/$p/cmdline" 2>/dev/null)" in',
-        '    *" --gateway-worker "*) kill -TERM "$p" 2>/dev/null || true ;;',
-        '  esac',
-        'done',
-        'kill $(pidof kin-kernel) >/dev/null 2>&1 || true',
-        'kill $(pidof bun) >/dev/null 2>&1 || true',
-      ].join('\n'),
-    ]),
-    { encoding: 'utf8', timeout: 5000, ...(env ? { env } : {}) },
-  )
-  return { ok: result.status === 0, code: result.status }
-}
-
 function runDocker(args, { timeoutMs = 5000, env, input } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.env.KIN_DOCKER_BIN || 'docker', args, {

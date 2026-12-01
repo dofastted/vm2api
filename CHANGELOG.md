@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.5.010 — 2026-12-01 · Gemini 失败分类收口成单一来源：OAuth 401 不再被永久冷却，可恢复的 403 不再记成永久封禁
+
+- **新增 `src/lib/gemini/error-policy.mjs`，Gemini 的失败分类、熔断判定、重试判定、目录失效、错误范围统一走它（#2408，作者 dofastted，另一个会话施工、我验收）**：
+  - **问题**（读 PR 与源码）：`scheduler.mjs` 过去伪造 Anthropic 响应体（`toAnthropicResultForPolicy`）并硬传 `hasRefresh: false` 去借 `classifyUpstreamResult` 分类，结果是：OAuth 401 被标成 `oauth_no_refresh` 并带 `Number.MAX_SAFE_INTEGER` 冷却；本地 worker 忙碌 / 不可用被泛 503 / 529 吞掉；`location_unsupported`、`verification_required`、`SUBSCRIPTION_REQUIRED`、`INSUFFICIENT_TIER` 这类可恢复的 403 被记成 `permanent_ban`。另外 `routes.mjs` 的 `observeGeminiError` 没有观测 429 `gemini_content_rejected`，`publicError` 对普通外部客户端直接暴露 `license_*` 403。
+  - **改动**（读自合并后的代码）：`error-policy.mjs` 提供纯函数 `classifyGeminiFailure` 等，直接消费 Gemini 原生字段并经 `attachFailureDecision` 打统一标记；本地 worker 忙碌 / 不可用优先于泛 503 / 529；401 `gemini_oauth_required` 改记 `oauth_refresh_required`（`cooldownUntil: null`，与 Claude 侧一致）；403 只有确认封禁（`gemini_account_suspended`、`ACCOUNT_SUSPENDED`、ToS 停用）才记 `permanent_ban`，其余记 `auth_error`。`scheduler.mjs` 删掉借壳分类与重复集合，429 `retry_restart_resume`、409 `session_retry`、`switchNode` 写回、流静默看门狗、Responses 结束帧补全保持不变。`routes.mjs` 的 `observeGeminiError` 把 429 `gemini_content_rejected` 送进拒答风险记录，`publicError` 对非面板诊断的客户端复用 `sanitizeClientLicenseInvalidError`（`license_*` 403 对外脱敏为 429，真实错误码保留在内部日志）与 `rewriteClient503To429`。
+  - **行为影响**：我读了 Rust `health.rs`：`ErrorClass::AuthError` 走节点冷却阶梯，不是永久摘除。所以 401 与可恢复的 403 改成 `auth_error` 后，坏凭据按阶梯冷却，不会被一直选中，也不再被推到 `MAX_SAFE_INTEGER`；确认封禁的账号仍是永久封禁。
+  - **验证**（我自己在 Node 22 容器 + 真实 `kin-scheduler` 里跑）：`npm run test:ci` 13 个文件 239/239；`gemini-scheduling-status` 12/12（含新增的 403 成对用例与分类矩阵）；57 个相关测试文件整批 1033 个用例，失败的 9 个文件里 8 个缺 `python3`（本机重跑通过），`schedule-state` 1 例在基线同样失败。7 处独立手破 6 处被拦下。
+  - **已知边界**：
+    - `routes.mjs` 里第二处 `sanitizeClientLicenseInvalidError`（`syntheticBody` 路径，约 3756 行）**没有任何用例**，去掉后测试仍全绿。
+    - 线上 403 的真实构成没有看：地区 / 验证 / 档位类 403 从永久封禁改成冷却阶梯，我读了 Rust 代码但没有跑真实流量，也不知道这类 403 的占比。
+    - 与 #2410（Gemini ACP 503 / 529 原因映射）、#2404（多账号错误归类）同样在动错误分类，后合入的需要在合并后的 `dev` 上重验。
+    - 没有真实 Gemini 账号、真实 CRAGGemini 载荷与 `ph24`。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。**升级后 Gemini 账号的 401 / 403 处理会变（见上）**；是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.009 — 2026-12-01 · 公开文档对齐 v1.5，并清理确认 0 引用的死导出与孤立文件
+
+- **README 与 12 篇 `docs/*.md` 对齐 v1.5，删除 0 引用的遗留导出与孤立文件（#2405，作者 dofastted，另一个会话施工、我验收）**：
+  - **改动**（读自合并后的代码与文档）：
+    - 文档：`README.md`、`docs/{API,ARM64,BUILD,DEPLOY,INFERENCE,MACOS_NODE,OAUTH,PANEL_API,PROTOCOL,README,gemini-host,managed-kernel-troubleshooting}.md` 与 `scripts/shot-vm-body.mjs` 的注释，同步到 v1.5 基线：CRAG `5.0.0`、CRAGGemini `0.6.1`、`kin-codex-kernel` `0.4.10`、`crag-debian13` `1.1.0`（这几个版本号我对照 `deploy/payload.json` 核对过一致），修掉失效链接与过期说法。
+    - 前端：删除孤立文件 `status-bar-options.tsx`、`use-vm-column-order.ts`、`use-vm-column-order.test.ts`，清理 `crag-catalog.ts`、`detail-section-primitives.tsx`、`usage-windows.tsx`、`vm-table.tsx`、`log-display.ts`、`machine-spec.ts` 里的死导出与 `vm-list-table.test.tsx` 的过期 mock。
+    - 后端：清理 `api-openai.mjs`、`egress.mjs`、`shared-egress.mjs`、`docker-container.mjs`、`rust-kernel-supervisor.mjs`、`slot-image.mjs`、`vm-kind.mjs`、`vm-runtime.mjs`、`vm-db-sync.mjs`、`oauth-contract.mjs`（`OFFICIAL_CLI_HEADERS`）里的死导出。
+  - **没有改**：任何运行逻辑、接口、协议、`deploy/payload.json`。作者刻意保留了仍被引用的几处（`billing-strip.tsx`、`deadCmp`、`oauth-contract.mjs` 其余常量、`migrateRemoteServiceContainers`）。
+  - **验证**（我在合入最新 `dev` 的树上自己做）：从 diff 里取出被删的 37 个 `export` 名字，在 `src`、`web/src`、`scripts`、`test`、`docs`、`deploy` 里做全词搜索，0 个仍被引用，被删文件路径名也 0 命中；全量 `src/`、`scripts/` 的 `node --check` 通过；13 篇改动 `.md` 的相对链接 0 个失效；`npm run test:ci` 13 个文件 239/239；引用被改模块的 64 个后端测试文件，其中 3 个文件（`egress`、`kernel-switch-recovery`、`oauth-binary`）在本机失败，**在基线 `origin/dev` 上结果完全相同**（WSL 环境问题），其余通过；`web test:ci` 100/100，23 个相关前端测试文件 333/333，`tsc -b`、`vite build`、`prettier`、`eslint`（0 错误）通过。
+  - **已知边界**：
+    - **文档里写死的版本号会过期**：`README.md` 的 Release 徽章与“对照 1.5.006”、`docs/PROTOCOL.md` 的 `VERSION=1.5.006`、`docs/managed-kernel-troubleshooting.md` 的 `v1.5.006+`、`docs/DEPLOY.md` / `docs/BUILD.md` 示例里的 `v1.5.006`；当前版本已不是 1.5.006。合并前徽章停在 v1.4.071，所以这是改善，不是回退，我没有改作者的文字。
+    - 引用扫描只覆盖明文名字，不覆盖运行期动态拼出来的引用；文档里除版本号外的功能描述没有逐句核对；没有启动真实控制面走一遍被删代码相关的路径；没有 `ph24`。
+- 部署说明：文档与死代码清理，行为不变；零数据库迁移、零 Rust / Go 改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.008 — 2026-12-01 · 面板 VM 列表：首列可拖拽调宽并完整显示，Gemini 行显示邮箱 / 出口地区 / 遥测，行详情加原生电脑画像
+
+- **VM 列表首列去掉 16 字符硬截断并支持调宽；Gemini 行重做首列与第 5 列；行展开详情新增“原生电脑画像与遥测”（#2393，作者 dofastted，另一个会话施工、我验收）**：
+  - **改动**（读自合并后的 `web/src/features/vm/` 四个文件；纯前端）：
+    - `vm-list-table.tsx`：表头与行改用共享 `grid` + 行级 `subgrid`，首列默认轨道 `minmax(240px,max-content)`，不再按 16 字符截断。首列表头右侧新增调宽手柄（`role="separator"`，可聚焦）：指针拖拽（200–960px）、方向键左右 ±16px、双击或 `Home` 恢复自动宽度；自定义宽度存 `localStorage` 键 `kin.vm.first-col-width`，工具栏出现“还原首列宽度”，并与勾选列开关时的 `sticky` 左偏移保持对齐。
+    - Gemini 行首列：常显完整谷歌邮箱（与 `vm.name` 相同时去重）、精简档位标、出口地区短标（含实测 / 兜底 / 指定来源提示）、代理标与 Clearcut 遥测三态微标（`effective_telemetry_enabled` 为 `undefined` 时不显示，不伪装成“关”），去掉 `CRAGAnti` 与 `宿主机 · 无凭证 · local`；第 5 列在纯 Gemini 列表里由 `Fable 不适用` 换成 `模型 · 遥测`，混合列表保留 Fable / 模型。
+    - `vm-row-detail.tsx`：Gemini 行展开后新增“原生电脑画像与遥测”区块（平台与指纹版本、主机名、MAC、`installation_id` 与设备指纹短码、出口 IP 与地理信息、遥测生效状态与覆写模式、账号身份核对，OAuth client id 脱敏、不输出 token）。
+    - `gemini-slot.ts`：邮箱补充兜底 `computer_profile.account.principal_email`。
+  - **没有改**：后端接口、数据库、调度器、`CHANGELOG`。
+  - **验证**（我在合入最新 `dev` 的树上自己跑；本机 `pnpm` 不可用，直接调 `web/node_modules/.bin`）：`web test:ci` 9 个文件 100/100；22 个引用 VM 表格模块的前端测试文件 255/255；`tsc -b` 无错误；`vite build` 退出码 0；`prettier --check` 通过；`eslint` 0 错误、7 个既有风格的 `react-refresh/only-export-components` 警告。我独立做了 6 处手破，5 处被拦下（宽度上下限钳制、`Home` 恢复、方向键、遥测 `undefined` 不当成“关”）。
+  - **已知边界**：
+    - **`localStorage` 键名没有被测试钉住**：把 `kin.vm.first-col-width` 改成别的字符串，28 个用例仍全绿（测试引用的是导出常量）。这个键是已保存宽度的兼容契约，以后改名要同步迁移。
+    - Gemini 首列显示的是**未脱敏的完整谷歌邮箱**（仅管理面板；PR 明确这样设计），是否合适由你们决定。
+    - 没有在真实浏览器里手工联调：拖拽手感、`zoom`、暗色与窄屏下的 subgrid 对齐都没有人工看过，也没有截图；没有 `ph24`。
+    - 外部 PR #2391（同样改 `vm-list-table.tsx` 的列宽拖拽，`base=main`）尚未合入，与本改动有重叠，需要作者基于 `dev` 重新对齐。
+- 部署说明：仅前端（`web/`）变更，随控制面镜像一起发布；零后端、数据库迁移、依赖变更、`deploy/payload.json` 变更与密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.007 — 2026-12-01 · Gemini 原生 Responses 流：空的结束帧用已转发的正文补齐，客户端不再把回复清成空串
 
 - **`response.content_part.done` / `response.output_item.done` 带空文本时，用网关已转发的文字补齐（#2400，Refs #2392；作者 dofastted，我实现；署名 @25373025863）**：

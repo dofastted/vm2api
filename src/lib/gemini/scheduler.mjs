@@ -57,14 +57,25 @@ import {
   RECOVERABLE_GEMINI_SEAT_CODES,
 } from './subscription.mjs'
 import { PLATFORM_SCOPE, geminiEnvMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, ErrorCode, sanitizeErrorDetailsForLog } from '../core/errors.mjs'
+import { CLIENT_POOL_BUSY_MESSAGE, sanitizeErrorDetailsForLog } from '../core/errors.mjs'
 import { AttemptCoordinator } from '../pool/unit-decision.mjs'
-import { classifyUpstreamResult, shouldContinue } from '../pool/upstream-error-policy.mjs'
+import {
+  FAILOVER_ERRORS,
+  NON_RETRYABLE_GEMINI_CODES,
+  buildGeminiFailureReport,
+  classifyGeminiFailure,
+  isLocalBridgeDisconnectFailure,
+  isLocalToolContractFailure,
+  isTransientSameAccountRetryable,
+  resolveGeminiErrorScope,
+  shouldContinue,
+  shouldInvalidateGeminiCatalog,
+  shouldTripGeminiCircuit,
+} from './error-policy.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
   VIRTUAL_POOL_IDS,
-  classifyErrorClass,
   formatNodeKey,
   inferModelFamily,
 } from '../scheduler/scheduler-runtime.mjs'
@@ -393,89 +404,6 @@ const FAILURES = {
   gemini_subscription_sync_pending: [503, GEMINI_LICENSE_MESSAGES.gemini_subscription_sync_pending],
 }
 
-const NON_CIRCUIT_FAILURES = new Set([
-  'gemini_quota_exhausted',
-  'gemini_content_rejected',
-  'gemini_upstream_unavailable',
-  'gemini_inference_invalid_output',
-  'gemini_oauth_required',
-  'gemini_api_key_invalid',
-  'gemini_model_unavailable',
-  'gemini_invalid_request',
-  'conversation_not_found',
-  'gemini_unsupported_turn',
-  'gemini_inference_tool_blocked',
-  'gemini_inference_output_limit',
-  'gemini_inference_cancelled',
-  'gemini_session_conflict',
-  'gemini_tool_call_required',
-  'gemini_native_config_invalid',
-  'gemini_proxy_calibration_mismatch',
-  'license_required',
-  'license_expired',
-  'license_not_yet_valid',
-  'license_invalid',
-  'license_binding_mismatch',
-  'license_payload_key_mismatch',
-  'license_unconfigured',
-  'gemini_subscription_sync_pending',
-])
-
-const NON_RETRYABLE_GEMINI_CODES = new Set([
-  'gemini_invalid_request',
-  'conversation_not_found',
-  'gemini_unsupported_turn',
-  'gemini_inference_tool_blocked',
-  'gemini_inference_bad_input',
-  'gemini_inference_output_limit',
-  'gemini_tool_call_required',
-  'gemini_model_unavailable',
-  'gemini_api_key_invalid',
-  'gemini_proxy_calibration_mismatch',
-  'gemini_native_config_invalid',
-  'gemini_subscription_sync_pending',
-  'gemini_content_rejected',
-  'license_required',
-  'license_expired',
-  'license_not_yet_valid',
-  'license_invalid',
-  'license_binding_mismatch',
-  'license_payload_key_mismatch',
-  'license_unconfigured',
-])
-
-const FAILOVER_ERRORS = new Set([
-  'gemini_quota_exhausted',
-  'gemini_upstream_unavailable',
-  'gemini_account_verification_required',
-  'gemini_location_unsupported',
-  'gemini_client_unsupported',
-  'gemini_account_ineligible',
-  'gemini_account_suspended',
-  'gemini_auth_failed',
-  'gemini_oauth_required',
-  'gemini_operation_busy',
-  'gemini_proxy_unavailable',
-  'gemini_proxy_error',
-  'gemini_native_worker_unavailable',
-  'gemini_native_bridge_timeout',
-  'gemini_inference_start_failed',
-  'gemini_inference_failed',
-  'gemini_inference_timeout',
-  'gemini_inference_invalid_output',
-  'gemini_host_protocol_error',
-])
-
-const ACCOUNT_WIDE_COOLDOWN_ERRORS = new Set([
-  'gemini_account_verification_required',
-  'gemini_location_unsupported',
-  'gemini_client_unsupported',
-  'gemini_account_ineligible',
-  'gemini_account_suspended',
-  'gemini_auth_failed',
-  'gemini_oauth_required',
-])
-
 const CONTENT_OUTPUT_EVENTS = new Set(['text', 'tool_call', 'image', 'search'])
 
 const ABNORMAL_FINISH_REASONS = new Set([
@@ -490,21 +418,7 @@ const MAX_LOCAL_BRIDGE_DISCONNECT_ATTEMPTS = 2
 const DEFAULT_RETRY_DEADLINE_MS = 120_000
 const DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS = 500
 const DEFAULT_SAME_ACCOUNT_RETRY_MAX_HOP_MS = 10_000
-const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
-const ACCOUNT_WIDE_QUOTA_RE =
-  /account_quota_exhausted|plan limit|hit your limit|daily limit|weekly limit|subscription quota/i
 
-function isLocalBridgeDisconnectFailure(failure, failureCode, attemptUpstreamStatus) {
-  if (failure?.bridgeDisconnected === true) return true
-  if (
-    failureCode === 'gemini_inference_failed' &&
-    (attemptUpstreamStatus == null || attemptUpstreamStatus === 502) &&
-    /native bridge disconnected/i.test(String(failure?.message || ''))
-  ) {
-    return true
-  }
-  return false
-}
 function resolveInferFailureCode(errBody, statusCode) {
   const extracted = extractCragErrorFields(errBody)
   const rawCode = extracted.code
@@ -779,294 +693,6 @@ function accountCapabilities(environment) {
     return caps
   }
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
-}
-
-// Only local tool validators can exempt a failure from node health penalties.
-// An upstream error with the same code/reason must retain normal attribution.
-function isLocalToolContractFailure(failure) {
-  return (
-    failure?.localError === true &&
-    (failure.code === 'gemini_tool_call_required' ||
-      (failure.code === 'gemini_inference_invalid_output' &&
-        ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
-  )
-}
-
-function isAccountWideGeminiQuota(failure) {
-  const hay = `${failure?.upstreamReason || ''} ${failure?.message || ''}`
-  return ACCOUNT_WIDE_QUOTA_RE.test(hay)
-}
-
-function toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed = false, firstByteAt = null } = {}) {
-  const code = String(failure?.code || 'gemini_inference_failed')
-  const message = String(failure?.message || '')
-  const headers = {}
-  if (Number.isFinite(failure?.retryAfter) && failure.retryAfter > 0) {
-    headers['retry-after'] = String(Math.ceil(failure.retryAfter))
-  } else if (Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > 0) {
-    headers['retry-after'] = String(Math.max(1, Math.ceil(failure.retryAfterMs / 1000)))
-  }
-  if (code === 'gemini_content_rejected' || failure?.contentRejected === true) {
-    return {
-      ok: false,
-      status: 400,
-      committed,
-      firstByteAt,
-      body: { error: { code: ErrorCode.CONTENT_FILTER_REFUSAL, message } },
-    }
-  }
-  if (code === 'gemini_inference_invalid_output') {
-    return {
-      ok: false,
-      status: 502,
-      committed,
-      firstByteAt,
-      body: { error: { code: ErrorCode.UPSTREAM_EMPTY_STREAM, message } },
-    }
-  }
-  if (code === 'gemini_proxy_error' || code === 'gemini_proxy_unavailable' || failure?.proxyEdgeForbidden === true) {
-    const isEdge403 =
-      failure?.proxyEdgeForbidden === true || (attemptUpstreamStatus === 403 && PROXY_EDGE_403_RE.test(message))
-    return {
-      ok: false,
-      status: isEdge403 ? 403 : 502,
-      committed,
-      firstByteAt,
-      transportError: !isEdge403,
-      body: {
-        error: {
-          code: isEdge403 ? 'proxy_or_edge_forbidden' : ErrorCode.UPSTREAM_NETWORK,
-          message: isEdge403 ? message || 'cloudflare proxy 403' : `proxy ${message || 'transport error'}`,
-        },
-      },
-    }
-  }
-  if (code === 'gemini_upstream_unavailable' || attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) {
-    return {
-      ok: false,
-      status: 529,
-      committed,
-      firstByteAt,
-      headers,
-      body: {
-        error: {
-          type: 'overloaded_error',
-          code: 'upstream_overloaded',
-          message: message || 'Upstream overloaded. Please retry shortly.',
-        },
-      },
-    }
-  }
-  if (code === 'gemini_inference_timeout' || attemptUpstreamStatus === 504 || attemptUpstreamStatus === 408) {
-    return {
-      ok: false,
-      status: attemptUpstreamStatus === 408 ? 408 : 504,
-      committed,
-      firstByteAt,
-      body: { error: { code: ErrorCode.UPSTREAM_TIMEOUT, message: message || 'upstream timeout' } },
-    }
-  }
-  if (
-    code === 'gemini_operation_busy' ||
-    code === 'gemini_native_worker_unavailable' ||
-    code === 'gemini_native_bridge_timeout' ||
-    code === 'gemini_inference_start_failed'
-  ) {
-    return {
-      ok: false,
-      status: 503,
-      committed,
-      firstByteAt,
-      body: {
-        error: {
-          code: code === 'gemini_operation_busy' ? 'slot_busy' : ErrorCode.KERNEL_UNAVAILABLE,
-          message,
-        },
-      },
-    }
-  }
-  if (code === 'gemini_quota_exhausted' || attemptUpstreamStatus === 429) {
-    return {
-      ok: false,
-      status: 429,
-      committed,
-      firstByteAt,
-      headers,
-      body: { error: { type: 'rate_limit_error', code: 'rate_limit_error', message: message || 'rate limited' } },
-    }
-  }
-  if (code === 'gemini_oauth_required' || code === 'gemini_auth_failed' || attemptUpstreamStatus === 401) {
-    return {
-      ok: false,
-      status: code === 'gemini_auth_failed' ? 403 : 401,
-      committed,
-      firstByteAt,
-      body: {
-        error: {
-          type: 'authentication_error',
-          code: code === 'gemini_auth_failed' ? 'gemini_auth_failed' : 'oauth_required',
-          message: message || 'unauthorized',
-        },
-      },
-    }
-  }
-  if (
-    code === 'gemini_location_unsupported' ||
-    code === 'gemini_account_verification_required' ||
-    code === 'gemini_client_unsupported' ||
-    code === 'gemini_account_ineligible' ||
-    code === 'gemini_account_suspended'
-  ) {
-    return {
-      ok: false,
-      status: 403,
-      committed,
-      firstByteAt,
-      body: { error: { type: 'permission_error', code, message } },
-    }
-  }
-  const status =
-    Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 400 && attemptUpstreamStatus <= 599
-      ? attemptUpstreamStatus
-      : Number.isInteger(failure?.status) && failure.status >= 400 && failure.status <= 599
-        ? failure.status
-        : 502
-  return {
-    ok: false,
-    status,
-    committed,
-    firstByteAt,
-    headers,
-    body: {
-      error: {
-        code: failure?.workerCode || code,
-        message,
-      },
-    },
-  }
-}
-
-function classifyGeminiAttemptFailure(
-  failure,
-  { attemptUpstreamStatus = null, committed = false, firstByteAt = null, model = null, now = Date.now() } = {},
-) {
-  const code = String(failure?.code || 'gemini_inference_failed')
-  if (committed) {
-    return {
-      scope: 'stream',
-      action: 'stop',
-      reason: 'downstream_committed_or_incomplete',
-      cooldownUntil: null,
-      retrySameAccount: false,
-    }
-  }
-  if (
-    code.startsWith('license_') ||
-    failure?.contentRejected === true ||
-    failure?.failoverable === false ||
-    (failure?.failoverable !== true &&
-      (NON_RETRYABLE_GEMINI_CODES.has(code) ||
-        attemptUpstreamStatus === 400 ||
-        attemptUpstreamStatus === 413 ||
-        attemptUpstreamStatus === 422))
-  ) {
-    return {
-      scope: 'request',
-      action: 'stop',
-      reason: code === 'gemini_content_rejected' || failure?.contentRejected ? 'content_policy_refusal' : code,
-      cooldownUntil: null,
-      retrySameAccount: false,
-      circuit: false,
-    }
-  }
-  const synthetic = toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed, firstByteAt })
-  return classifyUpstreamResult(synthetic, {
-    model,
-    now,
-    hasRefresh: false,
-    disableRequestRepair: true,
-  })
-}
-
-function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
-  if (!policy || !shouldContinue(policy)) return false
-  if (policy.retrySameAccount === true) return true
-  if (
-    failureCode === 'gemini_inference_invalid_output' ||
-    failureCode === 'gemini_upstream_unavailable' ||
-    failureCode === 'gemini_inference_timeout' ||
-    failureCode === 'gemini_inference_failed' ||
-    failureCode === 'gemini_host_protocol_error' ||
-    failureCode === 'gemini_native_worker_unavailable' ||
-    failureCode === 'gemini_native_bridge_timeout' ||
-    failureCode === 'gemini_inference_start_failed' ||
-    failureCode === 'gemini_operation_busy'
-  ) {
-    return true
-  }
-  return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599
-}
-
-function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy = null) {
-  const code = String(failure?.code || 'gemini_inference_failed')
-  const httpStatus = Number(attemptUpstreamStatus ?? failure?.status ?? 0) || 0
-  let errorClass
-  if (isLocalToolContractFailure(failure)) {
-    errorClass = 'request_protocol'
-  } else if (
-    code === 'gemini_content_rejected' ||
-    failure?.contentRejected === true ||
-    policy?.reason === 'content_policy_refusal'
-  ) {
-    errorClass = 'refusal'
-  } else if (
-    code === 'gemini_upstream_unavailable' ||
-    httpStatus === 503 ||
-    httpStatus === 529 ||
-    policy?.reason === 'provider_overloaded'
-  ) {
-    errorClass = 'overloaded529'
-  } else if (code === 'gemini_quota_exhausted' || httpStatus === 429) {
-    errorClass = isAccountWideGeminiQuota(failure) ? 'quota_exhausted' : 'rate_limit429'
-  } else if (
-    code === 'gemini_proxy_error' ||
-    code === 'gemini_proxy_unavailable' ||
-    failure?.proxyEdgeForbidden === true ||
-    policy?.scope === 'proxy'
-  ) {
-    errorClass = 'transport'
-  } else if (code === 'gemini_client_unsupported') {
-    errorClass = 'transport'
-  } else if (code === 'gemini_oauth_required' || code === 'gemini_auth_failed' || httpStatus === 401) {
-    errorClass = 'auth_error'
-  } else if (ACCOUNT_WIDE_COOLDOWN_ERRORS.has(code) || httpStatus === 403) {
-    errorClass = 'permanent_ban'
-  } else if (
-    code === 'gemini_inference_timeout' ||
-    policy?.reason === 'provider_timeout' ||
-    policy?.reason === 'worker_timeout'
-  ) {
-    errorClass = 'timeout'
-  } else {
-    errorClass = classifyErrorClass({
-      status: httpStatus,
-      errorCode: code,
-      reason: policy?.reason || failure?.upstreamReason || '',
-    })
-  }
-  let retryAfterSec = null
-  if (Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > 0) {
-    retryAfterSec = Math.max(1, Math.ceil(failure.retryAfterMs / 1000))
-  } else if (Number.isFinite(Number(failure?.retryAfter)) && Number(failure.retryAfter) > 0) {
-    retryAfterSec = Math.max(1, Math.ceil(Number(failure.retryAfter)))
-  }
-  return {
-    http_status: httpStatus,
-    error_class: errorClass,
-    error_signature: code.slice(0, 128),
-    ...(failure?.message ? { error_message: String(failure.message).slice(0, 300) } : {}),
-    ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
-  }
 }
 
 async function readRun(callHost, id, runId, signal) {
@@ -5741,14 +5367,9 @@ export function createGeminiScheduler({
             }
 
             const isLocalToolFailure = isLocalToolContractFailure(failure)
-            const isUpstream503 =
-              failureCode === 'gemini_upstream_unavailable' ||
-              ((attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) &&
-                failureCode !== 'gemini_operation_busy' &&
-                failureCode !== 'gemini_native_worker_unavailable')
             const isLocalBridgeDisconnect = isLocalBridgeDisconnectFailure(failure, failureCode, attemptUpstreamStatus)
             if (isLocalBridgeDisconnect) localBridgeDisconnects += 1
-            const classifiedPolicy = classifyGeminiAttemptFailure(failure, {
+            const classifiedPolicy = classifyGeminiFailure(failure, {
               attemptUpstreamStatus,
               committed: emittedOutput,
               firstByteAt: error?.timing?.firstByteAt ?? null,
@@ -5760,37 +5381,13 @@ export function createGeminiScheduler({
             // Inherit Anthropic circuit policy: never park an account into persistent
             // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
             // Admin diagnostic pins never trip the pool circuit.
-            if (
-              adminPinNodeKey ||
-              isLocalToolFailure ||
-              failure?.tripCircuit === false ||
-              failure?.failoverable === false ||
-              failure?.workerCode === 'acp_builtin_tool_denied' ||
-              failure?.workerCode === 'partial_output_nonretryable' ||
-              NON_CIRCUIT_FAILURES.has(failureCode) ||
-              (typeof failureCode === 'string' && failureCode.startsWith('license_')) ||
-              isUpstream503 ||
-              isLocalBridgeDisconnect ||
-              classifiedPolicy.reason === 'provider_overloaded' ||
-              classifiedPolicy.reason === 'empty_response' ||
-              !classifiedPolicy.circuit
-            ) {
+            if (!shouldTripGeminiCircuit(failure, classifiedPolicy, { adminPinNodeKey, attemptUpstreamStatus })) {
               poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
             } else {
               poolScheduler?.unitCircuit?.recordFailure?.(accountKey)
             }
 
-            if (
-              failureCode === 'gemini_proxy_unavailable' ||
-              failureCode === 'gemini_model_unavailable' ||
-              failureCode === 'gemini_oauth_required' ||
-              failureCode === 'gemini_auth_failed' ||
-              failureCode === 'gemini_account_suspended' ||
-              failureCode === 'gemini_account_ineligible' ||
-              failureCode === 'gemini_host_protocol_error' ||
-              failureCode === 'gemini_environment_conflict' ||
-              (typeof failureCode === 'string' && failureCode.startsWith('license_'))
-            ) {
+            if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
             }
 
@@ -5964,13 +5561,7 @@ export function createGeminiScheduler({
               )
 
             const willRetryOrFailover = canSwitchToOther || canSameAccountTransient
-            const errorScope = ACCOUNT_WIDE_COOLDOWN_ERRORS.has(failureCode)
-              ? 'account'
-              : isLocalToolFailure || failureCode === 'gemini_content_rejected'
-                ? 'request'
-                : failureCode === 'gemini_quota_exhausted'
-                  ? 'quota'
-                  : classifiedPolicy.scope || 'upstream'
+            const errorScope = resolveGeminiErrorScope(failureCode, classifiedPolicy, { isLocalToolFailure, failure })
             const action = canSwitchToOther ? 'failover' : canSameAccountTransient ? 'same_account_retry' : 'stop'
             const attemptResult = {
               upstreamStatus: attemptUpstreamStatus,

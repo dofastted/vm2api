@@ -201,7 +201,10 @@ export function geminiSlot(
         }
       : {}),
     ...(circuit ? { circuit } : {}),
-    email: account?.email || undefined,
+    email:
+      account?.email ||
+      environment.computer_profile?.account?.principal_email ||
+      undefined,
     expires_at: account?.expires_at || undefined,
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {

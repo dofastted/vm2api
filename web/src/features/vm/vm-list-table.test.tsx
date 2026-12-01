@@ -8,7 +8,19 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
-import { VmTable } from './vm-list-table'
+import {
+  buildVmTableGridTemplate,
+  buildVmTableMinWidth,
+  clampFirstColWidth,
+  FIRST_COL_MAX_WIDTH,
+  FIRST_COL_MIN_WIDTH,
+  FIRST_COL_STORAGE_KEY,
+  formatGeminiGeoChip,
+  nextFirstColWidthForKey,
+  readFirstColWidth,
+  VmTable,
+  writeFirstColWidth,
+} from './vm-list-table'
 import { canReclaimVm } from './vm-owner'
 import { VmRack } from './vm-rack'
 import { bladeState, vmWindows, zoneCounts } from './vm-rack-model'
@@ -20,12 +32,6 @@ vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({ useVmPerms: () => ({ admin: false }) }))
-vi.mock('./use-vm-column-order', () => ({
-  useVmColumnOrder: () => ({
-    order: ['vm', 'sched', 'status'],
-    isDefault: true,
-  }),
-}))
 vi.mock('@/components/ui/dialog', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/ui/dialog')>()),
   DialogContent: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -248,25 +254,37 @@ describe('VM account column kernel label', () => {
     const table = renderSlots(<VmTable vms={[openai, gemini]} />)
     expect(table).toContain('aria-label="openai"')
     expect(table).toContain('data-vm-table')
-    for (const html of [
-      table,
-      renderSlots(<VmRack vms={[gemini]} filter='all' size='l' />),
+    expect(table).toContain('Fable / 模型')
+    for (const label of [
+      'Gemini account',
+      '已完成官方 Google 授权',
+      '尚未拉取模型，不能调度',
+      'px-011f7746',
+      '待拉取',
     ]) {
-      for (const label of [
-        'Gemini account',
-        'CRAGAnti',
-        '宿主机',
-        '已完成官方 Google 授权',
-        '尚未拉取模型，不能调度',
-        'px-011f7746',
-      ]) {
-        expect(html).toContain(label)
-      }
-      expect(html).not.toContain('运行就绪')
+      expect(table).toContain(label)
     }
+    expect(table).not.toContain('CRAGAnti')
+    expect(table).not.toContain('宿主机')
+    expect(table).not.toContain('运行就绪')
+
+    const rack = renderSlots(<VmRack vms={[gemini]} filter='all' size='l' />)
+    for (const label of [
+      'Gemini account',
+      'CRAGAnti',
+      '宿主机',
+      '已完成官方 Google 授权',
+      '尚未拉取模型，不能调度',
+      'px-011f7746',
+    ]) {
+      expect(rack).toContain(label)
+    }
+    expect(rack).not.toContain('运行就绪')
     const hostOnly = renderSlots(<VmTable vms={[gemini]} />)
     expect(hostOnly).toContain('role="switch"')
     expect(hostOnly).not.toContain('24h 无请求')
+    expect(hostOnly).toContain('模型 · 遥测')
+    expect(hostOnly).not.toContain('不适用')
   })
 
   it('renders a Gemini slot proxy with the same chip as a normal slot', () => {
@@ -666,16 +684,20 @@ describe('Gemini VM page full UI alignment', () => {
         </QueryClientProvider>
       )
 
-    // 1. Table aligns every column + summary bar without "普通槽" split copy
+    // 1. Table aligns every column + summary bar without "普通槽" split copy or Fable "不适用"
     const table = renderNode(<VmTable vms={[gemini]} />)
     expect(table).toContain('>95.0%</b>')
     expect(table).toContain('>75%</span>')
     expect(table).toContain('>40%</span>')
-    expect(table).toContain('不适用')
+    expect(table).toContain('模型 · 遥测')
+    expect(table).toContain('>2 模型</span>')
+    expect(table).not.toContain('不适用')
+    expect(table).not.toContain('CRAGAnti')
     expect(table).toContain('2/10')
     expect(table).toContain('$12.34')
     expect(table).toContain('$29')
-    expect(table).toContain('bg-orange-200')
+    expect(table).toContain('>Pro</span>')
+    expect(table).toContain('>gem@example.com</span>')
     expect(table).not.toContain('普通槽 24h')
 
     // 2. Grid L and S cards render aligned quota bars, cost ledger, seats, and Gemini stripe
@@ -727,7 +749,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(identity).toContain('title="Gemini Pro 1 · gem@example.com"')
     expect(identity).not.toContain('>Claude</span>')
 
-    // 5b. All slot types (Claude / Codex / Gemini) format detected emails as 5-char prefix + ... + @ + 5-char domain
+    // 5b. Claude / Codex mask emails in VmTable & VmRack; Gemini shows full email directly in VmTable
     const sampleEmail = '12345678@gmail21321.com'
     const allSlots: Vm[] = [
       {
@@ -748,9 +770,12 @@ describe('Gemini VM page full UI alignment', () => {
       { ...gemini, id: 'gem-e1', email: sampleEmail },
     ]
     for (const slot of allSlots) {
-      expect(renderNode(<VmTable vms={[slot]} />)).toContain(
-        '>12345...@gmail</span>'
-      )
+      const tableHtml = renderNode(<VmTable vms={[slot]} />)
+      if (slot.gemini) {
+        expect(tableHtml).toContain(`>${sampleEmail}</span>`)
+      } else {
+        expect(tableHtml).toContain('>12345...@gmail</span>')
+      }
       expect(
         renderNode(<VmRack vms={[slot]} filter='all' size='l' />)
       ).toContain('>12345...@gmail</div>')
@@ -908,5 +933,395 @@ describe('Gemini VM page full UI alignment', () => {
     })
     expect(zoneCounts([tripped]).restricted).toBe(1)
     expect(restrictionTitle(tripped)).toContain('熔断中')
+  })
+})
+
+describe('VM table first-column resize and Gemini presentation', () => {
+  const renderTable = (node: ReactNode) =>
+    renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        {node}
+      </QueryClientProvider>
+    )
+
+  it('defaults first column to auto full display without 16-char clipLabel and exposes resize separator', () => {
+    const longName = 'production-cluster-west-us-slot-0042'
+    const html = renderTable(
+      <VmTable vms={[{ id: 'vm-long', name: longName, has_token: true }]} />
+    )
+    expect(html).toContain('data-first-col-mode="auto"')
+    expect(html).toContain(
+      'grid-template-columns:34px minmax(240px,max-content)'
+    )
+    expect(html).toContain(`>${longName}</span>`)
+    expect(html).not.toContain('production-clust…')
+    expect(html).toContain('role="separator"')
+    expect(html).toContain('aria-orientation="vertical"')
+    expect(html).toContain(
+      'aria-label="拖拽调整首列宽度，双击或按 Home 键恢复完整显示"'
+    )
+    expect(html).toContain('tabindex="0"')
+    expect(html).not.toContain('还原首列宽度')
+  })
+
+  it('persists custom first-column width, clamps bounds, supports keyboard steps and Home reset, and aligns selection offsets', () => {
+    const store = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    }
+
+    expect(clampFirstColWidth(120)).toBe(FIRST_COL_MIN_WIDTH)
+    expect(clampFirstColWidth(1400)).toBe(FIRST_COL_MAX_WIDTH)
+    expect(clampFirstColWidth(355.6)).toBe(356)
+
+    expect(readFirstColWidth(fakeStorage)).toBeNull()
+    writeFirstColWidth(380, fakeStorage)
+    expect(store.get(FIRST_COL_STORAGE_KEY)).toBe('380')
+    expect(readFirstColWidth(fakeStorage)).toBe(380)
+
+    expect(nextFirstColWidthForKey('ArrowRight', 380)).toEqual({
+      handled: true,
+      next: 396,
+    })
+    expect(nextFirstColWidthForKey('ArrowLeft', 380)).toEqual({
+      handled: true,
+      next: 364,
+    })
+    expect(nextFirstColWidthForKey('Home', 380)).toEqual({
+      handled: true,
+      next: null,
+    })
+    expect(nextFirstColWidthForKey('Enter', 380)).toEqual({
+      handled: false,
+      next: 380,
+    })
+
+    writeFirstColWidth(null, fakeStorage)
+    expect(store.has(FIRST_COL_STORAGE_KEY)).toBe(false)
+    expect(readFirstColWidth(fakeStorage)).toBeNull()
+
+    expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
+    expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
+    expect(buildVmTableMinWidth(false, 360)).toBe(1642)
+    expect(buildVmTableMinWidth(true, 360)).toBe(1676)
+
+    // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
+    const prevStorage = globalThis.localStorage
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: fakeStorage,
+    })
+    try {
+      writeFirstColWidth(360, fakeStorage)
+      const customHtml = renderTable(
+        <VmTable
+          vms={[{ id: 'vm-01', name: 'Long-Slot-Name-Alpha-01' }]}
+          selection={{
+            selectedIds: new Set(),
+            onToggle: () => undefined,
+            onToggleMany: () => undefined,
+          }}
+        />
+      )
+      expect(customHtml).toContain('data-first-col-mode="custom"')
+      expect(customHtml).toContain('grid-template-columns:34px 34px 360px')
+      expect(customHtml).toContain('min-width:1676px')
+      expect(customHtml).toContain('left-[68px]')
+      expect(customHtml).toContain('还原首列宽度')
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage,
+      })
+    }
+  })
+
+  it('declutters Gemini first column, shows full email/geo/proxy/telemetry honestly, and replaces Fable 不适用', () => {
+    const baseEnv: NonNullable<Vm['gemini']> = {
+      id: 'gem-rich-1',
+      name: 'West-US-Ultra-Main',
+      proxy_id: 'px-us-ca',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.5.0',
+      created_at: null,
+      updated_at: null,
+      models_discovered: true,
+      models: [
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'claude-sonnet-4-6',
+        'gpt-5',
+      ],
+      telemetry_enabled: null,
+      effective_telemetry_enabled: true,
+      computer_profile: {
+        platform: 'windows',
+        fingerprint_rev: 3,
+        egress: {
+          bound_ip: '198.51.100.10',
+          request_ip_address: '198.51.100.22',
+          geo: {
+            country: 'United States',
+            iso3166: 'US',
+            region: 'California',
+            region_code: 'CA',
+            city: 'Los Angeles',
+            timezone: 'America/Los_Angeles',
+            source: 'measured',
+          },
+        },
+        device: {
+          hostname: 'DESKTOP-WIN7788',
+          mac_address: '00:1A:2B:3C:4D:5E',
+          installation_id: 'inst-1234567890abcdef1234',
+          device_fingerprint: 'fp-abcdef1234567890fedcba',
+          source_profile: 'dell-xps-win11',
+        },
+        account: {
+          principal_email: 'alice.ultra.ops@gmail.com',
+          oauth_client_id:
+            '1071006060591-abcdef123456.apps.googleusercontent.com',
+          tos_accepted: true,
+        },
+      },
+      account: {
+        state: 'ok',
+        checked_at: '2026-11-24T01:00:00Z',
+        email: 'alice.ultra.ops@gmail.com',
+        project_id: 'proj-ultra',
+        region: 'us',
+        plan: 'Google AI Ultra',
+        plan_id: 'g1-ultra-tier',
+        expires_at: '2030-01-01T00:00:00Z',
+        quotas: [],
+        quota_groups: [
+          {
+            name: 'Gemini',
+            windows: [
+              {
+                id: 'g-5h',
+                period: '5h',
+                remaining_fraction: 0.8,
+                reset_at: '2030-01-01T05:00:00Z',
+              },
+              {
+                id: 'g-7d',
+                period: 'weekly',
+                remaining_fraction: 0.7,
+                reset_at: '2030-01-07T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        credits: [],
+      },
+    }
+
+    expect(formatGeminiGeoChip(baseEnv.computer_profile?.egress?.geo)).toBe(
+      'US·CA'
+    )
+
+    const richSlot = geminiSlot(baseEnv, undefined, [
+      {
+        id: 'px-us-ca',
+        host: '198.51.100.22',
+        port: 1080,
+        status: 'ok',
+        latency_ms: 42,
+      },
+    ])
+
+    // Pure Gemini list
+    const pureHtml = renderTable(<VmTable vms={[richSlot]} />)
+    expect(pureHtml).toContain('>West-US-Ultra-Main</span>')
+    expect(pureHtml).toContain('>alice.ultra.ops@gmail.com</span>')
+    expect(pureHtml).toContain('>Ultra 20x</span>')
+    expect(pureHtml).toContain('>US·CA</span>')
+    expect(pureHtml).toContain('>遥测开</span>')
+    expect(pureHtml).toContain('模型 · 遥测')
+    expect(pureHtml).toContain('>4 模型</span>')
+    expect(pureHtml).toContain(
+      'gemini-2.5-pro、gemini-2.5-flash、claude-sonnet-4-6、gpt-5'
+    )
+    expect(pureHtml).not.toContain('CRAGAnti')
+    expect(pureHtml).not.toContain('宿主机')
+    expect(pureHtml).not.toContain('无凭证')
+    expect(pureHtml).not.toContain('不适用')
+
+    // Deduplicates when name equals email; shows 遥测关 when explicitly false
+    const sameNameSlot = geminiSlot({
+      ...baseEnv,
+      id: 'gem-dedup',
+      name: 'alice.ultra.ops@gmail.com',
+      telemetry_enabled: false,
+      effective_telemetry_enabled: false,
+    })
+    const dedupHtml = renderTable(<VmTable vms={[sameNameSlot]} />)
+    expect(dedupHtml.match(/>alice\.ultra\.ops@gmail\.com</g)).toHaveLength(1)
+    expect(dedupHtml).toContain('>遥测关</span>')
+
+    // Unknown telemetry must NOT be disguised as 遥测关; API Key shows API Key badge and 按量
+    const unknownTelemetryApiKey = geminiSlot({
+      ...baseEnv,
+      id: 'gem-apikey-unknown',
+      name: 'Gemini Key Unknown',
+      auth_method: 'api_key',
+      telemetry_enabled: null,
+      effective_telemetry_enabled: undefined,
+      account: null,
+      computer_profile: null,
+    })
+    const unknownHtml = renderTable(<VmTable vms={[unknownTelemetryApiKey]} />)
+    expect(unknownHtml).toContain('>API Key</span>')
+    expect(unknownHtml).toContain('>按量</span>')
+    expect(unknownHtml).not.toContain('遥测关')
+    expect(unknownHtml).not.toContain('遥测开')
+    expect(unknownHtml).not.toContain('不适用')
+
+    // Mixed list: Claude + Gemini uses "Fable / 模型" header, Claude keeps Fable, Gemini renders models
+    const claudeSlot: Vm = {
+      id: 'vm-claude-1',
+      name: 'Claude Primary',
+      has_token: true,
+      utilization_5h: 0.2,
+      utilization_7d: 0.3,
+      utilization_7d_oi: 0.45,
+      usage_has_fable: true,
+    }
+    const mixedHtml = renderTable(<VmTable vms={[claudeSlot, richSlot]} />)
+    expect(mixedHtml).toContain('Fable / 模型')
+    expect(mixedHtml).toContain('>45%</span>')
+    expect(mixedHtml).toContain('>4 模型</span>')
+  })
+
+  it('renders native Windows computer profile, egress geo, and Clearcut telemetry in VmRowDetail and handles legacy missing profile', () => {
+    const richSlot = geminiSlot({
+      id: 'gem-detail-1',
+      name: 'Detail Gemini',
+      proxy_id: 'px-us-ny',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.5.0',
+      created_at: null,
+      updated_at: null,
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      telemetry_enabled: true,
+      effective_telemetry_enabled: true,
+      computer_profile: {
+        platform: 'windows',
+        fingerprint_rev: 2,
+        egress: {
+          bound_ip: '203.0.113.5',
+          request_ip_address: '203.0.113.9',
+          geo: {
+            country: 'United States',
+            iso3166: 'US',
+            region: 'New York',
+            region_code: 'NY',
+            city: 'New York',
+            timezone: 'America/New_York',
+            source: 'fallback',
+          },
+        },
+        device: {
+          hostname: 'WIN-LAB-09',
+          mac_address: 'AA:BB:CC:DD:EE:FF',
+          installation_id: 'install-00112233445566778899',
+          device_fingerprint: 'devfp-99887766554433221100',
+          source_profile: 'thinkpad-x1-win11',
+        },
+        account: {
+          principal_email: 'ops.ny@gmail.com',
+          oauth_client_id:
+            'client-id-secret-middle-9876543210.apps.googleusercontent.com',
+          tos_accepted: true,
+        },
+      },
+      account: {
+        state: 'ok',
+        checked_at: '2026-11-24T01:00:00Z',
+        email: 'ops.ny@gmail.com',
+        project_id: null,
+        region: null,
+        plan: 'Google AI Pro',
+        expires_at: null,
+        quotas: [],
+        credits: [],
+      },
+    })
+
+    const detailHtml = renderTable(
+      <VmRowDetail
+        id='row-gem-detail-1'
+        vm={richSlot}
+        now={Date.parse('2026-11-24T02:00:00Z')}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(detailHtml).toContain('原生电脑画像与遥测')
+    expect(detailHtml).toContain('Windows · v2')
+    expect(detailHtml).toContain('WIN-LAB-09')
+    expect(detailHtml).toContain('AA:BB:CC:DD:EE:FF')
+    expect(detailHtml).toContain('install-…8899')
+    expect(detailHtml).toContain('title="install-00112233445566778899"')
+    expect(detailHtml).toContain('devfp-99…1100')
+    expect(detailHtml).toContain('thinkpad-x1-win11')
+    expect(detailHtml).toContain('203.0.113.9')
+    expect(detailHtml).toContain('绑定 203.0.113.5')
+    expect(detailHtml).toContain('New York · US')
+    expect(detailHtml).toContain('>兜底</span>')
+    expect(detailHtml).toContain('America/New_York')
+    expect(detailHtml).toContain('遥测开')
+    expect(detailHtml).toContain('手动开启')
+    expect(detailHtml).toContain('ops.ny@gmail.com')
+    expect(detailHtml).toContain('client-i…nt.com')
+    expect(detailHtml).not.toContain('secret-middle')
+    expect(detailHtml).toContain('已接受')
+
+    // Legacy account without computer_profile and unknown telemetry
+    const legacySlot = geminiSlot({
+      id: 'gem-legacy-1',
+      name: 'Legacy Gemini',
+      proxy_id: 'px-old',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: false,
+      kernel_version: '0.3.0',
+      created_at: null,
+      updated_at: null,
+      models_discovered: false,
+      models: [],
+      telemetry_enabled: null,
+      effective_telemetry_enabled: undefined,
+      computer_profile: null,
+      account: null,
+    })
+    const legacyHtml = renderTable(
+      <VmRowDetail
+        id='row-gem-legacy-1'
+        vm={legacySlot}
+        now={Date.parse('2026-11-24T02:00:00Z')}
+        onOpenDetail={() => undefined}
+      />
+    )
+    expect(legacyHtml).toContain(
+      '尚未生成原生电脑画像（可在导入页重置硬件指纹生成）'
+    )
+    expect(legacyHtml).toContain('遥测未上报')
+    expect(legacyHtml).toContain('跟随全局')
+    expect(legacyHtml).not.toContain('遥测关')
   })
 })

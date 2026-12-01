@@ -1,17 +1,9 @@
-import type { Dashboard } from '@/types/panel-overview'
-import type { Vm } from '@/types/panel-vm'
 import {
   expiresAtToMs,
-  fableCap,
-  fableCardInfo,
-  fmtReset,
   fmtResetClock,
   resetCountdown,
-  statusColorForPct,
 } from '@/lib/fable-status'
-import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 
 export function Field({
@@ -130,112 +122,5 @@ export function ResetAt({ value, now }: { value: unknown; now: number }) {
       {new Date(at).toLocaleString()}
       {cd ? <span className='ml-1.5 text-muted-foreground'>· {cd}</span> : null}
     </span>
-  )
-}
-
-export function UtilCard({
-  label,
-  value,
-  hint,
-}: {
-  label: string
-  value: number
-  hint?: string
-}) {
-  const tone =
-    value >= 100
-      ? 'bg-destructive'
-      : value >= 85
-        ? 'bg-amber-500'
-        : 'bg-primary'
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          {label}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        <div className='text-2xl font-semibold tabular-nums'>
-          {value.toFixed(0)}%
-        </div>
-        <Progress
-          value={Math.min(100, value)}
-          className='h-1.5'
-          indicatorClassName={tone}
-        />
-        {hint ? <p className='text-xs text-muted-foreground'>{hint}</p> : null}
-      </CardContent>
-    </Card>
-  )
-}
-
-export function MoneyCard({
-  label,
-  amount,
-  hint,
-}: {
-  label: string
-  amount: number
-  hint?: string
-}) {
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          {label}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        <div className='text-2xl font-semibold text-[color:var(--status-ok)] tabular-nums'>
-          {fmtUsd(amount, 2)}
-        </div>
-        <p className='text-xs text-muted-foreground'>{hint || '官方价'}</p>
-      </CardContent>
-    </Card>
-  )
-}
-
-/** Fable 配额小卡片。`usedPct` 非空画进度条，为空画徽标。对齐 index.html 的 `vdFableStat`/`fableCard`。 */
-export function FableCard({
-  vm,
-  dashRouting,
-}: {
-  vm: Vm
-  dashRouting: Dashboard | undefined
-}) {
-  const info = fableCardInfo(vm, fableCap(dashRouting))
-  return (
-    <Card>
-      <CardHeader className='pb-2'>
-        <CardTitle className='text-sm font-medium text-muted-foreground'>
-          Fable
-        </CardTitle>
-      </CardHeader>
-      <CardContent className='space-y-2'>
-        {info.usedPct != null ? (
-          <>
-            <div
-              className='text-2xl font-semibold tabular-nums'
-              style={{ color: statusColorForPct(info.usedPct) }}
-            >
-              {Math.max(0, 100 - info.usedPct).toFixed(0)}%
-            </div>
-            <Progress
-              value={Math.min(100, info.usedPct)}
-              className='h-1.5'
-              indicatorClassName='bg-primary'
-            />
-          </>
-        ) : (
-          <div className='text-lg font-semibold'>{info.badgeText}</div>
-        )}
-        <p className='text-xs text-muted-foreground'>
-          {info.usedPct != null
-            ? `用 ${info.usedPct.toFixed(1)}%${info.reset ? ' · ' + fmtReset(info.reset) : ''}`
-            : info.bits.join(' · ')}
-        </p>
-      </CardContent>
-    </Card>
   )
 }

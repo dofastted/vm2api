@@ -93,17 +93,6 @@ export function sharedEgressId(nodeId = '') {
   return id ? `${SHARED_EGRESS_PREFIX}-${id}` : SHARED_EGRESS_PREFIX
 }
 
-export function isSharedEgressId(proxyId) {
-  const id = String(proxyId || '')
-  return id === SHARED_EGRESS_PREFIX || id.startsWith(`${SHARED_EGRESS_PREFIX}-`)
-}
-
-/** The node a shared helper id belongs to; '' for the control plane's own. */
-export function sharedEgressNodeId(proxyId) {
-  const id = String(proxyId || '')
-  return id.startsWith(`${SHARED_EGRESS_PREFIX}-`) ? id.slice(SHARED_EGRESS_PREFIX.length + 1) : ''
-}
-
 export const NETWORK_MODES = Object.freeze(['per-vm', 'shared'])
 
 export function normalizeNetworkMode(value, fallback = 'per-vm') {

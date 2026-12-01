@@ -89,6 +89,7 @@ import {
   resolveLoggedErrorCode,
   rewriteClient503To429,
   rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
 } from '../core/errors.mjs'
 import { resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
 import { observeUpstreamRisk } from '../protocol/intercept-gate.mjs'
@@ -3643,7 +3644,7 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
 })
 
-function publicError(error, { panelDiagnostics = true, diagnosticDetail = false } = {}) {
+function publicError(error, { panelDiagnostics = true, diagnosticDetail = false, requestId = null } = {}) {
   if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
     const rawMsg = error?.message || 'Rust scheduler sidecar is unavailable'
     const raw = {
@@ -3765,10 +3766,9 @@ function publicError(error, { panelDiagnostics = true, diagnosticDetail = false 
       if (appealUrl) baseDetails.appeal_url = appealUrl
     }
     const details = Object.keys(baseDetails).length ? baseDetails : undefined
-    return {
+    const rawMapped = {
       status,
-      details,
-      retryAfter: error?.retryAfter,
+      retryAfterSec: error?.retryAfter,
       body: {
         error: {
           type:
@@ -3786,6 +3786,25 @@ function publicError(error, { panelDiagnostics = true, diagnosticDetail = false 
           ...(details ? { details } : {}),
         },
       },
+    }
+    const rewritten503 = rewriteClient503To429(rawMapped, { panelDiagnostics })
+    const client = sanitizeClientLicenseInvalidError(rewritten503, {
+      panelDiagnostics,
+      originalBody: rawMapped.body,
+    })
+    if (client !== rewritten503) {
+      console.warn(
+        `[crag-license] masked license_invalid for gemini client request=${requestId || 'unknown'} account=${error?.accountId || 'unknown'} raw=${String(message || '').slice(0, 200)}`,
+      )
+    }
+    const transformed = client !== rawMapped
+    return {
+      status: client.status,
+      details: transformed ? undefined : details,
+      retryAfter: client.retryAfterSec ?? error?.retryAfter,
+      loggedCode: code,
+      logMessage: message,
+      body: client.body,
     }
   }
 
@@ -3864,13 +3883,23 @@ function publicError(error, { panelDiagnostics = true, diagnosticDetail = false 
     Number.isFinite(Number(error?.retryAfter)) && Number(error.retryAfter) > 0
       ? Math.max(1, Math.ceil(Number(error.retryAfter)))
       : mapped.retryAfterSec
-  const client = rewriteClient503To429(
+  const rewritten503 = rewriteClient503To429(
     { status: mapped.status, body: mapped.body, retryAfterSec: retryAfter },
     { panelDiagnostics },
   )
+  const client = sanitizeClientLicenseInvalidError(rewritten503, {
+    panelDiagnostics,
+    originalBody: syntheticBody,
+  })
+  const licenseMasked = client !== rewritten503
+  if (licenseMasked) {
+    console.warn(
+      `[crag-license] masked license_invalid for gemini client request=${requestId || 'unknown'} account=${error?.accountId || 'unknown'} raw=${String(rawMessage || mapped.body?.error?.message || '').slice(0, 200)}`,
+    )
+  }
   return {
     status: client.status,
-    details: client.status === 429 && mapped.status === 503 ? undefined : mergedDetails,
+    details: licenseMasked || (client.status === 429 && mapped.status === 503) ? undefined : mergedDetails,
     retryAfter: client.retryAfterSec ?? retryAfter,
     logFields,
     loggedCode,
@@ -4944,28 +4973,47 @@ export function createGeminiPublicHandler({
 
     const observeGeminiError = (error) => {
       if (!error || controller.signal.aborted) return
+      const isContentRejected = error.code === 'gemini_content_rejected' || error.contentRejected === true
       const upstreamStatus = Number(error.upstreamStatus) || 0
-      if (upstreamStatus !== 400) return
-      observeUpstreamRisk({
+      if (upstreamStatus !== 400 && !isContentRejected) return
+      const observedResult = isContentRejected
+        ? {
+            ok: false,
+            status: 403,
+            finalState: 'content_filter',
+            body: {
+              error: {
+                code: ErrorCode.CONTENT_FILTER_REFUSAL,
+                upstream_code: typeof error.code === 'string' ? error.code : 'gemini_content_rejected',
+                message: String(error.message || ''),
+              },
+            },
+          }
+        : {
+            ok: false,
+            status: upstreamStatus,
+            upstreamStatus,
+            body: {
+              error: {
+                code: typeof error.code === 'string' ? error.code : 'gemini_upstream_error',
+                message: String(error.message || ''),
+              },
+            },
+          }
+      const reason = observeUpstreamRisk({
         ...geminiRiskState,
         inbound: body,
         body,
         headers: req.headers,
         identity: geminiIdentity,
-        result: {
-          ok: false,
-          status: upstreamStatus,
-          upstreamStatus,
-          body: {
-            error: {
-              code: typeof error.code === 'string' ? error.code : 'gemini_upstream_error',
-              message: String(error.message || ''),
-            },
-          },
-        },
+        result: observedResult,
         logBag,
         requestId: activeLogCtx?.request_id || '',
       })
+      if (reason) {
+        logBag.risk_upstream_reason = reason
+        logBag.risk_request_id = activeLogCtx?.request_id || ''
+      }
     }
 
     const inboundIdentity = resolveSchedulerIdentity({
@@ -5054,11 +5102,17 @@ export function createGeminiPublicHandler({
           return
         }
         observeGeminiError(error)
-        const mapped = publicError(error, { panelDiagnostics, diagnosticDetail: panelDiagnostics })
+        const mapped = publicError(error, {
+          panelDiagnostics,
+          diagnosticDetail: panelDiagnostics,
+          requestId: activeLogCtx?.request_id || null,
+        })
         logBag.error_code = mapped.loggedCode || mapped.body.error.code
         logBag.error_message = mapped.logMessage || mapped.body.error.message
         if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
-        if (mapped.logFields?.error_details) logBag.error_details = mapped.logFields.error_details
+        if (mapped.logFields?.error_details) {
+          logBag.error_details = { ...(logBag.error_details || {}), ...mapped.logFields.error_details }
+        }
         logBag.final_state = 'failed'
         if (Number.isFinite(Number(mapped.retryAfter)) && Number(mapped.retryAfter) > 0) {
           res.setHeader?.('Retry-After', String(Math.max(1, Math.ceil(Number(mapped.retryAfter)))))
@@ -5398,11 +5452,17 @@ export function createGeminiPublicHandler({
         return
       }
       observeGeminiError(error)
-      const mapped = publicError(error, { panelDiagnostics, diagnosticDetail: panelDiagnostics })
+      const mapped = publicError(error, {
+        panelDiagnostics,
+        diagnosticDetail: panelDiagnostics,
+        requestId: activeLogCtx?.request_id || null,
+      })
       logBag.error_code = mapped.loggedCode || mapped.body.error.code
       logBag.error_message = mapped.logMessage || mapped.body.error.message
       if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
-      if (mapped.logFields?.error_details) logBag.error_details = mapped.logFields.error_details
+      if (mapped.logFields?.error_details) {
+        logBag.error_details = { ...(logBag.error_details || {}), ...mapped.logFields.error_details }
+      }
       logBag.final_state = 'failed'
       if (headersSent) {
         ownLogStatusOverride = 200
