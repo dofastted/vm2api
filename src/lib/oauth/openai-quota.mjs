@@ -27,7 +27,6 @@ import { openaiIdentityFromJwt } from './openai-jwt.mjs'
 import { expiresAtToMs } from './oauth-credentials.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { codexQuotaWindowReason, isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
-import { openAIAccountHold } from '../pool/openai-account-runtime.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { isLeftoverQuotaScheduleOff, isQuotaWindowReason } from '../pool/availability.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -465,7 +464,6 @@ export function needsStaleCodexCreditsRefresh(vm, policy = null, now = Date.now(
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)
   if (expMs && expMs <= now && !hasRefresh) return false
   if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
-  if (vm.id && openAIAccountHold(vm.id, now)) return false
   if (Number(vm.node_cooldown?.until) > now) return false
   const tempReason =
     vm?.claude?.temp_unschedulable_reason || vm?.temp_unschedulable_reason || vm?.cooldown_reason || null

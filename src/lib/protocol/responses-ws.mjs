@@ -11,10 +11,17 @@ import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { computedUpstreamTransport, inferenceWebsocketEnabled } from './codex-route.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
-import { keyScopeFromRequest } from '../admin/key-scope.mjs'
+import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
+import { isDbOpen } from '../db/database.mjs'
 import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
 import { isOfficialClaudeCodeTraffic } from '../identity/crs-persona.mjs'
+import {
+  CALLER_SESSION_BODY_KEYS,
+  CALLER_SESSION_HEADER_KEYS,
+  CODEX_WINDOW_HEADER_KEY,
+} from '../identity/identity-rewrite.mjs'
 import { resolveInferenceBackend } from '../pool/api-protocol.mjs'
+import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import {
   clientBlockErrorOf,
@@ -182,6 +189,47 @@ function cloneJson(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
+const UPGRADE_SCOPED_SESSION_HEADERS = Object.freeze([
+  ...CALLER_SESSION_HEADER_KEYS,
+  CODEX_WINDOW_HEADER_KEY,
+  'x-codex-turn-state',
+  'x-codex-turn-metadata',
+  'x-codex-parent-thread-id',
+])
+
+function frameBodySessionFields(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  let out = null
+  for (const key of CALLER_SESSION_BODY_KEYS) {
+    const raw = body[key]
+    if (typeof raw === 'string' && raw.trim()) {
+      if (!out) out = {}
+      out[key] = raw.trim()
+    }
+  }
+  return out
+}
+
+function frameBodySessionId(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return ''
+  for (const key of CALLER_SESSION_BODY_KEYS) {
+    const raw = body[key]
+    if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  }
+  return ''
+}
+
+function upgradeHeaderSessionId(headers = {}) {
+  for (const key of CALLER_SESSION_HEADER_KEYS) {
+    const raw = headers[key]
+    const text = Array.isArray(raw) ? raw[0] : raw
+    if (typeof text === 'string' && text.trim()) return text.trim()
+  }
+  const win = headers[CODEX_WINDOW_HEADER_KEY]
+  const winText = Array.isArray(win) ? win[0] : win
+  return typeof winText === 'string' ? winText.trim() : ''
+}
+
 export function normalizeResponsesInput(input) {
   if (typeof input === 'string') {
     return input ? [{ type: 'message', role: 'user', content: input }] : []
@@ -193,6 +241,13 @@ export function normalizeResponsesInput(input) {
 export function expandPreviousResponse(body, snapshot) {
   const next = { ...body }
   delete next.previous_response_id
+  if (!frameBodySessionId(next) && snapshot?.sessionFields && typeof snapshot.sessionFields === 'object') {
+    for (const key of CALLER_SESSION_BODY_KEYS) {
+      if (next[key] == null && typeof snapshot.sessionFields[key] === 'string' && snapshot.sessionFields[key]) {
+        next[key] = snapshot.sessionFields[key]
+      }
+    }
+  }
   next.input = [
     ...normalizeResponsesInput(snapshot.input),
     ...(Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : []),
@@ -226,12 +281,22 @@ export function createConnectionReplay({
     remember(id, snapshot) {
       if (typeof id !== 'string' || !id || !snapshot) return
       forget(id)
+      const sessionFields =
+        snapshot.sessionFields && typeof snapshot.sessionFields === 'object' ? cloneJson(snapshot.sessionFields) : null
       const stored = {
         input: cloneJson(snapshot.input),
         output: Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : [],
+        sessionFields,
         bytes: 0,
       }
-      stored.bytes = Buffer.byteLength(JSON.stringify({ id, input: stored.input, output: stored.output }))
+      stored.bytes = Buffer.byteLength(
+        JSON.stringify({
+          id,
+          input: stored.input,
+          output: stored.output,
+          ...(stored.sessionFields ? { sessionFields: stored.sessionFields } : {}),
+        }),
+      )
       items.set(id, stored)
       order.push(id)
       bytes += stored.bytes
@@ -250,7 +315,15 @@ export function createConnectionReplay({
           }),
         }
       }
-      return { ok: true, known: true, snapshot: { input: stored.input, output: stored.output } }
+      return {
+        ok: true,
+        known: true,
+        snapshot: {
+          input: stored.input,
+          output: stored.output,
+          ...(stored.sessionFields ? { sessionFields: cloneJson(stored.sessionFields) } : {}),
+        },
+      }
     },
   }
 }
@@ -275,7 +348,10 @@ export function createSseJsonBridge() {
   const frames = []
   let terminal = null
   let responseId = null
-  let output = null
+  let terminalOutput = null
+  let fallbackOutput = null
+  const doneItemsByIndex = new Map()
+  const doneItemsUnindexed = []
   let incompleteReason = null
 
   function takeData() {
@@ -290,7 +366,25 @@ export function createSseJsonBridge() {
     const type = parsed.type
     const id = parsed.response?.id
     if (typeof id === 'string' && id) responseId = id
-    if (Array.isArray(parsed.response?.output)) output = parsed.response.output
+    if (
+      type === 'response.output_item.done' &&
+      parsed.item &&
+      typeof parsed.item === 'object' &&
+      !Array.isArray(parsed.item)
+    ) {
+      if (Number.isInteger(parsed.output_index) && parsed.output_index >= 0) {
+        doneItemsByIndex.set(parsed.output_index, parsed.item)
+      } else {
+        doneItemsUnindexed.push(parsed.item)
+      }
+    }
+    if (Array.isArray(parsed.response?.output)) {
+      if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+        terminalOutput = parsed.response.output
+      } else if (type !== 'response.created' && type !== 'response.in_progress' && parsed.response.output.length > 0) {
+        fallbackOutput = parsed.response.output
+      }
+    }
     if (type === 'response.completed') terminal = 'completed'
     else if (type === 'response.failed') terminal = 'failed'
     else if (type === 'response.incomplete') {
@@ -298,6 +392,19 @@ export function createSseJsonBridge() {
       incompleteReason = parsed.response?.incomplete_details?.reason || null
     } else if (type === 'error') terminal = 'error'
     frames.push(parsed)
+  }
+
+  function resolvedOutput() {
+    const streamed = [
+      ...[...doneItemsByIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item),
+      ...doneItemsUnindexed,
+    ]
+    if (Array.isArray(terminalOutput) && terminalOutput.length >= streamed.length && terminalOutput.length > 0) {
+      return terminalOutput
+    }
+    if (streamed.length > 0) return streamed
+    if (Array.isArray(fallbackOutput) && fallbackOutput.length > 0) return fallbackOutput
+    return []
   }
 
   function flushEvent() {
@@ -345,7 +452,7 @@ export function createSseJsonBridge() {
     },
     snapshot() {
       if (!responseId) return null
-      return { id: responseId, output: Array.isArray(output) ? output : [], incompleteReason }
+      return { id: responseId, output: resolvedOutput(), incompleteReason }
     },
   }
 }
@@ -365,8 +472,17 @@ function createProtocolReq(upgradeReq, body) {
     'content-type': 'application/json',
     'content-length': String(payload.length),
   }
-  // Never inherit an upgrade-level client X-Request-Id across individual WS turns.
+  // Never inherit an upgrade-level client request id across individual WS turns.
   delete headers['x-request-id']
+  delete headers['x-client-request-id']
+  // If a pooled/multiplexed WS frame carries a session key that differs from
+  // the upgrade handshake's session header, drop upgrade-scoped session and
+  // turn-state headers so per-frame routing and stickiness stay isolated.
+  const bodySid = frameBodySessionId(body)
+  const upgradeSid = upgradeHeaderSessionId(headers)
+  if (bodySid && upgradeSid && bodySid !== upgradeSid) {
+    for (const name of UPGRADE_SCOPED_SESSION_HEADERS) delete headers[name]
+  }
   req.headers = headers
   req.apiKeyKind = upgradeReq.apiKeyKind
   req.apiKeyRecord = upgradeReq.apiKeyRecord
@@ -489,6 +605,7 @@ export function createResponsesWsHandler({
   preDispatch = null,
   schedulerRuntime = null,
   getSchedulerRuntime = null,
+  poolsRepo = null,
 } = {}) {
   const resolveSchedulerRuntime = () =>
     (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
@@ -639,13 +756,25 @@ export function createResponsesWsHandler({
                   platform: framePlatform,
                   accountQuota,
                 })
-          const personaInject = String(routing?.compatibility?.persona_inject || '')
-            .trim()
-            .toLowerCase()
-          const personaPreset = String(routing?.compatibility?.persona_preset || '')
-            .trim()
-            .toLowerCase()
-          const zeroInject = personaInject === 'zero' || personaPreset === 'zero'
+          const frameChannel =
+            framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic'
+          let frameEffectivePool = req._poolAccess?.effectivePool || null
+          if (!frameEffectivePool && (poolsRepo || isDbOpen())) {
+            try {
+              const access = resolvePoolAccessForKey({
+                key: req.apiKeyRecord || null,
+                apiKeyKind: req.apiKeyKind || null,
+                requestedPoolId: requestedPoolIdFromHeaders(req.headers),
+                model: hopBody?.model || null,
+                poolsRepo,
+                ownerScope: frameOwnerScope,
+              })
+              if (access?.ok) frameEffectivePool = access.effectivePool || null
+            } catch {}
+          }
+          const zeroInject = isPoolZeroInjectMode(frameEffectivePool, routing, {
+            nodeProvider: framePlatform || frameChannel,
+          })
           const official = isOfficialClaudeCodeTraffic(req.headers, hopBody)
           const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
           const preDispatchInput = {
@@ -662,8 +791,9 @@ export function createResponsesWsHandler({
             devices: riskState.devices,
             sessions: riskState.sessions,
             candidateAccounts: frameCandidates,
-            poolJevProfile: req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
-            channel: framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic',
+            poolJevProfile:
+              frameEffectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
+            channel: frameChannel,
             backend: frameBackend,
             openaiPlatform: framePlatform === 'openai',
           }
@@ -815,7 +945,12 @@ export function createResponsesWsHandler({
             // Completed turns and interrupted turns with final output enter the
             // connection replay cache so follow-ups keep an exact verified prefix.
             if (snap) {
-              replay.remember(snap.id, { input: hopBody.input, output: snap.output })
+              const sessionFields = frameBodySessionFields(hopBody)
+              replay.remember(snap.id, {
+                input: hopBody.input,
+                output: snap.output,
+                ...(sessionFields ? { sessionFields } : {}),
+              })
             }
             continue
           }

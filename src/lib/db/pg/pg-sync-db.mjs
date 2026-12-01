@@ -226,6 +226,8 @@ export class PgSyncDb {
     this._signal = new Int32Array(this._sab)
     this._seq = 0
     this._inTransaction = false
+    this._txAborted = false
+    this._txAbortReason = null
     this._txMutatedTables = new Set()
     this._closed = false
     this._workerDead = false
@@ -238,6 +240,8 @@ export class PgSyncDb {
         this._workerDead = true
         this._workerDeadReason = reason
         this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
         this._txMutatedTables.clear()
         Atomics.store(this._signal, SIGNAL_DEAD_INDEX, 1)
         Atomics.add(this._signal, SIGNAL_REPLY_INDEX, 1)
@@ -275,10 +279,24 @@ export class PgSyncDb {
     }
   }
 
+  _createTxAbortedError() {
+    const detail = this._txAbortReason?.message ? `: ${this._txAbortReason.message}` : ''
+    return Object.assign(
+      new Error(`current PostgreSQL transaction is aborted after timeout; ROLLBACK required${detail}`),
+      {
+        code: 'PG_SYNC_TX_ABORTED',
+        cause: this._txAbortReason || undefined,
+      },
+    )
+  }
+
   _rpc(op, sql = '', params = []) {
     if (this._closed) throw new Error('PostgreSQL sync connection is closed')
     if (this._workerDead || Atomics.load(this._signal, SIGNAL_DEAD_INDEX) !== 0) {
       throw new Error(this._workerDeadReason || 'pg-sync-worker is not running')
+    }
+    if (this._txAborted && op !== 'rollback' && op !== 'stats') {
+      throw this._createTxAbortedError()
     }
     const id = ++this._seq
     this._drainStaleMessages(id)
@@ -321,10 +339,33 @@ export class PgSyncDb {
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
         this._timeouts += 1
-        if (op === 'begin' || this._inTransaction) {
-          // Best-effort async rollback so a late-completing BEGIN or timed-out
-          // in-transaction query cannot leave state.txClient pinned in a broken tx.
+        const timeoutErr = Object.assign(
+          new Error(`pg-sync-worker timed out after ${this._rpcTimeoutMs}ms for op=${op}`),
+          { code: 'PG_SYNC_TIMEOUT' },
+        )
+        if (op === 'begin') {
+          // Best-effort async rollback so a late-completing BEGIN cannot pin state.txClient.
           this._inTransaction = false
+          this._txAborted = false
+          this._txAbortReason = null
+          this._txMutatedTables.clear()
+          try {
+            const rollbackId = ++this._seq
+            this._port.postMessage({
+              id: rollbackId,
+              op: 'rollback',
+              sql: '',
+              params: [],
+              destroyClient: true,
+              sab: this._sab,
+            })
+          } catch {}
+        } else if (this._inTransaction && op !== 'rollback') {
+          // Roll back & destroy the worker's pinned txClient, AND poison the local
+          // transaction scope so subsequent queries or COMMIT cannot silently
+          // autocommit on the pool or report success until ROLLBACK exits the scope.
+          this._txAborted = true
+          this._txAbortReason = timeoutErr
           this._txMutatedTables.clear()
           try {
             const rollbackId = ++this._seq
@@ -338,9 +379,7 @@ export class PgSyncDb {
             })
           } catch {}
         }
-        throw Object.assign(new Error(`pg-sync-worker timed out after ${this._rpcTimeoutMs}ms for op=${op}`), {
-          code: 'PG_SYNC_TIMEOUT',
-        })
+        throw timeoutErr
       }
 
       Atomics.wait(this._signal, SIGNAL_REPLY_INDEX, seen, Math.min(remaining, WAIT_SLICE_MS))
@@ -402,11 +441,15 @@ export class PgSyncDb {
     const text = String(sql || '').trim()
     if (!text) return
     if (/^BEGIN(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*;?$/i.test(text)) {
+      if (this._txAborted) throw this._createTxAbortedError()
       this._rpc('begin')
       this._inTransaction = true
       return
     }
     if (/^COMMIT\s*;?$/i.test(text)) {
+      if (this._txAborted) {
+        throw this._createTxAbortedError()
+      }
       try {
         this._rpc('commit')
       } finally {
@@ -416,10 +459,21 @@ export class PgSyncDb {
       return
     }
     if (/^ROLLBACK\s*;?$/i.test(text)) {
+      if (this._txAborted) {
+        // An async rollback(destroyClient=true) was already queued when the timeout fired;
+        // clear the poisoned local scope immediately without blocking on the late query.
+        this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
+        this._txMutatedTables.clear()
+        return
+      }
       try {
         this._rpc('rollback')
       } finally {
         this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
         this._txMutatedTables.clear()
       }
       return
@@ -436,17 +490,25 @@ export class PgSyncDb {
   /** Compatible with better-sqlite3 / node:sqlite style db.transaction(fn) helper. */
   transaction(fn) {
     return (...args) => {
-      if (this._inTransaction) return fn(...args)
+      if (this._inTransaction) {
+        if (this._txAborted) throw this._createTxAbortedError()
+        return fn(...args)
+      }
       this.exec('BEGIN')
       try {
         const out = fn(...args)
         this.exec('COMMIT')
         return out
       } catch (err) {
-        if (this._inTransaction) {
+        if (this._inTransaction || this._txAborted) {
           try {
             this.exec('ROLLBACK')
-          } catch {}
+          } catch {
+            this._inTransaction = false
+            this._txAborted = false
+            this._txAbortReason = null
+            this._txMutatedTables.clear()
+          }
         }
         throw err
       }

@@ -9,19 +9,16 @@ import {
 export const SEAT_CAP_MAX = 20
 
 /**
- * 席位格：实心 = 请求进行中，描边浅色 = 重启交接（请求已结束、槽位尚未交还），
- * 空格 = 可开新席位。对话结束后不占格。
+ * 席位格：实心 = 请求进行中，绿虚线 = 下一席，空格 = 可开新席位。对话结束后不占格。
  */
 export function SeatCells({
   used,
-  grace = 0,
   max,
   next = false,
   size = 'md',
   className,
 }: {
   used: number
-  grace?: number
   max: number
   /** 在第一个空格上画出「下一席」标记。 */
   next?: boolean
@@ -30,24 +27,15 @@ export function SeatCells({
 }) {
   const cap = Math.max(0, Math.min(SEAT_CAP_MAX, Math.round(Number(max) || 0)))
   const u = Math.max(0, Math.min(cap, Number(used) || 0))
-  const g = Math.max(0, Math.min(u, Number(grace) || 0))
-  const active = u - g
   const cell = size === 'sm' ? 'size-2' : 'size-2.5'
   return (
     <div
       role='img'
-      aria-label={`席位 ${u}/${cap}，其中交接 ${g}`}
+      aria-label={`席位 ${u}/${cap}`}
       className={cn('flex flex-wrap gap-[3px]', className)}
     >
       {Array.from({ length: cap }, (_, i) => {
-        const kind =
-          i < active
-            ? 'active'
-            : i < u
-              ? 'grace'
-              : i === u && next
-                ? 'next'
-                : ''
+        const kind = i < u ? 'active' : i === u && next ? 'next' : ''
         return (
           <span
             key={i}
@@ -55,7 +43,6 @@ export function SeatCells({
               cell,
               'rounded-[3px] border transition-colors duration-200',
               kind === 'active' && 'border-primary bg-primary',
-              kind === 'grace' && 'border-primary/70 bg-primary/25',
               kind === 'next' &&
                 'border-dashed border-[color:var(--status-ok-solid)] bg-[color:var(--status-ok-bg)]',
               kind === '' && 'border-border bg-muted/60'
@@ -82,7 +69,6 @@ export function SeatLegend({ className }: { className?: string }) {
       )}
     >
       {item('border-primary bg-primary', '进行中')}
-      {item('border-primary/70 bg-primary/25', '交接')}
       {item('border-border bg-muted/60', '空闲')}
     </div>
   )

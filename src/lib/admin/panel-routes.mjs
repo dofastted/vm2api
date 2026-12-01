@@ -62,7 +62,6 @@ import {
   persistCodexCredentialState,
   markCodexGrantDead,
 } from '../vm/codex-slot.mjs'
-import { clearOpenAIAccountHold } from '../pool/openai-account-runtime.mjs'
 import { generateAuthUrl, exchangeAuthCode, normalizeOauthFlavor } from '../oauth/oauth-auth-url.mjs'
 import { sessionKeyToOAuth, panelImportErrorPayload } from '../oauth/cookie-auth.mjs'
 import { enrichOauthIdentity } from '../oauth/oauth-identity.mjs'
@@ -420,7 +419,7 @@ import {
   isNotifyChannel,
   mergeNotifyConfig,
   publicNotifyConfig,
-  publicRoutingNotify,
+  publicRoutingConfig,
   sendNotifyTest,
   validateNotifyRoutingPatch,
 } from './notify.mjs'
@@ -615,9 +614,6 @@ async function commitImportedCodexVm({
   if (saved.access_token || saved.refresh_token) {
     const reopened = clearUnschedulable(cfg.paths.project, existing.id, { by: 'credential_import' })
     if (reopened) Object.assign(existing, getVm(cfg.paths.project, existing.id) || {})
-    // 凭证换新同时清进程内存 hold（含 grant-death 的 MAX_SAFE_INTEGER 永久占位），
-    // 否则复活号磁盘健康但调度层恒 cooldown，直到进程重启才回池。
-    clearOpenAIAccountHold(existing.id)
     // The Rust scheduler keeps its own penalty for a revoked grant; clear it too (#2086).
     poolScheduler?.unrestCodexNode?.(existing.id)
   }
@@ -1806,7 +1802,7 @@ export function createPanelHandler(ctx) {
           }
         }
         ctx.kernelWatchdog?.reset?.(id)
-        panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, id })
+        panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, schedulerRuntime: ctx.schedulerRuntime, id })
         if (getVm(cfg.paths.project, id)?.unschedulable?.reason === 'runtime_start_failed') {
           clearUnschedulable(cfg.paths.project, id, { by: 'operator' })
         }
@@ -2294,9 +2290,15 @@ export function createPanelHandler(ctx) {
 
     if (p === '/admin/routing' && req.method === 'GET') {
       if (!requireAuth(req, res)) return
+      const sticky = await panel.readStickyStatsAsync({
+        schedulerRuntime: ctx.schedulerRuntime,
+        poolScheduler: ctx.poolScheduler,
+        routingConfig: ctx.routingConfig,
+        includeSessions: true,
+      })
       return json(res, 200, {
-        routing: publicRoutingNotify(ctx.routingConfig),
-        sticky: stickyRouter.stats(),
+        routing: publicRoutingConfig(ctx.routingConfig),
+        sticky,
         pool: ctx.poolScheduler.snapshot(),
         account_runtime: ctx.runtimeRepo.list(),
       })
@@ -2308,7 +2310,7 @@ export function createPanelHandler(ctx) {
       if (!result.ok) return json(res, result.status, result.body)
       return json(res, 200, {
         ok: true,
-        routing: publicRoutingNotify(ctx.routingConfig),
+        routing: publicRoutingConfig(ctx.routingConfig),
         applied_concurrency: result.applied.concurrency,
         applied_rpm: result.applied.rpm,
       })
@@ -4210,11 +4212,11 @@ export function createPanelHandler(ctx) {
             panel.buildDashboard({
               cfg,
               accountQuota,
-              stickyRouter,
               routingConfig: ctx.routingConfig,
               stats,
               requestLog,
               poolScheduler: ctx.poolScheduler,
+              schedulerRuntime: ctx.schedulerRuntime,
               proxyPool,
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
@@ -4246,6 +4248,7 @@ export function createPanelHandler(ctx) {
               accountQuota,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              schedulerRuntime: resolveSchedulerRuntime(),
               proxyPool,
               requestLog,
               role: ident.role,
@@ -4285,6 +4288,7 @@ export function createPanelHandler(ctx) {
           req,
           res,
           getScheduler: () => ctx.poolScheduler,
+          getSchedulerRuntime: resolveSchedulerRuntime,
           proxyPool,
           writeSSEHeaders: ctx.writeSSEHeaders,
           visibleVmIds:
@@ -5046,6 +5050,7 @@ export function createPanelHandler(ctx) {
           id,
           routingConfig: ctx.routingConfig,
           poolScheduler: ctx.poolScheduler,
+          schedulerRuntime: resolveSchedulerRuntime(),
           requestLog,
           proxyPool,
           kernelHealth: panelKernelHealth,
@@ -5083,6 +5088,7 @@ export function createPanelHandler(ctx) {
               id: renamed.id,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              schedulerRuntime: resolveSchedulerRuntime(),
               requestLog,
               proxyPool,
               kernelHealth: panelKernelHealth,
@@ -5541,6 +5547,7 @@ export function createPanelHandler(ctx) {
             id,
             routingConfig: ctx.routingConfig,
             poolScheduler: ctx.poolScheduler,
+            schedulerRuntime: resolveSchedulerRuntime(),
             requestLog,
             proxyPool,
             kernelHealth: panelKernelHealth,
@@ -5915,17 +5922,22 @@ export function createPanelHandler(ctx) {
         const result = panel.clearVmCooldown({
           cfg,
           accountQuota,
-          stickyRouter,
           poolScheduler: ctx.poolScheduler,
+          schedulerRuntime: ctx.schedulerRuntime,
           id,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
       }
-      // POST /api/panel/vms/:id/circuit/reset — close a tripped Claude unit circuit
+      // POST /api/panel/vms/:id/circuit/reset — clear Rust node penalty for a Claude slot
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/circuit\/reset$/.test(p)) {
         const id = decodeURIComponent(p.split('/')[4])
-        const result = panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, id })
+        const result = panel.resetVmCircuit({
+          cfg,
+          poolScheduler: ctx.poolScheduler,
+          schedulerRuntime: ctx.schedulerRuntime,
+          id,
+        })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
       }
@@ -7332,7 +7344,7 @@ export function createPanelHandler(ctx) {
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
           if (result.ok && result.report?.ok === true) {
-            panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, id })
+            panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, schedulerRuntime: ctx.schedulerRuntime, id })
             releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           }
           return result
@@ -7996,9 +8008,7 @@ export function createPanelHandler(ctx) {
               error: { code: tok.error || 'refresh_failed', message },
             })
           }
-          // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：
-          // 清掉 grant-death 内存 hold 与陈旧吊销标。
-          clearOpenAIAccountHold(id)
+          // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：清掉陈旧吊销标并解除 Rust 节点惩罚。
           ctx.poolScheduler?.unrestCodexNode?.(id)
           try {
             persistCodexCredentialState(cfg.paths.project, id, { error: null })
@@ -8426,7 +8436,11 @@ export function createPanelHandler(ctx) {
         }
         const rawCeiling = Number(cfg?.limits?.max_body_bytes)
         const maxBodyBytes = Number.isFinite(rawCeiling) && rawCeiling > 0 ? rawCeiling : DEFAULT_MAX_REQUEST_BYTES
-        const payload = panel.buildRouting({ routingConfig, stickyRouter })
+        const payload = await panel.buildRouting({
+          routingConfig,
+          schedulerRuntime: ctx.schedulerRuntime,
+          poolScheduler: ctx.poolScheduler,
+        })
         payload.data.max_body_bytes = maxBodyBytes
         payload.data.max_body_mib = Math.floor(maxBodyBytes / (1024 * 1024))
         return json(res, 200, payload)
@@ -8450,7 +8464,7 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({
-            ...publicRoutingNotify(ctx.routingConfig),
+            ...publicRoutingConfig(ctx.routingConfig),
             redaction_runtime: redactionStatus(),
             applied_concurrency: applied.concurrency,
             applied_rpm: applied.rpm,

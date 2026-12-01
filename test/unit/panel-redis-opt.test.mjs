@@ -1123,8 +1123,6 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     let clearExpiredCalls = 0
     let syncRuntimeCalls = 0
     let asyncListSnapCalls = 0
-    let stickyAsyncCalls = 0
-    let stickySyncCalls = 0
     let snapshotAsyncCalls = 0
 
     const accountQuota = {
@@ -1158,22 +1156,26 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
       },
     }
 
-    const stickyRouter = {
-      stats() {
-        stickySyncCalls += 1
-        throw new Error('buildDashboard must prefer statsAsync()')
-      },
-      async statsAsync(opts) {
-        stickyAsyncCalls += 1
+    let stickyStatsCalls = 0
+    const schedulerRuntime = {
+      async stickyStats(opts) {
+        stickyStatsCalls += 1
         assert.equal(opts.includeSessions, false)
-        return { enabled: true, mode: 'conversation', active_sessions: 9, total_hits: 42, sessions: {} }
+        return {
+          enabled: true,
+          mode: 'conversation',
+          source: 'rust_scheduler',
+          active_sessions: 9,
+          total_hits: 42,
+          sessions: {},
+        }
       },
     }
 
     const res1 = await panel.buildDashboard({
       cfg: { paths: { project: dir, data: dir }, rewrite: { enabled: false }, base_url: 'http://x' },
       accountQuota,
-      stickyRouter,
+      schedulerRuntime,
       routingConfig: { sticky: { enabled: true } },
       stats: { requests: 12 },
       requestLog: reqLog,
@@ -1183,8 +1185,7 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     assert.equal(syncRuntimeCalls, 0)
     assert.equal(asyncListSnapCalls, 1)
     assert.equal(snapshotAsyncCalls, 1)
-    assert.equal(stickyAsyncCalls, 1)
-    assert.equal(stickySyncCalls, 0)
+    assert.equal(stickyStatsCalls, 1)
     assert.equal(syncTotalsCalls, 0)
     assert.equal(syncWindowCalls, 0)
     assert.equal(res1.data.routing.sticky_sessions, 9)
@@ -1284,17 +1285,37 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   assert.match(modelInsert.sql, /total_duration_ms/)
   assert.match(modelInsert.sql, /duration_count/)
 
-  // resetWatermarkBefore rewinds watermark only when current watermark is later
+  // Step 6 watermark advance must use CAS matching the pre-read watermark so concurrent external resets are never clobbered
+  const wmUpdate = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(wmUpdate, 'aggregator must advance watermark')
+  assert.match(wmUpdate.sql, /AND last_aggregated_at = \$3\s+AND last_aggregated_id = \$4/)
+  assert.deepEqual(wmUpdate.params, ['2026-06-15T15:02:00.001Z', 'log-2', '2026-06-15T14:37:12.456Z', 'log-1'])
+
+  // resetWatermarkBefore acquires pg_advisory_xact_lock and rewinds watermark only when current watermark is later
   executed.length = 0
   const rw1 = await resetWatermarkBefore(fakePool, '2026-06-10T05:30:00.000Z')
   assert.deepEqual(rw1, { reset: true, watermark: '2026-06-10T05:30:00.000Z' })
-  assert.match(executed[0].sql, /last_aggregated_at > \$1/)
-  assert.deepEqual(executed[0].params, ['2026-06-10T05:30:00.000Z'])
+  assert.ok(
+    executed.some((q) => /pg_advisory_xact_lock/.test(q.sql)),
+    'resetWatermarkBefore must serialize via pg_advisory_xact_lock',
+  )
+  const rw1Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw1Update)
+  assert.match(rw1Update.sql, /last_aggregated_at > \$1/)
+  assert.deepEqual(rw1Update.params, ['2026-06-10T05:30:00.000Z'])
+
+  // Invalid non-empty timestamp must NOT fall through to clearing the watermark
+  executed.length = 0
+  const rwInvalid = await resetWatermarkBefore(fakePool, 'not-a-date')
+  assert.deepEqual(rwInvalid, { reset: false, watermark: '' })
+  assert.equal(executed.length, 0, 'invalid date input must not touch watermark table')
 
   executed.length = 0
   const rw2 = await resetWatermarkBefore(fakePool, null)
   assert.deepEqual(rw2, { reset: true, watermark: '' })
-  assert.match(executed[0].sql, /SET last_aggregated_at = ''/)
+  const rw2Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw2Update)
+  assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
 })
 
 test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', () => {

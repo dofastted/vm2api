@@ -12,10 +12,10 @@ use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CommitRequest,
     CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DrainRequest, DrainResponse,
-    ExplainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, ReleaseRequest,
-    ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse, StickyListResponse,
-    StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
-    UnrestResponse,
+    ExplainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, LiveSnapshotResponse,
+    ReleaseRequest, ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse,
+    StickyListResponse, StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse,
+    UnrestRequest, UnrestResponse,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -66,6 +66,7 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
 
     Router::new()
         .route("/internal/v1/health", get(handle_health))
+        .route("/internal/v1/live", get(handle_live))
         .route("/internal/v1/bootstrap", post(handle_bootstrap))
         .route("/internal/v1/config/sync", post(handle_config_sync))
         .route("/internal/v1/nodes/telemetry", post(handle_telemetry))
@@ -92,6 +93,10 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(state.engine.health())
+}
+
+async fn handle_live(State(state): State<AppState>) -> Json<LiveSnapshotResponse> {
+    Json(state.engine.live_snapshot())
 }
 
 async fn handle_bootstrap(

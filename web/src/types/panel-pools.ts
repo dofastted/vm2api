@@ -139,6 +139,7 @@ export type SchedulerPool = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  required_runtime_capabilities?: string[]
   config_version?: number
   created_at?: string
   updated_at?: string
@@ -183,6 +184,7 @@ export type SchedulerPoolDraft = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  required_runtime_capabilities?: string[]
 }
 
 export type SchedulerExplainRequest = {
@@ -252,7 +254,7 @@ export type SchedulerExplainResponse = {
     notes?: Array<{ why: string; node_key?: string }>
   } | null
   prompt_policy?: {
-    mode?: SystemPromptMode
+    mode?: SystemPromptMode | 'custom'
     preset?: SystemPromptPreset | string
     applies?: boolean
     reason?: string | null

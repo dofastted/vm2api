@@ -39,6 +39,7 @@ import {
   ccEntrypointFromRouting,
 } from '../identity/crs-persona.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
+import { resolveZeroBillingConfig } from '../identity/persona-template.mjs'
 import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_AGENT_EXPANSION,
@@ -62,19 +63,30 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 
 export const INFERENCE_UA = 'kin-inference/1.0'
 
-const CLI_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const AGENT_SDK_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const ZERO_BILLING_PROMPT_RE = /\b(?:prompt|prompt_version)=</i
+
+function hasZeroBillingPrompt(text, routing = null) {
+  const s = String(text || '')
+  if (!/^x-anthropic-billing-header/i.test(s.trim())) return false
+  if (ZERO_BILLING_PROMPT_RE.test(s)) return true
+  const customKey = routing ? resolveZeroBillingConfig(routing?.compatibility).key : null
+  if (!customKey || customKey === 'prompt' || customKey === 'prompt_version') return false
+  const escaped = customKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`\\b${escaped}=`, 'i').test(s)
+}
 
 function systemBlockText(block) {
   if (typeof block === 'string') return block
   return String(block?.text || '')
 }
 
-export function isCliOwnedSystemText(text) {
+export function isCliOwnedSystemText(text, routing = null) {
   const t = String(text || '').trim()
   if (!t) return true
-  if (/^x-anthropic-billing-header/i.test(t)) return !/prompt_version=</.test(t)
+  if (/^x-anthropic-billing-header/i.test(t)) return !hasZeroBillingPrompt(t, routing)
   if (t.startsWith('# Environment')) return true
-  if (t === CLI_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
+  if (t === AGENT_SDK_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
   if (t === CRS_COMPACT_IDENTITY || t === CRS_OFFICIAL_CLI_SYSTEM) return true
   if (t.startsWith('You are Claude Code')) return true
   // Agent / expansion stay as leftover so wrap CLI identity/zero can still carry 官方完整提示词.
@@ -347,9 +359,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(canonicalBody.system) &&
-      canonicalBody.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      canonicalBody.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   const preShaped =
     !prePreparedZero &&
     (personaPreset != null ||
@@ -378,9 +388,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(body.system) &&
-      body.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      body.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   // Zero may forward a caller's boundary literal; it must keep zero's fallback
   // policy rather than trigger the official template/tool-marker policy.
   // Mode 1 (`official`, default) omits dynamic_boundary when harness/guidance are off,

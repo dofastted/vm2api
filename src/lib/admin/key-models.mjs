@@ -8,6 +8,7 @@
  */
 import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
 import { stripClaudeCode1mSuffix } from '../protocol/context-1m.mjs'
+import { abstractGeminiModelId } from '../gemini/model-catalog.mjs'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 const MODEL_NAME_MAX = 128
@@ -72,6 +73,17 @@ export function keyAllowsModel(allowed, model) {
   return !!want && list.some((name) => base(name) === want)
 }
 
+// Catalog rows describe a base model; inference still checks the exact requested ID above.
+export function keyAllowsCatalogModel(allowed, model) {
+  if (keyAllowsModel(allowed, model)) return true
+  const catalogModel = abstractGeminiModelId(model)
+  if (!catalogModel.baseId.startsWith('gemini-') || catalogModel.isTiered) return false
+  return parseKeyAllowedModels(allowed).some((id) => {
+    const legacy = abstractGeminiModelId(id)
+    return legacy.isTiered && legacy.baseId.toLowerCase() === catalogModel.baseId.toLowerCase()
+  })
+}
+
 function managedAllowlist(req) {
   if (!req || req.apiKeyKind === 'master') return []
   return parseKeyAllowedModels(req.apiKeyRecord?.allowed_models)
@@ -96,5 +108,5 @@ export function keyModelError(req, model, { anthropic = false } = {}) {
 export function filterModelCatalogForKey(catalog, req) {
   const list = managedAllowlist(req)
   if (!list.length || !Array.isArray(catalog?.data)) return catalog
-  return { ...catalog, data: catalog.data.filter((item) => keyAllowsModel(list, item?.id)) }
+  return { ...catalog, data: catalog.data.filter((item) => keyAllowsCatalogModel(list, item?.id)) }
 }

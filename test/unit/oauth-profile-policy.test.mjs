@@ -3,8 +3,11 @@ import test from 'node:test'
 import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import {
   OAUTH_CAPABILITIES,
+  captchaSolverForRouting,
   expiresInForProfile,
+  mergeCaptchaSolverConfig,
   profilePolicy,
+  publicCaptchaSolverConfig,
   scopeForProfile,
 } from '../../src/lib/oauth/profile-policy.mjs'
 
@@ -37,5 +40,48 @@ test('unknown profiles fall back to the normal login', () => {
 })
 
 test('capabilities name every behavior the e2e probes', () => {
-  assert.deepEqual([...OAUTH_CAPABILITIES], ['session-code-bridge', 'setup-token-short-lived', 'proxy-fallback-local'])
+  assert.deepEqual(
+    [...OAUTH_CAPABILITIES],
+    ['session-code-bridge', 'setup-token-short-lived', 'proxy-fallback-local', 'setup-token-hcaptcha-attestation'],
+  )
+})
+
+test('captcha solver config never exposes its key and changes it only explicitly', () => {
+  const saved = mergeCaptchaSolverConfig(
+    {},
+    {
+      base_url: 'https://solver.example/api/',
+      client_key: 'fixture-secret',
+    },
+  )
+  assert.deepEqual(saved, { base_url: 'https://solver.example/api', client_key: 'fixture-secret' })
+  assert.deepEqual(captchaSolverForRouting({ oauth: { captcha_solver: saved } }), saved)
+  const publicView = publicCaptchaSolverConfig(saved)
+  assert.deepEqual(publicView, {
+    base_url: 'https://solver.example/api',
+    client_key: '',
+    client_key_set: true,
+  })
+  assert.equal(JSON.stringify(publicView).includes('fixture-secret'), false)
+
+  assert.deepEqual(
+    mergeCaptchaSolverConfig(saved, {
+      base_url: 'https://new-solver.example',
+      client_key: '',
+      client_key_set: true,
+    }),
+    { base_url: 'https://new-solver.example', client_key: 'fixture-secret' },
+  )
+  assert.deepEqual(mergeCaptchaSolverConfig(saved, { base_url: '', client_key: '', clear_client_key: true }), {
+    base_url: '',
+    client_key: '',
+  })
+  for (const patch of [
+    { base_url: 'https://solver.example', client_key: '', clear_client_key: true },
+    { base_url: 'file:///tmp/solver', client_key: 'key' },
+    { base_url: 'https://user:pass@solver.example', client_key: 'key' },
+    { base_url: 'https://solver.example/?key=echo', client_key: 'key' },
+  ]) {
+    assert.throws(() => mergeCaptchaSolverConfig({}, patch), { code: 'invalid_captcha_solver' })
+  }
 })

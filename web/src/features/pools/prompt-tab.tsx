@@ -29,6 +29,10 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  ZeroInjectConfirmDialog,
+  ZeroInjectNotice,
+} from '@/features/system/zero-inject-warning'
 import { updateSchedulerPool } from './api'
 import {
   CLIENT_SYSTEM_POLICY_LABELS,
@@ -60,10 +64,10 @@ const MODE_CARDS: Array<{
   },
   {
     mode: 'zero_inject',
-    title: '0 注入',
-    subtitle: 'zero_inject · 剥离官方提示词',
+    title: '0注入',
+    subtitle: 'zero_inject · 不注入系统块，原样透传业务 system',
     detail:
-      '剥离全部内置系统提示词与官方身份块，将官方 CLI 身份写入计费头 prompt_version，原样保留调用方业务 system。',
+      '剥离全部内置系统提示词与官方身份块，原样保留调用方业务 system。必须使用 Setup Token / Cookie 换票，且封号率极高。',
     highlight: 'zero',
   },
   {
@@ -106,6 +110,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
     pool.client_system_policy
   )
+  const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   useEffect(() => {
     setMode(locked ? 'passthrough' : pool.system_prompt_mode)
@@ -267,6 +272,8 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       </section>
 
       {/* 模式专属参数 */}
+      {mode === 'zero_inject' ? <ZeroInjectNotice /> : null}
+
       {mode === 'official' ? (
         <section className='space-y-2 rounded-xl border bg-card p-4'>
           <Label htmlFor='prompt-preset-select'>
@@ -428,12 +435,25 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
           size='sm'
           disabled={!dirty || !validation.ok || saveMut.isPending}
           loading={saveMut.isPending}
-          onClick={() => saveMut.mutate()}
+          onClick={() => {
+            if (mode === 'zero_inject') {
+              setZeroConfirmOpen(true)
+              return
+            }
+            saveMut.mutate()
+          }}
         >
           <Save className='size-3.5' />
           保存 Prompt 策略
         </Button>
       </div>
+
+      <ZeroInjectConfirmDialog
+        open={zeroConfirmOpen}
+        onOpenChange={setZeroConfirmOpen}
+        confirmLabel='已知晓风险，确认保存'
+        onConfirm={() => saveMut.mutate()}
+      />
     </div>
   )
 }

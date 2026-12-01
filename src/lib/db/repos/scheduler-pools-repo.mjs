@@ -41,6 +41,7 @@ export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
   system_prompt_text: '',
   client_system_policy: 'prepend_pool',
   jev_profile: 'inherit_global',
+  required_runtime_capabilities: [],
 })
 
 const PROMPT_EXEMPT_PROVIDERS = new Set(['openai', 'google'])
@@ -100,9 +101,9 @@ function parseJsonArray(raw) {
   }
 }
 
-function encodePlanTags(planTags, planTagsJson) {
-  if (Array.isArray(planTags)) return JSON.stringify(planTags.map((t) => String(t)))
-  if (typeof planTagsJson === 'string') return planTagsJson
+function encodeJsonStringArray(values, jsonFallback) {
+  if (Array.isArray(values)) return JSON.stringify(values.map((t) => String(t)))
+  if (typeof jsonFallback === 'string') return jsonFallback
   return '[]'
 }
 
@@ -154,6 +155,8 @@ function rowToPool(row, members = []) {
     system_prompt_text: row.system_prompt_text ?? '',
     client_system_policy: row.client_system_policy,
     jev_profile: row.jev_profile,
+    required_runtime_capabilities: parseJsonArray(row.required_runtime_capabilities_json),
+    required_runtime_capabilities_json: row.required_runtime_capabilities_json ?? '[]',
     config_version: Number(row.config_version) || 1,
     members,
     created_at: row.created_at,
@@ -237,9 +240,9 @@ export class SchedulerPoolsRepo {
         queue_max, machine_sticky_enabled, machine_ttl_seconds, session_sticky_enabled,
         session_ttl_seconds, session_busy_wait_ms, session_overflow_policy,
         system_prompt_mode, system_prompt_preset, system_prompt_text, client_system_policy,
-        jev_profile, config_version, created_at, updated_at
+        jev_profile, required_runtime_capabilities_json, config_version, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `)
     this._updatePool = db.prepare(`
@@ -271,6 +274,7 @@ export class SchedulerPoolsRepo {
         system_prompt_text = ?,
         client_system_policy = ?,
         jev_profile = ?,
+        required_runtime_capabilities_json = ?,
         config_version = config_version + 1,
         updated_at = ?
       WHERE id = ?
@@ -468,7 +472,7 @@ export class SchedulerPoolsRepo {
         (input.enabled ?? SCHEDULER_POOL_DEFAULTS.enabled) ? 1 : 0,
         (input.exclusive_members ?? SCHEDULER_POOL_DEFAULTS.exclusive_members) ? 1 : 0,
         providerScope,
-        encodePlanTags(input.plan_tags, input.plan_tags_json),
+        encodeJsonStringArray(input.plan_tags, input.plan_tags_json),
         input.pool_role ?? SCHEDULER_POOL_DEFAULTS.pool_role,
         Number(input.sort_order ?? SCHEDULER_POOL_DEFAULTS.sort_order),
         input.fallback_pool_id ?? null,
@@ -489,6 +493,7 @@ export class SchedulerPoolsRepo {
         input.system_prompt_text ?? SCHEDULER_POOL_DEFAULTS.system_prompt_text,
         input.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy,
         input.jev_profile ?? SCHEDULER_POOL_DEFAULTS.jev_profile,
+        encodeJsonStringArray(input.required_runtime_capabilities, input.required_runtime_capabilities_json),
         Number(input.config_version ?? 1),
         input.created_at || now,
         input.updated_at || now,
@@ -518,7 +523,7 @@ export class SchedulerPoolsRepo {
         (patch.exclusive_members !== undefined ? patch.exclusive_members : existing.exclusive_members) ? 1 : 0,
         providerScope,
         patch.plan_tags !== undefined || patch.plan_tags_json !== undefined
-          ? encodePlanTags(patch.plan_tags, patch.plan_tags_json)
+          ? encodeJsonStringArray(patch.plan_tags, patch.plan_tags_json)
           : existing.plan_tags_json,
         patch.pool_role ?? existing.pool_role,
         patch.sort_order !== undefined ? Number(patch.sort_order) : existing.sort_order,
@@ -552,6 +557,9 @@ export class SchedulerPoolsRepo {
         patch.system_prompt_text !== undefined ? String(patch.system_prompt_text) : existing.system_prompt_text,
         patch.client_system_policy ?? existing.client_system_policy,
         patch.jev_profile ?? existing.jev_profile,
+        patch.required_runtime_capabilities !== undefined || patch.required_runtime_capabilities_json !== undefined
+          ? encodeJsonStringArray(patch.required_runtime_capabilities, patch.required_runtime_capabilities_json)
+          : existing.required_runtime_capabilities_json,
         now,
         id,
       )

@@ -154,6 +154,13 @@ test('resolvePgConfig caps syncPoolMax at 6, allocates remainder to asyncPoolMax
   assert.equal(bigCfg.asyncPoolMax, 194)
   assert.equal(bigCfg.idleInTransactionSessionTimeoutMs, 45_000)
 
+  const smallCfg = resolvePgConfig({
+    connectionString: 'postgresql://u:p@127.0.0.1:5432/db',
+    env: { VM2API_DB_MAX_OPEN_CONNS: '8' },
+  })
+  assert.equal(smallCfg.syncPoolMax, 2)
+  assert.equal(smallCfg.asyncPoolMax, 6)
+
   const minCfg = resolvePgConfig({
     connectionString: 'postgresql://u:p@127.0.0.1:5432/db',
     env: { VM2API_DB_MAX_OPEN_CONNS: '4' },

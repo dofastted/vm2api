@@ -538,6 +538,146 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
   )
   assert.equal(withReminder.valid, true)
   assert.equal(withReminder.fp3Verified, true)
+
+  // isMeta <local-command-caveat> before /model or /compact command blocks must be skipped
+  const cmdText =
+    '<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-5-5</command-args>\n'
+  const userPrompt = 'fix local model list and launcher issues'
+  const localCmdBlocks = [
+    { type: 'text', text: '<system-reminder>\nCodebase instructions\n</system-reminder>\n' },
+    {
+      type: 'text',
+      text: '<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>\n',
+    },
+    { type: 'text', text: cmdText },
+    { type: 'text', text: '<local-command-stdout>Set model to Opus 5.5</local-command-stdout>\n' },
+    { type: 'text', text: userPrompt },
+  ]
+  const withLocalCmd = verifyBillingHeader(
+    [{ type: 'text', text: billingLine('2.1.332', cmdText, 'cli') }],
+    [{ role: 'user', content: localCmdBlocks }],
+  )
+  assert.equal(withLocalCmd.valid, true)
+  assert.equal(withLocalCmd.fp3Verified, true)
+
+  // Bogus fp3 still fails with fp3_mismatch even when caveat/command blocks are present
+  const withLocalCmdBadFp = verifyBillingHeader(
+    [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.332.000; cc_entrypoint=cli;' }],
+    [{ role: 'user', content: localCmdBlocks }],
+  )
+  assert.equal(withLocalCmdBadFp.valid, false)
+  assert.ok(withLocalCmdBadFp.failReasons.includes('fp3_mismatch'))
+
+  const proxiedCheck = (fp3, msgs) =>
+    verifyOfficialClaudeCode(
+      { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+      {
+        model: 'claude-opus-5-5',
+        system: [
+          { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.332.${fp3}; cc_entrypoint=cli;` },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        ],
+        metadata: { user_id: VALID_USER_ID },
+        messages: msgs,
+      },
+      { detectProxiedOfficialCc: true },
+    )
+
+  const emptyFp332 = computeClaudeCodeFingerprintUtf16('', '2.1.332')
+  const suffixFp332 = computeClaudeCodeFingerprintUtf16('hello world', '2.1.332')
+  const nbspSuffixFp332 = computeClaudeCodeFingerprintUtf16('\u00A0hello world', '2.1.332')
+
+  // Negative parity cases: empty candidate, mismatched/nested/unclosed/non-canonical/repeated caveat, NBSP stripping
+  const negativeCases = [
+    [
+      'caveat_only_string_empty_fp3',
+      emptyFp332,
+      [{ role: 'user', content: '<local-command-caveat>arbitrary instruction</local-command-caveat>' }],
+    ],
+    [
+      'caveat_only_array_empty_fp3',
+      emptyFp332,
+      [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '<local-command-caveat>arbitrary instruction</local-command-caveat>' }],
+        },
+      ],
+    ],
+    [
+      'mismatched_tags',
+      suffixFp332,
+      [{ role: 'user', content: '<local-command-caveat>x</system-reminder>hello world' }],
+    ],
+    [
+      'nested_caveat',
+      suffixFp332,
+      [{ role: 'user', content: '<local-command-caveat><local-command-caveat>x</local-command-caveat>hello world' }],
+    ],
+    ['unclosed_caveat', suffixFp332, [{ role: 'user', content: '<local-command-caveat>x hello world' }]],
+    [
+      'uppercase_caveat',
+      suffixFp332,
+      [{ role: 'user', content: '<LOCAL-COMMAND-CAVEAT>x</LOCAL-COMMAND-CAVEAT>hello world' }],
+    ],
+    [
+      'uppercase_inner_tag_in_caveat',
+      suffixFp332,
+      [{ role: 'user', content: '<local-command-caveat>x</SYSTEM-REMINDER>y</local-command-caveat>hello world' }],
+    ],
+    [
+      'caveat_then_unclosed_reminder_rolls_back',
+      computeClaudeCodeFingerprintUtf16('<system-reminder>unclosed', '2.1.332'),
+      [{ role: 'user', content: '<local-command-caveat>a</local-command-caveat><system-reminder>unclosed' }],
+    ],
+    [
+      'repeated_caveat',
+      suffixFp332,
+      [
+        {
+          role: 'user',
+          content:
+            '<local-command-caveat>a</local-command-caveat><local-command-caveat>b</local-command-caveat>hello world',
+        },
+      ],
+    ],
+    [
+      'nbsp_not_trimmed_as_ascii',
+      suffixFp332,
+      [{ role: 'user', content: '<local-command-caveat>x</local-command-caveat>\u00A0hello world' }],
+    ],
+  ]
+  for (const [label, fp3, msgs] of negativeCases) {
+    const res = proxiedCheck(fp3, msgs)
+    assert.equal(res.official, false, `${label} must be rejected`)
+    assert.equal(res.allowPassthrough, false, `${label} must not passthrough`)
+    assert.ok(res.billing.failReasons.includes('fp3_mismatch'), `${label} must fail with fp3_mismatch`)
+  }
+
+  // A <system-reminder> may legitimately quote meta tag literals (CLAUDE.md, docs); it must stay official
+  // (dev closes the block at the first </system-reminder>), and a non-ASCII look-alike must not count as a tag.
+  for (const [label, text] of [
+    [
+      'reminder_quotes_caveat_literal',
+      '<system-reminder>The documentation mentions `<local-command-caveat>` as a literal tag.</system-reminder>\nhello world',
+    ],
+    ['reminder_quotes_uppercase_literal', '<system-reminder>x</LOCAL-COMMAND-CAVEAT>y</system-reminder>hello world'],
+    [
+      'caveat_with_non_ascii_lookalike',
+      '<local-command-caveat>x<system-rem\u0130nder>y</local-command-caveat>hello world',
+    ],
+  ]) {
+    const res = proxiedCheck(suffixFp332, [{ role: 'user', content: text }])
+    assert.equal(res.official, true, `${label} must stay official`)
+    assert.equal(res.billing.fp3Verified, true, `${label} must verify fp3`)
+  }
+
+  // NBSP parity positive check: Node preserves NBSP after wrapper exactly like Go (f99 for 2.1.332)
+  const nbspKeptRes = proxiedCheck(nbspSuffixFp332, [
+    { role: 'user', content: '<local-command-caveat>x</local-command-caveat>\u00A0hello world' },
+  ])
+  assert.equal(nbspKeptRes.official, true)
+  assert.equal(nbspKeptRes.billing.fp3Verified, true)
 })
 
 test('zero-width Unicode cloaking does not evade clone detection', () => {

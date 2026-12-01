@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { evaluateGeminiQuota, quotaRetryAfter } from '../../src/lib/gemini/quota-admission.mjs'
+import { evaluateGeminiQuota, quotaRetryAfter, summarizeGeminiQuota } from '../../src/lib/gemini/quota-admission.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 
 const now = Date.parse('2026-11-28T08:00:00Z')
@@ -17,6 +17,33 @@ const resolve = (id) =>
     { defaultEffort: 'high' },
   )
 const gemini = resolve('gemini-4-hydrogen')
+
+test('R6 bare account model still observes legacy effort quota exhaustion', () => {
+  const data = {
+    models: ['gemini-4-hydrogen'],
+    quotas: [
+      {
+        model: 'gemini-4-hydrogen-high',
+        remaining_fraction: 0,
+        reset_at: '2099-01-01T00:00:00Z',
+      },
+    ],
+  }
+  for (const id of ['gemini-4-hydrogen-high', 'gemini-4-hydrogen(high)']) {
+    const resolved = resolveUpstreamModel(id, data.models)
+    assert.equal(resolved.resolvedEffort, 'high')
+    assert.equal(evaluateGeminiQuota(data, resolved, now).exhausted, true, id)
+  }
+  assert.equal(
+    evaluateGeminiQuota(data, resolveUpstreamModel('gemini-4-hydrogen', data.models, { requestedEffort: 'high' }), now)
+      .exhausted,
+    true,
+  )
+  assert.equal(
+    evaluateGeminiQuota(data, resolveUpstreamModel('gemini-4-hydrogen-low', data.models), now).exhausted,
+    false,
+  )
+})
 
 test('group quota gates both windows, aliases and Argon while isolating Claude/GPT', () => {
   for (const period of ['5h', 'weekly']) {
@@ -98,4 +125,44 @@ test('retry waits for all windows on one account, then selects earliest known ac
   )
   assert.equal(unknown.resetAt, null)
   assert.equal(quotaRetryAfter([unknown, second], now), 90)
+})
+
+test('summarizeGeminiQuota deduplicates tiered variants by canonical base model', () => {
+  const reset = new Date(now + 120_000).toISOString()
+  const tieredAccount = {
+    state: 'ok',
+    checked_at: new Date(now).toISOString(),
+    models: [
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+      'gemini-4-argon-low',
+      'gemini-4-argon-high',
+      'claude-sonnet-4-6-high',
+    ],
+    quota_groups: [
+      {
+        windows: [
+          { id: 'gemini-5h', remaining_fraction: 0.7, reset_at: reset },
+          { id: 'gemini-argon-wtu-5h', remaining_fraction: 0, reset_at: reset },
+          { id: '3p-5h', remaining_fraction: 0.9, reset_at: reset },
+        ],
+      },
+    ],
+  }
+  const summary = summarizeGeminiQuota(tieredAccount, tieredAccount.models, now)
+  assert.equal(summary.model_count, 3)
+  assert.equal(summary.state, 'partial')
+  assert.deepEqual(summary.exhausted_models, ['gemini-4-argon'])
+
+  // Pre-collapsed canonical model names still resolve and deduplicate cleanly.
+  const collapsedSummary = summarizeGeminiQuota(
+    tieredAccount,
+    ['gemini-4-neon', 'gemini-4-argon', 'ag-claude-sonnet-4-6-high', 'gemini-4-argon-high'],
+    now,
+  )
+  assert.equal(collapsedSummary.model_count, 3)
+  assert.equal(collapsedSummary.state, 'partial')
+  assert.deepEqual(collapsedSummary.exhausted_models, ['gemini-4-argon'])
 })
