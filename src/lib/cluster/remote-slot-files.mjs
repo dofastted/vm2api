@@ -421,6 +421,18 @@ export async function pushSlotCredentials(vm, slotDir, session = null) {
   // Official CLI reads ~/.claude/.credentials.json; one store, same as local slots.
   if (!isCodexVm(vm)) {
     await remoteSymlink(sftp, 'credentials.json', `${remote}/claude/.credentials.json`)
+    const owner = ownerFor(s, vm)
+    for (const rel of ['cli-home/.claude/.claude.json', 'cli-home/.claude.json']) {
+      const profilePath = path.join(slotDir, rel)
+      if (!fs.existsSync(profilePath)) continue
+      try {
+        const profileBytes = fs.readFileSync(profilePath)
+        await writeRemoteFile(sftp, `${remote}/${remoteSlotPath(rel)}`, profileBytes, {
+          mode: REMOTE_FILE_MODE,
+          owner,
+        })
+      } catch {}
+    }
   }
   const vmPath = path.join(path.dirname(slotDir), `${vm.id}.json`)
   if (fs.existsSync(vmPath)) {

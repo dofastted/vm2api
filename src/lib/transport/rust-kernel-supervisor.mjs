@@ -1626,7 +1626,7 @@ export function writeKernelConfig(
     cch_enabled: cchEnabled,
     auto_compact_window: autoCompactWindow,
     model_effort: modelEffort,
-    ...(!host.native && !isCodexVm(record) ? { telemetry: buildNativeTelemetry(record, projectRoot, routing) } : {}),
+    ...(!host.native && !isCodexVm(target) ? { telemetry: buildNativeTelemetry(target, projectRoot, routing) } : {}),
   }
   if (dataplane === 'crag' && resolveCragKernelVersion(target, kernelRouting) === 'v2' && !host.native) {
     config.session_slots = Math.min(requestedCragSessionSlots(target, routing, kernelRouting), config.slots_per_worker)
@@ -1695,10 +1695,10 @@ export function writeKernelConfig(
       (!host.bakedKernel || kind !== 'kvm')
     ) {
       if (activeMachineProfile) {
+        const { dmi_dir: _droppedDmiDir, ...telemetryBase } = config.telemetry
         config.telemetry = {
-          ...config.telemetry,
+          ...telemetryBase,
           enabled: true,
-          ...(activeMachineProfile.os_family === 'linux' ? { dmi_dir: '/etc/kin-dmi' } : {}),
           identity: {
             enabled: true,
             ...buildTelemetryIdentityFromProfile(activeMachineProfile),

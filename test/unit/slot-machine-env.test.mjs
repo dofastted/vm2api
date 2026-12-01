@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import { createCwdMapper } from '../../src/lib/identity/cwd-mapping.mjs'
 import { createGitPersonaRewriter, feistelHex } from '../../src/lib/identity/git-persona.mjs'
+import { rememberComputer } from '../../src/lib/identity/slot-computer.mjs'
 import {
   DARWIN_HARDWARE_CATALOG,
   DISALLOWED_PERSONA_USERNAMES,
@@ -21,6 +25,11 @@ import {
   rewriteResponseToolIds,
   unmapToolUseIdFromAccount,
 } from '../../src/lib/identity/tool-id-mapping.mjs'
+import { loadVmIdentity, persistVmSettings } from '../../src/lib/identity/vm-identity.mjs'
+import { buildKinSeedJson } from '../../src/lib/identity/workstation-profile.mjs'
+import { ensureKvmMachineRecord } from '../../src/lib/vm/kvm-machine.mjs'
+import { slotHost } from '../../src/lib/vm/slot-host.mjs'
+import { persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const HEX64_RE = /^[0-9a-f]{64}$/
@@ -694,5 +703,244 @@ describe('tool-id-mapping (Feistel toolu_* symmetry + cross-account isolation + 
     assert.notEqual(s1, clientSid)
     assert.notEqual(s1, sOtherSlot)
     assert.notEqual(s1, sNextEpoch)
+  })
+})
+
+describe('KVM / Docker physical fingerprint sync invariants (K1/K2/K3/K4/S1/S2)', () => {
+  it('K1+K4: projectProfileToVmFingerprint preserves physical guest_machine_id and hardware.mac', () => {
+    const physicalGuestId = 'deadbeef'.repeat(4)
+    const physicalMac = '52:54:00:12:34:56'
+    const mac = deriveSlotMachineProfile({
+      accountUuid: '11111111-2222-4333-8444-555555555555',
+      email: 'k1@example.com',
+      osFamily: 'darwin',
+    })
+    assert.notEqual(mac.guest_machine_id, physicalGuestId)
+    assert.notEqual(mac.hardware.mac, physicalMac)
+
+    const projected = projectProfileToVmFingerprint(mac, {
+      username: 'kincli',
+      guest_machine_id: physicalGuestId,
+      hardware: { mac: physicalMac },
+    })
+    assert.equal(projected.username, 'kincli')
+    assert.equal(projected.guest_machine_id, physicalGuestId)
+    assert.equal(projected.hardware.mac, physicalMac)
+    assert.equal(projected.device_id, mac.device_id)
+    assert.equal(projected.machine_id, mac.machine_id)
+    assert.notEqual(mac.hardware.mac, physicalMac)
+  })
+
+  it('K4: ensureKvmMachineRecord prefers kvm/fingerprint/hardware.json en0_mac over vm.fingerprint.hardware.mac', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-mac-'))
+    try {
+      const fpDir = path.join(root, 'vms', 'vm-09', 'kvm', 'fingerprint')
+      fs.mkdirSync(fpDir, { recursive: true })
+      fs.writeFileSync(path.join(fpDir, 'hardware.json'), JSON.stringify({ en0_mac: '52:54:00:aa:bb:cc' }))
+      const vm = {
+        id: 'vm-09',
+        runtime: { type: 'kvm' },
+        machine: {},
+        fingerprint: { hardware: { mac: '3c:22:fb:01:02:03' } },
+      }
+      const updated = ensureKvmMachineRecord(vm, { projectRoot: root })
+      assert.equal(updated, true)
+      assert.equal(vm.machine.mac, '52:54:00:aa:bb:cc')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('K2: rememberComputer does not overwrite machine_profile hostname and avoids ping-pong', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rem-comp-'))
+    try {
+      fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+      const mac = deriveSlotMachineProfile({
+        accountUuid: '22222222-3333-4444-8555-666666666666',
+        email: 'k2@example.com',
+        osFamily: 'darwin',
+      })
+      const physicalGuestId = 'abcdef01'.repeat(4)
+      const vm = {
+        id: 'vm-10',
+        machine_profile: mac,
+        fingerprint: projectProfileToVmFingerprint(mac, { guest_machine_id: physicalGuestId }),
+      }
+      fs.writeFileSync(path.join(root, 'vms', 'vm-10.json'), JSON.stringify(vm))
+      const computer = { hostname: 'wks-linux-substrate', guest_machine_id: physicalGuestId, username: 'kincli' }
+      assert.equal(rememberComputer(root, vm, computer), true)
+      assert.equal(vm.fingerprint.hostname, mac.hostname)
+      assert.equal(vm.fingerprint.computer_hostname, 'wks-linux-substrate')
+      assert.equal(vm.fingerprint.guest_machine_id, physicalGuestId)
+      // Second call is an idempotent no-op (zero oscillation).
+      assert.equal(rememberComputer(root, vm, computer), false)
+      const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-10.json'), 'utf8'))
+      assert.equal(saved.fingerprint.hostname, mac.hostname)
+      assert.equal(saved.fingerprint.computer_hostname, 'wks-linux-substrate')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('S1: loadVmIdentity prefers machine_profile over stale fingerprint and buildKinSeedJson/persistVmSettings omit linux_kernel on non-Linux', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-ident-'))
+    try {
+      const mac = deriveSlotMachineProfile({
+        accountUuid: '33333333-4444-4555-8666-777777777777',
+        email: 's1@example.com',
+        osFamily: 'darwin',
+      })
+      const vm = {
+        id: 'vm-11',
+        kernel: 'crag-debian13',
+        timezone: mac.timezone,
+        locale: mac.locale,
+        machine_profile: mac,
+        fingerprint: {
+          stainless_os: 'Linux',
+          stainless_arch: 'x64',
+          os_pretty: 'Debian GNU/Linux 13',
+          kernel_release: '6.12.20-amd64',
+          device_id: '00'.repeat(32),
+        },
+      }
+      const homeDir = path.join(root, 'cli-home')
+      const ident = loadVmIdentity({ vmId: 'vm-11', homeDir, vm })
+      assert.equal(ident.deviceId, mac.device_id)
+      assert.equal(ident.machineId, mac.machine_id)
+      assert.equal(ident.fingerprint.stainless_os, 'MacOS')
+      assert.equal(ident.fingerprint.stainless_arch, mac.stainless_arch)
+      assert.equal(ident.fingerprint.os_version, mac.os_version)
+      assert.equal(ident.fingerprint.shell, mac.shell)
+
+      const seedDirect = buildKinSeedJson(vm)
+      assert.equal(seedDirect.os_family, 'darwin')
+      assert.equal('linux_kernel' in seedDirect, false)
+
+      persistVmSettings({ homeDir, vm, seedPolicy: {} }, ident)
+      const persistedSeed = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'kin-seed.json'), 'utf8'))
+      assert.equal(persistedSeed.os_family, 'darwin')
+      assert.equal(persistedSeed.stainless_os, 'MacOS')
+      assert.equal('linux_kernel' in persistedSeed, false)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('S2: persistVmTimezone updates vm.machine_profile, vm.fingerprint, credentials.json, and run/kernel.json in lockstep', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tz-sync-'))
+    try {
+      const id = 'vm-12'
+      const slotDir = path.join(root, 'vms', id)
+      fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+      fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+      const mac = deriveSlotMachineProfile({
+        accountUuid: '44444444-5555-4666-8777-888888888888',
+        email: 's2@example.com',
+        osFamily: 'darwin',
+        timezoneHint: 'America/Los_Angeles',
+      })
+      const vm = {
+        id,
+        timezone: 'America/Los_Angeles',
+        locale: 'en_US.UTF-8',
+        machine_profile: mac,
+        fingerprint: projectProfileToVmFingerprint(mac, { guest_machine_id: '12345678'.repeat(4) }),
+      }
+      fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
+      fs.writeFileSync(
+        path.join(slotDir, 'cli-home', '.claude', 'credentials.json'),
+        JSON.stringify({ access_token: 'tok', machineProfile: toPublicSlotMachineProfile(mac) }),
+      )
+      const kernelPath = path.join(slotDir, 'run', 'kernel.json')
+      fs.writeFileSync(
+        kernelPath,
+        JSON.stringify({ timezone: 'America/Los_Angeles', machine_profile: toPublicSlotMachineProfile(mac) }),
+      )
+      if (process.platform !== 'win32') fs.chmodSync(kernelPath, 0o640)
+
+      const out = persistVmTimezone(root, id, 'America/New_York', { source: 'manual' })
+      assert.ok(out)
+      const savedVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8'))
+      const credPath = path.join(slotDir, 'cli-home', '.claude', 'credentials.json')
+      const savedCred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+      const savedKernel = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
+      assert.equal(savedVm.timezone, 'America/New_York')
+      assert.equal(savedVm.fingerprint.timezone, 'America/New_York')
+      assert.equal(savedVm.machine_profile.timezone, 'America/New_York')
+      assert.equal(savedCred.machineProfile.timezone, 'America/New_York')
+      assert.equal(savedKernel.timezone, 'America/New_York')
+      assert.equal(savedKernel.machine_profile.timezone, 'America/New_York')
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(credPath).mode & 0o777, 0o444, 'credentials.json must stay sealed 0444')
+        assert.equal(fs.statSync(kernelPath).mode & 0o777, 0o640, 'kernel.json must preserve 0640 mode')
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('K3: slotHost exposes syncClaudeProfile and clearSlotState for custom-erofs KVM and Docker', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-k3-host-'))
+    try {
+      const id = 'vm-13'
+      const slotDir = path.join(root, 'vms', id)
+      fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude', 'crag-v3-continuations'), { recursive: true })
+      fs.mkdirSync(path.join(slotDir, 'run', 'work', '.crag-sessions'), { recursive: true })
+      fs.writeFileSync(
+        path.join(slotDir, 'cli-home', '.claude', '.claude.json'),
+        JSON.stringify({ userID: 'a'.repeat(64) }),
+      )
+      fs.writeFileSync(
+        path.join(slotDir, 'cli-home', '.claude', 'credentials.json'),
+        JSON.stringify({ access_token: 'x' }),
+      )
+
+      const dockerHost = slotHost({ id, runtime: { type: 'docker' } })
+      assert.deepEqual(await dockerHost.syncClaudeProfile({ id }, slotDir), { ok: true, local: true })
+
+      const kvmVm = { id, kernel: 'crag-debian13', runtime: { type: 'kvm', mode: 'custom-erofs' } }
+      const kvmHost = slotHost(kvmVm)
+      const calls = []
+      const mockClient = {
+        syncFile: async (params) => {
+          calls.push(['syncFile', params.target])
+          return { ok: true, result: { target: params.target } }
+        },
+        clearSlotState: async () => {
+          calls.push(['clearSlotState'])
+          return { ok: true, result: { cleared: ['credentials', 'claude_profile'] } }
+        },
+      }
+      const synced = await kvmHost.syncClaudeProfile(kvmVm, slotDir, { client: mockClient })
+      assert.equal(synced.ok, true)
+      assert.equal(synced.pushed, true)
+
+      const cleared = await kvmHost.clearSlotState(kvmVm, slotDir, { client: mockClient })
+      assert.equal(cleared.ok, true)
+      assert.deepEqual(cleared.guest_cleared, ['credentials', 'claude_profile'])
+      assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', 'credentials.json')), false)
+      assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', '.claude.json')), false)
+      assert.equal(fs.existsSync(path.join(slotDir, 'run', 'work', '.crag-sessions')), false)
+      assert.deepEqual(calls, [['syncFile', 'claude_profile'], ['clearSlotState']])
+
+      // Graceful fallback when older guest agent lacks claude_profile / clear_slot_state
+      fs.writeFileSync(
+        path.join(slotDir, 'cli-home', '.claude', '.claude.json'),
+        JSON.stringify({ userID: 'a'.repeat(64) }),
+      )
+      const legacyClient = {
+        syncFile: async () => ({ ok: false, error: 'invalid_params', message: 'unsupported sync_file target' }),
+        clearSlotState: async () => ({ ok: false, error: 'unknown_op', message: 'unsupported op: clear_slot_state' }),
+      }
+      const legacySync = await kvmHost.syncClaudeProfile(kvmVm, slotDir, { client: legacyClient })
+      assert.equal(legacySync.ok, true)
+      assert.equal(legacySync.skipped, true)
+      const legacyClear = await kvmHost.clearSlotState(kvmVm, slotDir, { client: legacyClient })
+      assert.equal(legacyClear.ok, true)
+      assert.equal(legacyClear.skipped, true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   })
 })

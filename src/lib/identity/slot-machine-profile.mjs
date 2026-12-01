@@ -1334,6 +1334,15 @@ export function projectProfileToVmFingerprint(profile, existingFingerprint = {})
   const prev = existingFingerprint && typeof existingFingerprint === 'object' ? existingFingerprint : {}
   if (!profile || typeof profile !== 'object') return { ...prev }
 
+  const prevGuestMachineId = String(prev.guest_machine_id || '').trim() || null
+  const prevHardware = prev.hardware && typeof prev.hardware === 'object' ? prev.hardware : {}
+  const profileHardware = profile.hardware && typeof profile.hardware === 'object' ? profile.hardware : {}
+  const mergedHardware = {
+    ...prevHardware,
+    ...profileHardware,
+    ...(typeof prevHardware.mac === 'string' && prevHardware.mac.trim() ? { mac: prevHardware.mac.trim() } : {}),
+  }
+
   const next = {
     ...prev,
     persona_username: profile.username,
@@ -1353,17 +1362,14 @@ export function projectProfileToVmFingerprint(profile, existingFingerprint = {})
     display_hostname: profile.display_hostname,
     device_id: profile.device_id,
     machine_id: profile.machine_id,
-    guest_machine_id: profile.guest_machine_id || prev.guest_machine_id || null,
+    guest_machine_id: prevGuestMachineId || profile.guest_machine_id || null,
     timezone: profile.timezone,
     locale: profile.locale,
     shell: profile.shell,
     terminal: profile.terminal,
     package_managers: profile.package_managers,
     runtimes: profile.runtimes,
-    hardware: {
-      ...(prev.hardware && typeof prev.hardware === 'object' ? prev.hardware : {}),
-      ...(profile.hardware && typeof profile.hardware === 'object' ? profile.hardware : {}),
-    },
+    hardware: mergedHardware,
   }
 
   if (profile.os_family === 'linux') {

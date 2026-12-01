@@ -972,6 +972,7 @@ export function prepareWorkerPayload({
   officialPassthrough = null,
   officialTraffic = null,
   safeguardsSanitized = false,
+  slotEpoch = null,
 } = {}) {
   const health = exec?.workerStatus
   const print = nativeCragRequest(exec, cragPrint)
@@ -1009,16 +1010,19 @@ export function prepareWorkerPayload({
       : null
   const slotVmId = exec?.vm?.id || exec?.vmId || null
   const rawCallerSessionHeader = headerValueCaseInsensitive(reqHeaders, 'x-claude-code-session-id') || ''
-  const slotEpoch = slotSessionSeed
-    ? getSlotSessionEpoch({ vmId: slotVmId || '', sessionId: String(rawCallerSessionHeader).trim() })
-    : 0
+  const resolvedSlotEpoch =
+    Number.isInteger(slotEpoch) && slotEpoch >= 0
+      ? slotEpoch
+      : slotSessionSeed
+        ? getSlotSessionEpoch({ vmId: slotVmId || '', sessionId: String(rawCallerSessionHeader).trim() })
+        : 0
   const callerHeaders =
     print && verifiedOfficial
       ? extractCragCallerHeaders(reqHeaders, {
           includeUserAgent: headlessBridge,
           sessionIdSeed: slotSessionSeed,
           vmId: slotVmId,
-          slotEpoch,
+          slotEpoch: resolvedSlotEpoch,
         })
       : undefined
   const nativeOwnsHeaders =
@@ -1063,7 +1067,7 @@ export function prepareWorkerPayload({
             sessionIdSeed: slotSessionSeed,
             clientSessionId: cleanVal,
             vmId: slotVmId,
-            slotEpoch,
+            slotEpoch: resolvedSlotEpoch,
           })
         }
       }
@@ -1154,6 +1158,7 @@ export async function workerEnvelope({
   safeguardsSanitized = false,
   redactionPrincipal = '',
   redactionSession = '',
+  slotEpoch = null,
 } = {}) {
   const prepared = prepareWorkerPayload({
     body,
@@ -1171,6 +1176,7 @@ export async function workerEnvelope({
     officialPassthrough,
     officialTraffic,
     safeguardsSanitized,
+    slotEpoch,
   })
   const redaction = await redactionContext({ routing, exec, redactionPrincipal, redactionSession })
   // Mask the separated path with the same policy as the original system text.
@@ -1393,6 +1399,7 @@ async function callGoWorkerRaw({
   redactionPrincipal = '',
   redactionSession = '',
   cancelSessionId = '',
+  slotEpoch = null,
   gatewayRequestId = null,
   beforeInferencePost,
 } = {}) {
@@ -1418,6 +1425,7 @@ async function callGoWorkerRaw({
       officialPassthrough,
       officialTraffic,
       safeguardsSanitized,
+      slotEpoch,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
     reportEnvelope(
@@ -1495,6 +1503,7 @@ async function callGoWorkerRaw({
           safeguardsSanitized,
           redactionPrincipal,
           redactionSession,
+          slotEpoch,
         })
     reportEnvelope(onEnvelope, prepared.envelope, {
       specStrippedFields: prepared.specStrippedFields || [],
@@ -1692,6 +1701,7 @@ async function streamGoWorkerRaw({
   redactionPrincipal = '',
   redactionSession = '',
   cancelSessionId = '',
+  slotEpoch = null,
   gatewayRequestId = null,
   beforeInferencePost,
 } = {}) {
@@ -1718,6 +1728,7 @@ async function streamGoWorkerRaw({
       officialPassthrough,
       officialTraffic,
       safeguardsSanitized,
+      slotEpoch,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
     reportEnvelope(
@@ -1866,6 +1877,7 @@ async function streamGoWorkerRaw({
           safeguardsSanitized,
           redactionPrincipal,
           redactionSession,
+          slotEpoch,
         })
     reportEnvelope(onEnvelope, prepared.envelope, {
       specStrippedFields: prepared.specStrippedFields || [],

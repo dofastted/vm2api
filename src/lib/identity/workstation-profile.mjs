@@ -123,11 +123,14 @@ export const KIN_SEED_SCHEMA = 'kin-seed/2'
 export function buildKinSeedJson(vm = {}, pol = {}, extras = {}) {
   const ws = resolveWorkstationProfile(vm)
   const mp = vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null
+  const isNonLinuxProfile = Boolean(mp?.os_family && mp.os_family !== 'linux')
   return {
     schema: KIN_SEED_SCHEMA,
     pure: true,
     kernel: vm.kernel || extras.kernel || null,
-    linux_kernel: mp?.os_family === 'linux' && mp.linux_kernel ? mp.linux_kernel : ws.linux_kernel,
+    ...(isNonLinuxProfile
+      ? {}
+      : { linux_kernel: mp?.os_family === 'linux' && mp.linux_kernel ? mp.linux_kernel : ws.linux_kernel }),
     workstation_sku: ws.sku,
     ...(mp
       ? {

@@ -38,6 +38,11 @@ import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
 import { persistOauthToVm, syncSlotClaudeProfileJson, wipeSlotSessionAndTelemetryState } from './oauth-credentials.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import {
+  fingerprintDir,
+  pushLiveSlotTimezoneSync,
+  syncSlotIdentityTimezoneAndPreset,
+} from '../identity/slot-computer.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { scheduleOfficialCcBootstrap } from './official-cc-bootstrap.mjs'
 import { normalizeTiers } from '../pool/quota-tiers.mjs'
@@ -210,6 +215,8 @@ export function createImportCommit(ctx) {
         accountSwapped = true
       }
       if (profileEnsured.profile) {
+        if (profileEnsured.profile.timezone) existing.timezone = profileEnsured.profile.timezone
+        if (profileEnsured.profile.locale) existing.locale = profileEnsured.profile.locale
         importedCredential.machineProfile = toPublicSlotMachineProfile(profileEnsured.profile)
       }
     }
@@ -220,6 +227,11 @@ export function createImportCommit(ctx) {
       homeDir: path.join(slotDir, 'cli-home'),
     }
     if (accountSwapped) {
+      try {
+        await slotHost(existing).clearSlotState?.(existing, slotDir)
+      } catch (err) {
+        console.warn(`[import-commit] vm=${vmId} clearSlotState failed before swap: ${err?.message || err}`)
+      }
       wipeSlotSessionAndTelemetryState(slotDir)
     }
     if (!isCodexVm(existing) && existing.machine_profile?.device_id) {
@@ -349,6 +361,30 @@ export function createImportCommit(ctx) {
           wipeAccountState: false,
         })
       } catch {}
+      if (existing.machine_profile?.timezone && existing.timezone !== existing.machine_profile.timezone) {
+        const patchedTz = patchVmRecord(ctx.cfg.paths.project, vmId, {
+          timezone: existing.machine_profile.timezone,
+          ...(existing.machine_profile.locale ? { locale: existing.machine_profile.locale } : {}),
+        })
+        if (patchedTz) Object.assign(existing, patchedTz)
+        else {
+          existing.timezone = existing.machine_profile.timezone
+          if (existing.machine_profile.locale) existing.locale = existing.machine_profile.locale
+        }
+      }
+      if (fs.existsSync(fingerprintDir(ctx.cfg.paths.project, vmId))) {
+        try {
+          const tzSync = syncSlotIdentityTimezoneAndPreset(ctx.cfg.paths.project, existing, {
+            timezone: existing.timezone,
+            locale: existing.locale,
+          })
+          if (tzSync?.ok && existing.status === 'running' && existing.runtime?.type === 'kvm') {
+            await pushLiveSlotTimezoneSync(ctx.cfg.paths.project, existing, tzSync).catch((err) => {
+              console.warn(`[import-commit] vm=${vmId} pushLiveSlotTimezoneSync failed: ${err?.message || err}`)
+            })
+          }
+        } catch {}
+      }
       try {
         writeSlotSeedFiles(ctx.cfg.paths.project, existing, null, { routing: routing() })
       } catch {}
@@ -359,6 +395,11 @@ export function createImportCommit(ctx) {
             publish: !fromNativeLogin,
           })
         } catch {}
+      }
+      try {
+        await slotHost(existing).syncClaudeProfile?.(existing, slotDir)
+      } catch (err) {
+        console.warn(`[import-commit] vm=${vmId} syncClaudeProfile failed: ${err?.message || err}`)
       }
     }
     if (accountSwapped) {
@@ -383,12 +424,28 @@ export function createImportCommit(ctx) {
       const notifyReset =
         typeof ctx.notifyRustKernelSlotReset === 'function' ? ctx.notifyRustKernelSlotReset : notifyRustKernelSlotReset
       const restartKernel = typeof ctx.restartRustKernel === 'function' ? ctx.restartRustKernel : restartRustKernel
-      await Promise.resolve()
-        .then(() => notifyReset(workerExec, { wipeDisk: true }))
-        .catch(() => {})
-      await Promise.resolve()
-        .then(() => restartKernel(workerExec, { routing: routing(), timeoutMs: 15_000 }))
-        .catch(() => {})
+      try {
+        const resetRes = await notifyReset(workerExec, { wipeDisk: true })
+        if (resetRes && resetRes.ok === false && !resetRes.skipped) {
+          console.warn(
+            `[import-commit] vm=${vmId} notifyRustKernelSlotReset failed after account swap: ${resetRes.error || resetRes.status || 'unknown'}`,
+          )
+        }
+      } catch (err) {
+        console.warn(
+          `[import-commit] vm=${vmId} notifyRustKernelSlotReset threw after account swap: ${err?.message || err}`,
+        )
+      }
+      try {
+        const restartRes = await restartKernel(workerExec, { routing: routing(), timeoutMs: 15_000 })
+        if (restartRes && restartRes.ok === false) {
+          console.warn(
+            `[import-commit] vm=${vmId} restartRustKernel failed after account swap: ${restartRes.error || restartRes.reason || 'unknown'}`,
+          )
+        }
+      } catch (err) {
+        console.warn(`[import-commit] vm=${vmId} restartRustKernel threw after account swap: ${err?.message || err}`)
+      }
     }
     const mode = importedCredential.mode || credentialModeFromOauth(oauth)
     const ccUnsupported = !slotHost(existing).supports('official_cc')

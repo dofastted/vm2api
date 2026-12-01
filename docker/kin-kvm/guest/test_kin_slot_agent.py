@@ -939,6 +939,105 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(st_final["result"]["crag_sync_pending"], {"license": False, "host": False})
         self.assertEqual(st_final["result"]["crag_files_sha256"]["host"]["entitlement.code"], esha_2)
 
+    def test_sync_claude_profile_and_clear_slot_state(self) -> None:
+        custom_claude_dir = self.state_dir / "home" / ".claude"
+        custom_home_dir = self.state_dir / "home"
+        custom_cfg = agent.AgentConfig(
+            token=self.token,
+            state_dir=self.state_dir,
+            claude_dir=custom_claude_dir,
+            run_dir=self.run_dir,
+            crag_root=self.crag_root,
+            managed_preset_dir=self.managed_dir,
+            store_dir=self.store_dir,
+            machine_id_file=self.machine_id_file,
+            crag_pid_file=self.crag_pid_file,
+            dmi_dir=self.dmi_dir,
+            kincli_uid=os.getuid(),
+            kincli_gid=os.getgid(),
+            project_mounts=False,
+        )
+        svc = agent.SlotAgentService(custom_cfg)
+
+        # Sync credentials + claude_profile
+        creds = b'{"claudeAiOauth":{"accessToken":"tok-clear"}}\n'
+        cb64, csha = _b64_and_sha(creds)
+        r_cred = svc.handle_request({
+            "id": "c-cred",
+            "token": self.token,
+            "op": "sync_file",
+            "params": {"target": "credentials", "content_b64": cb64, "sha256": csha},
+        })
+        self.assertTrue(r_cred["ok"], r_cred)
+
+        profile = b'{"userID":"' + b"a" * 64 + b'","machineID":"' + b"b" * 64 + b'"}\n'
+        pb64, psha = _b64_and_sha(profile)
+        r_prof = svc.handle_request({
+            "id": "c-prof",
+            "token": self.token,
+            "op": "sync_file",
+            "params": {"target": "claude_profile", "content_b64": pb64, "sha256": psha},
+        })
+        self.assertTrue(r_prof["ok"], r_prof)
+        nested_profile = custom_claude_dir / ".claude.json"
+        home_profile = custom_home_dir / ".claude.json"
+        self.assertEqual(nested_profile.read_bytes(), profile)
+        self.assertEqual(home_profile.read_bytes(), profile)
+        self.assertEqual(stat.S_IMODE(nested_profile.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(home_profile.stat().st_mode), 0o600)
+
+        # Reject invalid JSON for claude_profile
+        bad_b64, bad_sha = _b64_and_sha(b"not-json")
+        r_bad = svc.handle_request({
+            "id": "c-prof-bad",
+            "token": self.token,
+            "op": "sync_file",
+            "params": {"target": "claude_profile", "content_b64": bad_b64, "sha256": bad_sha},
+        })
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["error"], "invalid_params")
+
+        # Seed continuations, telemetry, and .crag-sessions with a 0o555 .masks directory
+        cont_dir = custom_claude_dir / "crag-v3-continuations"
+        cont_dir.mkdir(parents=True, exist_ok=True)
+        (cont_dir / "journal.log").write_text("entry\n", encoding="utf-8")
+        tel_dir = custom_claude_dir / "telemetry"
+        tel_dir.mkdir(parents=True, exist_ok=True)
+        (tel_dir / "batch.json").write_text("{}\n", encoding="utf-8")
+        masks_dir = self.run_dir / "work" / ".crag-sessions" / ".masks" / "m-1"
+        masks_dir.mkdir(parents=True, exist_ok=True)
+        (masks_dir / "stub").write_text("x", encoding="utf-8")
+        os.chmod(masks_dir, 0o555)
+        os.chmod(masks_dir.parent, 0o555)
+
+        r_clear = svc.handle_request({
+            "id": "c-clear",
+            "token": self.token,
+            "op": "clear_slot_state",
+            "params": {},
+        })
+        self.assertTrue(r_clear["ok"], r_clear)
+        cleared = set(r_clear["result"]["cleared"])
+        self.assertTrue(
+            {
+                "credentials",
+                "credentials_alias",
+                "claude_profile",
+                "home_claude_profile",
+                "crag_v3_continuations",
+                "telemetry",
+                "crag_sessions",
+            }.issubset(cleared),
+            cleared,
+        )
+        self.assertFalse((custom_claude_dir / "credentials.json").exists())
+        self.assertFalse((custom_claude_dir / ".credentials.json").is_symlink())
+        self.assertFalse(nested_profile.exists())
+        self.assertFalse(home_profile.exists())
+        self.assertFalse(cont_dir.exists())
+        self.assertFalse(tel_dir.exists())
+        self.assertFalse((self.run_dir / "work" / ".crag-sessions").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

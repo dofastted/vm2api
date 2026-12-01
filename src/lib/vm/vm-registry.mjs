@@ -15,6 +15,8 @@ import {
   markVmRestriction,
   expiresAtToMs,
   ensureSlotSubscriptionType,
+  replaceSlotOwnedFile,
+  sealWorkerCredentialFile,
 } from '../oauth/oauth-credentials.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -1077,20 +1079,102 @@ export function repairSlotSmbios(projectRoot) {
  * The fingerprint carries its own copy of the zone — leaving that stale would
  * make the workstation identity disagree with the container clock.
  */
-export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual' } = {}) {
+export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual', locale } = {}) {
   const zone = validTimezone(timezone)
   if (!zone) return null
   const file = path.join(projectRoot, 'vms', `${id}.json`)
   if (!fs.existsSync(file)) return null
   const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : null
   vm.timezone = zone
   vm.timezone_source = source
-  if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zone
+  if (cleanLocale) vm.locale = cleanLocale
+  if (vm.fingerprint && typeof vm.fingerprint === 'object') {
+    vm.fingerprint.timezone = zone
+    if (cleanLocale) vm.fingerprint.locale = cleanLocale
+  }
+  if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+    vm.machine_profile.timezone = zone
+    if (vm.locale) vm.machine_profile.locale = vm.locale
+  }
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(file, vm)
   if (fs.existsSync(fingerprintDir(projectRoot, id))) {
     try {
       syncSlotIdentityTimezoneAndPreset(projectRoot, vm, { timezone: zone, locale: vm.locale })
+    } catch {}
+  }
+  const slotDir = path.join(projectRoot, 'vms', id)
+  const homeDir = path.join(slotDir, 'cli-home')
+  const credPath = path.join(homeDir, '.claude', 'credentials.json')
+  if (fs.existsSync(credPath)) {
+    try {
+      let prevCredStat = null
+      try {
+        prevCredStat = fs.statSync(credPath)
+      } catch {}
+      const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+      if (cred && typeof cred === 'object' && !Array.isArray(cred)) {
+        let credChanged = false
+        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+          cred.machineProfile = toPublicSlotMachineProfile(vm.machine_profile)
+          credChanged = true
+        } else if (cred.machineProfile && typeof cred.machineProfile === 'object') {
+          cred.machineProfile = {
+            ...cred.machineProfile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+          credChanged = true
+        }
+        if (credChanged) {
+          replaceSlotOwnedFile(credPath, `${JSON.stringify(cred, null, 2)}\n`, vm)
+          sealWorkerCredentialFile(homeDir)
+          if (prevCredStat && typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(credPath, prevCredStat.uid, prevCredStat.gid)
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+  const runDir = vm.runtime?.worker_run_dir || path.join(slotDir, 'run')
+  const kernelPath = path.join(runDir, 'kernel.json')
+  if (fs.existsSync(kernelPath)) {
+    try {
+      let prevKernelStat = null
+      try {
+        prevKernelStat = fs.statSync(kernelPath)
+      } catch {}
+      const kcfg = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
+      if (kcfg && typeof kcfg === 'object' && !Array.isArray(kcfg)) {
+        kcfg.timezone = zone
+        if (vm.locale) kcfg.locale = vm.locale
+        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+          kcfg.machine_profile = toPublicSlotMachineProfile(vm.machine_profile)
+        } else if (kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
+          kcfg.machine_profile = {
+            ...kcfg.machine_profile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+        }
+        replaceSlotOwnedFile(kernelPath, `${JSON.stringify(kcfg, null, 2)}\n`, vm)
+        if (prevKernelStat) {
+          const prevMode = prevKernelStat.mode & 0o777
+          if (prevMode) {
+            try {
+              fs.chmodSync(kernelPath, prevMode)
+            } catch {}
+          }
+          if (typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(kernelPath, prevKernelStat.uid, prevKernelStat.gid)
+            } catch {}
+          }
+        }
+      }
     } catch {}
   }
   return summarizeVm(vm)

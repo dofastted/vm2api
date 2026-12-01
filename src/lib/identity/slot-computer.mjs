@@ -859,29 +859,34 @@ export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVend
   return out
 }
 
-/** Point the slot record at the computer. Does not touch device_id or legacy kincli slots. */
+/** Point the slot record at the computer. Does not touch device_id, machine_profile traits, or legacy kincli slots. */
 export function rememberComputer(projectRoot, vm, computer) {
   if (!computer?.hostname || !vm?.id) return false
   const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
+  const hasMachineProfile = Boolean(vm.machine_profile && typeof vm.machine_profile === 'object')
   const nextUsername =
     !fp.username && !fp.hostname && !fp.device_id && isValidSlotUsername(computer.username) ? computer.username : ''
   const nextGuestIds =
     nextUsername && isKvmRuntime(vm) && isCustomKvmMode({ vm }) && !fp.guest_uid && !fp.guest_gid
       ? { guest_uid: 1000, guest_gid: 1000 }
       : {}
+  const hostnameMatches = hasMachineProfile
+    ? fp.computer_hostname === computer.hostname
+    : fp.hostname === computer.hostname
   const same =
-    fp.hostname === computer.hostname &&
+    hostnameMatches &&
     String(fp.guest_machine_id || '')
       .trim()
       .toLowerCase() === computer.guest_machine_id &&
     !nextUsername
   if (same) return false
-  const patch = {
-    hostname: computer.hostname,
+  const buildPatch = (profilePresent) => ({
+    ...(profilePresent ? { computer_hostname: computer.hostname } : { hostname: computer.hostname }),
     guest_machine_id: computer.guest_machine_id,
     ...(nextUsername ? { username: nextUsername } : {}),
     ...nextGuestIds,
-  }
+  })
+  const patch = buildPatch(hasMachineProfile)
   vm.fingerprint = {
     ...fp,
     ...patch,
@@ -889,9 +894,12 @@ export function rememberComputer(projectRoot, vm, computer) {
   const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
   if (!fs.existsSync(vmPath)) return true
   const disk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  const diskHasMachineProfile = Boolean(
+    hasMachineProfile || (disk.machine_profile && typeof disk.machine_profile === 'object'),
+  )
   disk.fingerprint = {
     ...(disk.fingerprint && typeof disk.fingerprint === 'object' ? disk.fingerprint : {}),
-    ...patch,
+    ...buildPatch(diskHasMachineProfile),
   }
   disk.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, disk, { mode: 0o600 })

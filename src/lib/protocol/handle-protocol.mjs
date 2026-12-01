@@ -288,7 +288,7 @@ import {
   thinkingSignatureKey,
   thinkingOwners as defaultThinkingOwners,
 } from '../pool/thinking-owner.mjs'
-import { getVm, listVms } from '../vm/vm-registry.mjs'
+import { getVm, listVms, patchVmRecord } from '../vm/vm-registry.mjs'
 import { credentialModeFromOauth, isApiKeyMode } from '../oauth/credential-mode.mjs'
 import {
   prepareAnthropicRequest,
@@ -444,13 +444,100 @@ function rewriteOutboundSlotMessage(messageObj, slotRewrite) {
   return out
 }
 
-function createOutboundSlotSseRewriter(slotRewrite) {
+function createHexBoundaryBuffer(rewriteFn) {
+  let pending = ''
+  return {
+    push(chunk) {
+      if (typeof chunk !== 'string' || !chunk) return ''
+      pending += chunk
+      const match = /(?<![0-9a-fA-F-])([0-9a-fA-F]{1,40})$/.exec(pending)
+      if (!match) {
+        const ready = pending
+        pending = ''
+        return rewriteFn ? rewriteFn(ready) : ready
+      }
+      const cut = pending.length - match[1].length
+      if (cut <= 0) return ''
+      const ready = pending.slice(0, cut)
+      pending = pending.slice(cut)
+      return rewriteFn ? rewriteFn(ready) : ready
+    },
+    flush() {
+      if (!pending) return ''
+      const rest = pending
+      pending = ''
+      return rewriteFn ? rewriteFn(rest) : rest
+    },
+  }
+}
+
+export function createOutboundSlotSseRewriter(slotRewrite) {
   if (!slotRewrite?.profile) return null
   const { profile, cwdMapper, gitRewriter } = slotRewrite
   const blockTypes = new Map()
   const streamRewriters = new Map()
+  const hexTextBuffers = new Map()
+  const hexJsonBuffers = new Map()
   let pendingEventLine = null
   let suppressNextBlank = false
+  let sawEventLine = false
+  let lastDataPrefix = 'data:'
+
+  const getHexTextBuf = (idx) => {
+    if (!gitRewriter) return null
+    let buf = hexTextBuffers.get(idx)
+    if (!buf) {
+      buf = createHexBoundaryBuffer((s) => gitRewriter.rewriteResponseText(s))
+      hexTextBuffers.set(idx, buf)
+    }
+    return buf
+  }
+
+  const getHexJsonBuf = (idx) => {
+    if (!gitRewriter) return null
+    let buf = hexJsonBuffers.get(idx)
+    if (!buf) {
+      buf = createHexBoundaryBuffer((s) => gitRewriter.rewriteResponseText(s))
+      hexJsonBuffers.set(idx, buf)
+    }
+    return buf
+  }
+
+  const flushBlockTail = (idx, emitEventHeader) => {
+    const bType = blockTypes.get(idx)
+    const rw = streamRewriters.get(idx)
+    const hexText = hexTextBuffers.get(idx)
+    const hexJson = hexJsonBuffers.get(idx)
+    const extraLines = []
+    if (bType === 'text') {
+      const cwdFlushed = rw ? rw.flushTextDelta() : ''
+      const tail = hexText ? hexText.push(cwdFlushed) + hexText.flush() : cwdFlushed
+      if (tail) {
+        const flushEvent = { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: tail } }
+        if (emitEventHeader) extraLines.push('event: content_block_delta')
+        extraLines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
+        if (emitEventHeader) extraLines.push('')
+      }
+    } else if (bType === 'tool_use' || bType === 'server_tool_use' || bType === 'mcp_tool_use') {
+      const cwdFlushed = rw ? rw.flushInputJsonDelta() : ''
+      const tail = hexJson ? hexJson.push(cwdFlushed) + hexJson.flush() : cwdFlushed
+      if (tail) {
+        const flushEvent = {
+          type: 'content_block_delta',
+          index: idx,
+          delta: { type: 'input_json_delta', partial_json: tail },
+        }
+        if (emitEventHeader) extraLines.push('event: content_block_delta')
+        extraLines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
+        if (emitEventHeader) extraLines.push('')
+      }
+    }
+    streamRewriters.delete(idx)
+    hexTextBuffers.delete(idx)
+    hexJsonBuffers.delete(idx)
+    blockTypes.delete(idx)
+    return extraLines
+  }
 
   return {
     transformLine(line) {
@@ -463,6 +550,7 @@ function createOutboundSlotSseRewriter(slotRewrite) {
       suppressNextBlank = false
 
       if (trimmed.startsWith('event:')) {
+        sawEventLine = true
         if (pendingEventLine !== null) {
           const prev = pendingEventLine
           pendingEventLine = raw
@@ -485,6 +573,7 @@ function createOutboundSlotSseRewriter(slotRewrite) {
       pendingEventLine = null
       const dataIdx = raw.indexOf('data:')
       const dataPrefix = raw.slice(0, dataIdx + 5)
+      lastDataPrefix = dataPrefix
       const jsonStr = raw.slice(dataIdx + 5).trim()
       let payload
       try {
@@ -517,7 +606,8 @@ function createOutboundSlotSseRewriter(slotRewrite) {
             if (block.type === 'text' && typeof block.text === 'string' && block.text) {
               const rw = streamRewriters.get(idx)
               let nextText = rw ? rw.pushTextDelta(block.text) : block.text
-              if (nextText && gitRewriter) nextText = gitRewriter.rewriteResponseText(nextText)
+              const hexBuf = getHexTextBuf(idx)
+              if (hexBuf) nextText = hexBuf.push(nextText)
               block.text = nextText
             } else if (block.input && typeof block.input === 'object' && Object.keys(block.input).length > 0) {
               cwdMapper?.rewriteResponseObject(block)
@@ -536,40 +626,34 @@ function createOutboundSlotSseRewriter(slotRewrite) {
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             const orig = delta.text
             const rw = streamRewriters.get(idx)
+            const hexBuf = getHexTextBuf(idx)
             if (orig !== '') {
-              if (rw) {
-                let nextText = rw.pushTextDelta(orig)
-                if (nextText === '') {
-                  suppressNextBlank = Boolean(evLine)
-                  return []
-                }
-                if (gitRewriter) nextText = gitRewriter.rewriteResponseText(nextText)
-                delta.text = nextText
-              } else if (gitRewriter) {
-                delta.text = gitRewriter.rewriteResponseText(orig)
+              let nextText = rw ? rw.pushTextDelta(orig) : orig
+              if (hexBuf) nextText = hexBuf.push(nextText)
+              if (nextText === '') {
+                suppressNextBlank = Boolean(evLine)
+                return []
               }
+              delta.text = nextText
             }
           } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
             const orig = delta.partial_json
             const rw = streamRewriters.get(idx)
+            const hexBuf = getHexJsonBuf(idx)
             if (orig === '') {
               // Preserve empty `partial_json: ""` before `content_block_stop` (LESSONS.md);
-              // if any buffered path tail remained, flush it here cleanly.
-              if (rw) {
-                let flushed = rw.flushInputJsonDelta()
-                if (flushed && gitRewriter) flushed = gitRewriter.rewriteResponseText(flushed)
-                delta.partial_json = flushed
-              }
-            } else if (rw) {
-              let nextJson = rw.pushInputJsonDelta(orig)
+              // if any buffered path/SHA tail remained, flush it here cleanly.
+              const cwdFlushed = rw ? rw.flushInputJsonDelta() : ''
+              const flushed = hexBuf ? hexBuf.push(cwdFlushed) + hexBuf.flush() : cwdFlushed
+              delta.partial_json = flushed
+            } else {
+              let nextJson = rw ? rw.pushInputJsonDelta(orig) : orig
+              if (hexBuf) nextJson = hexBuf.push(nextJson)
               if (nextJson === '') {
                 suppressNextBlank = Boolean(evLine)
                 return []
               }
-              if (gitRewriter) nextJson = gitRewriter.rewriteResponseText(nextJson)
               delta.partial_json = nextJson
-            } else if (gitRewriter) {
-              delta.partial_json = gitRewriter.rewriteResponseText(orig)
             }
           }
         }
@@ -579,34 +663,7 @@ function createOutboundSlotSseRewriter(slotRewrite) {
 
       if (payload.type === 'content_block_stop') {
         const idx = payload.index
-        const bType = blockTypes.get(idx)
-        const rw = streamRewriters.get(idx)
-        const extraLines = []
-        if (rw && bType === 'text') {
-          let flushed = rw.flushTextDelta()
-          if (flushed && gitRewriter) flushed = gitRewriter.rewriteResponseText(flushed)
-          if (flushed) {
-            const flushEvent = { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: flushed } }
-            if (evLine) extraLines.push('event: content_block_delta')
-            extraLines.push(`${dataPrefix} ${JSON.stringify(flushEvent)}`)
-            if (evLine) extraLines.push('')
-          }
-        } else if (rw && (bType === 'tool_use' || bType === 'server_tool_use' || bType === 'mcp_tool_use')) {
-          let flushed = rw.flushInputJsonDelta()
-          if (flushed && gitRewriter) flushed = gitRewriter.rewriteResponseText(flushed)
-          if (flushed) {
-            const flushEvent = {
-              type: 'content_block_delta',
-              index: idx,
-              delta: { type: 'input_json_delta', partial_json: flushed },
-            }
-            if (evLine) extraLines.push('event: content_block_delta')
-            extraLines.push(`${dataPrefix} ${JSON.stringify(flushEvent)}`)
-            if (evLine) extraLines.push('')
-          }
-        }
-        streamRewriters.delete(idx)
-        blockTypes.delete(idx)
+        const extraLines = flushBlockTail(idx, Boolean(evLine))
         const rewritten = `${dataPrefix} ${JSON.stringify(payload)}`
         return [...extraLines, ...(evLine ? [evLine] : []), rewritten]
       }
@@ -621,6 +678,20 @@ function createOutboundSlotSseRewriter(slotRewrite) {
       }
 
       return evLine ? [evLine, raw] : [raw]
+    },
+    flush() {
+      const out = []
+      if (pendingEventLine !== null) {
+        out.push(pendingEventLine)
+        pendingEventLine = null
+      }
+      const openIndices = Array.from(
+        new Set([...blockTypes.keys(), ...streamRewriters.keys(), ...hexTextBuffers.keys(), ...hexJsonBuffers.keys()]),
+      ).sort((a, b) => a - b)
+      for (const idx of openIndices) {
+        out.push(...flushBlockTail(idx, sawEventLine))
+      }
+      return out
     },
   }
 }
@@ -1555,6 +1626,7 @@ export function createHandleProtocol(deps) {
     redactionPrincipal = '',
     redactionSession = '',
     cancelSessionId = '',
+    slotEpoch = null,
     tenantId = '',
     gatewayRequestId = null,
     licenseInvalidRetryState = null,
@@ -1601,6 +1673,7 @@ export function createHandleProtocol(deps) {
       redactionPrincipal,
       redactionSession,
       cancelSessionId,
+      slotEpoch,
       onEnvelope,
       onOutboundHeaders,
       onEvent: async (line) => {
@@ -4100,14 +4173,24 @@ export function createHandleProtocol(deps) {
                 selected.vm.account_uuid ||
                 selected.vm.email),
           )
-          const slotProfile = hasSlotAccountProfile
-            ? ensureVmSlotMachineProfile(selected.vm, {
-                accountUuid: selected.vm.claude?.account_uuid || selected.vm.account_uuid || '',
-                email: selected.vm.claude?.email || selected.vm.email || '',
-                orgUuid: selected.vm.claude?.org_uuid || selected.vm.org_uuid || '',
-                timezoneHint: selected.vm.timezone || selected.vm.fingerprint?.timezone || undefined,
-              }).profile
-            : null
+          let slotProfile = null
+          if (hasSlotAccountProfile) {
+            const ensuredProfile = ensureVmSlotMachineProfile(selected.vm, {
+              accountUuid: selected.vm.claude?.account_uuid || selected.vm.account_uuid || '',
+              email: selected.vm.claude?.email || selected.vm.email || '',
+              orgUuid: selected.vm.claude?.org_uuid || selected.vm.org_uuid || '',
+              timezoneHint: selected.vm.timezone || selected.vm.fingerprint?.timezone || undefined,
+            })
+            slotProfile = ensuredProfile.profile
+            if (ensuredProfile.changed && cfg?.paths?.project && selected.vm?.id) {
+              try {
+                patchVmRecord(cfg.paths.project, selected.vm.id, {
+                  machine_profile: selected.vm.machine_profile,
+                  fingerprint: selected.vm.fingerprint,
+                })
+              } catch {}
+            }
+          }
           if (slotProfile && selected?.exec && typeof selected.exec === 'object') {
             selected.exec.vm = selected.vm
           }
@@ -4492,6 +4575,7 @@ export function createHandleProtocol(deps) {
                 meta: {
                   toolNames,
                   sessionId: attemptSessionId,
+                  slotEpoch,
                   replayScope: attemptReplayScope,
                   slotRewrite: cragSlotForward.slotRewrite,
                   cliHop: true,
@@ -4696,6 +4780,7 @@ export function createHandleProtocol(deps) {
               meta: {
                 toolNames: composeToolNames(inboundToolReverse, clientToolNames),
                 sessionId: attemptSessionId,
+                slotEpoch,
                 replayScope: attemptReplayScope,
                 slotRewrite: cliSlotForward.slotRewrite,
                 callerCwd: cliSlotForward.mappedCallerCwd,
@@ -4850,6 +4935,7 @@ export function createHandleProtocol(deps) {
             meta: {
               toolNames: composeToolNames(inboundToolReverse, prepared.toolNames),
               sessionId: attemptSessionId,
+              slotEpoch,
               replayScope: attemptReplayScope,
               slotRewrite: httpSlotForward.slotRewrite,
               officialPassthrough: effectiveHttpOfficialPassthrough === true,
@@ -4870,6 +4956,9 @@ export function createHandleProtocol(deps) {
                   ),
                 )
               : outboundReqHeaders
+          const resolvedAttemptCancelSessionId = String(
+            attemptMeta?.sessionId || outboundReqHeaders?.['x-claude-code-session-id'] || '',
+          )
           if (!clientStream) {
             return streamAndAssembleClaudeMessage({
               candidate,
@@ -4901,7 +4990,8 @@ export function createHandleProtocol(deps) {
               onOutboundHeaders: noteOutboundHeaders,
               redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
               redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
-              cancelSessionId: String(outboundReqHeaders?.['x-claude-code-session-id'] || ''),
+              cancelSessionId: resolvedAttemptCancelSessionId,
+              slotEpoch: attemptMeta?.slotEpoch ?? null,
               tenantId,
               gatewayRequestId: logCtx.request_id,
               licenseInvalidRetryState,
@@ -4935,6 +5025,40 @@ export function createHandleProtocol(deps) {
             })
           keepalive.arm()
           const skipResponseHeaders = createResponseHeadersSseFilter()
+          const emitTransformedSseLine = (rawTransformedLine) => {
+            let line = rawTransformedLine
+            if (personaHideTokens) line = hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl)
+            keepalive.observeLine(line)
+            if (protocol === 'anthropic.messages') {
+              streamTracker?.observe(line)
+              if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
+              const outbound = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
+              res.write(String(outbound).endsWith('\n') ? String(outbound) : String(outbound) + '\n')
+              publicStream?.observe(outbound)
+              return
+            }
+            const writeChunks = (chunks) => {
+              if (!chunks.length) return
+              if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
+              for (const chunk of chunks) {
+                const event = protocol === 'openai.responses' ? `event: ${chunk.type}\n` : ''
+                res.write(`${event}data: ${JSON.stringify(chunk)}\n\n`)
+              }
+            }
+            if (protocol === 'google.gemini') {
+              geminiCrossSseLines.push(String(line).endsWith('\n') ? String(line) : `${line}\n`)
+              return
+            }
+            if (protocol === 'openai.chat') {
+              writeChunks(claudeSSELineToOpenAIChatChunks(line, state))
+              return
+            }
+            if (protocol === 'openai.completions') {
+              writeChunks(claudeSSELineToOpenAICompletionChunks(line, state))
+              return
+            }
+            writeChunks(claudeSSELineToResponsesEvents(line, state))
+          }
           try {
             const streamed = await dispatchStreamInference({
               exec: candidate.exec,
@@ -4975,7 +5099,8 @@ export function createHandleProtocol(deps) {
               ensureCredential: (exec) => ensureWorkerCredential(exec),
               redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
               redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
-              cancelSessionId: String(outboundReqHeaders?.['x-claude-code-session-id'] || ''),
+              cancelSessionId: resolvedAttemptCancelSessionId,
+              slotEpoch: attemptMeta?.slotEpoch ?? null,
               onEnvelope: noteOutboundEnvelope,
               onOutboundHeaders: noteOutboundHeaders,
               onCommit: (upstreamHeaders) => {
@@ -4987,41 +5112,16 @@ export function createHandleProtocol(deps) {
                 if (skipResponseHeaders(rawLine)) return
                 const restoredLine = restoreToolNamesInSSELine(rawLine, attemptMeta?.toolNames || {})
                 const transformedLines = slotSseRewriter ? slotSseRewriter.transformLine(restoredLine) : [restoredLine]
-                for (let line of transformedLines) {
-                  if (personaHideTokens) line = hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl)
-                  keepalive.observeLine(line)
-                  if (protocol === 'anthropic.messages') {
-                    streamTracker?.observe(line)
-                    if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
-                    const outbound = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
-                    res.write(String(outbound).endsWith('\n') ? String(outbound) : String(outbound) + '\n')
-                    publicStream?.observe(outbound)
-                    continue
-                  }
-                  const writeChunks = (chunks) => {
-                    if (!chunks.length) return
-                    if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
-                    for (const chunk of chunks) {
-                      const event = protocol === 'openai.responses' ? `event: ${chunk.type}\n` : ''
-                      res.write(`${event}data: ${JSON.stringify(chunk)}\n\n`)
-                    }
-                  }
-                  if (protocol === 'google.gemini') {
-                    geminiCrossSseLines.push(String(line).endsWith('\n') ? String(line) : `${line}\n`)
-                    continue
-                  }
-                  if (protocol === 'openai.chat') {
-                    writeChunks(claudeSSELineToOpenAIChatChunks(line, state))
-                    continue
-                  }
-                  if (protocol === 'openai.completions') {
-                    writeChunks(claudeSSELineToOpenAICompletionChunks(line, state))
-                    continue
-                  }
-                  writeChunks(claudeSSELineToResponsesEvents(line, state))
+                for (const line of transformedLines) {
+                  emitTransformedSseLine(line)
                 }
               },
             })
+            if (slotSseRewriter && !res.writableEnded && !res.destroyed) {
+              for (const flushedLine of slotSseRewriter.flush()) {
+                emitTransformedSseLine(flushedLine)
+              }
+            }
             if (protocol === 'google.gemini' && streamed?.ok && geminiCrossSseLines?.length) {
               const tc = await transcodeWithProtoFront({
                 cfg,

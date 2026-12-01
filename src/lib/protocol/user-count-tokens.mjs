@@ -64,7 +64,12 @@ import { summarizeCodexSlot } from '../vm/codex-slot.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
-import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
+import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
+import { ensureVmSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { createCwdMapper } from '../identity/cwd-mapping.mjs'
+import { createGitPersonaRewriter } from '../identity/git-persona.mjs'
+import { mapToolUseIdForAccount, rewriteRequestToolIds } from '../identity/tool-id-mapping.mjs'
+import { getSlotSessionEpoch } from './issued-tool-replay.mjs'
 
 /** routing.compatibility.count_tokens — whether the count_tokens entries are served.
  *
@@ -725,16 +730,78 @@ export async function handleUserCountTokens(req, res, deps) {
       })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
   if (caps.includes('count_tokens_v1')) {
+    const slotVm = peeked.vm || peeked.exec?.vm || null
+    const hasSlotAccountProfile = Boolean(
+      slotVm &&
+        !isCodexVm(slotVm) &&
+        (slotVm.machine_profile ||
+          slotVm.claude?.account_uuid ||
+          slotVm.claude?.email ||
+          slotVm.account_uuid ||
+          slotVm.email),
+    )
+    const slotProfile =
+      slotVm && !isCodexVm(slotVm) && slotVm.machine_profile?.session_id_seed && slotVm.machine_profile?.tool_id_seed
+        ? slotVm.machine_profile
+        : hasSlotAccountProfile
+          ? ensureVmSlotMachineProfile(
+              { ...slotVm },
+              {
+                accountUuid: slotVm.claude?.account_uuid || slotVm.account_uuid || '',
+                email: slotVm.claude?.email || slotVm.email || '',
+                orgUuid: slotVm.claude?.org_uuid || slotVm.org_uuid || '',
+                timezoneHint: slotVm.timezone || slotVm.fingerprint?.timezone || undefined,
+              },
+            ).profile
+          : null
+    const slotVmId = peeked.vmId || slotVm?.id || ''
+    const callerSession = extractCallerSession({ inbound, headers: req?.headers }) || ''
+    const slotEpoch = slotProfile?.session_id_seed
+      ? getSlotSessionEpoch({ vmId: slotVmId, sessionId: callerSession })
+      : 0
+    let forwardBody = outboundBody
+    if (slotProfile && forwardBody && typeof forwardBody === 'object') {
+      forwardBody = structuredClone(forwardBody)
+      const cwdMapper = createCwdMapper(slotProfile)
+      const gitRewriter = createGitPersonaRewriter(slotProfile)
+      cwdMapper.rewriteRequestBody(forwardBody)
+      gitRewriter.rewriteRequestBody(forwardBody)
+      rewriteRequestToolIds(forwardBody, slotProfile.tool_id_seed)
+      if (Array.isArray(forwardBody.safeguards) && slotProfile.tool_id_seed) {
+        for (const guard of forwardBody.safeguards) {
+          if (Array.isArray(guard?.tool_use_ids)) {
+            guard.tool_use_ids = guard.tool_use_ids.map((id) =>
+              typeof id === 'string' ? mapToolUseIdForAccount(slotProfile.tool_id_seed, id) : id,
+            )
+          }
+          const priorTurns = guard?.classifier_context?.prior_turn_context
+          if (Array.isArray(priorTurns)) {
+            for (const turn of priorTurns) {
+              if (Array.isArray(turn?.tool_use_ids)) {
+                turn.tool_use_ids = turn.tool_use_ids.map((id) =>
+                  typeof id === 'string' ? mapToolUseIdForAccount(slotProfile.tool_id_seed, id) : id,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
     const kernelHeaders = {}
     if (officialTraffic) {
-      const callerHeaders = extractCragCallerHeaders(req?.headers, { includeUserAgent: true })
+      const callerHeaders = extractCragCallerHeaders(req?.headers, {
+        includeUserAgent: true,
+        sessionIdSeed: slotProfile?.session_id_seed || null,
+        vmId: slotVmId || null,
+        slotEpoch,
+      })
       if (callerHeaders) Object.assign(kernelHeaders, callerHeaders)
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
     const callCountTokens = () =>
       (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
-        body: rectifyCrag321Request(outboundBody, {
+        body: rectifyCrag321Request(forwardBody, {
           strictPassthrough: officialTraffic === true,
           countTokens: true,
         }),

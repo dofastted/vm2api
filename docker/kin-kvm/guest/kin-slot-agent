@@ -594,6 +594,7 @@ class SlotAgentService:
         handlers = {
             "sync_file": self._op_sync_file,
             "sync_preset_tz": self._op_sync_preset_tz,
+            "clear_slot_state": self._op_clear_slot_state,
             "publish": self._op_publish,
             "publish_universal": self._op_publish_universal,
             "block": self._op_block,
@@ -616,22 +617,71 @@ class SlotAgentService:
             # Never leak payload/credentials contents in error messages.
             return {"id": req_id, "ok": False, "error": "internal_error", "message": type(exc).__name__}
 
+    def _resolve_claude_and_home_dirs(self) -> tuple[Path, Path]:
+        if self.cfg.claude_dir is not None:
+            return self.cfg.claude_dir, self.cfg.claude_dir.parent
+        return self.cfg.state_dir / "claude", self.cfg.state_dir / "home"
+
+    def _open_state_subdir(self, target_dir: Path, *, mode: int = 0o700) -> int:
+        try:
+            rel = target_dir.relative_to(self.cfg.state_dir)
+            dir_fd = open_dir_nofollow(self.cfg.state_dir, rel.parts, create_sub=True, mode=mode)
+        except ValueError:
+            dir_fd = open_dir_nofollow(target_dir.parent, (target_dir.name,), create_sub=True, mode=mode)
+        if os.geteuid() == 0:
+            os.fchown(dir_fd, self.cfg.kincli_uid, self.cfg.kincli_gid)
+        return dir_fd
+
     def _op_sync_file(self, params: dict[str, Any]) -> dict[str, Any]:
         target = params.get("target")
-        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset"):
+        if target not in ("credentials", "kernel_config", "worker_config", "managed_preset", "claude_profile"):
             raise RpcError("invalid_params", f"unsupported sync_file target: {target!r}")
         raw, sha256_hex = decode_and_verify_payload(params.get("content_b64"), params.get("sha256"))
+
+        if target == "claude_profile":
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise RpcError("invalid_params", "claude_profile must be valid UTF-8 JSON") from exc
+            if not isinstance(parsed, dict):
+                raise RpcError("invalid_params", "claude_profile must be a JSON object")
+            claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+            claude_fd = self._open_state_subdir(claude_dir, mode=0o700)
+            try:
+                atomic_write_in_dir(
+                    claude_fd,
+                    ".claude.json",
+                    raw,
+                    mode=0o600,
+                    uid=self.cfg.kincli_uid,
+                    gid=self.cfg.kincli_gid,
+                )
+            finally:
+                os.close(claude_fd)
+            home_fd = self._open_state_subdir(home_dir, mode=0o700)
+            try:
+                atomic_write_in_dir(
+                    home_fd,
+                    ".claude.json",
+                    raw,
+                    mode=0o600,
+                    uid=self.cfg.kincli_uid,
+                    gid=self.cfg.kincli_gid,
+                )
+            finally:
+                os.close(home_fd)
+            return {
+                "target": target,
+                "path": str(claude_dir / ".claude.json"),
+                "home_path": str(home_dir / ".claude.json"),
+                "sha256": sha256_hex,
+                "bytes": len(raw),
+            }
 
         if target == "credentials":
             if self.cfg.claude_dir is not None:
                 claude_dir = self.cfg.claude_dir
-                try:
-                    rel = claude_dir.relative_to(self.cfg.state_dir)
-                    dir_fd = open_dir_nofollow(self.cfg.state_dir, rel.parts, create_sub=True, mode=0o700)
-                except ValueError:
-                    dir_fd = open_dir_nofollow(claude_dir.parent, (claude_dir.name,), create_sub=True, mode=0o700)
-                if os.geteuid() == 0:
-                    os.fchown(dir_fd, self.cfg.kincli_uid, self.cfg.kincli_gid)
+                dir_fd = self._open_state_subdir(claude_dir, mode=0o700)
                 dest_path = claude_dir / "credentials.json"
             else:
                 dir_fd = open_dir_nofollow(self.cfg.state_dir, ("claude",), create_sub=True, mode=0o700)
@@ -674,6 +724,54 @@ class SlotAgentService:
             "sha256": sha256_hex,
             "bytes": len(raw),
         }
+
+    def _remove_path_nofollow(self, target: Path, *, allow_dir: bool) -> bool:
+        try:
+            st = os.lstat(str(target))
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            os.unlink(str(target))
+            return True
+        if not allow_dir:
+            raise RpcError("unsafe_path", f"expected file, found directory: {target.name}")
+        # Restore write/exec bits on subdirectories (e.g. 0o555 sandbox .masks) before unlinking.
+        stack: list[Path] = [target]
+        dirs: list[Path] = []
+        while stack:
+            cur = stack.pop()
+            try:
+                os.chmod(str(cur), 0o700)
+            except OSError:
+                pass
+            dirs.append(cur)
+            with os.scandir(str(cur)) as it:
+                for entry in it:
+                    entry_path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry_path)
+                    else:
+                        os.unlink(str(entry_path))
+        for d in reversed(dirs):
+            os.rmdir(str(d))
+        return True
+
+    def _op_clear_slot_state(self, _params: dict[str, Any]) -> dict[str, Any]:
+        claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+        targets: tuple[tuple[str, Path, bool], ...] = (
+            ("credentials", claude_dir / "credentials.json", False),
+            ("credentials_alias", claude_dir / ".credentials.json", False),
+            ("claude_profile", claude_dir / ".claude.json", False),
+            ("home_claude_profile", home_dir / ".claude.json", False),
+            ("crag_v3_continuations", claude_dir / "crag-v3-continuations", True),
+            ("telemetry", claude_dir / "telemetry", True),
+            ("crag_sessions", self.cfg.run_dir / "work" / ".crag-sessions", True),
+        )
+        cleared: list[str] = []
+        for label, target_path, allow_dir in targets:
+            if self._remove_path_nofollow(target_path, allow_dir=allow_dir):
+                cleared.append(label)
+        return {"cleared": cleared}
 
     def _op_sync_preset_tz(self, params: dict[str, Any]) -> dict[str, Any]:
         tz_raw = params.get("timezone")

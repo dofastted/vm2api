@@ -891,3 +891,191 @@ test('single-slot machine_profile co-dispatches in credentials.json + kernel.jso
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('writeKernelConfig omits dmi_dir when machine_profile is active and uses merged target telemetry', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const { writeKernelConfig } = await import('../../src/lib/transport/rust-kernel-supervisor.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kernel-mp-dmi-'))
+  try {
+    const vmId = 'vm-mp-linux-1'
+    const slotDir = path.join(root, 'vms', vmId)
+    fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+    const vmPath = path.join(root, 'vms', `${vmId}.json`)
+    // Disk record lacks machine_profile and has stale telemetry disabled; merged target carries Linux machine_profile
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: vmId,
+        kernel: 'ubuntu-24.04',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        runtime: { type: 'docker' },
+        seed_policy: { telemetry_disabled: true },
+      }),
+    )
+    const linuxProfile = deriveSlotMachineProfile({
+      accountUuid: 'acct-linux-dmi-1',
+      email: 'linux@example.com',
+      osFamily: 'linux',
+    })
+    const targetVm = {
+      id: vmId,
+      kernel: 'ubuntu-24.04',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker' },
+      timezone: 'America/Los_Angeles',
+      locale: 'en_US.UTF-8',
+      proxy: { id: 'px-merged-1' },
+      seed_policy: { telemetry_disabled: false },
+      machine_profile: linuxProfile,
+    }
+    const res = writeKernelConfig(root, targetVm, {
+      token: 'tok-dmi-test',
+      routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+      publish: false,
+    })
+    const cfg = JSON.parse(fs.readFileSync(res.configPath, 'utf8'))
+    assert.equal(cfg.machine_profile.os_family, 'linux')
+    assert.equal(cfg.telemetry?.enabled, true)
+    assert.equal(
+      cfg.telemetry?.proxy_id,
+      'px-merged-1',
+      'buildNativeTelemetry must read merged target, not stale disk record',
+    )
+    assert.equal(
+      cfg.telemetry?.dmi_dir,
+      undefined,
+      'dmi_dir must be omitted even on Linux when machine_profile is active so kin-computer DMI cannot contradict it',
+    )
+    assert.equal(cfg.telemetry?.identity?.device_id, linuxProfile.device_id)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('panel-routes reset-fingerprint preserves physical guest_machine_id and credential/clear strips machine_profile from kernel.json', async () => {
+  const { Readable } = await import('node:stream')
+  const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
+  const { deriveSlotMachineProfile, toPublicSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { writeKernelConfig } = await import('../../src/lib/transport/rust-kernel-supervisor.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-fp-clear-'))
+  const prevMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  try {
+    const vmId = 'vm-kvm-fp-clear'
+    const slotDir = path.join(root, 'vms', vmId)
+    const homeDir = path.join(slotDir, 'cli-home')
+    const fpDir = path.join(slotDir, 'kvm', 'fingerprint')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+    fs.mkdirSync(fpDir, { recursive: true })
+    const physicalMid = 'aabbccdd11223344556677889900eeff'
+    fs.writeFileSync(
+      path.join(fpDir, 'identity.json'),
+      JSON.stringify({
+        hostname: 'kvm-phys-box',
+        machine_id: physicalMid,
+        uuid: '12345678-1234-4123-8123-123456789abc',
+      }),
+    )
+    fs.writeFileSync(path.join(fpDir, 'qemu-smbios.args'), '-uuid 12345678-1234-4123-8123-123456789abc\n')
+    fs.writeFileSync(path.join(slotDir, 'machine-id'), `${physicalMid}\n`)
+
+    const initialProfile = deriveSlotMachineProfile({
+      accountUuid: 'acct-panel-fp-1',
+      email: 'fp@example.com',
+      osFamily: 'darwin',
+    })
+    const vmPath = path.join(root, 'vms', `${vmId}.json`)
+    const vm = {
+      id: vmId,
+      name: vmId,
+      kernel: 'ubuntu-24.04',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'kvm' },
+      timezone: 'America/New_York',
+      locale: 'en_US.UTF-8',
+      claude: { account_uuid: 'acct-panel-fp-1', email: 'fp@example.com', has_access: true },
+      machine_profile: initialProfile,
+      fingerprint: {
+        hostname: initialProfile.hostname,
+        device_id: initialProfile.device_id,
+        machine_id: initialProfile.machine_id,
+        guest_machine_id: physicalMid,
+      },
+    }
+    fs.writeFileSync(vmPath, JSON.stringify(vm, null, 2))
+    writeWorkerCredentialFile(homeDir, {
+      access_token: 'tok-fp-1',
+      refresh_token: 'ref-fp-1',
+      expires_at: Date.now() + 3600_000,
+      account_uuid: 'acct-panel-fp-1',
+      machineProfile: toPublicSlotMachineProfile(initialProfile),
+    })
+    writeKernelConfig(root, vm, {
+      token: 'tok-k-fp',
+      routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+      publish: false,
+    })
+
+    const responses = []
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: root, data: root } },
+      routingConfig: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+      readBody: async () => ({}),
+      requireAuth(req) {
+        req.panelUser = 'admin'
+        req.panelRole = 'admin'
+        return true
+      },
+      json(_res, status, body) {
+        responses.push({ status, body })
+        return { status, body }
+      },
+    })
+
+    const reqReset = Readable.from([])
+    reqReset.method = 'POST'
+    await handlePanel(reqReset, {}, new URL(`http://localhost/api/panel/vms/${vmId}/reset-fingerprint`))
+    assert.equal(responses[0].status, 200)
+    const afterReset = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(
+      afterReset.fingerprint.guest_machine_id,
+      physicalMid,
+      'reset-fingerprint must keep physical guest_machine_id',
+    )
+    assert.equal(fs.readFileSync(path.join(slotDir, 'machine-id'), 'utf8').trim(), physicalMid)
+    assert.notEqual(
+      afterReset.machine_profile.device_id,
+      initialProfile.device_id,
+      'reset-fingerprint must reseed profile',
+    )
+    const kernelAfterReset = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
+    assert.equal(kernelAfterReset.machine_profile.device_id, afterReset.machine_profile.device_id)
+
+    const reqClear = Readable.from([])
+    reqClear.method = 'POST'
+    await handlePanel(reqClear, {}, new URL(`http://localhost/api/panel/vms/${vmId}/credential/clear`))
+    assert.equal(responses[1].status, 200)
+    const afterClear = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(afterClear.machine_profile, undefined)
+    const kernelAfterClear = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
+    assert.equal(
+      kernelAfterClear.machine_profile,
+      undefined,
+      'credential/clear must remove stale machine_profile from kernel.json',
+    )
+    assert.equal(fs.existsSync(path.join(homeDir, '.claude', 'credentials.json')), false)
+  } finally {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

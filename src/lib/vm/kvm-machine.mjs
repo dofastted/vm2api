@@ -3,6 +3,8 @@
  * They live on vm.machine and in the stopped container's env; image/network recreate
  * must backfill from the container (or guest hardware probe) before docker rm.
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { isCustomKvmMode } from './custom-os-runtime.mjs'
 import { slotDiskGb, VM_CONFIG_DEFAULTS } from './machine-spec.mjs'
 import { patchVmRecord } from './vm-registry.mjs'
@@ -52,8 +54,30 @@ export function readDockerContainerEnv(containerName, { run } = {}) {
   }
 }
 
-function pickMac(vm, containerEnv) {
-  return macOk(vm?.machine?.mac) || macOk(containerEnv?.KIN_KVM_MAC) || macOk(vm?.fingerprint?.hardware?.mac) || ''
+function readComputerHardwareMac(projectRoot, vmId) {
+  const id = presentText(vmId)
+  if (!projectRoot || !id) return ''
+  const fpDir = path.join(projectRoot, 'vms', id, 'kvm', 'fingerprint')
+  try {
+    const hw = JSON.parse(fs.readFileSync(path.join(fpDir, 'hardware.json'), 'utf8'))
+    const fromHw = macOk(hw?.en0_mac || hw?.mac)
+    if (fromHw) return fromHw
+  } catch {}
+  try {
+    const fromFile = macOk(fs.readFileSync(path.join(fpDir, 'system', 'hardware', 'mac'), 'utf8'))
+    if (fromFile) return fromFile
+  } catch {}
+  return ''
+}
+
+function pickMac(vm, containerEnv, projectRoot) {
+  return (
+    macOk(vm?.machine?.mac) ||
+    macOk(containerEnv?.KIN_KVM_MAC) ||
+    readComputerHardwareMac(projectRoot, vm?.id) ||
+    macOk(vm?.fingerprint?.hardware?.mac) ||
+    ''
+  )
 }
 
 function pickDiskSerial(vm, containerEnv) {
@@ -76,7 +100,7 @@ export function ensureKvmMachineRecord(
       : containerName
         ? readDockerContainerEnv(containerName, { run })
         : null
-  const mac = pickMac(vm, containerEnv)
+  const mac = pickMac(vm, containerEnv, projectRoot)
   const disk_serial = pickDiskSerial(vm, containerEnv)
   if (!mac && !disk_serial) return false
   const machine = vm.machine && typeof vm.machine === 'object' ? { ...vm.machine } : {}

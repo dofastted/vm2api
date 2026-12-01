@@ -429,3 +429,46 @@ test('bare ARM64 host with amd64 CRAG preflights unstaged slots and recreates sl
     code: 'crag_v2_arch_mismatch',
   })
 })
+
+test('keep mode recreate preserves physical guest_machine_id and vms/<id>/machine-id when machine_profile is present', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-recreate-keep-mid-'))
+  try {
+    const vmId = 'vm-keep-kvm-mid'
+    const slotDir = path.join(root, 'vms', vmId)
+    fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+    const template = path.join(root, 'share', 'wrap-cli')
+    fs.mkdirSync(template, { recursive: true })
+    for (const name of ['kin-kernel.bin', 'cli-node']) fs.writeFileSync(path.join(template, name), name)
+    seedEncryptedPackage(root)
+    const physicalMid = '11223344556677889900aabbccddeeff'
+    fs.writeFileSync(path.join(slotDir, 'machine-id'), `${physicalMid}\n`)
+
+    const profile = deriveSlotMachineProfile({
+      accountUuid: 'acct-keep-mid-1',
+      email: 'keep-mid@example.com',
+      osFamily: 'darwin',
+    })
+    assert.notEqual(profile.guest_machine_id, physicalMid)
+
+    const prev = {
+      id: vmId,
+      name: 'keep-kvm',
+      kernel: 'ubuntu-24.04',
+      runtime: { type: 'kvm' },
+      claude: { account_uuid: 'acct-keep-mid-1', has_access: true },
+      machine_profile: profile,
+      fingerprint: {
+        hostname: 'physical-kvm-host',
+        device_id: profile.device_id,
+        guest_machine_id: physicalMid,
+      },
+    }
+    const { vm } = recreateVmFiles(root, prev, { mode: 'keep' })
+    assert.equal(vm.fingerprint.guest_machine_id, physicalMid)
+    assert.equal(fs.readFileSync(path.join(slotDir, 'machine-id'), 'utf8').trim(), physicalMid)
+    assert.equal(vm.machine_profile.device_id, profile.device_id)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

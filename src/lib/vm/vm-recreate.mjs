@@ -236,11 +236,17 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     ...(keep && !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
       ? { machine_profile: structuredClone(prev.machine_profile) }
       : {}),
-    fingerprint: keep
-      ? !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
-        ? projectProfileToVmFingerprint(prev.machine_profile, { ...pack, timezone, locale })
-        : { ...pack, timezone, locale }
-      : applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now }),
+    fingerprint: (() => {
+      if (!keep) return applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now })
+      const projected =
+        !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
+          ? projectProfileToVmFingerprint(prev.machine_profile, { ...pack, timezone, locale })
+          : { ...pack, timezone, locale }
+      if (prev?.fingerprint?.guest_machine_id) {
+        projected.guest_machine_id = prev.fingerprint.guest_machine_id
+      }
+      return projected
+    })(),
     stats: keep && prev.stats && typeof prev.stats === 'object' ? prev.stats : {},
     created_at: prev.created_at || now,
     updated_at: now,
@@ -289,7 +295,13 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
   const vmPath = path.join(projectRoot, 'vms', `${prev.id}.json`)
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  if (vm.fingerprint?.guest_machine_id) writeGuestMachineIdFile(projectRoot, vm.id, vm.fingerprint.guest_machine_id)
+  const machineIdPath = path.join(projectRoot, 'vms', prev.id, 'machine-id')
+  const physicalMachineId = keep
+    ? prev?.fingerprint?.guest_machine_id || vm.fingerprint?.guest_machine_id
+    : vm.fingerprint?.guest_machine_id
+  if (physicalMachineId && (!keep || !fs.existsSync(machineIdPath))) {
+    writeGuestMachineIdFile(projectRoot, vm.id, physicalMachineId)
+  }
   seedFreshCliHome(projectRoot, vm, runtimeOptions)
   return { vm, vmPath, mode: keep ? 'keep' : 'traits' }
 }
