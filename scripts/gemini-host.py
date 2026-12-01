@@ -452,7 +452,7 @@ DEFAULT_RUNTIME_POLICY = {
     "timeout_ms": 300000,
     "first_byte_timeout_ms": 90000,
     "idle_timeout_ms": 180000,
-    "circuit_failure_threshold": 3,
+    "circuit_failure_threshold": 0,
     "circuit_open_ms": 30000,
     "eligibility_probe_interval_secs": int(ELIGIBILITY_PROBE_INTERVAL),
     "sticky_enabled": True,

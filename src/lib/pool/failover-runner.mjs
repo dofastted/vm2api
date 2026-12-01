@@ -1025,6 +1025,7 @@ export class FailoverRunner {
     countUsage = true,
     quotaRequest = null,
     allowQueue = true,
+    sessionAffinityFirst = undefined,
     schedulerRuntime = null,
     requestLog = null,
     onPhase = null,
@@ -1109,6 +1110,8 @@ export class FailoverRunner {
       noQueue: allowQueue === false,
       isAdminDiagnostic: resolvedAdminDiagnostic,
       pinNodeKey: pinVmId ? formatNodeKey('claude_vm', pinVmId) : null,
+      quotaRequest: quotaRequest || null,
+      ...(sessionAffinityFirst !== undefined ? { sessionAffinityFirst } : {}),
     }
 
     let lastSelected = null

@@ -70,32 +70,70 @@ function parseIntInRange(value, min, max, field) {
   return n
 }
 
-function normalizePlanTags(raw) {
+function normalizeStringListField(raw, { code, invalidMessage, pattern = null, invalidItemMessage = null } = {}) {
   if (raw == null) return []
   if (Array.isArray(raw)) {
-    return [...new Set(raw.map((t) => String(t || '').trim()).filter(Boolean))].slice(0, 32)
+    const out = []
+    const seen = new Set()
+    for (const item of raw) {
+      if (pattern && typeof item !== 'string') {
+        throw badRequest(code, invalidItemMessage || invalidMessage)
+      }
+      const trimmed = String(item ?? '').trim()
+      if (!trimmed) {
+        if (pattern) throw badRequest(code, invalidItemMessage || invalidMessage)
+        continue
+      }
+      if (pattern && !pattern.test(trimmed)) {
+        throw badRequest(code, invalidItemMessage || invalidMessage)
+      }
+      if (seen.has(trimmed)) continue
+      seen.add(trimmed)
+      out.push(trimmed)
+      if (out.length >= 32) break
+    }
+    return out
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (!trimmed) return []
     if (trimmed.startsWith('[')) {
+      let parsed
       try {
-        const parsed = JSON.parse(trimmed)
-        if (Array.isArray(parsed)) return normalizePlanTags(parsed)
+        parsed = JSON.parse(trimmed)
       } catch {
-        throw badRequest('invalid_plan_tags', 'plan_tags JSON 格式无效')
+        throw badRequest(code, invalidMessage)
       }
+      if (!Array.isArray(parsed)) {
+        throw badRequest(code, invalidMessage)
+      }
+      return normalizeStringListField(parsed, { code, invalidMessage, pattern, invalidItemMessage })
     }
-    return [
-      ...new Set(
-        trimmed
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean),
-      ),
-    ].slice(0, 32)
+    const parts = trimmed
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean)
+    return normalizeStringListField(parts, { code, invalidMessage, pattern, invalidItemMessage })
   }
-  throw badRequest('invalid_plan_tags', 'plan_tags 必须是字符串数组')
+  throw badRequest(code, invalidMessage)
+}
+
+function normalizePlanTags(raw) {
+  return normalizeStringListField(raw, {
+    code: 'invalid_plan_tags',
+    invalidMessage: 'plan_tags 必须是字符串数组',
+  })
+}
+
+const RUNTIME_CAPABILITY_RE = /^[a-z0-9_.:-]{1,64}$/i
+
+function normalizeRequiredRuntimeCapabilities(raw) {
+  return normalizeStringListField(raw, {
+    code: 'invalid_required_runtime_capabilities',
+    invalidMessage: 'required_runtime_capabilities 必须是字符串数组',
+    pattern: RUNTIME_CAPABILITY_RE,
+    invalidItemMessage: 'required_runtime_capabilities 项必须是 1–64 位字母/数字/下划线/点/冒号/连字符',
+  })
 }
 
 function validatePromptPolicy({ provider_scope, system_prompt_mode, system_prompt_text }) {
@@ -421,6 +459,15 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
       ? normalizePlanTags(raw.plan_tags !== undefined ? raw.plan_tags : raw.plan_tags_json)
       : (existing?.plan_tags ?? [])
 
+  const required_runtime_capabilities =
+    raw.required_runtime_capabilities !== undefined || raw.required_runtime_capabilities_json !== undefined
+      ? normalizeRequiredRuntimeCapabilities(
+          raw.required_runtime_capabilities !== undefined
+            ? raw.required_runtime_capabilities
+            : raw.required_runtime_capabilities_json,
+        )
+      : (existing?.required_runtime_capabilities ?? [])
+
   const fallback_pool_id =
     raw.fallback_pool_id !== undefined
       ? raw.fallback_pool_id == null || String(raw.fallback_pool_id).trim() === ''
@@ -475,6 +522,7 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
     system_prompt_text: isPromptLockedProvider(provider_scope) ? '' : system_prompt_text,
     client_system_policy,
     jev_profile,
+    required_runtime_capabilities,
   }
 }
 

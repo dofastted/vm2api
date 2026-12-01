@@ -660,6 +660,8 @@ export class PoolScheduler extends EventEmitter {
       isAdminDiagnostic: Boolean(args.isAdminDiagnostic || args.pinVmId),
       pinNodeKey: args.pinVmId ? formatNodeKey('claude_vm', args.pinVmId) : null,
       excludeNodes: excludedKeys,
+      quotaRequest: args.quotaRequest || null,
+      ...(args.sessionAffinityFirst !== undefined ? { sessionAffinityFirst: args.sessionAffinityFirst } : {}),
     }
     let acquired
     try {
@@ -1752,8 +1754,8 @@ export class PoolScheduler extends EventEmitter {
     return true
   }
 
-  snapshot() {
-    const seat = this.seatSnapshot()
+  snapshot(liveSnap = null) {
+    const seat = this.seatSnapshot(liveSnap)
     return {
       engine: 'rust',
       strategy: this.config.strategy,
@@ -1767,8 +1769,75 @@ export class PoolScheduler extends EventEmitter {
     }
   }
 
-  seatSnapshot() {
+  seatSnapshot(liveSnap = null) {
     const seats = {}
+    if (liveSnap && typeof liveSnap === 'object' && Array.isArray(liveSnap.nodes)) {
+      const rankByNodeKey = new Map()
+      const pools = Array.isArray(liveSnap.pools) ? liveSnap.pools : []
+      const preferredPool = pools.find((p) => p?.pool_id === VIRTUAL_POOL_IDS.claude) || pools[0] || null
+      const orderedPools = preferredPool ? [preferredPool, ...pools.filter((p) => p !== preferredPool)] : pools
+      for (const pool of orderedPools) {
+        const poolQueueDepth = Number(pool?.queue_depth) || 0
+        for (const entry of Array.isArray(pool?.ranked_nodes) ? pool.ranked_nodes : []) {
+          const key = String(entry?.node_key || '')
+          if (!key || rankByNodeKey.has(key)) continue
+          const rank = typeof entry.rank === 'number' && Number.isFinite(entry.rank) ? entry.rank : null
+          rankByNodeKey.set(key, {
+            schedule_rank: rank,
+            schedule_rank_reason: entry.exclude_reason || (rank != null ? 'eligible' : null),
+            pool_queue_depth: poolQueueDepth,
+          })
+        }
+      }
+      for (const node of liveSnap.nodes) {
+        if (!node || node.node_type !== 'claude_vm') continue
+        const vmId = String(node.node_id || '').trim()
+        if (!vmId) continue
+        const nodeKey = String(node.node_key || formatNodeKey('claude_vm', vmId))
+        const rankInfo = rankByNodeKey.get(nodeKey) || null
+        let limits = null
+        try {
+          const vm = this.projectRoot ? getVm(this.projectRoot, vmId) : null
+          limits = vm ? familyLimitsOf(vm, this.config, this.seatCapForVm(vm)) : null
+        } catch {}
+        const liveMaxSessions = Number(node.max_sessions) || Number(node.max_concurrency) || 0
+        const sessions = Array.isArray(node.sessions)
+          ? node.sessions.map((s, idx) => ({
+              index: idx + 1,
+              session_id: String(s?.session_id || ''),
+              state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
+              inflight: Number(s?.inflight) || 0,
+              is_primary: Boolean(s?.is_primary),
+              subagents_running: 0,
+              subagents_queued: 0,
+              subagents_max: null,
+              held_until: null,
+            }))
+          : []
+        const inFlight = Number(node.in_flight) || 0
+        const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
+        let fallbackReason = null
+        if (node.permanent_unschedulable) fallbackReason = node.permanent_reason || 'permanent_unschedulable'
+        else if (node.schedulable === false) fallbackReason = node.unschedulable_reason || 'unschedulable'
+        else if ((Number(node.cooldown_left_ms) || 0) > 0) fallbackReason = node.node_cooldown_reason || 'cooldown'
+        seats[vmId] = {
+          seats_used: seatsUsed,
+          seats_max: liveMaxSessions > 0 ? liveMaxSessions : (limits?.seats ?? 0),
+          queue_depth: rankInfo?.pool_queue_depth ?? 0,
+          inflight: inFlight,
+          sessions,
+          schedule_rank: rankInfo?.schedule_rank ?? null,
+          schedule_rank_reason: rankInfo?.schedule_rank_reason ?? fallbackReason,
+        }
+      }
+      return {
+        seats,
+        global_queue_depth: Number(liveSnap.global_queue_depth) || 0,
+        queue_max: Number(liveSnap.queue_max) || this.config.queue_max,
+        pools,
+      }
+    }
+
     for (const [vmId, count] of this.vmInflight) {
       let limits = null
       try {
@@ -1778,11 +1847,11 @@ export class PoolScheduler extends EventEmitter {
       seats[vmId] = {
         seats_used: count,
         seats_max: limits?.seats ?? 0,
-        seats_grace: 0,
         queue_depth: 0,
-        conc_waiting: 0,
         inflight: count,
         sessions: [],
+        schedule_rank: null,
+        schedule_rank_reason: null,
       }
     }
     return { seats, global_queue_depth: 0, queue_max: this.config.queue_max }

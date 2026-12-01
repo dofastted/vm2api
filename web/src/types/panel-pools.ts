@@ -139,6 +139,7 @@ export type SchedulerPool = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  required_runtime_capabilities?: string[]
   config_version?: number
   created_at?: string
   updated_at?: string
@@ -183,6 +184,7 @@ export type SchedulerPoolDraft = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  required_runtime_capabilities?: string[]
 }
 
 export type SchedulerExplainRequest = {

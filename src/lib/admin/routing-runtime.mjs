@@ -73,8 +73,6 @@ import {
   telemetryUploadInterval,
 } from '../vm/native-telemetry.mjs'
 
-const GEMINI_UNIT_PREFIX = 'gemini:'
-
 export function createRoutingRuntime(ctx) {
   const getRouting = () => (typeof ctx.getRoutingConfig === 'function' ? ctx.getRoutingConfig() : ctx.routingConfig)
   const setRouting = (next) => {
@@ -927,13 +925,6 @@ export function createRoutingRuntime(ctx) {
     unitCircuit.configure({
       failureThreshold: routingConfig.pool?.circuit_failure_threshold,
       openMs: routingConfig.pool?.circuit_open_ms,
-    })
-    // Gemini environments share the singleton under `gemini:<id>` but follow
-    // gemini.pool.circuit_*, the same values the host hands the CRAGGemini kernel.
-    const geminiPool = normalizeGeminiRouting(routingConfig.gemini).pool
-    unitCircuit.configureScope(GEMINI_UNIT_PREFIX, {
-      failureThreshold: geminiPool.circuit_failure_threshold,
-      openMs: geminiPool.circuit_open_ms,
     })
   }
 

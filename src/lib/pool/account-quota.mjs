@@ -49,6 +49,7 @@ import { isTestProbeSource } from './schedule-eligibility.mjs'
 import {
   estimateRequestRisk,
   guardLargeColdEnabled,
+  isRequestTooLargeInBand,
   largeColdThresholdOf,
   resolveRequestRisk,
 } from './quota-request-risk.mjs'
@@ -2091,14 +2092,7 @@ export class AccountQuota {
 
   /** Called only for a draining account: a large cold (or stale-reading large) call is not taken here. */
   _requestTooLargeInBand({ quotaConfig, risk, stale }) {
-    if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
-    const threshold = largeColdThresholdOf(quotaConfig)
-    const uncached = Number(risk.uncachedTokens) || 0
-    const large = risk.largeCold === true || uncached >= threshold
-    if (!large) return false
-    const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
-    const staleLarge = stale > 0 && large
-    return coldLarge || staleLarge
+    return isRequestTooLargeInBand({ quotaConfig, risk, stale })
   }
 
   _observeUtil(accountId, { u5 = null, u7 = null, source = 'headers' } = {}) {
