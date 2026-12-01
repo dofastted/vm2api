@@ -94,12 +94,16 @@ import {
   rewritePoolErrorForClient,
   sanitizeClientLicenseInvalidError,
 } from '../core/errors.mjs'
-import { resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
-import { observeUpstreamRisk } from '../protocol/intercept-gate.mjs'
+import { refusalPreview, refusalSessionId, resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  invalidateRiskBanCache,
+  observeUpstreamRisk,
+  refusalSessionBlockDecision,
+} from '../protocol/intercept-gate.mjs'
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
-  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from '../protocol/unified-pre-dispatch.mjs'
 import { firstUserIdentityText, parseUserId, resolveSchedulerIdentity } from '../identity/identity-rewrite.mjs'
@@ -906,6 +910,7 @@ function environmentView(
     globalConfig = null,
     restriction = null,
     circuit = null,
+    liveUnschedulable = null,
     supplierTag = undefined,
   } = {},
 ) {
@@ -1037,6 +1042,14 @@ function environmentView(
         },
       }
     : null
+  const effectiveUnschedulable =
+    slotPref?.unschedulable ||
+    (liveUnschedulable
+      ? {
+          reason: liveUnschedulable.reason || 'permanent_unschedulable',
+          permanent: true,
+        }
+      : null)
   return {
     id: value.id,
     proxy_id: value.proxy_id,
@@ -1046,21 +1059,21 @@ function environmentView(
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
     auth_method: value.auth_method === 'api_key' ? 'api_key' : 'oauth',
-    schedulable: slotPref ? slotPref.schedulable !== false : true,
+    schedulable: (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable,
     schedule_level: Number.isSafeInteger(slotPref?.schedule_level) ? slotPref.schedule_level : 5,
     schedule_level_mode: slotPref?.schedule_level_mode === 'manual' ? 'manual' : 'auto',
     telemetry_enabled: telemetryOverride,
     effective_telemetry_enabled: effectiveTelemetry,
     ...(sanitizedComputerProfile ? { computer_profile: sanitizedComputerProfile } : {}),
-    ...(slotPref?.unschedulable
+    ...(effectiveUnschedulable
       ? {
-          unschedulable: slotPref.unschedulable,
-          unschedulable_reason: slotPref.unschedulable_reason ?? slotPref.unschedulable.reason ?? null,
-          ...(slotPref.unschedulable_detail || slotPref.unschedulable.detail
-            ? { unschedulable_detail: slotPref.unschedulable_detail ?? slotPref.unschedulable.detail }
+          unschedulable: effectiveUnschedulable,
+          unschedulable_reason: slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? null,
+          ...(slotPref?.unschedulable_detail || effectiveUnschedulable.detail
+            ? { unschedulable_detail: slotPref?.unschedulable_detail ?? effectiveUnschedulable.detail }
             : {}),
-          ...(slotPref.unschedulable_at || slotPref.unschedulable.at
-            ? { unschedulable_at: slotPref.unschedulable_at ?? slotPref.unschedulable.at }
+          ...(slotPref?.unschedulable_at || effectiveUnschedulable.at
+            ? { unschedulable_at: slotPref?.unschedulable_at ?? effectiveUnschedulable.at }
             : {}),
         }
       : {}),
@@ -2119,6 +2132,7 @@ export function createGeminiPanelHandler({
       globalConfig: slotPrefs.getConfig(),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
+      liveUnschedulable: runtimeState.liveUnschedulable || null,
       ...(supplierTag !== undefined ? { supplierTag } : {}),
       ...opts,
     })
@@ -4745,7 +4759,7 @@ export function createGeminiPublicHandler({
 
     // Bypasses #1-#4 closed: every public Gemini inference call must clear the
     // unified pre-dispatch JEV gate BEFORE any Gemini account/slot reservation.
-    const geminiRiskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+    const geminiRiskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
     const baseGeminiIdentity = resolveAuditSessionIdentity({
       inbound: body,
       body,
@@ -5002,7 +5016,6 @@ export function createGeminiPublicHandler({
       if (!error || controller.signal.aborted) return
       const isContentRejected = error.code === 'gemini_content_rejected' || error.contentRejected === true
       const upstreamStatus = Number(error.upstreamStatus) || 0
-      if (upstreamStatus !== 400 && !isContentRejected) return
       const errCode = typeof error.code === 'string' ? error.code : ''
       if (
         !isContentRejected &&
@@ -5031,10 +5044,14 @@ export function createGeminiPublicHandler({
             ok: false,
             status: upstreamStatus,
             upstreamStatus,
+            ...(error.finalState ? { finalState: error.finalState } : {}),
+            ...(error.stopReason ? { stopReason: error.stopReason } : {}),
             body: {
               error: {
                 code: typeof error.code === 'string' ? error.code : 'gemini_upstream_error',
                 message: String(error.message || ''),
+                ...(typeof error.upstreamCode === 'string' ? { upstream_code: error.upstreamCode } : {}),
+                ...(typeof error.upstreamType === 'string' ? { type: error.upstreamType } : {}),
               },
             },
           }
@@ -5047,10 +5064,32 @@ export function createGeminiPublicHandler({
         result: observedResult,
         logBag,
         requestId: activeLogCtx?.request_id || '',
+        blockSessionOn400: !isContentRejected && upstreamStatus === 400,
       })
       if (reason) {
         logBag.risk_upstream_reason = reason
         logBag.risk_request_id = activeLogCtx?.request_id || ''
+      }
+      const sessionBlock = refusalSessionBlockDecision(reason, logBag.classifier)
+      if (sessionBlock.skipped) logBag.risk_session_block_skipped = sessionBlock.skipped
+      if (sessionBlock.block && geminiRiskState.policy?.session_block_enabled !== false) {
+        const sessionId =
+          refusalSessionId({ inbound: body, body, headers: req.headers }) || geminiIdentity.sessionId || ''
+        if (sessionId) {
+          try {
+            geminiRiskState.sessions?.block?.({
+              sessionId,
+              requestId: activeLogCtx?.request_id || '',
+              accountId: error.accountId || null,
+              model: error.upstreamModel || targetModel || body?.model || '',
+              preview: refusalPreview(body, body),
+              reason: 'upstream_refusal',
+            })
+            invalidateRiskBanCache({ kind: 'session', db: geminiRiskState.sessions?.db || null })
+          } catch {
+            /* the refusal itself still goes back to the caller */
+          }
+        }
       }
     }
 

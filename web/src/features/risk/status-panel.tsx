@@ -33,7 +33,7 @@ import { RefusalRecords } from './refusal-settings'
 const STAGE_TABS = [
   { id: 'all', label: '全部' },
   ...PREFLIGHT_RULES.map(({ id, name }) => ({ id, label: name })),
-  { id: 'jev', label: 'Jev' },
+  { id: 'jev', label: 'JEV' },
 ] as const
 
 export function RiskStatus({
@@ -177,7 +177,6 @@ export function RiskStatus({
                       ? '暂无统计数据。'
                       : '没有匹配的命中记录。'
                 }
-                showSource
                 action={(row) =>
                   row.by === 'hard-regex' && row.rule ? (
                     <Button
@@ -196,7 +195,7 @@ export function RiskStatus({
           <AuditFeed
             {...feedProps}
             title='拦截流水'
-            hint='前置和 Jev 拦下的请求，按时间倒序。'
+            hint='前置和 JEV 拦下的请求，按时间倒序。'
             rows={blockedRows}
             empty='没有匹配的拦截流水。'
             more={!!feed.data?.more}
@@ -386,7 +385,7 @@ function AuditFeed({
   hint,
   more,
   ...props
-}: Omit<React.ComponentProps<typeof RiskFeed>, 'showKind'> & {
+}: React.ComponentProps<typeof RiskFeed> & {
   title: string
   hint: string
   more: boolean
@@ -394,7 +393,7 @@ function AuditFeed({
   return (
     <Panel title={title} hint={hint}>
       <div className='max-h-[34rem] overflow-y-auto'>
-        <RiskFeed {...props} showKind />
+        <RiskFeed {...props} />
       </div>
       {props.rows.length > 0 && !props.error && !props.loading && (
         <p className='border-t px-4 py-2 text-xs text-muted-foreground'>

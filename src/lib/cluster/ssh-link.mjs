@@ -425,9 +425,11 @@ async function execUnixStream(client, transport, socketPath, { long = false, sig
           return
         }
         let settled = false
+        let readyTimer = null
         const fail = (msg) => {
           if (settled) return
           settled = true
+          clearTimeout(readyTimer)
           stream.close()
           reject(new ClusterError(502, 'unix_bridge_failed', msg))
         }
@@ -437,7 +439,7 @@ async function execUnixStream(client, transport, socketPath, { long = false, sig
         const onEarlyClose = () => fail('桥接通道提前关闭')
         stream.once('exit', onExit)
         stream.once('close', onEarlyClose)
-        setTimeout(() => {
+        readyTimer = setTimeout(() => {
           if (settled) return
           settled = true
           stream.off('exit', onExit)
@@ -600,7 +602,10 @@ export class SshLink extends EventEmitter {
     let result
     try {
       const target = await this.resolveTarget()
-      if (gen !== this._generation) return
+      if (gen !== this._generation) {
+        target?.sock?.destroy?.()
+        return
+      }
       result = await connectSsh(target)
     } catch (err) {
       if (gen !== this._generation) return

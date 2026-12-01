@@ -3,6 +3,7 @@ import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Fold } from './blocks'
 import { usageMoney } from './jev-usage-format'
+import { jevKeyStatusTone } from './model'
 
 type Counts = {
   requests: number
@@ -41,16 +42,6 @@ type KeyUsage = {
   status: string
   last_request_at: string | null
   last_http_status: number | null
-}
-const keyStatus: Record<string, string> = {
-  normal: '正常请求',
-  insufficient_balance: '余额不足',
-  auth_error: '鉴权失败',
-  rate_limited: '请求限流',
-  request_error: '请求异常',
-  unrequested: '未请求',
-  paused: '已暂停（需人工）',
-  cooling: '冷却中',
 }
 type UsagePage = {
   keys: KeyUsage[]
@@ -149,7 +140,9 @@ export function JevUsagePanel({
               <h3 className='text-sm font-medium'>当前 Key · 已消耗估算费用</h3>
               <p className='text-xs text-muted-foreground'>
                 按当前已保存明细统计（30 天保留策略），金额为
-                USD，不是剩余余额。余额暂不可查询；未返回费用的请求不计入估算。状态依据最近请求，不能代表实时余额。
+                USD，不是账户余额。需查实时额度请使用下方「检查剩余额度」（官方
+                TypeSafe
+                暂不提供余额接口）；未返回费用的请求不计入估算，状态仅反映最近请求。
               </p>
               <div className='overflow-x-auto'>
                 <table className='w-full min-w-[680px] text-left text-xs'>
@@ -175,21 +168,19 @@ export function JevUsagePanel({
                           {key.requests === 0
                             ? '暂无记录'
                             : usageMoney(
-                              key.unknown_cost_requests === key.requests
-                                ? null
-                                : key.estimated_cost_nano_usd
-                            )}
+                                key.unknown_cost_requests === key.requests
+                                  ? null
+                                  : key.estimated_cost_nano_usd
+                              )}
                         </td>
                         <td className='p-2'>
-                          {key.status === 'cooling' && key.seconds_left != null
-                            ? `冷却中 · 剩余 ${key.seconds_left} 秒`
-                            : (keyStatus[key.status] ?? '未知状态')}
+                          {jevKeyStatusTone(key.status, key).text}
                           {key.last_http_status
                             ? ` · ${key.last_http_status}`
                             : ''}
                           {key.retired &&
-                            key.status !== 'paused' &&
-                            key.status !== 'cooling'
+                          key.status !== 'paused' &&
+                          key.status !== 'cooling'
                             ? '（已暂停轮询）'
                             : ''}
                         </td>

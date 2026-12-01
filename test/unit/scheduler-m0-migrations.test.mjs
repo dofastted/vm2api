@@ -83,6 +83,7 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
     '073_api_endpoint_body_policy_default.sql',
     '074_codex_slot_runtime.sql',
     '075_scheduler_pool_required_capabilities.sql',
+    '076_optimize_risk_indexes.sql',
     '077_vm_daily_session_creations.sql',
   ])
 
@@ -767,6 +768,7 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     '073_api_endpoint_body_policy_default.sql',
     '074_codex_slot_runtime.sql',
     '075_scheduler_pool_required_capabilities.sql',
+    '076_optimize_risk_indexes.sql',
     '077_vm_daily_session_creations.sql',
   ])
 

@@ -53,6 +53,12 @@ export function apiKernelHealth(cfg, { timeoutMs = 500 } = {}) {
   const { socketPath, tokenPath } = apiKernelPaths(cfg)
   const token = readToken(tokenPath)
   return new Promise((resolve) => {
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
     const headers = {}
     if (token) {
       headers['x-kin-internal-token'] = token
@@ -66,14 +72,15 @@ export function apiKernelHealth(cfg, { timeoutMs = 500 } = {}) {
         headers,
       },
       (res) => {
-        resolve({ ok: res.statusCode === 200, status: res.statusCode })
+        res.resume()
+        done({ ok: res.statusCode === 200, status: res.statusCode })
       },
     )
     req.setTimeout(Math.max(1, timeoutMs), () => {
       req.destroy()
-      resolve({ ok: false, reason: 'health_timeout' })
+      done({ ok: false, reason: 'health_timeout' })
     })
-    req.on('error', (err) => resolve({ ok: false, reason: 'health_error', error: err.message, code: err.code }))
+    req.on('error', (err) => done({ ok: false, reason: 'health_error', error: err.message, code: err.code }))
     req.end()
   })
 }
@@ -139,7 +146,40 @@ export function forwardApi({
       reqHeaders['x-internal-token'] = token
     }
     const started = Date.now()
+    let settled = false
+    let retryTimer = null
+    const cleanup = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+      }
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onAbort = () => {
+      fail(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }),
+      )
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     const attempt = (left) => {
+      if (settled) return
+      const remaining = timeoutMs - (Date.now() - started)
+      if (remaining <= 0) {
+        fail(Object.assign(new Error(`api kernel timeout after ${timeoutMs}ms`), { code: 'api_kernel_timeout' }))
+        return
+      }
       const req = http.request(
         {
           socketPath,
@@ -148,7 +188,15 @@ export function forwardApi({
           headers: reqHeaders,
           signal,
         },
-        (res) => resolve(res),
+        (res) => {
+          if (settled) {
+            res.destroy()
+            return
+          }
+          settled = true
+          cleanup()
+          resolve(res)
+        },
       )
       const timer = setTimeout(
         () => {
@@ -156,18 +204,26 @@ export function forwardApi({
             Object.assign(new Error(`api kernel timeout after ${timeoutMs}ms`), { code: 'api_kernel_timeout' }),
           )
         },
-        Math.max(1, timeoutMs - (Date.now() - started)),
+        Math.max(1, remaining),
       )
       timer.unref?.()
       req.once('close', () => clearTimeout(timer))
       req.once('error', (err) => {
         clearTimeout(timer)
+        if (settled) return
         const retryable = err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED'
-        if (retryable && left > 0 && !signal?.aborted) {
-          setTimeout(() => attempt(left - 1), 80)
+        const leftMs = timeoutMs - (Date.now() - started)
+        if (retryable && left > 0 && leftMs > 0 && !signal?.aborted) {
+          retryTimer = setTimeout(
+            () => {
+              retryTimer = null
+              attempt(left - 1)
+            },
+            Math.min(80, leftMs),
+          )
           return
         }
-        reject(err)
+        fail(err)
       })
       req.write(payload)
       req.end()

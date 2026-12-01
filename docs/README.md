@@ -19,7 +19,7 @@
 - [INFERENCE.md](INFERENCE.md) — 推理数据面实现备查（Rust `cli-hop`、原生交接 v1、CRAG 托管策略）
 - [OAUTH.md](OAUTH.md) — OAuth 凭证生命周期、Panel SSOT 单向投影与刷新规则
 - [TELEMETRY.md](TELEMETRY.md) — VM 原生遥测规范
-- [RISK.md](RISK.md) — 封控拦截（蒸馏 → 硬正则 → 拒答缓存 → 决策模型 → 上游 400 分类）
+- [RISK.md](RISK.md) — 封控拦截（封禁 → 禁用工具 → 系统提示词改写 → 蒸馏 → 硬正则 → 拒答缓存 → JEV 决策模型 → 放行出站）
 - [advisor.md](advisor.md) — `advisor_20260301` 工具：调用方形状、白名单校验与结果块三态 union
 - [redaction/README.md](redaction/README.md) — 可启停内容脱敏（`kin-redact`）：默认关闭；helper 未就绪时阻断，不发明文
 

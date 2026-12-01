@@ -3,7 +3,7 @@
  * Derived from status / error_code / message so historical rows classify without a migration.
  */
 
-import { isThirdPartyClientMessage, isUnanswerablePromptMessage } from '../core/errors.mjs'
+import { isThirdPartyClientMessage, isUsagePolicyErrorMessage } from '../core/errors.mjs'
 
 export const ERROR_CLASSES = {
   auth: { id: 'auth', owner: 'client', label: '认证' },
@@ -333,7 +333,7 @@ export function classifyRequestError(row = {}) {
     if (
       id !== 'auth' &&
       id !== 'credential' &&
-      isUnanswerablePromptMessage(row?.error_message) &&
+      isUsagePolicyErrorMessage(row?.error_message) &&
       !isOauthCredentialFailure(row, text, code)
     ) {
       id = 'refusal'

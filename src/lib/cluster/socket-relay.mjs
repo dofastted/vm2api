@@ -144,11 +144,15 @@ export class SocketRelay {
       sock.destroy()
       return true
     }
+    const onLocalClose = () => sock.destroy()
+    local.once('close', onLocalClose)
     try {
       await ready
     } catch {
       sock.destroy()
       return false
+    } finally {
+      local.off?.('close', onLocalClose)
     }
     if (local.destroyed) {
       sock.destroy()

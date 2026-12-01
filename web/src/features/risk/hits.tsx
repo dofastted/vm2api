@@ -38,12 +38,10 @@ const SOURCE_STYLE: Record<string, { bar: string; pill: string }> = {
 export function HitTable({
   rows,
   empty,
-  showSource,
   action,
 }: {
   rows: GateRow[]
   empty: string
-  showSource: boolean
   action?: (row: GateRow) => React.ReactNode
 }) {
   if (!rows.length) {
@@ -70,19 +68,17 @@ export function HitTable({
             />
             <div className='min-w-0 flex-1'>
               <p className='flex flex-wrap items-center gap-1.5 text-sm'>
-                {showSource ? (
-                  <span
-                    className={cn(
-                      'rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
-                      tone?.pill || 'bg-muted text-muted-foreground'
-                    )}
-                  >
-                    {row.by === 'jev'
-                      ? 'Jev'
-                      : PREFLIGHT_RULES.find((rule) => rule.id === row.by)
-                          ?.name || row.label}
-                  </span>
-                ) : null}
+                <span
+                  className={cn(
+                    'rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
+                    tone?.pill || 'bg-muted text-muted-foreground'
+                  )}
+                >
+                  {row.by === 'jev'
+                    ? 'JEV'
+                    : PREFLIGHT_RULES.find((rule) => rule.id === row.by)
+                        ?.name || row.label}
+                </span>
                 <span className='truncate font-mono text-xs'>
                   {(row.by === 'refusal' && REFUSAL_KEYWORDS[row.keyword]) ||
                     row.keyword ||
