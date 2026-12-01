@@ -483,13 +483,13 @@ export function officialGeminiAuthUrl(value) {
   }
 }
 
-function hostRequest(socketPath, operation, payload) {
+function hostRequest(socketPath, operation, payload = {}) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw hostError('gemini_host_unsupported_platform')
   if (!path.isAbsolute(socketPath || '')) throw hostError('gemini_host_invalid_socket')
   const terminal = operation.startsWith('terminal-')
   const timeout =
     operation === 'models' ? 40000 : ['create', 'redeem', 'terminal-start'].includes(operation) ? 60000 : 30000
-  const body = JSON.stringify(payload)
+  const body = JSON.stringify(payload ?? {})
   return new Promise((resolve, reject) => {
     const request = http.request(
       {
@@ -1233,10 +1233,10 @@ async function resolveProxyGeoAndIp(pool, proxyId, { ownerUserId = null, explici
   return { proxyGeo: usableGeo, egressIp }
 }
 
-function hostStreamRequest(socketPath, operation, payload, { signal, timeoutMs = 300_000 } = {}) {
+function hostStreamRequest(socketPath, operation, payload = {}, { signal, timeoutMs = 300_000 } = {}) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw hostError('gemini_host_unsupported_platform')
   if (!path.isAbsolute(socketPath || '')) throw hostError('gemini_host_invalid_socket')
-  const body = JSON.stringify(payload)
+  const body = JSON.stringify(payload ?? {})
   const deadline = AbortSignal.timeout(timeoutMs)
   const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
   return new Promise((resolve, reject) => {
@@ -1266,10 +1266,10 @@ function hostStreamRequest(socketPath, operation, payload, { signal, timeoutMs =
   })
 }
 
-export const callGeminiHost = (operation, payload) =>
+export const callGeminiHost = (operation, payload = {}) =>
   hostRequest(process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock', operation, payload)
 
-export const callGeminiHostStream = (operation, payload, options) =>
+export const callGeminiHostStream = (operation, payload = {}, options) =>
   hostStreamRequest(
     process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock',
     operation,

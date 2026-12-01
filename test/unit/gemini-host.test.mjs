@@ -1926,6 +1926,42 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
   }
 })
 
+test('callGeminiHost defaults omitted or nullish payload to {} over the host Unix socket', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-default-payload-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const previous = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+  const received = []
+  const server = http.createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const raw = Buffer.concat(chunks).toString()
+    received.push([request.method, request.url, request.headers['content-length'], JSON.parse(raw)])
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ environments: [{ id: 'gem-1' }] }))
+  })
+  t.after(async () => {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = previous
+    await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+
+  for (const args of [['list'], ['list', undefined], ['list', null]]) {
+    const res = await callGeminiHost(...args)
+    assert.deepEqual(res, { environments: [{ id: 'gem-1' }] })
+  }
+  assert.deepEqual(received, [
+    ['POST', '/list', '2', {}],
+    ['POST', '/list', '2', {}],
+    ['POST', '/list', '2', {}],
+  ])
+})
+
 test('synchronous host errors and polled test-chat runs report the same resident-pool copy for native worker/tty faults', async () => {
   for (const code of ['gemini_native_worker_unavailable', 'gemini_native_tty_unavailable']) {
     const run = setup((operation) => {
