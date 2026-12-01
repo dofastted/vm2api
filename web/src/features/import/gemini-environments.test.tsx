@@ -1074,3 +1074,77 @@ test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint,
   expect(legacyHtml).toContain('尚未生成原生 Windows 电脑指纹摘要')
   expect(legacyHtml).toContain('重置硬件指纹')
 })
+
+test('EnvironmentData defensively folds Google tiered models and accepts model_efforts while preserving ag- third-party models', () => {
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini', 'config'], {
+    ok: true,
+    telemetry_enabled: false,
+    default_platform: 'windows',
+  })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-folded',
+        name: '抽象模型环境',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.5.6',
+        models_discovered: true,
+        models: [
+          'gemini-4-neon-low',
+          'gemini-4-neon-high',
+          'gemini-3-flash-low',
+          'gemini-3-flash-high',
+          'claude-sonnet-4-6-high',
+        ],
+        model_efforts: {
+          'gemini-4-neon': {
+            supported_efforts: ['low', 'medium', 'high'],
+            default_effort: 'low',
+          },
+          'gemini-3-flash': {
+            supported_efforts: ['minimal', 'low', 'medium', 'high'],
+            default_effort: 'low',
+          },
+        },
+        account: {
+          state: 'ok',
+          checked_at: '2026-12-01T00:00:00Z',
+          email: 'folded@example.test',
+          project_id: 'proj-1',
+          region: null,
+          plan: 'Google AI Ultra',
+          expires_at: null,
+          model_catalog: [
+            {
+              id: 'claude-sonnet-4-6-high',
+              provider: 'anthropic',
+              quota_group: '3p',
+            },
+          ],
+          quotas: [],
+          credits: [],
+        },
+      },
+    ],
+  })
+
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <GeminiEnvironments environmentId='gemini-folded' />
+    </QueryClientProvider>
+  )
+  expect(html).toContain('Google Gemini（2）：')
+  expect(html).toContain('gemini-4-neon、gemini-3-flash')
+  expect(html).not.toContain('gemini-4-neon-high')
+  expect(html).not.toContain('gemini-3-flash-high')
+  expect(html).toContain('ag-claude-sonnet-4-6-high')
+})

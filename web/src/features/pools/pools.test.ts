@@ -216,6 +216,24 @@ describe('v4 locked defaults & provider prompt lock', () => {
     expect(anthropicOverrideHtml).toContain('官方提示词')
     expect(anthropicOverrideHtml).toContain('0注入')
     expect(anthropicOverrideHtml).toContain('客户端自带 system 合并策略')
+    expect(anthropicOverrideHtml).not.toContain('prompt_version')
+
+    const anthropicZeroHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolPromptTab, {
+          pool: makePool({
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'zero_inject',
+          }),
+        })
+      )
+    )
+    expect(anthropicZeroHtml).toContain('data-testid="zero-inject-notice"')
+    expect(anthropicZeroHtml).toContain('Setup Token / Cookie 换票')
+    expect(anthropicZeroHtml).toContain('封号率极高')
+    expect(anthropicZeroHtml).not.toContain('prompt_version')
 
     const anthropicAppendHtml = renderToStaticMarkup(
       createElement(

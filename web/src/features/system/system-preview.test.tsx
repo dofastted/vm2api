@@ -301,7 +301,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
     }
   })
 
-  it('renders 0注入 callout with prompt_version identity and omits raw JSON controls completely', () => {
+  it('renders 0注入 callout with risk notice, hides prompt=<...> in billing preview, and omits raw JSON controls completely', () => {
     const qc = createSeededClient()
     const html = renderToStaticMarkup(
       <QueryClientProvider client={qc}>
@@ -313,10 +313,17 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       </QueryClientProvider>
     )
     expect(html).toContain('data-testid="zero-inject-callout"')
-    expect(html).toContain('0注入直通模式')
-    expect(html).toContain('prompt_version')
+    expect(html).toContain('0注入直通模式（高封号风险）')
+    expect(html).toContain('Setup Token / Cookie 换票')
     expect(html).toContain('0 块')
     expect(html).toContain('调用方原样直通')
+    expect(html).toContain('x-anthropic-billing-header:')
+    expect(html).not.toContain('prompt_version')
+    expect(html).not.toContain('prompt=&lt;')
+    expect(html).not.toContain('prompt=<')
+    expect(html).not.toContain(
+      'You are Claude Code, Anthropic&#x27;s official CLI for Claude.'
+    )
     expect(html).not.toContain('加载 JSON 原始内容')
     expect(html).not.toContain('隐藏 JSON 原始内容')
     expect(html).not.toContain('data-testid="raw-json-toggle"')

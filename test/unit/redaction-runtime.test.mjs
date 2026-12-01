@@ -2,13 +2,16 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
+import { createRedactionClient } from '../../src/lib/redaction/client.mjs'
 import {
   ensureRedaction,
   maskJson,
   publishRedactionForTests,
+  redactionStatus,
   restoreJsonValue,
 } from '../../src/lib/redaction/runtime.mjs'
 
@@ -147,5 +150,44 @@ http.createServer((req, res) => {
     )
     assert.equal(raised.maxBodyBytes, 128 * 1024 * 1024)
     assert.equal(raised.child, helper)
+  })
+
+  it('marks state unready when helper crashes and recovers on next ensureRedaction', { timeout: 60_000 }, async () => {
+    execFileSync('go', ['build', '-o', bin, './cmd/kin-redact'], {
+      cwd: path.join(process.cwd(), 'redact'),
+      stdio: 'inherit',
+    })
+    const policy = { enabled: true, secrets: true, personal: false, words: [], rules: [] }
+    const first = await ensureRedaction({ redaction: policy }, { projectRoot: root, binPath: bin })
+    helper = first.child
+    assert.deepEqual(redactionStatus(), { enabled: true, ready: true, error: null })
+
+    const exited = once(first.child, 'exit')
+    first.child.kill('SIGKILL')
+    await exited
+
+    assert.deepEqual(redactionStatus(), { enabled: true, ready: false, error: 'redaction_unavailable' })
+    const recovered = await ensureRedaction({ redaction: policy }, { projectRoot: root, binPath: bin })
+    helper = recovered.child
+    assert.notEqual(recovered.child, first.child)
+    assert.deepEqual(redactionStatus(), { enabled: true, ready: true, error: null })
+    const secret = 'sk-' + 'proj-' + 'Aa1Bb2Cc3Dd4Ee5Ff6Gg'
+    const masked = await maskJson({ content: `token ${secret}` }, { principal: 'key-a', session: 's1' })
+    assert.ok(!JSON.stringify(masked).includes(secret))
+  })
+
+  it('rejects with 503 redaction_unavailable on hung helper timeout instead of stalling', async () => {
+    const sock = path.join(root, 'hang.sock')
+    const srv = http.createServer((_req, _res) => {
+      // Intentionally never respond to exercise client timeout.
+    })
+    await new Promise((resolve) => srv.listen(sock, resolve))
+    try {
+      const client = createRedactionClient({ socketPath: sock, capability: 'cap', timeoutMs: 120 })
+      await assert.rejects(client.health(), { status: 503, code: 'redaction_unavailable' })
+    } finally {
+      srv.closeAllConnections?.()
+      await new Promise((resolve) => srv.close(resolve))
+    }
   })
 })

@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { hashKey } from './security.mjs'
-import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { loadDistillRules } from './distill-detect.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))

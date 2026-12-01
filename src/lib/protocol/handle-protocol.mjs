@@ -71,6 +71,7 @@ import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
+import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
 import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
@@ -1643,7 +1644,7 @@ export function createHandleProtocol(deps) {
     if (
       canRouteAntigravityKey &&
       rawInboundBackend !== 'api' &&
-      isAntigravityRoutedModel(inbound?.model) &&
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() }) &&
       (protocol === 'openai.chat' || protocol === 'openai.responses' || protocol === 'anthropic.messages') &&
       typeof (deps.handleGeminiPublic || deps.handleGeminiMessages) === 'function'
     ) {
@@ -2011,7 +2012,7 @@ export function createHandleProtocol(deps) {
           !vmDeniedByResourcePin &&
           keyScope.group_type !== 'gemini' &&
           targetPlatform &&
-          !isAntigravityRoutedModel(ctx.body?.model) &&
+          !isAntigravityRoutedModel(ctx.body?.model, { aliasMap: getGeminiPolicyAliasMap() }) &&
           cfg.paths?.project
         ) {
           try {

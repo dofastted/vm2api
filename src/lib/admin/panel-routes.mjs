@@ -427,7 +427,7 @@ import {
   isNotifyChannel,
   mergeNotifyConfig,
   publicNotifyConfig,
-  publicRoutingNotify,
+  publicRoutingConfig,
   sendNotifyTest,
   validateNotifyRoutingPatch,
 } from './notify.mjs'
@@ -2187,7 +2187,7 @@ export function createPanelHandler(ctx) {
         includeSessions: true,
       })
       return json(res, 200, {
-        routing: publicRoutingNotify(ctx.routingConfig),
+        routing: publicRoutingConfig(ctx.routingConfig),
         sticky,
         pool: ctx.poolScheduler.snapshot(),
         account_runtime: ctx.runtimeRepo.list(),
@@ -2215,7 +2215,7 @@ export function createPanelHandler(ctx) {
       notifySchedulerTelemetry()
       return json(res, 200, {
         ok: true,
-        routing: publicRoutingNotify(ctx.routingConfig),
+        routing: publicRoutingConfig(ctx.routingConfig),
         applied_concurrency: applied.concurrency,
         applied_rpm: applied.rpm,
       })
@@ -8604,7 +8604,11 @@ export function createPanelHandler(ctx) {
         } catch (error) {
           await restoreRoutingRuntime(previousRoutingConfig)
           const status =
-            Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 503
+            error instanceof TypeError || error instanceof RangeError
+              ? 400
+              : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+                ? error.status
+                : 503
           return json(res, status, {
             ok: false,
             error: {
@@ -8619,7 +8623,7 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({
-            ...publicRoutingNotify(ctx.routingConfig),
+            ...publicRoutingConfig(ctx.routingConfig),
             redaction_runtime: redactionStatus(),
             applied_concurrency: applied.concurrency,
             applied_rpm: applied.rpm,

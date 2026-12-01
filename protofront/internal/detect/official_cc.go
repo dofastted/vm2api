@@ -473,6 +473,7 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 		normBlocks = append(normBlocks, stripZeroWidth(t))
 	}
 	normSys := strings.Join(normBlocks, "\n")
+	lowSys := strings.ToLower(normSys)
 	toolNames := toolNamesFromMap(raw)
 
 	// 1. oh-my-pi (omp) — checked first so OMP spoofs report ClientClass="oh_my_pi".
@@ -481,9 +482,9 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 		reCloneOmpTrusted.MatchString(normSys) ||
 		reCloneRFC2119.MatchString(normSys) ||
 		(reCloneOmpRole.MatchString(normSys) && reCloneOmpProject.MatchString(normSys)) ||
-		(strings.Contains(strings.ToLower(normSys), "<system-conventions>") &&
-			(strings.Contains(strings.ToLower(normSys), "oh my pi") || strings.Contains(strings.ToLower(normSys), "<workstation>"))) ||
-		(strings.Contains(strings.ToLower(normSys), "<project-context>") && strings.Contains(strings.ToLower(normSys), "<workstation>")) {
+		(strings.Contains(lowSys, "<system-conventions>") &&
+			(strings.Contains(lowSys, "oh my pi") || strings.Contains(lowSys, "<workstation>"))) ||
+		(strings.Contains(lowSys, "<project-context>") && strings.Contains(lowSys, "<workstation>")) {
 		return "oh_my_pi"
 	}
 

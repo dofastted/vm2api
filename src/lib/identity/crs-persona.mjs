@@ -71,6 +71,7 @@ import {
   agentStandingVar,
   canonicalPersonaCompat,
   extractTemplateVars,
+  formatZeroBillingField,
   isOfficialIdentityText,
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
@@ -84,6 +85,7 @@ import {
   renderPersonaTemplate,
   resolveOverlayTemplate,
   resolvePersonaTemplate,
+  resolveZeroBillingConfig,
   selectedTemplateBlocks,
   templateHidesAnything,
   templatePresetFor,
@@ -853,10 +855,15 @@ export function buildZeroBillingText(
   cliVersion = DEFAULT_CLI_VERSION,
   sessionId = '',
   entrypoint = 'cli',
+  zeroBilling = null,
 ) {
   const billing = buildBillingAttributionText(firstUserText, cliVersion, sessionId, null, entrypoint)
   const header = billing.endsWith(';') ? billing : `${billing};`
-  return `${header} prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`
+  const cfg =
+    zeroBilling && typeof zeroBilling === 'object'
+      ? resolveZeroBillingConfig(zeroBilling)
+      : { value: CRS_OFFICIAL_CLI_SYSTEM }
+  return `${header} ${formatZeroBillingField(cfg.value, cfg)}`
 }
 
 function timezoneEnvBlock(env = {}, sourceTexts = []) {
@@ -1480,6 +1487,9 @@ export function personaTemplateSettingsFromRouting(routing = {}) {
       persona_timezone_presets: compat.persona_timezone_presets,
       persona_locale_presets: compat.persona_locale_presets,
       persona_guidance_presets: compat.persona_guidance_presets,
+      zero_billing_key: compat.zero_billing_key,
+      zero_billing_format: compat.zero_billing_format,
+      zero_billing_value: compat.zero_billing_value,
     },
   }
 }
@@ -1994,12 +2004,22 @@ function applyTemplatePersona(
 ) {
   const messages = Array.isArray(body.messages) ? body.messages : []
   const zero = preset === 'zero'
-  const templateSource =
+  const hasCustomZeroTemplate = zero && Array.isArray(templates?.zero) && templates.zero.length > 0
+  const baseTemplateSource =
     cragDirectReplace && Array.isArray(templates?.[preset]) && templates[preset].length
       ? templates[preset]
       : resolvePersonaTemplate(preset, templates)
+  const templateSource =
+    zero && !hasCustomZeroTemplate
+      ? (() => {
+          const zc = resolveZeroBillingConfig(switches)
+          const field = formatZeroBillingField(zc.value, zc)
+          return baseTemplateSource.map((block) =>
+            block?.id === 'billing' ? { ...block, text: `{{billing_semi}} ${field}` } : block,
+          )
+        })()
+      : baseTemplateSource
   const blocks = selectedTemplateBlocks(templateSource, switches, preset)
-  const hasCustomZeroTemplate = zero && Array.isArray(templates?.zero) && templates.zero.length > 0
   const withEnv = zero
     ? hasCustomZeroTemplate && switches?.persona_env_presets?.zero !== false
     : isPresetEnvEnabled(switches, preset)
@@ -2275,7 +2295,7 @@ export function applyCrsUnofficialPersona(
 }
 
 const CRAG_BILLING_LINE_RE = /^x-anthropic-billing-header:/i
-const CRAG_PROMPT_VERSION_RE = /prompt_version=<([^>\r\n]+)>/i
+const CRAG_PROMPT_VERSION_RE = /\b(?:prompt|prompt_version)=<([^>\r\n]+)>/i
 
 /**
  * Render an explicit panel custom persona template into non-billing `system[]`

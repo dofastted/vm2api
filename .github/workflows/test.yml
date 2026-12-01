@@ -36,6 +36,7 @@ jobs:
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
       oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
+      pg_redis: ${{ inputs.full || steps.filter.outputs.pg_redis == 'true' }}
       unit_tests: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
       web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
       web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
@@ -88,6 +89,15 @@ jobs:
               - 'src/lib/identity/vm-identity.mjs'
               - 'test/unit/oauth-binary.test.mjs'
               - 'scripts/fetch-payload.mjs'
+              - '.github/workflows/test.yml'
+            pg_redis:
+              - 'src/lib/db/**'
+              - 'src/lib/cache/**'
+              - 'scripts/migrate-sqlite-to-pg.mjs'
+              - 'test/unit/pg-integration.test.mjs'
+              - 'test/unit/pg-repos-parity.test.mjs'
+              - 'test/unit/pg-redis-cache-e2e.test.mjs'
+              - 'test/unit/sqlite-to-pg-migration.test.mjs'
               - '.github/workflows/test.yml'
             unit_tests:
               - added|modified: 'test/unit/*.test.mjs'
@@ -253,6 +263,57 @@ jobs:
           npx biome format
           test -z "$(gofmt -l worker api-kernel redact protofront)" || { gofmt -l worker api-kernel redact protofront; exit 1; }
           pnpm -C web format:check
+
+  pg-redis-integration:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pg_redis == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: vm2api
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: vm2api
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U vm2api -d vm2api"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: merge current base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: PostgreSQL 18 + Redis 8 integration tests
+        env:
+          VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
+          VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: npm run test:unit -- pg-integration pg-repos-parity pg-redis-cache-e2e sqlite-to-pg-migration
 
   arm64-native-cli:
     if: github.event_name == 'workflow_dispatch' && inputs.arm64

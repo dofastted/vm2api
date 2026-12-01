@@ -105,6 +105,7 @@ import { officialCcHome, readOfficialCcStatus, normalizeOfficialCcConfig } from 
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { publicNotifyConfig, summarizePoolAvailability } from './notify.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { estimateWindow, projectWindowRemaining, usedRatioOf } from './window-estimate.mjs'
@@ -114,8 +115,12 @@ import {
   PRESET_FLAG_FIELDS,
   OVERLAY_PRESETS,
   PERSONA_PRESETS,
+  ZERO_BILLING_FORMATS,
   canonicalPersonaCompat,
+  normalizeZeroBillingFormat,
   parsePersonaHides,
+  sanitizeZeroBillingKey,
+  sanitizeZeroBillingValue,
   validatePersonaTemplate,
 } from '../identity/persona-template.mjs'
 import { PERSONA_STANDING_MAX } from '../identity/crs-persona.mjs'
@@ -697,6 +702,27 @@ export function validatePersonaRoutingPatch(body = {}) {
       if (bp.messages != null && !MESSAGES_BREAKPOINT_MODES.includes(String(bp.messages).trim())) {
         problems.push(`cache_breakpoints.messages 必须是 ${MESSAGES_BREAKPOINT_MODES.join(' / ')}，收到 ${bp.messages}`)
       }
+    }
+  }
+  if (
+    compat.zero_billing_key != null &&
+    String(compat.zero_billing_key).trim() !== '' &&
+    !sanitizeZeroBillingKey(String(compat.zero_billing_key))
+  ) {
+    problems.push('zero_billing_key 必须是 1-64 位字母/数字/下划线/连字符且不能覆盖官方计费保留字段')
+  }
+  if (
+    compat.zero_billing_format != null &&
+    String(compat.zero_billing_format).trim() !== '' &&
+    !normalizeZeroBillingFormat(String(compat.zero_billing_format))
+  ) {
+    problems.push(`zero_billing_format 必须是 ${ZERO_BILLING_FORMATS.join(' / ')}，收到 ${compat.zero_billing_format}`)
+  }
+  if (compat.zero_billing_value != null && String(compat.zero_billing_value).trim() !== '') {
+    if (typeof compat.zero_billing_value !== 'string') {
+      problems.push('zero_billing_value 必须是字符串')
+    } else if (!sanitizeZeroBillingValue(compat.zero_billing_value)) {
+      problems.push('zero_billing_value 非法或超过 512 字符')
     }
   }
   for (const [field, overlay] of [
@@ -1944,6 +1970,7 @@ export async function buildRouting({
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
+    oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),

@@ -108,6 +108,15 @@ test('Redis 8 L1+L2 hits, Lua atomic billing deduction, ZSET TIME concurrency sl
     const remaining = await billingB.getUserBalance('u_lua_1', async () => -999)
     assert.ok(Math.abs(remaining - 70.0) < 1e-6, `expected exact 70.0 after 20x1.5 Lua deductions, got ${remaining}`)
 
+    // 3b. Real Redis 8 two-phase BillingCache dirty-set claim + ack (validates Lua scripts against Redis 8)
+    await billingA.accumulateKeyUsage('e2e_k1', { requests: 2, tokens_in: 120, cost: 2.5 })
+    const poppedUsage = await billingB.popDirtyKeyUsage(50)
+    assert.equal(poppedUsage.length, 1)
+    assert.equal(poppedUsage[0].keyId, 'e2e_k1')
+    assert.equal(poppedUsage[0].requests, 2)
+    assert.ok(Math.abs(poppedUsage[0].cost - 2.5) < 1e-9)
+    assert.equal((await billingA.popDirtyKeyUsage(50)).length, 0)
+
     // 4. 20-way concurrent Redis ZSET + server TIME concurrency slot cap
     const concA = new ConcurrencyCache(clientA, { slotTtlSec: 30 })
     const concB = new ConcurrencyCache(clientB, { slotTtlSec: 30 })
@@ -144,10 +153,15 @@ test('Redis 8 L1+L2 hits, Lua atomic billing deduction, ZSET TIME concurrency sl
   }
 })
 
-test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled', { skip: !PG_URL }, async () => {
-  const pool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 4 })
+test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled and self-heals on disconnect', {
+  skip: !PG_URL,
+}, async () => {
+  const pool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 6 })
   const clientA = new MultiTierCacheClient({ redisConfig: null })
-  const clientB = new MultiTierCacheClient({ redisConfig: null })
+  const clientB = new MultiTierCacheClient({
+    redisConfig: null,
+    cacheConfig: { disabled: false, l1MaxItems: 256, defaultTtlMs: 30_000, pgNotifyRetryBaseMs: 50 },
+  })
   try {
     await clientA.connect({ pgPool: pool })
     await clientB.connect({ pgPool: pool })
@@ -167,6 +181,53 @@ test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled'
       await sleep(25)
     }
     assert.equal(evicted, true, 'Client B L1 must be evicted via PG LISTEN/NOTIFY')
+
+    // Cache an entry on Client B BEFORE disconnect to verify missed notifications during disconnect
+    // do not leave stale L1 entries after reconnect.
+    clientB.setL1('notify:stale_during_disconnect', { status: 'active' }, 30_000)
+    assert.equal(clientB.getL1('notify:stale_during_disconnect').hit, true)
+
+    // Terminate Client B's PG backend session and verify automatic release(true) + backoff reconnect
+    const pidRes = await clientB.pgNotifyClient.query('SELECT pg_backend_pid() AS pid')
+    const oldPid = Number(pidRes.rows?.[0]?.pid)
+    assert.ok(oldPid > 0)
+    await pool.query('SELECT pg_terminate_backend($1)', [oldPid])
+
+    // While Client B is disconnected, Client A emits an invalidation that B cannot receive over PG NOTIFY
+    await clientA.invalidate({ keys: ['notify:stale_during_disconnect'] })
+
+    let reconnected = false
+    for (let i = 0; i < 60; i += 1) {
+      if (clientB.pgNotifyClient) {
+        try {
+          const nextPid = Number((await clientB.pgNotifyClient.query('SELECT pg_backend_pid() AS pid')).rows?.[0]?.pid)
+          if (nextPid > 0 && nextPid !== oldPid) {
+            reconnected = true
+            break
+          }
+        } catch {}
+      }
+      await sleep(50)
+    }
+    assert.equal(reconnected, true, 'Client B pgNotifyClient must reconnect with a fresh PG backend after termination')
+    assert.equal(
+      clientB.getL1('notify:stale_during_disconnect').hit,
+      false,
+      'Client B must clear L1 entries cached before disconnect once PG LISTEN reconnects',
+    )
+
+    // Cross-instance invalidation works again after reconnect
+    clientB.setL1('notify:key2', { v: 2 }, 30_000)
+    await clientA.invalidate({ keys: ['notify:key2'] })
+    let evictedAfterReconnect = false
+    for (let i = 0; i < 30; i += 1) {
+      if (!clientB.getL1('notify:key2').hit) {
+        evictedAfterReconnect = true
+        break
+      }
+      await sleep(25)
+    }
+    assert.equal(evictedAfterReconnect, true, 'Client B L1 must receive PG NOTIFY again after automatic reconnect')
   } finally {
     await clientA.close()
     await clientB.close()

@@ -306,7 +306,7 @@ test('Mode 2 (official_full) keeps full official CC prompt and never swaps CLI_I
   )
 })
 
-test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt_version', () => {
+test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt', () => {
   const businessA = {
     type: 'text',
     text: 'You are my custom SQL tutor.',
@@ -335,7 +335,13 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
     slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
   })
   assert.equal(spec.mode, 'zero')
-  assert.deepEqual(spec.identity, { text: CLI_IDENTITY, in_system: false, in_billing: true })
+  assert.deepEqual(spec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'prompt',
+    billing_format: 'angle',
+  })
   assert.equal(spec.sections.core_prompt, false)
   assert.equal(spec.sections.behavior_guidance, false)
   assert.equal(spec.sections.environment.enabled, false)
@@ -351,8 +357,8 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   })
   assert.equal(rendered.system.length, 3)
   assert.ok(
-    rendered.system[0].text.endsWith(`prompt_version=<${CLI_IDENTITY}>`),
-    `expected billing prompt_version=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
+    rendered.system[0].text.endsWith(`prompt=<${CLI_IDENTITY}>`),
+    `expected billing prompt=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
   )
   assert.deepEqual(rendered.system.slice(1), [businessA, businessB])
   assert.equal(
@@ -378,6 +384,67 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   assert.deepEqual(cragOut.crag_prompt_spec, spec)
   assert.deepEqual(cragOut.system, [businessA, businessB])
   assert.equal('crag_env' in cragOut, false)
+})
+
+test('Mode 3 (zero) forwards panel-configured zero_billing_key/format/value dynamically to cli-node, CRAG, and HTTP without kernel rebuild', () => {
+  const routing = {
+    compatibility: {
+      persona_preset: 'zero',
+      zero_billing_key: 'custom_tag',
+      zero_billing_format: 'bare',
+      zero_billing_value: 'Custom Zero Identity',
+    },
+  }
+  const spec = resolveSystemPromptSpec({ routing })
+  assert.deepEqual(spec.identity, {
+    text: 'Custom Zero Identity',
+    in_system: false,
+    in_billing: true,
+    billing_key: 'custom_tag',
+    billing_format: 'bare',
+  })
+
+  const { promptSpec } = compileSpecForCliNode(spec, sampleBody())
+  assert.deepEqual(promptSpec.identity, spec.identity)
+
+  const cragOut = prepareCragPrintBody(sampleBody(), {
+    preset: 'zero',
+    promptSpec: spec,
+    capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1'],
+    routing,
+  })
+  assert.deepEqual(cragOut.crag_prompt_spec.identity, spec.identity)
+  assert.equal(cragOut.crag_prompt_version, 'Custom Zero Identity')
+
+  const rendered = applyCrsUnofficialPersona(sampleBody(), {
+    forceConfigured: true,
+    routing,
+    sessionId: 'dynamic-zero-field',
+  })
+  assert.ok(
+    rendered.system[0].text.endsWith('custom_tag=Custom Zero Identity'),
+    `expected dynamic custom_tag=Custom Zero Identity, got: ${rendered.system[0].text}`,
+  )
+  assert.equal(rendered.system[0].text.includes('prompt='), false)
+
+  // Template fallback when zero_billing_key is omitted but persona_templates.zero overrides the key
+  const fromTplSpec = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'zero',
+        persona_templates: {
+          zero: [{ id: 'billing', type: 'text', text: '{{billing_semi}} tpl_key=<{{identity_cli}}>' }],
+        },
+      },
+    },
+  })
+  assert.deepEqual(fromTplSpec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'tpl_key',
+    billing_format: 'angle',
+  })
 })
 
 test('cli-node envelope carries top-level prompt_spec and NEVER leaks prompt_spec inside body', async () => {

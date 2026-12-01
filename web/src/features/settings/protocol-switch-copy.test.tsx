@@ -9,8 +9,10 @@ const render = (compat: Record<string, unknown>) =>
       <ProtocolPane
         compat={compat}
         inference={{}}
+        oauth={{}}
         onCompatChange={() => {}}
         onInferenceChange={() => {}}
+        onOauthChange={() => {}}
       />
     </QueryClientProvider>
   )

@@ -6,12 +6,10 @@ export const REDACTION_PREFIX_MIN = 3
 export const REDACTION_PREFIX_MAX = 64
 export const REDACTION_REGEX_MAX = 300
 
-const WORD_LIMIT = REDACTION_WORD_LIMIT
-const WORD_BYTES = REDACTION_WORD_BYTES
-const WORDS_BYTES = REDACTION_WORDS_BYTES
-const RULE_LIMIT = REDACTION_RULE_LIMIT
+const ALLOWED_FIELDS = new Set(['enabled', 'secrets', 'personal', 'words', 'wordsAnyCase', 'rules', 'kinds', 'allow'])
+const KIND_IDS = new Set(['ssn', 'passport', 'iban', 'birthday', 'mac', 'serial', 'home', 'userhost', 'ip', 'bucket'])
 
-export function defaultRedaction() {
+function defaultRedaction() {
   return {
     enabled: false,
     secrets: true,
@@ -31,8 +29,6 @@ function fail(message) {
   return error
 }
 
-const KIND_IDS = new Set(['ssn', 'passport', 'iban', 'birthday', 'mac', 'serial', 'home', 'userhost', 'ip', 'bucket'])
-
 function cleanWords(words, field) {
   if (!Array.isArray(words)) throw fail(`redaction.${field} must be a list`)
   const out = []
@@ -42,9 +38,11 @@ function cleanWords(words, field) {
     if (typeof raw !== 'string') throw fail(`redaction.${field} entries must be strings`)
     const word = raw.trim()
     if (!word || seen.has(word)) continue
-    if (Buffer.byteLength(word) > WORD_BYTES) throw fail(`redaction.${field} entry exceeds 1 KiB`)
-    total += Buffer.byteLength(word)
-    if (total > WORDS_BYTES || out.length >= WORD_LIMIT) throw fail(`redaction.${field} exceeds its limit`)
+    const bytes = Buffer.byteLength(word)
+    if (bytes > REDACTION_WORD_BYTES) throw fail(`redaction.${field} entry exceeds 1 KiB`)
+    total += bytes
+    if (total > REDACTION_WORDS_BYTES || out.length >= REDACTION_WORD_LIMIT)
+      throw fail(`redaction.${field} exceeds its limit`)
     seen.add(word)
     out.push(word)
   }
@@ -65,7 +63,7 @@ function cleanKinds(kinds) {
 
 function cleanRules(rules, { strict = false } = {}) {
   if (!Array.isArray(rules)) throw fail('redaction.rules must be a list')
-  if (rules.length > RULE_LIMIT) throw fail(`redaction.rules exceeds ${RULE_LIMIT}`)
+  if (rules.length > REDACTION_RULE_LIMIT) throw fail(`redaction.rules exceeds ${REDACTION_RULE_LIMIT}`)
   return rules
     .map((rule, index) => {
       if (!rule || typeof rule !== 'object' || Array.isArray(rule)) throw fail('redaction.rules entry is invalid')
@@ -100,9 +98,8 @@ function cleanRules(rules, { strict = false } = {}) {
 export function normalizeRedaction(value, { strict = false } = {}) {
   if (value == null) return defaultRedaction()
   if (typeof value !== 'object' || Array.isArray(value)) throw fail('redaction must be an object')
-  const allowed = new Set(['enabled', 'secrets', 'personal', 'words', 'wordsAnyCase', 'rules', 'kinds', 'allow'])
   for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) throw fail(`unknown redaction field ${key}`)
+    if (!ALLOWED_FIELDS.has(key)) throw fail(`unknown redaction field ${key}`)
   }
   if (typeof value.enabled !== 'boolean') throw fail('redaction.enabled must be boolean')
   if (typeof value.secrets !== 'boolean') throw fail('redaction.secrets must be boolean')
