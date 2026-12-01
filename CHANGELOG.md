@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.003 — 2026-12-01 · Gemini 直通流：思考帧的提交宽限由 15s 收紧到 250ms，并补真实冲刷定时器
+
+- **`consumePassthroughStreamResponse` 的 `THINKING_COMMIT_GRACE_MS` 默认从 `15_000` 改为 `250`，并增加真实 `setTimeout` 冲刷定时器（#2382；作者 dofastted，另一个会话施工、我验收）**：
+  - **问题**（读 PR 与源码，我没有真机 TTFT 数据）：CRAGGemini 自身已有预提交的思考缓冲，Node 这边再叠一层 15s 宽限，形成第二次首字冻结；而且旧实现只在收到**下一条**思考帧时才比较 `ts - firstThinkingAt`，没有定时器，上游发出一条思考帧后沉默，已缓冲的帧一直不提交。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：默认宽限 `250ms`；`armThinkingFlushTimer` 用真实 `setTimeout`（不 `unref`），宽限满后按原顺序冲刷缓冲帧并提交，在提交、流错误、终态帧、客户端中止、流退出时清除；新增环境变量 `KIN_GEMINI_THINKING_COMMIT_GRACE_MS`（`0` 即时提交，上限 `60000`，非法值回落默认 `250`）和 `createGeminiScheduler({ thinkingCommitGraceMs })` 注入点；显式负值仍表示关闭“思考提前提交”。
+  - **行为取舍（请注意）**：只要上游思考超过 250ms，思考帧就会先提交给客户端。提交之后才出现的“未声明 / 不允许的工具调用”（`gemini_inference_invalid_output`）、瞬时 SSE 错误、空 STOP，都不能再静默换号（调度策略对已提交的流是 `stop`，原因 `downstream_committed_or_incomplete`）。15s 宽限当初（#2121）就是为这类预提交切号加的；PR 里“仍保持未提交”只在 250ms 窗口内成立。这是首字延迟换预提交切号覆盖面，没有线上数据衡量哪边更值。**要恢复旧行为：设置 `KIN_GEMINI_THINKING_COMMIT_GRACE_MS=15000`。**
+  - **没有改**：旧的非直通路径 `src/lib/gemini/routes.mjs` 里的 `15_000` 常量、`subscription.mjs`、`scripts/gemini-host.py`、`deploy/payload.json`、Rust `scheduler/`、前端。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，在合入最新 `dev` 的树上：`gemini-native-tool-contract` 150/150（新增 8 个真实时钟用例：4 协议默认 250ms 定时冲刷、预提交错误 / 空终态取消定时器并切号、正文 / 中止 / 传输错误清理、环境变量覆盖，并用 `async_hooks` 断言没有定时器泄漏、都保持 `ref`）；`npm run test:ci` 13 个文件 239/239；37 个引用 Gemini 调度器的测试文件整批 583 个用例，6 个失败都落在 4 个缺 `python3` 的文件（容器无 python，本机重跑通过）。我独立做了 5 处手破：默认值改回 15_000、不 arm 定时器各让 5 个用例变红，忽略环境变量让 1 个变红。
+  - **已知边界**：
+    - 手破里有 **2 处没有被拦下**：`finally` 里的 `clearThinkingFlushTimer()`，以及定时器回调里的 `committed / streamError / sawFinish / aborted` 守卫。其它路径本来就清定时器，这两处是重复的兜底，没有独立用例证明必要。
+    - 没有真实 `craggemini` / `agy` 进程，没有真机 TTFT 数据，没有 `ph24`；未验证 ARM64。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。**升级后 Gemini 思考类请求的提交时机会变（见上）**；是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.002 — 2026-12-01 · API 渠道：客户端读到终态事件就断开时，不再报错丢请求日志行
 
 - **API 渠道（`runApiInference`）流式请求：客户端或中继在读到终态事件时断开，处理函数不再抛 `aborted`，`usage_logs` 保留这条已完成请求的一行（#2381，Refs #2370；作者 dofastted，我实现——Codex 的沙箱不能监听本地 socket，复现不了）**：
