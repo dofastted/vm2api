@@ -320,6 +320,7 @@ const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   gemini: 'gemini-config',
   compatibility: 'protocol',
   inference: 'protocol',
+  oauth: 'protocol',
   redaction: 'redaction',
   official_cc: 'init',
   health_probe: 'health',
@@ -435,6 +436,17 @@ export function buildRoutingSavePayload(
     }
   }
 
+  const oauth = objOf(body, 'oauth')
+  if (Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver')) {
+    const solver = objOf(oauth, 'captcha_solver')
+    const nextSolver: Obj = {
+      base_url: String(solver.base_url ?? ''),
+      client_key: String(solver.client_key ?? ''),
+    }
+    if (solver.clear_client_key === true) nextSolver.clear_client_key = true
+    body.oauth = { ...oauth, captcha_solver: nextSolver }
+  }
+
   const telemetryOptIn =
     objOf(draft, 'telemetry').default_enabled === true &&
     objOf(server, 'telemetry').default_enabled !== true
@@ -442,11 +454,52 @@ export function buildRoutingSavePayload(
   return { body, changedSections, telemetryOptIn }
 }
 
+function captchaSolverDraftError(draft: Obj): string | undefined {
+  const oauth = objOf(draft, 'oauth')
+  if (!Object.prototype.hasOwnProperty.call(oauth, 'captcha_solver'))
+    return undefined
+  const solver = objOf(oauth, 'captcha_solver')
+  const baseUrl = String(solver.base_url ?? '').trim()
+  const clientKey = String(solver.client_key ?? '').trim()
+  const clear = solver.clear_client_key === true
+  if (clear) {
+    return baseUrl || clientKey
+      ? '清除 hCaptcha 解码配置时 URL 和 client key 必须同时为空'
+      : undefined
+  }
+  const hasKey = Boolean(clientKey || solver.client_key_set === true)
+  if (Boolean(baseUrl) !== hasKey) {
+    return 'hCaptcha 解码服务 URL 和 client key 必须同时填写'
+  }
+  if (!baseUrl) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(baseUrl)
+  } catch {
+    return 'hCaptcha 解码服务 URL 必须是有效的 HTTP(S) 地址'
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return 'hCaptcha 解码服务 URL 不得包含凭据、查询参数或片段'
+  }
+  return undefined
+}
+
 /** 保存前跨页签校验：有阻塞错误时禁掉 SaveBar 保存按钮并给出原因。 */
 export function computeSettingsBlockedReason(
   draft: Obj,
   changedSections: Set<string>
 ): string | undefined {
+  if (changedSections.has('oauth')) {
+    const err = captchaSolverDraftError(draft)
+    if (err) return err
+  }
   if (changedSections.has('redaction')) {
     const err = validateRedactionDraft(objOf(draft, 'redaction')).blockingError
     if (err) return err
