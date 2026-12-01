@@ -1389,21 +1389,22 @@ describe('VM table tail data-column resize', () => {
   })
 
   it('applies per-column overrides to the tail tracks and keeps selection alignment independent of the first column', () => {
-    // 默认模板：尾部按 DATA_COL_DEFAULTS 展开。
+    // 默认模板：尾部按 DATA_COL_DEFAULTS 展开；中段三根配额列（5H/7D/Fable）
+    // 轨道必须保留，否则 16 个表头单元格会溢出到隐式轨道错位。
     expect(buildVmTableGridTemplate(false, null)).toBe(
-      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) ${DATA_COL_DEFAULTS.join(' ')}`
+      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) ${DATA_COL_DEFAULTS.join(' ')}`
     )
     // 覆盖 today/seats 两列，其余保持默认。
     expect(
       buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
     ).toBe(
-      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) 96px 120px 40px 40px 80px 60px 62px 64px 56px`
+      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 120px 40px 40px 80px 60px 62px 64px 56px`
     )
     // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
     expect(
       buildVmTableGridTemplate(true, 360, { today: 96 })
     ).toBe(
-      `34px 34px 360px minmax(250px,1.3fr) minmax(190px,0.95fr) 96px 80px 40px 40px 80px 60px 62px 64px 56px`
+      `34px 34px 360px minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 80px 40px 40px 80px 60px 62px 64px 56px`
     )
     // 最小宽度随覆盖同步增长。
     expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(

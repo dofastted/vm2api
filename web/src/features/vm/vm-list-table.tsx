@@ -300,7 +300,7 @@ export function buildVmTableGridTemplate(
     const w = colWidths[key]
     return w != null ? `${clampDataColWidth(w)}px` : DATA_COL_DEFAULTS[i]
   })
-  return `${prefix} ${firstTrack} minmax(250px,1.3fr) minmax(190px,0.95fr) ${tail.join(' ')}`
+  return `${prefix} ${firstTrack} minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) ${tail.join(' ')}`
 }
 
 export function buildVmTableMinWidth(
