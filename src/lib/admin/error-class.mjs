@@ -112,6 +112,34 @@ const CODE_MAP = {
   upstream_auth_error: 'credential',
   oauth_need_reimport: 'credential',
   oauth_refresh_failed: 'credential',
+  token_revoked: 'credential',
+  oauth_revoked: 'credential',
+  oauth_invalid_grant: 'credential',
+  usage_limit_reached: 'quota',
+  image_generation_unavailable: 'request',
+  gemini_oauth_required: 'credential',
+  gemini_auth_failed: 'credential',
+  gemini_account_suspended: 'credential',
+  gemini_account_ineligible: 'credential',
+  gemini_location_unsupported: 'credential',
+  gemini_account_verification_required: 'credential',
+  gemini_proxy_error: 'proxy',
+  gemini_proxy_unavailable: 'proxy',
+  gemini_quota_exhausted: 'quota',
+  gemini_content_rejected: 'refusal',
+  gemini_session_conflict: 'request',
+  gemini_invalid_request: 'request',
+  gemini_unsupported_turn: 'request',
+  license_required: 'other',
+  license_expired: 'other',
+  license_not_yet_valid: 'other',
+  license_invalid: 'other',
+  license_binding_mismatch: 'other',
+  license_payload_key_mismatch: 'other',
+  license_unconfigured: 'other',
+  license_crag_host_over_quota: 'other',
+  local_slot_storage: 'other',
+  local_slot_worker: 'other',
   upstream_error: 'upstream',
   upstream_server_error: 'upstream',
   distill_blocked: 'distill',
@@ -220,7 +248,8 @@ function mutedAuthSql() {
     .filter((code) => CODE_MAP[code] !== 'auth')
     .map((code) => `'${code}'`)
     .join(',')
-  return `(${ingressAuthSql()} AND IFNULL(error_code, '') NOT IN (${classified}))`
+  const ingressCodes = [...INGRESS_AUTH_ERROR_CODES].map((code) => `'${code}'`).join(', ')
+  return `(${ingressAuthSql()} AND IFNULL(error_code, '') NOT IN (${classified}) AND (IFNULL(error_code, '') = '' OR IFNULL(error_code, '') IN (${ingressCodes})))`
 }
 
 export function excludeErrorClassSql(classes) {
@@ -241,11 +270,27 @@ function hay(row) {
   return `${row?.error_code || ''} ${row?.error_message || ''}`.toLowerCase()
 }
 
+function isLocalOrLicenseErrorCode(code = '', subCode = '') {
+  return /^(?:license|local_slot)_/.test(code) || /^(?:license|local_slot)_/.test(subCode)
+}
+
+function isApiEndpointUpstreamRow(row = {}) {
+  return Boolean(row?.endpoint_id || row?.endpointId || row?.via === 'api-kernel')
+}
+
 function isOauthCredentialFailure(row = {}, text = '', code = '') {
+  if (isLocalOrLicenseErrorCode(code, String(row?.error_details?.sub_category || '').trim())) {
+    return false
+  }
   if (code === 'upstream_auth_error' || code === 'oauth_need_reimport' || code === 'oauth_refresh_failed') {
     return true
   }
   if (row?.vm_id) return true
+  const status = Number(row?.status) || 0
+  if (status === 401 || status === 403) {
+    if (isApiEndpointUpstreamRow(row)) return true
+    if (code && !INGRESS_AUTH_ERROR_CODES.has(code)) return true
+  }
   return /oauth|reimport|revoked|access token|refresh_token|invalid_grant/.test(text)
 }
 
@@ -272,56 +317,67 @@ export function classifyRequestError(row = {}) {
   const code = String(row.error_code || '').trim()
   const subCode = String(row.error_details?.sub_category || '').trim()
   const text = hay(row)
-  let id = CODE_MAP[code] || CODE_MAP[subCode] || null
+  const isLocalOrLicense = isLocalOrLicenseErrorCode(code, subCode)
+  let id = isLocalOrLicense ? 'other' : CODE_MAP[code] || CODE_MAP[subCode] || null
 
-  if (/signature|thinking block|skip_thought_signature|must contain thinking/.test(text)) id = 'signature'
-  else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
-  else if (!id && /负载过高/.test(text)) id = 'overloaded'
-  else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
-  // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
-  // feed only reads the refusal class, so the sentence wins over that code.
-  // Auth stays credential even when the body quotes the Usage Policy.
-  if (
-    id !== 'auth' &&
-    id !== 'credential' &&
-    isUnanswerablePromptMessage(row?.error_message) &&
-    !isOauthCredentialFailure(row, text, code)
-  ) {
-    id = 'refusal'
-  }
-  // Kernel / gateway protocol mismatches (e.g. stripped advisor beta or
-  // kernel-injected input_schema on a typed server tool) are platform bugs,
-  // not client request-format errors.
-  if (
-    code === 'gateway_protocol_error' ||
-    (id === 'request' &&
-      status === 400 &&
-      /(?:tools\.\d+\.advisor_\w+\.input_schema:\s*extra inputs are not permitted|input tag 'advisor_\w+' found using 'type' does not match)/i.test(
-        text,
-      ))
-  ) {
-    id = 'gateway_protocol'
-  }
-  // "Third-party apps now draw from your extra usage": the caller is not
-  // Claude Code. Older rows logged it as refusal_guard; it is a client error.
-  if (id !== 'auth' && id !== 'credential' && isThirdPartyClientMessage(row?.error_message)) id = 'request'
-  if (!id) {
-    if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text))) id = 'quota'
-    else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'
-    else if (/timeout|aborted|incomplete|deadline/.test(text) || status === 408 || status === 504) id = 'timeout'
-    else if (
-      INGRESS_AUTH_ERROR_CODES.has(code) ||
-      /missing_api|invalid_api|api[_-]?key|missing credentials|invalid credentials/.test(text)
+  if (!isLocalOrLicense) {
+    if (/signature|thinking block|skip_thought_signature|must contain thinking/.test(text)) id = 'signature'
+    else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
+    else if (!id && /负载过高/.test(text)) id = 'overloaded'
+    else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
+    // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
+    // feed only reads the refusal class, so the sentence wins over that code.
+    // Auth stays credential even when the body quotes the Usage Policy.
+    if (
+      id !== 'auth' &&
+      id !== 'credential' &&
+      isUnanswerablePromptMessage(row?.error_message) &&
+      !isOauthCredentialFailure(row, text, code)
     ) {
-      id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
-    } else if (status === 401 || status === 403 || /oauth|reimport|revoked/.test(text)) {
-      id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
-    } else if (status === 429) id = 'rate_limit'
-    else if (status === 529 || /overload|负载过高/.test(text)) id = 'overloaded'
-    else if (status === 503 || /no eligible/.test(text)) id = 'unavailable'
-    else if (status === 400 || status === 422) id = 'request'
-    else if (status >= 500) id = 'upstream'
-    else id = 'other'
+      id = 'refusal'
+    }
+    // Kernel / gateway protocol mismatches (e.g. stripped advisor beta or
+    // kernel-injected input_schema on a typed server tool) are platform bugs,
+    // not client request-format errors.
+    if (
+      code === 'gateway_protocol_error' ||
+      (id === 'request' &&
+        status === 400 &&
+        /(?:tools\.\d+\.advisor_\w+\.input_schema:\s*extra inputs are not permitted|input tag 'advisor_\w+' found using 'type' does not match)/i.test(
+          text,
+        ))
+    ) {
+      id = 'gateway_protocol'
+    }
+    // "Third-party apps now draw from your extra usage": the caller is not
+    // Claude Code. Older rows logged it as refusal_guard; it is a client error.
+    if (id !== 'auth' && id !== 'credential' && isThirdPartyClientMessage(row?.error_message)) id = 'request'
+    if (
+      (id === 'auth' || id === 'upstream') &&
+      (status === 401 || status === 403) &&
+      !/socks|proxy|cloudflare|just a moment/.test(text) &&
+      isOauthCredentialFailure(row, text, code)
+    ) {
+      id = 'credential'
+    }
+    if (!id) {
+      if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text))) id = 'quota'
+      else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'
+      else if (/timeout|aborted|incomplete|deadline/.test(text) || status === 408 || status === 504) id = 'timeout'
+      else if (
+        INGRESS_AUTH_ERROR_CODES.has(code) ||
+        /missing_api|invalid_api|api[_-]?key|missing credentials|invalid credentials/.test(text)
+      ) {
+        id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
+      } else if (status === 401 || status === 403 || /oauth|reimport|revoked/.test(text)) {
+        id = isOauthCredentialFailure(row, text, code) ? 'credential' : 'auth'
+      } else if (status === 429) id = 'rate_limit'
+      else if (status === 529 || /overload|负载过高/.test(text)) id = 'overloaded'
+      else if (status === 503 || /no eligible/.test(text)) id = 'unavailable'
+      else if (status === 400 || status === 422) id = 'request'
+      else if (status >= 500) id = 'upstream'
+      else id = 'other'
+    }
   }
 
   const meta = ERROR_CLASSES[id] || ERROR_CLASSES.other

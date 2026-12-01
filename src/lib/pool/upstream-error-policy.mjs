@@ -16,7 +16,7 @@ import {
 } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { isPlanLimitMessage, parseLimitResetFromMessage, parseResetMs } from './quota-window.mjs'
-import { attachFailureDecision } from './unit-decision.mjs'
+import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
 
 const ENTITLEMENT_PATTERNS = [
   /extra usage required/i,
@@ -73,6 +73,8 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /organization has been disabled/i,
   /oauth authentication is currently not allowed/i,
   /organization.*(?:blocked|banned|disabled)/i,
+  /account_deactivated/i,
+  /workspace_deactivated/i,
 ]
 
 // Static Pydantic / request-schema validation 400s fail the same way on every
@@ -251,6 +253,13 @@ function refusalCodes(result, code, workerCode) {
   return [code, workerCode, result?.body?.error?.upstream_code, result?.code, result?.error_code]
 }
 
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
+
+/** True when a 403 payload looks like an HTML, Cloudflare, or proxy-edge block. */
+export function isProxyEdge403Text(text) {
+  return PROXY_EDGE_403_RE.test(String(text || ''))
+}
+
 /**
  * First wrap hop after idle often streams a local/stale 401
  * (`request_id:null` or `upstream_stream_incomplete`) because the CLI
@@ -263,9 +272,8 @@ export function isUnconfirmedAuthFailure(result = {}) {
   const hay = `${code} ${message} ${workerCode}`
   const authish =
     Number(result.status) === 401 ||
-    /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(
-      hay,
-    )
+    isGrantRevokedText(hay) ||
+    /authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(hay)
   if (!authish) return false
   if (result.terminalState === 'incomplete' || /upstream_stream_incomplete/i.test(hay)) return true
   if (/"request_id"\s*:\s*null/.test(message)) return true
@@ -387,8 +395,6 @@ export function clampOauth401CooldownMs(ms) {
 // OpenAI/codex revocations come as `error.code = "token_revoked"` with the message
 // "Encountered invalidated oauth token for user" — same grant death as Anthropic's
 // "token has been revoked", just spelled differently.
-const GRANT_DEAD = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant/i
-
 function classifyOAuth401(hasRefresh, hay) {
   if (hasRefresh === false) {
     return {
@@ -399,7 +405,7 @@ function classifyOAuth401(hasRefresh, hay) {
       retrySameAccount: false,
     }
   }
-  if (GRANT_DEAD.test(String(hay || ''))) {
+  if (isGrantRevokedText(hay)) {
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
@@ -606,12 +612,7 @@ function classifyUpstreamResultRaw(
       detail: { status, message: message.slice(0, 500) },
     }
   }
-  if (
-    /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|authentication_error/i.test(
-      hay,
-    ) ||
-    status === 401
-  ) {
+  if (isGrantRevokedText(hay) || /authentication_error/i.test(hay) || status === 401) {
     if (isUnconfirmedAuthFailure(result)) {
       return {
         scope: 'account',
@@ -802,7 +803,7 @@ function classifyUpstreamResultRaw(
   }
   if (status === 401) return classifyOAuth401(hasRefresh, hay)
   if (status === 403) {
-    if (/<html|cloudflare|proxy/i.test(message)) {
+    if (isProxyEdge403Text(message)) {
       return {
         scope: 'proxy',
         action: 'continue-and-cooldown',

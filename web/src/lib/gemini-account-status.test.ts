@@ -11,6 +11,7 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiInferenceLabel,
+  geminiUnschedulableLabel,
   groupGeminiModels,
 } from './gemini-account-status'
 import {
@@ -247,10 +248,44 @@ describe('Gemini account presentation', () => {
       '未绑定 CRAGGemini 订阅席位'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      '宿主运行环境故障'
+      'CRAGGemini 常驻内核不可用'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
-      '宿主运行环境故障'
+      'Google 授权服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
+      '宿主机虚拟终端资源耗尽'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
+      'CRAGGemini 桥接握手超时'
+    )
+    expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
+      '本地推理进程启动失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
+      'Gemini 宿主服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_protocol_error')).toBe(
+      'Gemini 宿主服务协议不兼容'
+    )
+    expect(geminiInferenceErrorLabel('gemini_terminal_unavailable')).toBe(
+      '宿主机终端服务不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_socket_missing')).toBe(
+      '找不到 Gemini 控制 socket'
+    )
+    expect(geminiUnschedulableLabel('env_not_ready')).toBe(
+      '宿主环境未就绪 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('quota_restricted')).toBe(
+      '配额受限 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('client_unsupported')).toBe(
+      '客户端版本不受支持 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('error')).toBe('账号检查失败 · 已暂停调度')
+    expect(geminiUnschedulableLabel('partial')).toBe(
+      '账号信息不完整 · 已暂停调度'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
       '上游请求失败'

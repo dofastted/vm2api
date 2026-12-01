@@ -33,9 +33,15 @@ export async function clearVmRestriction(vm: Vm): Promise<void> {
   }
 }
 
-/** 冷却或熔断未关闭时返回原因文案；无可恢复的限制返回 null。 */
+/** 冷却、熔断或受限状态未关闭时返回原因文案；无可恢复的限制返回 null。 */
 export function restrictionTitle(vm: Vm): string | null {
   if (vmCircuit(vm)) return vmCircuitTitle(vm)
   if (vmCooldown(vm)) return vmCooldownTitle(vm)
+  if (vm.restriction_reason === 'kernel_faulted') {
+    return vm.restriction_text?.trim() || '内核故障：自动恢复预算已耗尽'
+  }
+  if (vm.schedule_state === 'restricted' && vm.restriction_text?.trim()) {
+    return vm.restriction_text.trim()
+  }
   return null
 }

@@ -17,6 +17,8 @@ import {
 } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope } from './tool-result-prune-cache.mjs'
 import {
+  isContentPolicyErrorCode,
+  isUpstreamRefusal,
   refusalAuditIdentity,
   refusalGuardPolicy,
   refusalPreview,
@@ -3104,10 +3106,23 @@ export function createHandleProtocol(deps) {
       let apiFinalConvertedBody = ctx.body
       let result = null
 
+      const isApiContentPolicyFailure = (r) => {
+        if (!r || r.ok) return false
+        if (isUpstreamRefusal(r, { message: r?.upstreamError?.message })) return true
+        return [
+          r?.upstreamError?.code,
+          r?.upstreamError?.type,
+          r?.body?.error?.code,
+          r?.body?.error?.upstream_code,
+          r?.body?.error?.type,
+        ].some(isContentPolicyErrorCode)
+      }
+
       const isRetryableApiFailure = (r) => {
         if (!r || r.ok || res.headersSent || clientAbort.signal.aborted) return false
         const st = Number(r.upstreamStatus ?? r.status) || 0
-        if (st === 0 || st === 408 || st === 429 || st === 529) return true
+        if (st === 0 || st === 401 || st === 408 || st === 429 || st === 529) return true
+        if (st === 403) return !isApiContentPolicyFailure(r)
         return st >= 500 && st < 600
       }
 
@@ -3299,8 +3314,8 @@ export function createHandleProtocol(deps) {
           }
 
           const failStatus = Number(result?.upstreamStatus ?? result?.status) || 0
-          const failCode = String(result?.body?.error?.code || 'upstream_error')
-          const failMsg = String(result?.body?.error?.message || '').slice(0, 300)
+          const failCode = String(result?.upstreamError?.code || result?.body?.error?.code || 'upstream_error')
+          const failMsg = String(result?.upstreamError?.message || result?.body?.error?.message || '').slice(0, 300)
           const failureReport = {
             http_status: failStatus,
             error_class: classifyErrorClass({
@@ -3311,6 +3326,23 @@ export function createHandleProtocol(deps) {
             }),
             error_signature: failCode.slice(0, 128),
             ...(failMsg ? { error_message: failMsg } : {}),
+          }
+
+          if (
+            (failStatus === 401 || (failStatus === 403 && !isApiContentPolicyFailure(result))) &&
+            activeApiSelection?.key?.id &&
+            !activeApiSelection?.endpoint?.disable_cooling &&
+            typeof apiEndpointStore?.setKeyCooldown === 'function'
+          ) {
+            const retry = Number(result?.headers?.['retry-after'])
+            const delaySec = Number.isFinite(retry) && retry > 0 ? retry : 60
+            const coolUntil = new Date(Date.now() + delaySec * 1000).toISOString()
+            try {
+              apiEndpointStore.setKeyCooldown(activeApiSelection.key.id, coolUntil)
+            } catch {}
+            if (typeof apiScheduler?.reload === 'function' && typeof apiEndpointStore?.listRaw === 'function') {
+              apiScheduler.reload(apiEndpointStore.listRaw())
+            }
           }
 
           if (!isRetryableApiFailure(result) || apiAttempts > apiMaxSwitches) {
