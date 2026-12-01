@@ -541,3 +541,95 @@ test('failed_only filter matches committed HTTP 200 failed terminals without alt
   // Combining status_code=200 + failed_only isolates committed 200 streaming failures.
   assert.deepEqual(ids({ status_code: '200', failed_only: true }), [rows[2].id, rows[3].id, rows[4].id].sort())
 })
+
+test('account_id and model filters use two-branch UNION ALL without duplicates across keyset pages', () => {
+  const db = freshDb()
+  const rows = seed(db, [
+    { account_id: 'acc-a', final_account_id: 'acc-a', model: 'claude-opus-4', requested_model: 'claude-opus-4' },
+    { account_id: 'acc-b', final_account_id: 'acc-a', model: 'claude-sonnet-4', requested_model: 'opus-alias' },
+    { account_id: null, final_account_id: 'acc-a', model: 'opus-alias', requested_model: 'opus-alias' },
+    { account_id: 'acc-a', final_account_id: null, model: 'claude-haiku-4', requested_model: 'haiku' },
+    { account_id: 'acc-b', final_account_id: 'acc-b', model: 'claude-haiku-4', requested_model: 'haiku' },
+  ])
+  const sqls = []
+  const spyDb = {
+    prepare(sql) {
+      sqls.push(String(sql))
+      return db.prepare(sql)
+    },
+  }
+  const view = new UsageLogsView(spyDb)
+  const accAll = pageAll(view, { account_id: 'acc-a', limit: 2 })
+  assert.deepEqual(
+    accAll.seen.map((r) => r.id),
+    [rows[3].id, rows[2].id, rows[1].id, rows[0].id],
+  )
+  assert.ok(
+    sqls.some((s) => /\bUNION ALL\b/i.test(s) && /account_id = \?/.test(s) && /final_account_id = \?/.test(s)),
+    'account_id filter must use two-branch UNION ALL top-N query',
+  )
+
+  sqls.length = 0
+  const modelAll = pageAll(view, { model: 'opus-alias', limit: 1 })
+  assert.deepEqual(
+    modelAll.seen.map((r) => r.id),
+    [rows[2].id, rows[1].id],
+  )
+  assert.ok(
+    sqls.some((s) => /\bUNION ALL\b/i.test(s) && /model = \?/.test(s) && /requested_model = \?/.test(s)),
+    'model filter must use two-branch UNION ALL top-N query',
+  )
+})
+
+test('listBatchAsync deduplicates live entries against PG page before filtering and name lookup', async () => {
+  const db = freshDb()
+  const [persisted] = seed(db, [{ account_id: 'acc-a', user_id: 'u1', api_key_id: 'k1', status: 200 }])
+  const liveLogs = {
+    async listLiveAndRecent() {
+      return [
+        // Duplicate of persisted PG row with an extra user_id that should never be looked up or kept
+        {
+          request_id: persisted.request_id,
+          created_at: persisted.created_at,
+          user_id: 'u-duplicate-ghost',
+          status: 200,
+          in_flight: false,
+        },
+        // Genuinely new in-flight entry
+        {
+          request_id: 'req-live-only',
+          created_at: new Date(Date.parse(persisted.created_at) + 5000).toISOString(),
+          user_id: 'u2',
+          api_key_id: 'k2',
+          vm_id: 'vm-b',
+          account_id: 'acc-b',
+          in_flight: true,
+          _live: { phase: 'streaming', started_at: Date.parse(persisted.created_at) + 5000, vm_id: 'vm-b' },
+        },
+      ]
+    },
+  }
+  const lookedUpUsers = []
+  const fakeCache = {
+    liveLogs,
+    entity: {
+      async getEntityNames(_domain, ids, loader) {
+        if (_domain === 'users') lookedUpUsers.push(...ids)
+        return loader(ids)
+      },
+    },
+  }
+  const view = new UsageLogsView(db, { cache: fakeCache })
+  const res = await view.listBatchAsync({ limit: 10 }, { cache: fakeCache })
+  assert.deepEqual(
+    res.logs.map((r) => r.requestId),
+    ['req-live-only', persisted.request_id],
+  )
+  assert.equal(res.logs[0].inFlight, true)
+  assert.equal(res.logs[1].inFlight, false)
+  assert.equal(
+    lookedUpUsers.includes('u-duplicate-ghost'),
+    false,
+    'PG-shadowed live entry must be dropped before name lookup',
+  )
+})

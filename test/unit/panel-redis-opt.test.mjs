@@ -190,10 +190,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 500,
               cache_read_tokens: 200,
               cache_creation_tokens: 100,
+              cache_creation_5m_tokens: 70,
+              cache_creation_1h_tokens: 30,
               total_cost: 5.5,
               actual_cost: 6.0,
               total_duration_ms: 10000,
               duration_count: 100,
+              total_ttft_ms: 4000,
+              ttft_count: 80,
             },
           ]
         }
@@ -218,8 +222,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 50,
               cache_read_tokens: 20,
               cache_creation_tokens: 10,
+              cache_creation_5m_tokens: 6,
+              cache_creation_1h_tokens: 4,
               cost: 0.5,
               actual_cost: 0.6,
+              total_duration_ms: 2000,
+              duration_count: 10,
+              total_ttft_ms: 800,
+              ttft_count: 10,
             },
           ]
         }
@@ -232,10 +242,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 100,
               cache_read_tokens: 40,
               cache_creation_tokens: 20,
+              cache_creation_5m_tokens: 15,
+              cache_creation_1h_tokens: 5,
               total_cost: 1.0,
               actual_cost: 1.2,
               total_duration_ms: 2000,
               duration_count: 20,
+              total_ttft_ms: 1000,
+              ttft_count: 20,
             },
           ]
         }
@@ -311,6 +325,9 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
   assert.equal(stat.totals.errors, 3)
   assert.equal(stat.totals.cost, 6.75)
   assert.equal(stat.totals.actualCost, 7.5)
+  assert.equal(stat.totals.cacheCreation5mTokens, 85)
+  assert.equal(stat.totals.cacheCreation1hTokens, 35)
+  assert.equal(stat.totals.avgTtftMs, 50)
   assert.equal(stat.series.length, 1)
   assert.equal(stat.series[0].id, 'claude-sonnet-4-5')
   assert.equal(stat.seriesTotals.s0.requests, 11)
@@ -333,6 +350,10 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
   assert.equal(lb.entries[0].id, 'claude-sonnet-4-5')
   assert.equal(lb.entries[0].totalRequests, 15)
   assert.equal(lb.entries[0].totalCost, 0.75)
+  assert.equal(lb.entries[0].cacheCreation5mTokens, 6)
+  assert.equal(lb.entries[0].cacheCreation1hTokens, 4)
+  assert.equal(lb.entries[0].avgDurationMs, 167)
+  assert.equal(lb.entries[0].avgTtftMs, 80)
 
   executed.length = 0
   const activeUsers = repo.activeUsersCount({
@@ -1424,4 +1445,220 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   const rw2Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
   assert.ok(rw2Update)
   assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
+})
+
+test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', () => {
+  const dirMain = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-main-'))
+  const dirIso = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-iso-'))
+  openDatabase({ dataDir: dirMain })
+  const isoDb = createDatabase({ dbPath: path.join(dirIso, 'iso.db') })
+  try {
+    const mainRepo = new SettingsRepo()
+    const isoRepo = new SettingsRepo(isoDb)
+    mainRepo.set('panel_theme', { mode: 'dark' })
+    isoRepo.set('panel_theme', { mode: 'light' })
+
+    let mainSelects = 0
+    const origGet = mainRepo._get.get.bind(mainRepo._get)
+    mainRepo._get.get = (...args) => {
+      mainSelects += 1
+      return origGet(...args)
+    }
+
+    const first = mainRepo.get('panel_theme')
+    assert.deepEqual(first, { mode: 'dark' })
+    first.mode = 'mutated-by-caller'
+    // Second read hits EntityCache L1 (0 DB calls) and returns an unmutated clone
+    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'dark' })
+    assert.equal(mainSelects, 1)
+
+    // Isolated DB must never read the primary DB's global EntityCache entry
+    assert.deepEqual(isoRepo.get('panel_theme'), { mode: 'light' })
+
+    // set() invalidates L1 immediately
+    mainRepo.set('panel_theme', { mode: 'system' })
+    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'system' })
+    assert.equal(mainSelects, 2)
+
+    // remove() invalidates L1 immediately and respects per-call fallback
+    mainRepo.remove('panel_theme')
+    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-a' }), { mode: 'fallback-a' })
+    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-b' }), { mode: 'fallback-b' })
+  } finally {
+    isoDb.close()
+    closeDatabase()
+    fs.rmSync(dirMain, { recursive: true, force: true })
+    fs.rmSync(dirIso, { recursive: true, force: true })
+  }
+})
+
+test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ignores non-ID VM segments, and shares dashboard/usage cache across roles', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-inv-'))
+  fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
+  openDatabase({ dataDir: path.join(dir, 'data') })
+  const cache = getCacheRuntime()
+  const invalidatedNs = []
+  const clearedVmOwnerIds = []
+  let clearedAllVmOwners = 0
+  const origInvNs = cache.dashboard.invalidateNamespaces.bind(cache.dashboard)
+  const origInvVm = cache.entity.invalidateVmOwner.bind(cache.entity)
+  const origInvVms = cache.entity.invalidateVmOwners.bind(cache.entity)
+  cache.dashboard.invalidateNamespaces = async (ns) => {
+    invalidatedNs.push([...ns])
+    return origInvNs(ns)
+  }
+  cache.entity.invalidateVmOwner = async (id) => {
+    clearedVmOwnerIds.push(id)
+    return origInvVm(id)
+  }
+  cache.entity.invalidateVmOwners = async () => {
+    clearedAllVmOwners += 1
+    return origInvVms()
+  }
+
+  let dashboardBuilds = 0
+  let usageBuilds = 0
+  const origBuildDashboard = panel.buildDashboard
+  const origBuildUsageAsync = panel.buildUsageAsync
+  try {
+    const keyStore = new ApiKeyStore({ dataDir: path.join(dir, 'data') })
+    const handle = createPanelHandler({
+      cfg: { paths: { project: dir }, limits: { max_body_bytes: 1024 * 1024 } },
+      requireAuth(req) {
+        req.panelRole = req._testAuth?.role || 'admin'
+        req.panelUser = req.panelRole === 'super' ? 'superop' : 'admin'
+        req.panelUserId = req._testAuth?.userId || 'u-admin'
+        if (req.panelRole === 'admin') req.apiKeyKind = 'master'
+        return true
+      },
+      readBody: async (req) => readBody(req, 64 * 1024).catch(() => ({})),
+      json(res, status, body) {
+        res.statusCode = status
+        res.body = body
+        return true
+      },
+      geminiPanel: async (_req, res) => {
+        res.statusCode = 200
+        res.body = { ok: true }
+        return true
+      },
+      apiKeyStore: keyStore,
+      accountQuota: { snapshot: () => ({ accounts: [] }) },
+      stickyRouter: { stats: () => ({}) },
+      routingConfig: {},
+      stats: { snapshot: () => ({}) },
+      requestLog: {
+        repo: { db: null, invalidateBillingCache() {} },
+        snapshot: () => ({}),
+      },
+      proxyPool: { list: () => [] },
+    })
+
+    // 1. Non-ID VM segment (`reconcile-fingerprints`) must clear all VM owners and include 'stats'
+    const resNonId = makeRes()
+    await handle(
+      makeReq('POST', '/api/panel/vms/reconcile-fingerprints'),
+      resNonId,
+      new URL('http://localhost/api/panel/vms/reconcile-fingerprints'),
+    )
+    assert.equal(resNonId.statusCode, 200)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats')),
+      'VM mutation must invalidate stats',
+    )
+    assert.equal(
+      clearedVmOwnerIds.includes('reconcile-fingerprints'),
+      false,
+      'non-ID segment must not be passed to invalidateVmOwner',
+    )
+    assert.ok(clearedAllVmOwners >= 1, 'non-ID VM mutation must clear all VM owners')
+
+    // 2. Gemini mutation branch must invalidate stats, overview, filter-options, and all VM owners
+    invalidatedNs.length = 0
+    clearedAllVmOwners = 0
+    const resGemini = makeRes()
+    await handle(
+      makeReq('PATCH', '/api/panel/gemini/config', { body: { telemetry_enabled: false } }),
+      resGemini,
+      new URL('http://localhost/api/panel/gemini/config'),
+    )
+    assert.equal(resGemini.statusCode, 200)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats') && ns.includes('overview') && ns.includes('filter-options')),
+      'gemini mutation must invalidate stats, overview, and filter-options',
+    )
+    assert.ok(clearedAllVmOwners >= 1, 'gemini mutation must clear VM owner cache')
+
+    // 3. API Key mutation must invalidate stats
+    invalidatedNs.length = 0
+    const resKeyCreate = makeRes()
+    await handle(
+      makeReq('POST', '/api/panel/api-keys', { body: { name: 'test-k' } }),
+      resKeyCreate,
+      new URL('http://localhost/api/panel/api-keys'),
+    )
+    assert.equal(resKeyCreate.statusCode, 201)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats')),
+      'API key mutation must invalidate stats',
+    )
+
+    // 4. Dashboard & Usage SWR keys omit `role` so admin and super share the same cached snapshot
+    const keySpy = []
+    const origSWR = cache.dashboard.getOrSetSWR.bind(cache.dashboard)
+    cache.dashboard.getOrSetSWR = async (ns, keyObj, loader, opts) => {
+      keySpy.push({ ns, keyObj })
+      if (keyObj?.ep === 'dashboard') {
+        dashboardBuilds += 1
+        return { ok: true, data: { summary: {} } }
+      }
+      if (keyObj?.ep === 'usage') {
+        usageBuilds += 1
+        return { ok: true, data: { totals: {} } }
+      }
+      return origSWR(ns, keyObj, loader, opts)
+    }
+    try {
+      await handle(
+        makeReq('GET', '/api/panel/dashboard', { auth: { role: 'admin' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/dashboard'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/dashboard', { auth: { role: 'super' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/dashboard'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/usage', { auth: { role: 'admin' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/usage'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/usage', { auth: { role: 'super' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/usage'),
+      )
+      const dashKeys = keySpy.filter((e) => e.keyObj?.ep === 'dashboard')
+      const usageKeys = keySpy.filter((e) => e.keyObj?.ep === 'usage')
+      assert.equal(dashKeys.length, 2)
+      assert.equal(usageKeys.length, 2)
+      assert.equal('role' in dashKeys[0].keyObj, false, 'dashboard cache key must omit role')
+      assert.equal('role' in usageKeys[0].keyObj, false, 'usage cache key must omit role')
+      assert.deepEqual(dashKeys[0].keyObj, dashKeys[1].keyObj)
+      assert.deepEqual(usageKeys[0].keyObj, usageKeys[1].keyObj)
+      assert.equal(dashboardBuilds, 2)
+      assert.equal(usageBuilds, 2)
+    } finally {
+      cache.dashboard.getOrSetSWR = origSWR
+    }
+  } finally {
+    void origBuildDashboard
+    void origBuildUsageAsync
+    cache.dashboard.invalidateNamespaces = origInvNs
+    cache.entity.invalidateVmOwner = origInvVm
+    cache.entity.invalidateVmOwners = origInvVms
+    closeDatabase()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -663,6 +663,212 @@ test('aligned windows keep boundary, sign, unpriced and Fable rules per row', ()
   }
 })
 
+test('ownerBilling runs a single grouped query and computes totals from items', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    seed(repo, [
+      {
+        vm_id: 'vm-a',
+        api_key_id: 'k1',
+        status: 200,
+        input_tokens: 10,
+        output_tokens: 5,
+        total_cost: 1,
+        actual_cost: 2,
+      },
+      {
+        vm_id: 'vm-a',
+        api_key_id: 'k1',
+        status: 500,
+        error_code: 'upstream_error',
+        input_tokens: 4,
+        output_tokens: 1,
+        total_cost: 0.5,
+        actual_cost: 1,
+      },
+      {
+        vm_id: null,
+        api_key_id: 'k2',
+        status: 200,
+        input_tokens: 20,
+        output_tokens: 8,
+        total_cost: 3,
+        actual_cost: null,
+      },
+    ])
+    const sqls = []
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = (sql) => {
+      sqls.push(String(sql))
+      return origPrepare(sql)
+    }
+    let billed
+    try {
+      billed = repo.ownerBilling({ groupBy: 'vm' })
+    } finally {
+      db.prepare = origPrepare
+    }
+    assert.equal(sqls.length, 1, 'ownerBilling must execute a single grouped query without a duplicate totalsSql scan')
+    assert.equal(billed.items.length, 2)
+    assert.equal(billed.totals.requests, 3)
+    assert.equal(billed.totals.ok, 2)
+    assert.equal(billed.totals.fail, 1)
+    assert.equal(billed.totals.tokens_in, 34)
+    assert.equal(billed.totals.tokens_out, 14)
+    assert.equal(billed.totals.cost_usd, 6)
+    assert.equal(billed.totals.official_cost_usd, 4.5)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('_pruneUsage archives and deletes old rows in bounded batches without losing lifetime totals', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const oldStart = Date.parse('2026-01-01T00:00:00.000Z')
+    db.exec('BEGIN')
+    for (let i = 0; i < 12; i += 1) {
+      repo.insertSummary({
+        id: `old_${String(i).padStart(3, '0')}`,
+        request_id: `req-old-${i}`,
+        created_at: new Date(oldStart + i * 1000).toISOString(),
+        account_id: 'acc-archive',
+        status: 200,
+        input_tokens: 10,
+        output_tokens: 5,
+        total_cost: 0.25,
+      })
+    }
+    repo.insertSummary({
+      id: 'new_001',
+      request_id: 'req-new-1',
+      created_at: '2026-06-01T00:00:00.000Z',
+      account_id: 'acc-archive',
+      status: 200,
+      input_tokens: 100,
+      output_tokens: 50,
+      total_cost: 5,
+    })
+    db.exec('COMMIT')
+
+    const cutoff = '2026-02-01T00:00:00.000Z'
+    const deleted = repo._pruneUsage(cutoff, { batchSize: 5 })
+    assert.equal(deleted, 12)
+    assert.equal(repo.count(), 1)
+    const archived = db
+      .prepare('SELECT total_cost, total_tokens FROM account_lifetime_usage_archive WHERE account_id = ?')
+      .get('acc-archive')
+    assert.equal(archived.total_cost, 3)
+    assert.equal(archived.total_tokens, 180)
+    assert.equal(repo._prunedThrough(), cutoff)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('windowStats orders minute buckets ascending and repriceRangeAsync uses composite keyset + id-sorted UNNEST', async () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const sqls = []
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = (sql) => {
+      sqls.push(String(sql))
+      return origPrepare(sql)
+    }
+    try {
+      repo.windowStats({ since: '2026-01-01T00:00:00.000Z', until: '2026-01-01T01:00:00.000Z' })
+    } finally {
+      db.prepare = origPrepare
+    }
+    assert.ok(
+      sqls.some((s) => /GROUP BY minute\s+ORDER BY minute ASC/i.test(s)),
+      'windowStats must explicitly ORDER BY minute ASC for PG parity',
+    )
+
+    // Verify PG repriceRangeAsync path uses (created_at, id) keyset, id-sorted UNNEST UPDATE, and resets watermark.
+    const pgQueries = []
+    const fakePgDb = {
+      engine: 'postgres',
+      prepare: (s) => db.prepare(s),
+    }
+    const pgRepo = new UsageLogsRepo(fakePgDb)
+    const fakePool = {
+      async query(sql, params = []) {
+        const text = String(sql)
+        pgQueries.push({ sql: text, params })
+        if (/SELECT id, created_at, model/i.test(text)) {
+          return {
+            rows: [
+              {
+                id: 'log-z',
+                created_at: '2026-06-01T10:02:00.000Z',
+                model: 'claude-sonnet-4-5',
+                upstream_model: 'claude-sonnet-4-5',
+                requested_model: 'claude-sonnet-4-5',
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_creation_5m_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                web_search_requests: 0,
+                total_cost: 0,
+                pricing_model: null,
+              },
+              {
+                id: 'log-a',
+                created_at: '2026-06-01T10:01:00.000Z',
+                model: 'claude-sonnet-4-5',
+                upstream_model: 'claude-sonnet-4-5',
+                requested_model: 'claude-sonnet-4-5',
+                input_tokens: 2000,
+                output_tokens: 1000,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_creation_5m_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                web_search_requests: 0,
+                total_cost: 0,
+                pricing_model: null,
+              },
+            ],
+          }
+        }
+        return { rows: [], rowCount: 1 }
+      },
+      async connect() {
+        return {
+          async query(sql, params = []) {
+            pgQueries.push({ sql: String(sql), params })
+            return { rows: [{ locked: false }], rowCount: 1 }
+          },
+          release() {},
+        }
+      },
+    }
+    const res = await pgRepo.repriceRangeAsync({
+      since: '2026-06-01T10:00:00.000Z',
+      until: '2026-06-01T11:00:00.000Z',
+      pgPool: fakePool,
+      awaitAggregation: true,
+    })
+    assert.equal(res.rows, 2)
+    assert.equal(res.changed, 2)
+    const selectQ = pgQueries.find((q) => /SELECT id, created_at, model/i.test(q.sql))
+    const updateQ = pgQueries.find((q) => /UPDATE usage_logs AS u/i.test(q.sql))
+    const wmQ = pgQueries.find((q) => /UPDATE usage_dashboard_aggregation_watermark/i.test(q.sql))
+    assert.ok(selectQ && /ORDER BY created_at DESC, id DESC/i.test(selectQ.sql))
+    assert.ok(updateQ && /FROM UNNEST\(/i.test(updateQ.sql))
+    assert.deepEqual(updateQ.params[0], ['log-a', 'log-z'], 'UNNEST UPDATE ids must be sorted ascending')
+    assert.ok(wmQ, 'repriceRangeAsync must rewind dashboard aggregation watermark')
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async () => {
   const { dir, db, repo } = freshDb()
   try {
