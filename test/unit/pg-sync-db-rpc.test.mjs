@@ -162,6 +162,48 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
     }
   })
 
+  it('sends best-effort rollback with destroyClient when an in-transaction query times out', async () => {
+    const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
+      if (!globalThis.__events) globalThis.__events = []
+      globalThis.__events.push({ op: msg.op, destroyClient: Boolean(msg.destroyClient) })
+      if (msg.op === 'begin') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
+        return
+      }
+      if (msg.sql === 'SLOW_IN_TX') {
+        await new Promise((r) => setTimeout(r, 150))
+        reply(msg.sab, { id: msg.id, ok: true, result: { stale: true } })
+        return
+      }
+      if (msg.op === 'rollback') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      reply(msg.sab, { id: msg.id, ok: true, result: { events: [...globalThis.__events] } })
+    }`)
+    const db = new PgSyncDb({ worker, port, ownsWorker: true, rpcTimeoutMs: 70 })
+    try {
+      db.exec('BEGIN')
+      assert.equal(db.isTransaction, true)
+      assert.throws(
+        () => db.prepare('SLOW_IN_TX').get(),
+        (err) => err?.code === 'PG_SYNC_TIMEOUT',
+      )
+      assert.equal(db.isTransaction, false, 'in-transaction timeout must clear local tx flag')
+
+      db._rpcTimeoutMs = 2_000
+      const res = db.prepare('SELECT 1').get()
+      assert.deepEqual(res.events, [
+        { op: 'begin', destroyClient: false },
+        { op: 'get', destroyClient: false },
+        { op: 'rollback', destroyClient: true },
+        { op: 'get', destroyClient: false },
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
   it('surfaces worker errors cleanly and rejects queries after unexpected worker exit', async () => {
     const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
       if (msg.sql === 'FAIL_SQL') {

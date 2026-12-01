@@ -144,10 +144,15 @@ test('Redis 8 L1+L2 hits, Lua atomic billing deduction, ZSET TIME concurrency sl
   }
 })
 
-test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled', { skip: !PG_URL }, async () => {
-  const pool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 4 })
+test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled and self-heals on disconnect', {
+  skip: !PG_URL,
+}, async () => {
+  const pool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 6 })
   const clientA = new MultiTierCacheClient({ redisConfig: null })
-  const clientB = new MultiTierCacheClient({ redisConfig: null })
+  const clientB = new MultiTierCacheClient({
+    redisConfig: null,
+    cacheConfig: { disabled: false, l1MaxItems: 256, defaultTtlMs: 30_000, pgNotifyRetryBaseMs: 50 },
+  })
   try {
     await clientA.connect({ pgPool: pool })
     await clientB.connect({ pgPool: pool })
@@ -167,6 +172,40 @@ test('PG LISTEN/NOTIFY cross-instance invalidation works when Redis is disabled'
       await sleep(25)
     }
     assert.equal(evicted, true, 'Client B L1 must be evicted via PG LISTEN/NOTIFY')
+
+    // Terminate Client B's PG backend session and verify automatic release(true) + backoff reconnect
+    const pidRes = await clientB.pgNotifyClient.query('SELECT pg_backend_pid() AS pid')
+    const oldPid = Number(pidRes.rows?.[0]?.pid)
+    assert.ok(oldPid > 0)
+    await pool.query('SELECT pg_terminate_backend($1)', [oldPid])
+
+    let reconnected = false
+    for (let i = 0; i < 60; i += 1) {
+      if (clientB.pgNotifyClient) {
+        try {
+          const nextPid = Number((await clientB.pgNotifyClient.query('SELECT pg_backend_pid() AS pid')).rows?.[0]?.pid)
+          if (nextPid > 0 && nextPid !== oldPid) {
+            reconnected = true
+            break
+          }
+        } catch {}
+      }
+      await sleep(50)
+    }
+    assert.equal(reconnected, true, 'Client B pgNotifyClient must reconnect with a fresh PG backend after termination')
+
+    // Cross-instance invalidation works again after reconnect
+    clientB.setL1('notify:key2', { v: 2 }, 30_000)
+    await clientA.invalidate({ keys: ['notify:key2'] })
+    let evictedAfterReconnect = false
+    for (let i = 0; i < 30; i += 1) {
+      if (!clientB.getL1('notify:key2').hit) {
+        evictedAfterReconnect = true
+        break
+      }
+      await sleep(25)
+    }
+    assert.equal(evictedAfterReconnect, true, 'Client B L1 must receive PG NOTIFY again after automatic reconnect')
   } finally {
     await clientA.close()
     await clientB.close()

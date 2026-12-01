@@ -321,11 +321,21 @@ export class PgSyncDb {
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
         this._timeouts += 1
-        if (op === 'begin') {
-          // Best-effort async rollback so a late-completing BEGIN cannot leak state.txClient.
+        if (op === 'begin' || this._inTransaction) {
+          // Best-effort async rollback so a late-completing BEGIN or timed-out
+          // in-transaction query cannot leave state.txClient pinned in a broken tx.
+          this._inTransaction = false
+          this._txMutatedTables.clear()
           try {
             const rollbackId = ++this._seq
-            this._port.postMessage({ id: rollbackId, op: 'rollback', sql: '', params: [], sab: this._sab })
+            this._port.postMessage({
+              id: rollbackId,
+              op: 'rollback',
+              sql: '',
+              params: [],
+              destroyClient: true,
+              sab: this._sab,
+            })
           } catch {}
         }
         throw Object.assign(new Error(`pg-sync-worker timed out after ${this._rpcTimeoutMs}ms for op=${op}`), {

@@ -312,10 +312,13 @@ export class BillingCache {
     const merged = new Map()
 
     if (this.cache?.hasRedis) {
+      let dirtyRedisKey = null
+      let poppedKeyIds = []
       try {
-        const dirtyRedisKey = this.cache.redisKey(DIRTY_SET_KEY)
+        dirtyRedisKey = this.cache.redisKey(DIRTY_SET_KEY)
         const popped = await this.cache.redis.spop(dirtyRedisKey, limit)
         const keyIds = Array.isArray(popped) ? popped.filter(Boolean).map(String) : popped ? [String(popped)] : []
+        poppedKeyIds = keyIds
 
         if (keyIds.length > 0) {
           const pipe = this.cache.redis.pipeline()
@@ -330,20 +333,33 @@ export class BillingCache {
             }
           }
           const results = await pipe.exec()
+          const failedKeyIds = []
           if (Array.isArray(results)) {
             for (let i = 0; i < keyIds.length; i += 1) {
               const idx = canPipeEval ? i : i * 2
               const [err, raw] = results[idx] || []
-              if (err) continue
+              if (err) {
+                failedKeyIds.push(keyIds[i])
+                continue
+              }
               const parsed = parseRedisHashReply(raw)
               if (parsed && isNonEmptyUsageDelta(parsed)) {
                 merged.set(keyIds[i], { keyId: keyIds[i], ...parsed })
               }
             }
+          } else {
+            failedKeyIds.push(...keyIds)
           }
+          if (failedKeyIds.length > 0 && typeof this.cache.redis.sadd === 'function') {
+            await this.cache.redis.sadd(dirtyRedisKey, ...failedKeyIds).catch(() => {})
+          }
+          poppedKeyIds = []
         }
       } catch {
         this.cache.l2Errors += 1
+        if (dirtyRedisKey && poppedKeyIds.length > 0 && typeof this.cache.redis?.sadd === 'function') {
+          await this.cache.redis.sadd(dirtyRedisKey, ...poppedKeyIds).catch(() => {})
+        }
       }
     }
 

@@ -1196,3 +1196,196 @@ test('SchedulerSnapshotCache & SchedulerCache: L1 fresh hit, non-blocking SWR si
   await clientA.close()
   await clientB.close()
 })
+
+test('cache runtime onInvalidate clears peer dashboard snapshotCache for dash:* sub-prefixes and dash: root', async () => {
+  await closeCacheRuntime()
+  const runtime = await initCacheRuntime({ redisConfig: null })
+  try {
+    const dash = runtime.dashboard
+    let statsLoads = 0
+    let overviewLoads = 0
+    await dash.getOrLoadSnapshot('stats', { range: 'today' }, async () => ({ v: ++statsLoads }))
+    await dash.getOrLoadSnapshot('stats-filtered', { owner: 'u1' }, async () => ({ v: ++statsLoads }))
+    await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({ v: ++overviewLoads }))
+
+    // Simulate remote broadcast from another instance for dash:stats: and dash:stats-filtered:
+    runtime.client._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: 'remote-peer-node',
+        keys: [],
+        prefixes: ['dash:stats:', 'dash:stats-filtered:'],
+      }),
+    )
+
+    const statsAfter = await dash.getOrLoadSnapshot('stats', { range: 'today' }, async () => ({ v: ++statsLoads }))
+    assert.equal(statsAfter.hit, false, 'dash:stats: broadcast must evict peer stats snapshotCache entry')
+    const filteredAfter = await dash.getOrLoadSnapshot('stats-filtered', { owner: 'u1' }, async () => ({
+      v: ++statsLoads,
+    }))
+    assert.equal(filteredAfter.hit, false, 'dash:stats-filtered: broadcast must evict peer stats-filtered entry')
+    const overviewAfter = await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({
+      v: ++overviewLoads,
+    }))
+    assert.equal(overviewAfter.hit, true, 'unrelated overview snapshot must remain cached')
+
+    // Root dash: broadcast clears all snapshotCache entries
+    runtime.client._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: 'remote-peer-node',
+        keys: [],
+        prefixes: ['dash:'],
+      }),
+    )
+    const overviewAfterRoot = await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({
+      v: ++overviewLoads,
+    }))
+    assert.equal(overviewAfterRoot.hit, false, 'dash: root broadcast must clear all peer snapshotCache entries')
+  } finally {
+    await closeCacheRuntime()
+  }
+})
+
+test('DashboardCache namespace aliases include panel-totals, ops-window, and stats-filtered', async () => {
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  const dash = new DashboardCache(client)
+  const seenPrefixes = []
+  client.onInvalidate((ev) => {
+    if (Array.isArray(ev?.prefixes)) seenPrefixes.push(...ev.prefixes)
+  })
+  try {
+    await dash.invalidateNamespace('stats')
+    assert.ok(seenPrefixes.includes('dash:stats:'))
+    assert.ok(seenPrefixes.includes('dash:stats-filtered:'))
+
+    seenPrefixes.length = 0
+    await dash.invalidateNamespace('panel')
+    assert.ok(seenPrefixes.includes('dash:panel:'))
+    assert.ok(seenPrefixes.includes('dash:panel-totals:'))
+    assert.ok(seenPrefixes.includes('dash:ops-window:'))
+  } finally {
+    await client.close()
+  }
+})
+
+test('MultiTierCacheClient evalLua uses EVALSHA with NOSCRIPT fallback and pgNotify reconnects after error/end', async () => {
+  // 1. EVALSHA + NOSCRIPT fallback
+  const evalshaCalls = []
+  const evalCalls = []
+  const loadedShas = new Set()
+  const fakeRedis = {
+    async evalsha(sha, numKeys, ...rest) {
+      evalshaCalls.push(sha)
+      if (!loadedShas.has(sha)) throw new Error('NOSCRIPT No matching script. Please use EVAL.')
+      return `sha:${numKeys}:${rest.join(',')}`
+    },
+    async eval(script, numKeys, ...rest) {
+      evalCalls.push(script)
+      const sha = evalshaCalls[evalshaCalls.length - 1]
+      if (sha) loadedShas.add(sha)
+      return `eval:${numKeys}:${rest.join(',')}`
+    },
+    async quit() {},
+    disconnect() {},
+  }
+  const luaClient = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), fakeRedis)
+  try {
+    const r1 = await luaClient.evalLua('return ARGV[1]', ['k1'], ['v1'])
+    assert.match(r1, /^eval:1:vm2api:k1,v1$/)
+    assert.equal(evalshaCalls.length, 1)
+    assert.equal(evalCalls.length, 1)
+
+    const r2 = await luaClient.evalLua('return ARGV[1]', ['k1'], ['v2'])
+    assert.match(r2, /^sha:1:vm2api:k1,v2$/)
+    assert.equal(evalshaCalls.length, 2)
+    assert.equal(evalCalls.length, 1, 'second invocation must hit EVALSHA without resending script')
+  } finally {
+    await luaClient.close()
+  }
+
+  // 2. pgNotify error/end calls release(true) once and reconnects with backoff
+  const clients = []
+  const fakePool = {
+    async connect() {
+      const listeners = new Map()
+      const c = {
+        releasedArgs: [],
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, [])
+          listeners.get(ev).push(fn)
+        },
+        emit(ev, arg) {
+          for (const fn of listeners.get(ev) || []) fn(arg)
+        },
+        async query() {
+          return { rows: [] }
+        },
+        release(destroy) {
+          c.releasedArgs.push(destroy)
+        },
+      }
+      clients.push(c)
+      return c
+    },
+  }
+  const pgClient = new MultiTierCacheClient({
+    redisConfig: null,
+    cacheConfig: { disabled: false, l1MaxItems: 64, defaultTtlMs: 30_000, pgNotifyRetryBaseMs: 20 },
+  })
+  try {
+    await pgClient.connect({ pgPool: fakePool })
+    assert.equal(clients.length, 1)
+    assert.equal(pgClient.stats().mode, 'l1+pg_notify')
+
+    // Emit error followed by end: must call release(true) exactly once and schedule reconnect
+    clients[0].emit('error', new Error('connection terminated'))
+    clients[0].emit('end')
+    assert.deepEqual(clients[0].releasedArgs, [true])
+    assert.equal(pgClient.pgNotifyClient, null)
+
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(clients.length, 2, 'pgNotify listener must reconnect automatically after disconnect')
+    assert.equal(pgClient.pgNotifyClient, clients[1])
+    assert.equal(pgClient.stats().mode, 'l1+pg_notify')
+  } finally {
+    await pgClient.close()
+  }
+})
+
+test('BillingCache.popDirtyKeyUsage re-adds popped keyIds to DIRTY_SET_KEY if pipeline exec fails', async () => {
+  const dirtySet = new Set(['k_a', 'k_b'])
+  const saddCalls = []
+  const failingRedis = {
+    async spop(_key, _limit) {
+      const out = [...dirtySet]
+      dirtySet.clear()
+      return out
+    },
+    async sadd(_key, ...members) {
+      saddCalls.push(members)
+      for (const m of members) dirtySet.add(m)
+      return members.length
+    },
+    pipeline() {
+      return {
+        eval() {
+          return this
+        },
+        async exec() {
+          throw new Error('redis pipeline timeout')
+        },
+      }
+    },
+    async quit() {},
+    disconnect() {},
+  }
+  const client = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), failingRedis)
+  const billing = new BillingCache(client)
+  try {
+    const entries = await billing.popDirtyKeyUsage(100)
+    assert.deepEqual(entries, [])
+    assert.equal(saddCalls.length, 1)
+    assert.deepEqual([...dirtySet].sort(), ['k_a', 'k_b'])
+  } finally {
+    await client.close()
+  }
+})

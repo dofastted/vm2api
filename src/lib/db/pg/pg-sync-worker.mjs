@@ -103,10 +103,14 @@ async function handlePortMessage(port, state, msg) {
       if (state.txClient) {
         const client = state.txClient
         state.txClient = null
+        let commitFailed = false
         try {
           await client.query('COMMIT')
+        } catch (err) {
+          commitFailed = true
+          throw err
         } finally {
-          client.release()
+          client.release(commitFailed)
         }
       }
       reply({ id, ok: true, result: { inTransaction: false } })
@@ -117,11 +121,13 @@ async function handlePortMessage(port, state, msg) {
       if (state.txClient) {
         const client = state.txClient
         state.txClient = null
+        let rollbackFailed = false
         try {
           await client.query('ROLLBACK')
         } catch {
+          rollbackFailed = true
         } finally {
-          client.release()
+          client.release(Boolean(msg.destroyClient) || rollbackFailed)
         }
       }
       reply({ id, ok: true, result: { inTransaction: false } })
@@ -148,10 +154,14 @@ async function handlePortMessage(port, state, msg) {
           if (state.txClient) {
             const client = state.txClient
             state.txClient = null
+            let commitFailed = false
             try {
               await client.query('COMMIT')
+            } catch (err) {
+              commitFailed = true
+              throw err
             } finally {
-              client.release()
+              client.release(commitFailed)
             }
           }
           continue
@@ -160,11 +170,13 @@ async function handlePortMessage(port, state, msg) {
           if (state.txClient) {
             const client = state.txClient
             state.txClient = null
+            let rollbackFailed = false
             try {
               await client.query('ROLLBACK')
             } catch {
+              rollbackFailed = true
             } finally {
-              client.release()
+              client.release(rollbackFailed)
             }
           }
           continue

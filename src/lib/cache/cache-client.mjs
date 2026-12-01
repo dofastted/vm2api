@@ -310,6 +310,11 @@ export class MultiTierCacheClient {
     this._epochs = new Map() // prefix -> { epoch: number, syncedAt: number }
     this._epochSyncTtlMs = EPOCH_SYNC_TTL_MS
     this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
+    this._luaShaCache = new Map() // script -> sha1 hex
+    this._pgNotifyReconnectTimer = null
+    this._pgNotifyReconnectAttempt = 0
+    this._pgNotifyConnecting = false
+    this._pgNotifyRetryBaseMs = Math.max(10, Number(this.cacheConfig.pgNotifyRetryBaseMs) || 1_000)
     this._closed = false
   }
 
@@ -359,6 +364,8 @@ export class MultiTierCacheClient {
   }
 
   async _connectRedis() {
+    let client = null
+    let sub = null
     try {
       const opts = {
         connectTimeout: this.redisConfig.connectTimeout ?? 3_000,
@@ -368,7 +375,7 @@ export class MultiTierCacheClient {
         lazyConnect: true,
         retryStrategy: (times) => Math.min(times * 500, 15_000),
       }
-      const client = this.redisConfig.url
+      client = this.redisConfig.url
         ? new Redis(this.redisConfig.url, opts)
         : new Redis({
             host: this.redisConfig.host,
@@ -403,7 +410,7 @@ export class MultiTierCacheClient {
       this._resetEpochSyncTimestamps()
 
       // Dedicated Pub/Sub subscriber for cross-instance invalidation
-      const sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
+      sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
       sub.on('ready', () => {
         this.redisSubReady = true
         this._resetEpochSyncTimestamps()
@@ -428,26 +435,97 @@ export class MultiTierCacheClient {
       this.redisReady = false
       this.redisSubReady = false
       this.l2Errors += 1
+      if (sub) {
+        try {
+          sub.disconnect()
+        } catch {}
+      }
+      if (client) {
+        try {
+          client.disconnect()
+        } catch {}
+      }
+      if (this.redisSub === sub) this.redisSub = null
+      if (this.redis === client) this.redis = null
       console.warn('[cache:redis] unavailable, running in L1-only mode:', err?.message || err)
     }
   }
 
+  _schedulePgNotifyReconnect() {
+    if (this._closed || this.hasRedis || !this.pgPool || this.pgNotifyClient || this._pgNotifyReconnectTimer) {
+      return
+    }
+    this._pgNotifyReconnectAttempt += 1
+    const delay = Math.min(30_000, this._pgNotifyRetryBaseMs * 2 ** (this._pgNotifyReconnectAttempt - 1))
+    this._pgNotifyReconnectTimer = setTimeout(() => {
+      this._pgNotifyReconnectTimer = null
+      if (this._closed || this.hasRedis || !this.pgPool || this.pgNotifyClient) return
+      void this._connectPgNotify()
+    }, delay)
+    this._pgNotifyReconnectTimer.unref?.()
+  }
+
   async _connectPgNotify() {
-    if (!this.pgPool) return
-    try {
-      const client = await this.pgPool.connect()
-      client.on('error', () => {
+    if (this._closed || !this.pgPool || this.pgNotifyClient || this._pgNotifyConnecting) return
+    this._pgNotifyConnecting = true
+    let client = null
+    let released = false
+    const releaseBroken = (c) => {
+      if (!c || released) return
+      released = true
+      if (this.pgNotifyClient === c) {
         this.pgNotifyClient = null
-      })
+      }
+      try {
+        c.release(true)
+      } catch {}
+    }
+    try {
+      client = await this.pgPool.connect()
+      if (this._closed || this.hasRedis) {
+        released = true
+        try {
+          client.release()
+        } catch {}
+        return
+      }
+      const onDisconnect = () => {
+        if (this.pgNotifyClient !== client) return
+        releaseBroken(client)
+        if (!this._closed && !this.hasRedis) {
+          this._schedulePgNotifyReconnect()
+        }
+      }
+      client.on('error', onDisconnect)
+      client.on('end', onDisconnect)
       client.on('notification', (msg) => {
         if (msg?.channel === NOTIFY_CHANNEL && msg.payload) {
           this._handleRemoteInvalidation(msg.payload)
         }
       })
       await client.query(`LISTEN ${NOTIFY_CHANNEL}`)
+      if (this._closed || this.hasRedis) {
+        released = true
+        try {
+          await client.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
+        } catch {}
+        try {
+          client.release()
+        } catch {}
+        return
+      }
       this.pgNotifyClient = client
+      this._pgNotifyReconnectAttempt = 0
     } catch (err) {
-      console.warn('[cache:pg-notify] listener unavailable:', err?.message || err)
+      if (client) releaseBroken(client)
+      if (!this._closed) {
+        console.warn('[cache:pg-notify] listener unavailable:', err?.message || err)
+        if (!this.hasRedis) {
+          this._schedulePgNotifyReconnect()
+        }
+      }
+    } finally {
+      this._pgNotifyConnecting = false
     }
   }
 
@@ -991,12 +1069,34 @@ export class MultiTierCacheClient {
     }
   }
 
-  /** Execute a Redis Lua script when Redis is ready; returns null when Redis is unavailable. */
+  _scriptSha(script) {
+    let sha = this._luaShaCache.get(script)
+    if (!sha) {
+      sha = crypto.createHash('sha1').update(script).digest('hex')
+      if (this._luaShaCache.size >= 64) this._luaShaCache.clear()
+      this._luaShaCache.set(script, sha)
+    }
+    return sha
+  }
+
+  async _execLua(script, resolvedKeys, args) {
+    if (typeof this.redis.evalsha === 'function') {
+      const sha = this._scriptSha(script)
+      try {
+        return await this.redis.evalsha(sha, resolvedKeys.length, ...resolvedKeys, ...args)
+      } catch (err) {
+        if (!/NOSCRIPT/i.test(String(err?.message || ''))) throw err
+      }
+    }
+    return await this.redis.eval(script, resolvedKeys.length, ...resolvedKeys, ...args)
+  }
+
+  /** Execute a Redis Lua script when Redis is ready (EVALSHA with NOSCRIPT fallback); returns null when unavailable. */
   async evalLua(script, keys = [], args = []) {
     if (!this.hasRedis) return null
     try {
       const prefixed = keys.map((k) => this._redisKey(k))
-      return await this.redis.eval(script, prefixed.length, ...prefixed, ...args)
+      return await this._execLua(script, prefixed, args)
     } catch {
       this.l2Errors += 1
       return null
@@ -1008,7 +1108,7 @@ export class MultiTierCacheClient {
     if (!this.hasRedis) return null
     try {
       const resolved = await Promise.all(keys.map((k) => this.resolveRedisKey(k, prefixes)))
-      return await this.redis.eval(script, resolved.length, ...resolved, ...args)
+      return await this._execLua(script, resolved, args)
     } catch {
       this.l2Errors += 1
       return null
@@ -1175,6 +1275,10 @@ export class MultiTierCacheClient {
 
   async close() {
     this._closed = true
+    if (this._pgNotifyReconnectTimer) {
+      clearTimeout(this._pgNotifyReconnectTimer)
+      this._pgNotifyReconnectTimer = null
+    }
     this.l1.clear()
     this.inflight.clear()
     this.swrRefreshing.clear()
@@ -1202,13 +1306,14 @@ export class MultiTierCacheClient {
     }
     this.redisReady = false
     if (this.pgNotifyClient) {
-      try {
-        await this.pgNotifyClient.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
-      } catch {}
-      try {
-        this.pgNotifyClient.release()
-      } catch {}
+      const notifyClient = this.pgNotifyClient
       this.pgNotifyClient = null
+      try {
+        await notifyClient.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
+      } catch {}
+      try {
+        notifyClient.release()
+      } catch {}
     }
   }
 }

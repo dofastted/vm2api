@@ -14,6 +14,7 @@ const MAX_MAX_OPEN_CONNS = 200
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
+const DEFAULT_IDLE_TX_TIMEOUT_MS = 30_000
 
 function parseIntClamped(raw, fallback, min, max) {
   if (raw == null || raw === '') return fallback
@@ -94,11 +95,19 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     0,
     600_000,
   )
+  const idleInTransactionSessionTimeoutMs = parseIntClamped(
+    pgConfig?.idleInTransactionSessionTimeoutMs ?? env.VM2API_DB_IDLE_TX_TIMEOUT_MS,
+    DEFAULT_IDLE_TX_TIMEOUT_MS,
+    0,
+    600_000,
+  )
   const applicationName = String(pgConfig?.application_name || env.VM2API_DB_APP_NAME || 'vm2api').trim()
 
   // Split pool budget between main async pool and sync-compat worker pool.
-  const asyncPoolMax = Math.max(2, Math.floor(totalMax * 0.5))
-  const syncPoolMax = Math.max(2, totalMax - asyncPoolMax)
+  // Sync worker serves at most 1 main port + 4 reader ports, so cap syncPoolMax at 6
+  // and allocate the remaining connections to the primary async pool.
+  const syncPoolMax = Math.min(Math.max(2, totalMax - 2), 6)
+  const asyncPoolMax = Math.max(2, totalMax - syncPoolMax)
 
   if (explicitUrl) {
     let parsedSslmode = null
@@ -115,6 +124,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
       idleTimeoutMillis,
       connectionTimeoutMillis,
       statementTimeoutMs,
+      idleInTransactionSessionTimeoutMs,
       application_name: applicationName,
       allowExitOnIdle: true,
     }
@@ -147,6 +157,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     idleTimeoutMillis,
     connectionTimeoutMillis,
     statementTimeoutMs,
+    idleInTransactionSessionTimeoutMs,
     application_name: applicationName,
     allowExitOnIdle: true,
   }
