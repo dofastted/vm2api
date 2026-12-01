@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.5.012 — 2026-12-01 · 本地工具排空在格式化协议上被正确识别；工具历史缓存可配置；Gemini 附件 / 错误脱敏；拒答与出口清理守卫收紧；CRAG 自动更新不再降级
+
+这一版含 10 个合并（按“不要积压 PR”的要求合成一版发出），都已在各自 PR 的验收评论里写明验证范围；没有真实流量、没有 `ph24`、没有真实浏览器的验证，逐条写在“已知边界”里。
+
+- **Gemini 本地工具排空在 Responses / Chat / Anthropic 格式化协议上被正确识别（#2435，修 #2421；报告者 @25373025863 给出了源码位置与对照数据）**：
+  - **问题**（读 issue 与源码；线上现象我没有复现）：原生 Gemini 把已排队的多个工具调用逐个交给客户端，后续“排空轮”没有新推理、usage 全零。但格式化协议的帧自带 `model`（Responses 的 `response.model`、Chat 的 `model`、Anthropic 的 `message.model`），`consumePassthroughStreamResponse` 把它当成“上游报告了模型”，而 `isLocalToolDrain` 要求没有报告模型，所以这些排空轮不被识别为本地排空。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：新增 `providerModelVersion`，只由两类上游证据设置——Gemini 原生 `modelVersion`，以及 `kin_provider_result` / 响应头里的 `model`、`reported_model`、`model_version`；`isLocalToolDrain` 改用它。`reportedModel` 的语义不变，日志里的 `response_model` / `upstream_model` 仍用它。同账号、已绑定续接、等待工具结果、有真实工具调用、全部 usage 为零这几个条件原样保留；缺失 / 不明 usage 和有真实模型证据的轮次保持原来的回退。
+  - **没有改**：报告者的第二点诉求——给下游一个“明确无新用量”的稳定语义（例如响应里的标识）——这次没有做；下游 NewAPI 是否因此不再重新估算，需要报告者在新版本上复验。`generation_ms` 口径见 #2375，不在这次改动里。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`：`npm run test:ci` 247/247；相关 112 个测试文件 2127 个用例，仅有 `origin/dev` 基线同样失败的 3 个文件（`schedule-state`、`scheduler-m0-migrations`、`scoped-intercept-session`）。新增 5 组共 67 个场景（三种格式化协议、Gemini 原生两条路径、有真实模型证据、缺失 / 未知 usage、正常回退）；Codex 做 5 轮手破，各被拦下，我没有另做手破。
+  - **已知边界**：没有真实 CRAGGemini 载荷与真实下游计量，报告者的复现脚本需要真实 Gemini 账号我没有运行；没有对全部协议和全部载荷版本做矩阵。
+- **工具调用历史缓存可配置，并在提交 / 回滚 / 缩容后重新淘汰（#2428，接管 #2409；作者 dofastted）**：
+  - **改动**：`ToolResultPruneCache` 的容量可在「设置 → 协议」的“工具调用历史”区块配置，档位 `16 / 32 / 64 / 128` MiB（`routing.compatibility.tool_result_prune_cache_mib`），保存后热生效；`preserve_pruned_tool_results` 开关一并暴露。我在作者提交之上修了一个缩容缺陷：所有会话都在途（条目被锁）时缩容，后来提交 / 回滚也不再淘汰，缓存会一直超过新预算；现在淘汰循环抽成 `evictOverBudget()`，`setMaxBytes`、`commit`（含未验证就返回的路径）与实际释放了锁的 `rollback` 之后都会调用。
+  - **默认值变化**：默认容量由 16 MiB 变为 **32 MiB**（作者有意改动，我保留）；已开启保护、未设容量的部署，预算会翻倍（约多 16 MiB 内存），我没有量化到真实部署。
+  - **验证**：容器内 `tool-result-prune-cache` 所在 3 个相关文件 91/91，`test:ci` 239/239；我独立做 3 处手破各被拦下，Codex 另做 2 处。
+  - **已知边界**：用例是内存对象加注入时钟，没有真实流量；设置页交互没有在浏览器里看。
+- **多账号错误归类 / 冷却统一的几处缺陷修复（#2434，接管 #2404；作者 dofastted）**：
+  - **改动**：普通 `invalid_grant` 允许刷新、只有明确的吊销证据才摘池（修轮换竞态里把可恢复的 401 当吊销）；200 流内收到 429 时按终态状态换号并上报；保留 `cooldown_model`（模型级冷却不再被当成账号级）；前端“恢复”按钮接到现有 recover 接口。#2404 其余的归类 / 冷却统一内容原样保留。
+  - **验证**：容器内 `test:ci` 239/239；相关 72 个文件 1529 个用例，仅 `schedule-state`、`scoped-intercept-session` 失败（基线同样失败）；Codex 做 6 处手破各被拦下，我没有另做手破。
+  - **已知边界**：没有真实上游的 `invalid_grant` 竞态与流内 429；没有在浏览器里点恢复按钮；Web 构建在 Codex 沙箱里没跑；#2411 先合入，#2404 并入最新 `dev` 后没有再整批重跑相关测试，合并后的树由 CI 覆盖。
+- **拒答检测收紧，会话封锁文案的内部字段不再出现在客户端响应里（#2431，接管 #2411；作者 dofastted）**：
+  - **改动**：上游参数错误（`API Error: unsupported stop_reason value: refusal`）不再被判为内容违规、不再触发设备处罚；保留既有 400 临时封会话规则；新文案的三项内部字段移出客户端 body，只留内部日志字段；处罚文案按实际执行的处罚生成。默认商用开关保持关闭；设置页与文案本身不动。
+  - **验证**：容器内 `test:ci` 239/239；相关 107 个文件 1934 个用例，仅基线同样失败的 3 个文件失败；Codex 做 5 处手破各被拦下。
+  - **已知边界**：真实上游里该参数错误文本是否出现是评审的推测，没有线上证据；收紧后的正则对真实拒答文本的召回没有用线上样本核对；设置页交互没有看。
+- **Gemini：503/529 原因映射、纯文本附件保留、`slot_busy` 根因脱敏，默认钉选 CRAGGemini 0.6.2（#2430，接管 #2410；作者 dofastted）**：
+  - **改动**：ACP 503/529 原因映射（`memory_pressure`、`details[].metadata.{retryable,failoverable}`）；`inlineData` 纯文本媒体解码（`text/*`、`application/json|xml|yaml`，严格 base64、2 MiB 上限、UTF-8 校验）；`slot_busy` 根因里的凭据脱敏。我修了两处：IR 构建路径（`rawResponse` 优先）上 `response` 非空时工具文本附件被丢弃的问题，以及 `sanitizeErrorSummary` 的四类脱敏（Bearer、URL 口令、API key、`sk-`）；与已合入的 #2408 `error-policy.mjs` 冲突按 dev 侧解决（等价优先级，不改 #2408）。`deploy/payload.json` 默认钉选 `payload-2026.12.01-gemini-0.6.2` 原样保留，5 个资产大小与 digest 与 release 资产逐项相等（5/5），`fetch-default-gemini.py` 输出 `Verified Gemini payload 0.6.2`，零密钥轮换。
+  - **验证**：容器内 `test:ci` 240/240，相关 16 个文件 408 个用例（容器内缺 `python3` 的 1 个文件本机重跑通过）；Codex 做 6 处手破各被拦下，我没有另做手破。
+  - **已知边界（默认钉选翻到 0.6.2）**：`ph24`、其它宿主、ARM64、Docker / KVM / custom-os 各环境都没有 0.6.2 的运行证据，授权服对 `x-crag-wrap: 2` 的处理沿用 1.5.005 的未核对状态；闭源仓 `antigravity-cli-proxy#34` 只核对到权威仓 `master` 仍是 0.6.1 提交，没有核对 #34 源码。需要退回时，把 `deploy/payload.json` 的 Gemini 钉选改回 1.5.006 随附的 0.6.1 条目再发版。`sanitizeErrorSummary` 是共享函数，正则变宽后对其它调用方的摘要有影响，我只跑了相关测试，没有逐个审计调用点。
+- **CRAG 自动更新不再降级；以 root 探测 `agy` 版本前先校验可信（#2429，接管 #2403；作者 dofastted）**：
+  - **改动**：#2403 整体对齐 v1.5 的二进制生命周期与 CRAG 钉选默认值（`Dockerfile`、`deploy/Dockerfile.arm64-control`、`deploy/install.sh`、`scripts/update-crag.mjs`、`kernel-catalog.mjs` 等 32 个文件）。我修了评审发现的两处：`update-crag.mjs` 默认及 `--latest` 保留版本更高的本地槽、集群槽和缓存，只有显式指定 tag 才允许降级；`install.sh` 探测 `agy` 版本前先验证它是常规文件、软链解析后仍在预期目录内、属主 root、不被组 / 其他人写、完整父目录链同样不可被非 root 写，不满足就不执行并按“版本未知”处理。
+  - **验证**：容器内 `test:ci` 239/239；相关 67 个文件 948 个用例，3 个基线同样失败（`egress`、`issue-1776-active-usage-reconcile`、`kernel-switch-recovery`），其余容器内失败的文件本机重跑通过；Codex 做 2 组手破各被拦下。
+  - **已知边界**：**部署行为变化**——升级时 `install.sh` 对 `agy` 的校验更严，不满足的环境会得到“版本未知”而不是探测结果；没有真实 `install.sh upgrade`（systemd、root、多槽）与 arm64 镜像的实测；#2403 里未被评审指出的 `Dockerfile`、钉选默认值等改动我没有逐行审，依赖 Codex 的只读评审与 CI。
+- **出口清理在未确认的默认根上拒绝执行，并保留系统 worker 二进制回退（#2432，接管 #2424；作者 dofastted）**：
+  - **改动**：#2424 统一 v1.5 的 `/opt/vm2api` 二进制与项目根解析（18 个文件）。我修了评审发现的两处：`vm-file.mjs` 默认项目根此前仅凭“目录存在”判定——旧部署仍在 `/opt/kin-gateway`、旁边残留空的 `/opt/vm2api` 时，`egress-maintenance sweep --apply` 会对空库“清理”；现在默认根必须有部署文件以及 `data`、`vms` 目录才算确认，无法确认就在打开数据库之前拒绝并提示用环境变量 / 参数指定；`vm-runtime.mjs` 恢复自定义根缺 worker 时的系统路径回退。
+  - **验证**：容器内 `test:ci` 239/239；相关 47 个文件 943 个用例，容器内 6 个失败在本机重跑只剩 `oauth-binary`（基线 0/1）；Codex 做 3 处手破各被拦下。
+  - **已知边界**：没有真实 Docker / KVM 出口容器与真实旧部署目录，`sweep --apply` 的拒绝只在夹具里验证；Windows / WSL 路径与完整 `install.sh upgrade` 没实测；#2424 其余 17 个文件的改动我没有逐行审。
+- **AFO：Gemini host 列表请求补传空 payload，`hostRequest` 缺 payload 时默认 `{}`（#2418；作者 dofastted）**：`panel-routes.mjs` 的 `listGeminiEnvs` 调用 `hostCall('list')` 漏传参数，`gemini/routes.mjs` 里 `JSON.stringify(undefined)` 导致 `Buffer.byteLength` 抛 `TypeError`；改为显式传 `{}` 并在 `hostRequest` / `hostStreamRequest` / `callGeminiHost` / `callGeminiHostStream` 里按 `payload ?? {}` 序列化。**已知边界**：新增回归测试只覆盖 `callGeminiHost`，撤销流式路径的默认处理后测试仍会通过；没有真实 AFO 部署与真实 Unix socket。
+- **清理前端与后端的死代码，并对齐探测来源口径（#2423、#2422；作者 dofastted）**：前端移除确认无引用的 `vm-pool-members*`、`vm-pools-card.tsx` 旧卡片、`engine-contract` 死导出等（-474 行）；后端移除 42 个零引用的导出并把文件内自用辅助函数收口为非导出，`schedule-eligibility.mjs` 的 `TEST_PROBE_SOURCES` 与前端 `vm-status.ts` 对齐（加入 `health-probe` / `kin-health-probe` 与大小写不敏感匹配），`wrap-cli-runtime.mjs` 缺模板提示文案更新。**验证**：被删符号逐个做全词引用扫描，没有真实引用；前端 `web test:ci` 98/98、`tsc -b` 无错误；后端相关 82 个文件 1407 个用例，仅基线同样失败的 `schedule-state` 失败。**已知边界**：#2423 删掉 `vm-type-visual.test.ts` 同时移除了仍在使用的优先级颜色断言，低 / 中档与非法值的颜色现在没有直接保护；#2422 的探测来源扩展对 `recordLastProbe` 保留旧记录的新行为、`trim` 都没有用例；引用扫描不覆盖运行期动态拼出来的引用。
+- 部署说明：控制面（Node）、前端（`web/`）与 `deploy/` 脚本变更，随镜像发布；`deploy/payload.json` 的 Gemini 默认钉选翻到 0.6.2（见上）；零数据库迁移、零 Rust / Go 改动、零依赖变更、零密钥轮换。`install.sh` 与 `update-crag.mjs` 的行为有变化（见 #2429）。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.011 — 2026-12-01 · 工具回放记录按会话保留，长会话不再反复重写缓存；VM 列表尾部数据列可拖拽调宽
 
 这一版含两个合并（两个功能互不相关，按“不要积压 PR”的要求合成一版发出）。
