@@ -1716,7 +1716,7 @@ for (const native of [false, true]) {
       'socks5h://192.0.2.1:1080',
     )
     assert.equal(evidence?.valid, true)
-    assert.equal(evidence.model, model)
+    assert.equal(evidence.model, 'gemini-4-neon')
   })
 }
 

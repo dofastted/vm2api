@@ -4,22 +4,58 @@ export type BetaFilter = 'all' | 'pass' | 'strip' | 'inherit'
 export type CatalogMode =
   'worker_intersect_policy' | 'worker_only' | 'policy_only'
 
+export const DEFAULT_GEMINI_EFFORT = 'low' as const
+export const GEMINI_EFFORT_ORDER = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const
+
+export type ThinkingCapabilities = {
+  supported?: boolean
+  types?: {
+    adaptive?: { supported?: boolean }
+    enabled?: { supported?: boolean }
+  }
+}
+
+export type EffortCapabilities = {
+  supported?: boolean
+  minimal?: { supported?: boolean }
+  low?: { supported?: boolean }
+  medium?: { supported?: boolean }
+  high?: { supported?: boolean }
+  xhigh?: { supported?: boolean }
+  max?: { supported?: boolean }
+}
+
 export type ModelCaps = {
   context_window?: number
   supports_1m?: boolean
   supports_adaptive?: boolean
   supports_effort?: boolean
+  supports_thinking?: boolean
   thinking_mode?: string
+  supported_efforts?: string[]
+  min_effort?: string
+  thinking?: ThinkingCapabilities
+  effort?: EffortCapabilities
 }
+
+export type ModelEffort =
+  '' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export type ModelParams = {
   on_adaptive?: string
   on_enabled?: string
   thinking_fallback_budget?: number
   max_tokens_default?: number
+  default_max_tokens?: number
   max_tokens_cap?: number
-  default_effort?:
-    '' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  default_effort?: ModelEffort
+  default_effort_pinned?: boolean
 }
 
 export type ModelBetas = {
@@ -59,6 +95,8 @@ export type ModelEntry = {
   catalog?: CatalogMeta
   expose_fast?: boolean
 }
+
+export type PolicyModel = ModelEntry
 
 export type ImageToolModel = {
   id: string
@@ -387,4 +425,85 @@ export function catalogFacts(m: ModelEntry): CatalogFacts {
     description: c.description || '',
     syncedAt: c.synced_at || '',
   }
+}
+
+const GEMINI_EFFORT_RANK = new Map<string, number>(
+  GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
+)
+
+function normalizeGeminiEffortToken(raw: string | undefined | null): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
+  return GEMINI_EFFORT_RANK.has(s) ? s : ''
+}
+
+export function sortGeminiEfforts(tiers: readonly string[]): string[] {
+  const seen = new Set<string>()
+  for (const item of tiers) {
+    const norm = normalizeGeminiEffortToken(item)
+    if (norm) seen.add(norm)
+  }
+  return [...seen].sort(
+    (a, b) =>
+      (GEMINI_EFFORT_RANK.get(a) ?? 99) - (GEMINI_EFFORT_RANK.get(b) ?? 99)
+  )
+}
+
+export function geminiSupportsEffort(m: ModelEntry): boolean {
+  const caps = m.capabilities || {}
+  if (
+    caps.supports_thinking === false ||
+    caps.supports_effort === false ||
+    caps.thinking_mode === 'none' ||
+    caps.thinking?.supported === false ||
+    caps.effort?.supported === false
+  ) {
+    return false
+  }
+  if (Array.isArray(caps.supported_efforts)) {
+    return sortGeminiEfforts(caps.supported_efforts).length > 0
+  }
+  if (caps.effort && typeof caps.effort.supported === 'boolean') {
+    return caps.effort.supported
+  }
+  return true
+}
+
+export function geminiSupportedEfforts(m: ModelEntry): string[] {
+  if (!geminiSupportsEffort(m)) return []
+  const caps = m.capabilities || {}
+  if (Array.isArray(caps.supported_efforts)) {
+    return sortGeminiEfforts(caps.supported_efforts)
+  }
+  if (caps.effort?.supported === true) {
+    const fromMap: string[] = []
+    for (const tier of GEMINI_EFFORT_ORDER) {
+      if (caps.effort[tier]?.supported === true) fromMap.push(tier)
+    }
+    if (caps.effort.max?.supported === true && !fromMap.includes('xhigh')) {
+      fromMap.push('xhigh')
+    }
+    if (fromMap.length) return sortGeminiEfforts(fromMap)
+  }
+  const fallback = ['low', 'medium', 'high']
+  const minEff = normalizeGeminiEffortToken(caps.min_effort)
+  const defEff = normalizeGeminiEffortToken(m.params?.default_effort)
+  if (minEff) fallback.push(minEff)
+  if (defEff) fallback.push(defEff)
+  return sortGeminiEfforts(fallback)
+}
+
+export function geminiDefaultEffort(m: ModelEntry): string {
+  if (!geminiSupportsEffort(m)) return 'off'
+  const raw = String(m.params?.default_effort || '')
+    .trim()
+    .toLowerCase()
+  if (raw === 'off') return 'off'
+  const norm = normalizeGeminiEffortToken(raw)
+  if (norm) return norm
+  const minEff = normalizeGeminiEffortToken(m.capabilities?.min_effort)
+  if (minEff) return minEff
+  return geminiSupportedEfforts(m)[0] || DEFAULT_GEMINI_EFFORT
 }

@@ -119,9 +119,16 @@ test('real scheduler projection supplies only quota/catalog metadata and M3 obse
   await runtime.releaseLease(gemini.lease_id, 'ok')
 })
 
-test('explicit effort reaches M3 compatibility admission on an account with only a nondefault tier', async (t) => {
+test('explicit effort reaches M3 compatibility admission on an account with tier-specific quota exhaustion', async (t) => {
   const { env, runtime, params, refresh } = await setup(t)
-  env.models = ['gemini-4-hydrogen-high']
+  env.models = ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-high']
+  env.account.quotas = [
+    {
+      model: 'gemini-4-hydrogen-low',
+      remaining_fraction: 0,
+      reset_at: new Date(Date.now() + 60_000).toISOString(),
+    },
+  ]
   await refresh()
   await runtime.syncConfigNow('test-model-change')
   const lease = await runtime.acquireNode(params({ requestedEffort: 'high', noQueue: true }))

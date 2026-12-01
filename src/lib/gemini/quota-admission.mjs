@@ -83,6 +83,8 @@ export function projectGeminiQuotaAccount(account) {
 export function summarizeGeminiQuota(account, enabledModels, now = Date.now()) {
   const catalogIndex = indexAccountModelCatalog(account)
   const models = [...new Set(list(enabledModels).filter((model) => typeof model === 'string'))]
+  const accountModels = list(account?.models).filter((model) => typeof model === 'string')
+  const candidatePool = accountModels.length ? [...new Set([...accountModels, ...models])] : models
   const at =
     typeof (account?.data_at || account?.checked_at) === 'string'
       ? Date.parse(account.data_at || account.checked_at)
@@ -96,11 +98,16 @@ export function summarizeGeminiQuota(account, enabledModels, now = Date.now()) {
         ? 'stale'
         : 'fresh'
   const states = []
+  const seenPublicIds = new Set()
   for (const raw of models) {
     const hint = catalogIndex.get(raw)
     const classified = classifyAntigravityModel(raw, hint?.provider, hint?.quota_group)
-    const resolved = resolveUpstreamModel(classified.public_id, models, { catalogIndex })
+    if (seenPublicIds.has(classified.public_id)) continue
+    const resolved = resolveUpstreamModel(classified.public_id, candidatePool, { catalogIndex })
     if (!resolved) continue
+    if (seenPublicIds.has(resolved.publicId)) continue
+    seenPublicIds.add(classified.public_id)
+    seenPublicIds.add(resolved.publicId)
     const state = evaluateGeminiQuota(account, resolved, now)
     const windows = applicableQuotaWindows(account, resolved)
     // Admission can remain open while quota data is incomplete. Every supplied

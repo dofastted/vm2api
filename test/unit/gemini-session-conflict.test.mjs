@@ -665,3 +665,73 @@ test('Step 2: 1800s rolling conversation memory TTL refresh + true LRU eviction 
     'LRU victim sticky-fill-1 must be evicted and fall back to base cs_<24hex>',
   )
 })
+
+test('long 128-char requestId preserves distinct _a2 suffix on session_retry and terminal 409 reports request_protocol without node cooldown', async () => {
+  const seenRequestIds = []
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, body) {
+      releasedLeases.push({ leaseId, ...(body || {}) })
+    },
+  }
+
+  let attempt = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      seenRequestIds.push(payload.request_id)
+      attempt += 1
+      if (attempt === 1) {
+        return jsonInferError(409, {
+          code: 'duplicate_request',
+          error: 'request_id already active or submitted on this account',
+        })
+      }
+      return sseOk('dedup-recovered')
+    }),
+    schedulerRuntime: runtime,
+  })
+
+  const maxLenReqId = `req_${'x'.repeat(124)}`
+  assert.equal(maxLenReqId.length, 128)
+  const okTurn = await scheduler.stream({
+    model: 'gemini-4-neon',
+    requestId: maxLenReqId,
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    stickyKey: 'key:test:long-req-id',
+    apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+  })
+  assert.equal(okTurn.text, 'dedup-recovered')
+  assert.equal(seenRequestIds.length, 2)
+  assert.equal(seenRequestIds[0].length, 128)
+  assert.equal(seenRequestIds[1].length, 128)
+  assert.ok(seenRequestIds[1].endsWith('_a2'), `expected _a2 suffix on retry request_id, got ${seenRequestIds[1]}`)
+  assert.notEqual(seenRequestIds[1], seenRequestIds[0])
+
+  // Even when a session_conflict is wrapped with HTTP 502 and retryable=false, lease release reports request_protocol (never server5xx).
+  releasedLeases.length = 0
+  const wrappedScheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () =>
+      jsonInferError(502, {
+        code: 'session_conflict',
+        error: 'session busy',
+        retryable: false,
+        failoverable: false,
+      }),
+    ),
+    schedulerRuntime: runtime,
+  })
+  await assert.rejects(
+    () =>
+      wrappedScheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        stickyKey: 'key:test:wrapped-conflict',
+        apiKeyRecord: { id: 'key-test', group_type: 'gemini' },
+      }),
+    (err) => err?.code === 'gemini_session_conflict',
+  )
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+})

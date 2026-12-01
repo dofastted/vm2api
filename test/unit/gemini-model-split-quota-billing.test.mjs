@@ -11,11 +11,17 @@ import {
   resolveUpstreamModel,
 } from '../../src/lib/gemini/model-catalog.mjs'
 import {
+  DEFAULT_GEMINI_EFFORT,
   getGeminiModelPolicy,
   saveGeminiModelPolicy,
   setGeminiModelPolicyTestHooks,
 } from '../../src/lib/protocol/gemini-model-policy.mjs'
-import { createGeminiPanelHandler, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import {
+  createGeminiPanelHandler,
+  createGeminiPublicHandler,
+  formatGoogleModelList,
+  googleModelEntry,
+} from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { FULL_GEMINI_CAPABILITIES, NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
@@ -228,12 +234,18 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
       resolveProxy: () => 'socks5h://192.0.2.10:1080',
     })
 
-    // Catalog splits models into Google vs ag- prefixed Anthropic with accurate owned_by.
+    // Catalog splits models into Google vs ag- prefixed Anthropic with Anthropic-aligned capabilities and accurate owned_by.
     const catalog = await scheduler.catalog()
-    assert.deepEqual(catalog.models, [
-      { id: 'gemini-4-neon', object: 'model', owned_by: 'google' },
-      { id: 'ag-claude-sonnet-4-6-high', object: 'model', owned_by: 'anthropic' },
-    ])
+    assert.deepEqual(
+      catalog.models.map((m) => ({ id: m.id, object: m.object, type: m.type, owned_by: m.owned_by })),
+      [
+        { id: 'gemini-4-neon', object: 'model', type: 'model', owned_by: 'google' },
+        { id: 'ag-claude-sonnet-4-6-high', object: 'model', type: 'model', owned_by: 'anthropic' },
+      ],
+    )
+    assert.equal(catalog.models[0].capabilities.thinking.supported, true)
+    assert.equal(catalog.models[0].capabilities.effort.supported, true)
+    assert.ok(catalog.models[0].max_input_tokens > 0)
 
     // 1. Call ag-claude-sonnet-4-6-high -> env-a hits 429 -> seamlessly fails over to env-b with stripped upstream slug!
     const turn1 = await scheduler.stream({
@@ -629,4 +641,358 @@ test('group quota rejects all exhausted accounts before acquisition, preserves 3
   scheduler.invalidateCatalogCache()
   assert.equal((await scheduler.stream(params)).account_id, env.id)
   assert.equal(calls, 2)
+})
+
+test('catalog folds cross-account tiers, /v1beta/models exposes rich metadata, and untiered upstream injects default effort across all 4 wire protocols', async (t) => {
+  const settings = new Map()
+  setGeminiModelPolicyTestHooks({
+    settings: { get: (k, fb) => settings.get(k) ?? fb, set: (k, v) => settings.set(k, v) },
+  })
+  t.after(() => setGeminiModelPolicyTestHooks(null))
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+
+  const directRecords = []
+  const directClient = {
+    invalidate() {},
+    async cancelDirectTurn() {},
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 'tok',
+        envId: id,
+        capabilities: [...FULL_GEMINI_CAPABILITIES, 'acp_admission_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+          acp_admission_v1: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directRecords.push({
+        envId: target.envId,
+        model: opts.model,
+        wireProtocol: opts.wireProtocol,
+        body: opts.bodyObj,
+      })
+      return {
+        ok: true,
+        res: sseResponse([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 },
+          })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({
+            visible_output: true,
+            provider_complete: true,
+            finish_reason: 'STOP',
+            usage: { input_tokens: 10, output_tokens: 4 },
+          })}\n\n`,
+        ]),
+      }
+    },
+  }
+
+  let envConfigs = [
+    {
+      id: 'env-tier-a',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-3.8-flash', 'gemini-3.1-flash-image'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+    {
+      id: 'env-tier-b',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-high', 'gemini-4-neon-xhigh'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    directClient,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envConfigs }
+      if (op === 'get') return { id: payload.id, proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  // 1. Cross-account catalog folding merges `supported_efforts` union and emits Anthropic-aligned entries + /v1beta/models metadata.
+  const cat = await scheduler.catalog()
+  const ids = cat.models.map((m) => m.id)
+  assert.equal(
+    ids.some((id) => /^gemini-.*-(minimal|low|medium|high|xhigh)$/.test(id)),
+    false,
+    'catalog must never expose tiered Gemini IDs',
+  )
+  const neonEntry = cat.models.find((m) => m.id === 'gemini-4-neon')
+  assert.ok(neonEntry)
+  assert.deepEqual(neonEntry.capabilities.supported_efforts, ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(neonEntry.capabilities.effort.xhigh.supported, true)
+  assert.equal(neonEntry.capabilities.thinking.supported, true)
+
+  const betaList = formatGoogleModelList(cat.models)
+  const betaNeon = betaList.models.find((m) => m.baseModelId === 'gemini-4-neon')
+  assert.equal(betaNeon.displayName, 'Gemini 4 Neon')
+  assert.equal(betaNeon.thinking, true)
+  assert.ok(betaNeon.inputTokenLimit > 0)
+  assert.ok(betaNeon.outputTokenLimit > 0)
+  assert.deepEqual(betaNeon.supportedThinkingLevels, ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(betaNeon.defaultThinkingLevel, 'low')
+  assert.equal(betaNeon.capabilities.effort.supported, true)
+
+  const betaImage = googleModelEntry(cat.models.find((m) => m.id === 'gemini-3.1-flash-image'))
+  assert.equal(betaImage.thinking, false)
+  assert.deepEqual(betaImage.supportedThinkingLevels, [])
+  assert.equal(betaImage.defaultThinkingLevel, 'off')
+
+  // 2. Untiered `gemini-3.8-flash` injects resolved default effort across all 4 wire protocols without overwriting explicit config.
+  const adminApiKeyStore = { users: { getById: () => ({ id: 7, role: 'admin' }) } }
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler,
+    apiKeyStore: adminApiKeyStore,
+  })
+
+  const outboundObserved = []
+  const runStreamWithObserve = (params) =>
+    scheduler.stream({
+      ...params,
+      onOutboundBody: (body, meta) => outboundObserved.push({ wire: meta.wireProtocol, body }),
+    })
+
+  // (a) Anthropic omitted thinking -> injects `thinking: { type: 'adaptive' }` + `output_config: { effort: 'low' }`
+  const anthTurn = await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    inboundProtocol: 'anthropic',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.equal(anthTurn.model, 'gemini-3.8-flash')
+  assert.equal(anthTurn.dispatched_model, 'gemini-3.8-flash')
+  assert.equal(anthTurn.resolved_effort, 'low')
+  assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+
+  // (b) Anthropic bare `thinking: { type: 'adaptive' }` without `output_config.effort` -> injects `output_config.effort: 'low'` & preserves `thinking`
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    inboundProtocol: 'anthropic',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      max_tokens: 256,
+      thinking: { type: 'adaptive', display: 'omitted' },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'adaptive', display: 'omitted' })
+  assert.deepEqual(outboundObserved.at(-1).body.output_config, { effort: 'low' })
+
+  // (c) Anthropic explicit `enabled` budget or `output_config.effort` is NEVER overwritten
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    requestedEffort: 'high',
+    inboundProtocol: 'anthropic',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      max_tokens: 256,
+      thinking: { type: 'enabled', budget_tokens: 6000 },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.deepEqual(outboundObserved.at(-1).body.thinking, { type: 'enabled', budget_tokens: 6000 })
+  assert.equal(outboundObserved.at(-1).body.output_config, undefined)
+
+  // (d) Anthropic disabled (`thinking: { type: 'disabled' }` and `output_config: { effort: 'none' }`) NEVER injects effort
+  const disTurn = await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    thinkingDisabled: true,
+    inboundProtocol: 'anthropic',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      max_tokens: 256,
+      thinking: { type: 'disabled' },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.equal(disTurn.resolved_effort, 'off')
+  assert.equal(outboundObserved.at(-1).body.output_config, undefined)
+
+  // (e) OpenAI Chat omitted -> injects `reasoning_effort: 'low'`; explicit preserved
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    inboundProtocol: 'openai-chat',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'low')
+
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    requestedEffort: 'high',
+    inboundProtocol: 'openai-chat',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      reasoning_effort: 'high',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  })
+  assert.equal(outboundObserved.at(-1).body.reasoning_effort, 'high')
+
+  // (f) OpenAI Responses omitted -> injects `reasoning.effort: 'low'` (preserving `summary`)
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    inboundProtocol: 'openai-responses',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      reasoning: { summary: 'concise' },
+      input: 'hi',
+    },
+  })
+  assert.deepEqual(outboundObserved.at(-1).body.reasoning, { summary: 'concise', effort: 'low' })
+
+  // (g) Gemini native omitted -> injects `generationConfig.thinkingConfig.thinkingLevel: 'low'`
+  await runStreamWithObserve({
+    model: 'gemini-3.8-flash',
+    inboundProtocol: 'gemini',
+    rawInboundBody: {
+      model: 'gemini-3.8-flash',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+  })
+  assert.equal(outboundObserved.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'low')
+
+  // (h) Non-thinking image model NEVER injects effort
+  const imgTurn = await runStreamWithObserve({
+    model: 'gemini-3.1-flash-image',
+    inboundProtocol: 'openai-chat',
+    rawInboundBody: {
+      model: 'gemini-3.1-flash-image',
+      messages: [{ role: 'user', content: 'draw a cat' }],
+    },
+  })
+  assert.equal(imgTurn.resolved_effort, 'off')
+  assert.equal(outboundObserved.at(-1).body.reasoning_effort, undefined)
+
+  // 3. Tiered account alignment: when an account only exposes `['gemini-4-neon-medium', 'gemini-4-neon-high']`,
+  //    both `stream()` and `complete()` align defaultEffort to `'medium'` -> `dispatched_model: 'gemini-4-neon-medium'`.
+  envConfigs = [
+    {
+      id: 'env-tier-med',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-medium', 'gemini-4-neon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+  scheduler.invalidateCatalogCache()
+  const alignedComplete = await scheduler.complete({ model: 'gemini-4-neon', text: 'hi' })
+  assert.equal(alignedComplete.model, 'gemini-4-neon')
+  assert.equal(alignedComplete.dispatched_model, 'gemini-4-neon-medium')
+  assert.equal(alignedComplete.resolved_effort, 'medium')
+
+  // 4. `handleGeminiPublic` targetBodyFor fallback + `logBag` canonical model & `reasoning_effort`.
+  const logBag = {}
+  const publicRes = makeRes()
+  await handler(
+    makeReq({
+      method: 'POST',
+      url: '/v1/messages',
+      groupType: 'all',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 128,
+        thinking: { type: 'adaptive' },
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+    }),
+    publicRes,
+    { logBag },
+  )
+  assert.equal(publicRes.statusCode, 200, publicRes.bodyText())
+  assert.equal(logBag.model, 'gemini-4-neon')
+  assert.equal(logBag.reasoning_effort, 'medium')
+
+  // Fallback targetBodyFor (no direct anthropic wire) with omitted thinking on thinking-capable model injects thinkingConfig
+  const fallbackSent = []
+  const fallbackScheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-fb',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              models_discovered: true,
+              models: ['gemini-3.8-flash'],
+              capabilities: [...FULL_GEMINI_CAPABILITIES],
+            },
+          ],
+        }
+      }
+      if (op === 'get') return { id: payload.id, proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op: ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      fallbackSent.push(payload.body)
+      return sseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'fb-ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+        })}\n\n`,
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+  const fallbackHandler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler: fallbackScheduler,
+    apiKeyStore: adminApiKeyStore,
+  })
+  const fbLogBag = {}
+  const fbRes = makeRes()
+  await fallbackHandler(
+    makeReq({
+      method: 'POST',
+      url: '/v1/messages',
+      groupType: 'all',
+      body: {
+        model: 'gemini-3.8-flash',
+        max_tokens: 128,
+        thinking: { type: 'adaptive' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    }),
+    fbRes,
+    { logBag: fbLogBag },
+  )
+  assert.equal(fbRes.statusCode, 200)
+  assert.equal(fallbackSent[0].generationConfig.thinkingConfig.thinkingLevel, 'low')
+  assert.equal(fbLogBag.model, 'gemini-3.8-flash')
+  assert.equal(fbLogBag.reasoning_effort, 'low')
 })
