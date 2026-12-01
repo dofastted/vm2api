@@ -2,6 +2,9 @@ import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
+  TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  type ToolResultPruneCacheMib,
 } from '@/types/panel-routing'
 
 /** `routing.compatibility.cch_enabled`：缺省开，只有显式 false 才关。 */
@@ -48,6 +51,27 @@ export function cragDropForeignThinkingToCompat(
   if (mode === 'all') return true
   if (mode === 'foreign_only') return 'foreign_only'
   return false
+}
+
+/** `routing.compatibility.preserve_pruned_tool_results`：缺省关，显式 true 才开。 */
+export function preservePrunedToolResultsFromCompat(
+  compat: Record<string, unknown> | undefined
+): boolean {
+  return compat?.preserve_pruned_tool_results === true
+}
+
+/** `routing.compatibility.tool_result_prune_cache_mib`：16 / 32 / 64 / 128，缺省 32。 */
+export function toolResultPruneCacheMibFromCompat(
+  compat: Record<string, unknown> | undefined
+): ToolResultPruneCacheMib {
+  const value = compat?.tool_result_prune_cache_mib
+  if (
+    typeof value === 'number' &&
+    (TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS as readonly number[]).includes(value)
+  ) {
+    return value as ToolResultPruneCacheMib
+  }
+  return TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT
 }
 
 /** `routing.inference.session_idle_ttl_seconds`：kernel 原生 sticky 槽空闲，默认 600。 */

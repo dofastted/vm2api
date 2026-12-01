@@ -15,6 +15,15 @@ export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
 
 /**
+ * `routing.compatibility.tool_result_prune_cache_mib`。
+ * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
+ */
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = [16, 32, 64, 128] as const
+export type ToolResultPruneCacheMib =
+  (typeof TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS)[number]
+export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。

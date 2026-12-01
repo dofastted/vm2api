@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { dshPruneScope, ToolResultPruneCache } from '../../src/lib/protocol/tool-result-prune-cache.mjs'
+import {
+  TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES,
+  TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  ToolResultPruneCache,
+  dshPruneScope,
+  normalizeToolResultPruneCacheMib,
+  toolResultPruneCacheBytes,
+} from '../../src/lib/protocol/tool-result-prune-cache.mjs'
 
 const MARKER = '\n\n[... tool result middle pruned ...]\n\n'
 const SESSION_A = 'session-b13948f6-62b2-4c14-8370-a4f98001ccc7'
@@ -807,4 +815,37 @@ test('new tool input business type fields do not masquerade as content blocks', 
   const tx = prepare(cache, request)
   assert.equal(tx.restored, 1)
   tx.rollback()
+})
+
+test('default cache budget is 32 MiB and supports 16/32/64/128 MiB tiers with live resizing', () => {
+  assert.deepEqual(TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS, [16, 32, 64, 128])
+  assert.equal(TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB, 32)
+  assert.equal(TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES, 32 * 1024 * 1024)
+  assert.equal(new ToolResultPruneCache().maxBytes, 32 * 1024 * 1024)
+
+  for (const mib of [16, 32, 64, 128]) {
+    assert.equal(normalizeToolResultPruneCacheMib(mib), mib)
+    assert.equal(toolResultPruneCacheBytes({ tool_result_prune_cache_mib: mib }), mib * 1024 * 1024)
+  }
+  for (const bad of [undefined, null, 0, 8, 24, 256, '64', true, NaN]) {
+    assert.equal(normalizeToolResultPruneCacheMib(bad), 32)
+  }
+
+  const original = body()
+  const probe = createCache()
+  seed(probe, original)
+  const oneEntry = probe.stats().bytes
+  const cache = createCache({ maxBytes: oneEntry * 4, maxEntryBytes: oneEntry * 2 })
+  seed(cache, original, { scope: scope('s1') })
+  seed(cache, original, { scope: scope('s2') })
+  seed(cache, original, { scope: scope('s3') })
+  assert.equal(cache.stats().entries, 3)
+
+  // Shrinking evicts oldest unlocked baselines immediately while preserving locked in-flight sessions.
+  const locked = prepare(cache, original, { scope: scope('s1') })
+  cache.setMaxBytes(oneEntry * 2)
+  assert.equal(cache.maxBytes, oneEntry * 2)
+  assert.ok(cache.stats().bytes <= oneEntry * 2)
+  assert.ok(cache.entries.has(`${scope('s1')}:${original.model}`))
+  locked.rollback()
 })
