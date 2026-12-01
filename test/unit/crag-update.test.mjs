@@ -3,13 +3,25 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { updateCrag, cragUpdateInventory, localPanelApi, runningCragHashes } from '../../scripts/update-crag.mjs'
+import {
+  updateCrag,
+  cragUpdateInventory,
+  localPanelApi,
+  parseUpdateCragArgs,
+  runningCragHashes,
+} from '../../scripts/update-crag.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 
-function fixture(t) {
+function setPackageVersion(dir, version) {
+  const file = path.join(dir, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(file))
+  fs.writeFileSync(file, JSON.stringify({ ...manifest, software_version: version }))
+}
+
+function fixture(t, { installedVersion, targetVersion } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-update-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
@@ -24,6 +36,7 @@ function fixture(t) {
     { id: 'vm-codex', platform: 'openai', status: 'running' },
   ]
   const pkg = seedEncryptedPackage(root, { revision: 'old' })
+  if (installedVersion) setPackageVersion(pkg, installedVersion)
   for (const vm of vms) {
     fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
     const dir = path.join(root, 'vms', vm.id, 'cli-home/.kin')
@@ -33,6 +46,7 @@ function fixture(t) {
       fs.cpSync(pkg, path.join(dir, 'crag-v2'), { recursive: true })
   }
   seedEncryptedPackage(root, { revision: 'new' })
+  if (targetVersion) setPackageVersion(pkg, targetVersion)
   const calls = []
   // Mirrors a `requireInternalToken` probe: CRAG identity is only trusted from
   // an authenticated internal response.
@@ -121,6 +135,67 @@ test('CRAG update is idempotent and does not pause or restart already current sl
   f.calls.length = 0
   assert.equal((await updateCrag(f.root, f)).ok, true)
   assert.deepEqual(f.calls, [])
+})
+
+for (const latest of [false, true]) {
+  test(`automatic CRAG update preserves newer slots and dormant copies (latest=${latest})`, async (t) => {
+    const f = fixture(t, { installedVersion: '5.0.1', targetVersion: '5.0.0' })
+    const ids = ['vm-live', 'vm-stop', 'vm-cache']
+    const manifests = ids.map((id) => path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2/manifest.json'))
+    const before = manifests.map((file) => fs.readFileSync(file))
+    const records = ids.map((id) => fs.readFileSync(path.join(f.root, 'vms', `${id}.json`)))
+    const result = await updateCrag(f.root, {
+      ...f,
+      latest,
+      coreWait: { timeoutMs: 0 },
+      api: () => assert.fail('newer slots must never reach managed install'),
+      coreHashes: () => assert.fail('preserved newer slots must not be probed or restarted'),
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(f.calls, [], 'newer slots must never reach managed install')
+    for (const [i, id] of ids.entries()) {
+      assert.deepEqual(fs.readFileSync(manifests[i]), before[i])
+      assert.deepEqual(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`)), records[i])
+      assert.equal(result.items.find((item) => item.id === id).reason, 'newer_version')
+    }
+  })
+}
+
+for (const [installedVersion, targetVersion, tag] of [
+  ['5.0.1', '5.0.0', 'v5.0.0'],
+  ['5.0.9', '5.0.10', ''],
+]) {
+  test(`CRAG update ${installedVersion} -> ${targetVersion} with tag=${tag || 'automatic'}`, async (t) => {
+    const f = fixture(t, { installedVersion, targetVersion })
+    assert.equal((await updateCrag(f.root, { ...f, tag })).ok, true)
+    assert.deepEqual(
+      f.calls[0].body.targets.map(({ id }) => id),
+      ['vm-live', 'vm-stop'],
+    )
+    for (const id of ['vm-live', 'vm-stop', 'vm-cache']) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2/manifest.json')))
+      assert.equal(manifest.software_version, targetVersion)
+    }
+  })
+}
+
+test('automatic CRAG downgrade protection uses cluster installation versions without local probes', async (t) => {
+  const f = fixture(t, { targetVersion: '5.0.0' })
+  for (const vm of f.vms.slice(0, 2)) {
+    fs.writeFileSync(
+      path.join(f.root, 'vms', `${vm.id}.json`),
+      JSON.stringify({
+        ...vm,
+        node_id: 'node-one',
+        kernel_installation: { kernel: 'crag', version: '5.0.10' },
+      }),
+    )
+    fs.rmSync(path.join(f.root, 'vms', vm.id, 'cli-home/.kin/crag-v2'), { recursive: true })
+  }
+  const result = await updateCrag(f.root, f)
+  assert.deepEqual(f.calls, [])
+  assert.equal(result.items.find(({ id }) => id === 'vm-live').reason, 'newer_version')
+  assert.equal(result.items.find(({ id }) => id === 'vm-stop').reason, 'newer_version')
 })
 
 test('local KVM CRAG update replaces active and stopped packages through the managed install', async (t) => {
@@ -372,4 +447,35 @@ test('mixed-arch active local CRAG slots pull and verify each slot against its o
   assert.equal(result.ok, true)
   assert.deepEqual(pulledArchs, ['primary', 'arm64'])
   assert.equal(verifyCragV2Tree(path.join(f.root, 'vms/vm-cache/cli-home/.kin/crag-v2'), { arch: 'arm64' }).ok, true)
+})
+
+test('updateCrag defaults to pinned deploy/payload.json (latest=false) unless latest=true or --latest CLI flag is given', async (t) => {
+  const f = fixture(t)
+  const seenPulls = []
+  const pull = async (_root, opts) => {
+    seenPulls.push(opts)
+    return { ok: true, release: { tag: 'payload-2026.11.20-crag-3.1.8', payload_tag: 'payload-2026.11.20-crag-3.1.8' } }
+  }
+  await updateCrag(f.root, { ...f, pull })
+  await updateCrag(f.root, { ...f, pull, latest: true })
+  assert.deepEqual(seenPulls, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+  ])
+
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: false,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: true,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', 'v5.0.0', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: 'v5.0.0',
+    latest: true,
+  })
 })

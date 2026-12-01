@@ -47,6 +47,7 @@ import {
   normalizeInferenceWebsocket,
   validateInferenceWebsocketPatch,
 } from '../protocol/codex-route.mjs'
+import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import { callGeminiHost } from '../gemini/routes.mjs'
 import {
@@ -655,6 +656,15 @@ export function createRoutingRuntime(ctx) {
         routingConfig.compatibility.cch_enabled == null
       ) {
         routingConfig.compatibility.cch_enabled = routingConfig.compatibility.cch_enabled !== false
+      }
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
+        routingConfig.compatibility.preserve_pruned_tool_results =
+          routingConfig.compatibility.preserve_pruned_tool_results === true
+      }
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
+        routingConfig.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
+          routingConfig.compatibility.tool_result_prune_cache_mib,
+        )
       }
     }
     if (body.websocket) {

@@ -16,8 +16,10 @@ import crypto from 'node:crypto'
 import {
   avoidAgyBridgeParamCollisions,
   clientDeclaredAgyBridgeParam,
+  decodeInlinePlainTextBase64,
   escapeNativeTuiSlashes,
   forwardAgyBridgeToolArgs,
+  normalizeMediaMimeType,
   restoreAgyBridgeToolArgs,
   sanitizeNativeTuiText,
   stripIllegalControlChars,
@@ -946,30 +948,41 @@ function orderedDistinctStrings(values) {
   return out
 }
 
-function isInlinePlainTextMime(mimeType) {
-  const m = String(mimeType || '')
-    .trim()
-    .toLowerCase()
-    .split(';')[0]
-    .trim()
-  return (
-    m.startsWith('text/') ||
-    m === 'application/json' ||
-    m === 'application/ld+json' ||
-    m === 'application/xml' ||
-    m === 'application/x-yaml' ||
-    m === 'application/yaml'
-  )
-}
-
-function decodeBase64Utf8IfText(media) {
-  if (!media || media.kind !== 'file' || !media.data || media.url) return null
-  if (!isInlinePlainTextMime(media.mediaType)) return null
-  try {
-    return Buffer.from(String(media.data).replace(/\s+/g, ''), 'base64').toString('utf8')
-  } catch {
-    return null
+function decodeInlineTextMediaOrThrow(media) {
+  if (!media || media.kind !== 'file' || media.url || typeof media.data !== 'string') return null
+  const decoded = decodeInlinePlainTextBase64(media.data, media.mediaType)
+  if (decoded.ok) return decoded.text
+  if (decoded.reason === 'unsupported_mime') return null
+  if (decoded.reason === 'too_large') {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Inline text payload for '${decoded.mime}' exceeds ${decoded.maxBytes} UTF-8 bytes (${decoded.actualBytes} bytes).`,
+    )
+    err.details = {
+      reason: 'prompt_part_too_long',
+      media_type: decoded.mime,
+      limit: decoded.maxBytes,
+      actual: decoded.actualBytes,
+    }
+    throw err
   }
+  if (decoded.reason === 'invalid_utf8') {
+    const err = makeProtocolError(
+      400,
+      'gemini_invalid_request',
+      `Invalid UTF-8 text payload for media type '${decoded.mime}'.`,
+    )
+    err.details = { reason: 'invalid_media', media_type: decoded.mime }
+    throw err
+  }
+  const err = makeProtocolError(
+    400,
+    'gemini_invalid_request',
+    `Invalid base64 payload for media type '${decoded.mime}'.`,
+  )
+  err.details = { reason: 'invalid_media', media_type: decoded.mime }
+  throw err
 }
 
 const ALLOWED_REASONING_KEYS = new Set(['effort', 'summary', 'generate_summary'])
@@ -1290,10 +1303,10 @@ export function sanitizeGeminiSchema(raw, { plain = false } = {}) {
 }
 
 function parseDataUrl(url) {
-  const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(String(url || ''))
+  const match = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(String(url || ''))
   if (!match) return null
   const mimeType = match[1] || 'application/octet-stream'
-  const isBase64 = match[2] === ';base64'
+  const isBase64 = Boolean(match[2])
   const raw = match[3] || ''
   if (isBase64) return { mimeType, data: raw }
   try {
@@ -1450,6 +1463,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         const { text, isError } = extractFunctionResponseText(fr.response)
         const images = []
         const extraFiles = []
+        const textAttachments = []
         let mergedText = text
         if (Array.isArray(fr.parts)) {
           for (const nested of fr.parts) {
@@ -1457,11 +1471,15 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
             if (isPlainObject(nested.inlineData) && typeof nested.inlineData.data === 'string') {
               const mediaType = nested.inlineData.mimeType || 'application/octet-stream'
               const item = {
-                kind: mediaType.startsWith('image/') ? 'image' : 'file',
+                kind: normalizeMediaMimeType(mediaType).startsWith('image/') ? 'image' : 'file',
                 mediaType,
                 data: nested.inlineData.data,
               }
-              if (item.kind === 'image') images.push(item)
+              const decodedText = decodeInlineTextMediaOrThrow(item)
+              if (decodedText !== null) {
+                if (decodedText) textAttachments.push(decodedText)
+                if (decodedText) mergedText = mergedText.trim() ? `${mergedText}\n\n${decodedText}` : decodedText
+              } else if (item.kind === 'image') images.push(item)
               else extraFiles.push(item)
             } else if (isPlainObject(nested.fileData) && typeof nested.fileData.fileUri === 'string') {
               const mediaType = nested.fileData.mimeType || 'application/octet-stream'
@@ -1473,6 +1491,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
               if (item.kind === 'image') images.push(item)
               else extraFiles.push(item)
             } else if (typeof nested.text === 'string' && nested.text && !nested.thought) {
+              textAttachments.push(nested.text)
               mergedText = mergedText.trim() ? `${mergedText}\n\n${nested.text}` : nested.text
             }
           }
@@ -1485,6 +1504,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
           isError,
           images,
           files: extraFiles,
+          textAttachments,
           rawResponse: isPlainObject(fr.response) ? fr.response : null,
         })
       } else if (isPlainObject(part.inlineData)) {
@@ -1493,7 +1513,14 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         if (!mimeType || !data) {
           throw makeProtocolError(400, 'gemini_invalid_request', 'inlineData requires mimeType and data.')
         }
-        msg.parts.push({ kind: mimeType.startsWith('image/') ? 'image' : 'file', mediaType: mimeType, data })
+        const media = {
+          kind: normalizeMediaMimeType(mimeType).startsWith('image/') ? 'image' : 'file',
+          mediaType: mimeType,
+          data,
+        }
+        const decodedText = decodeInlineTextMediaOrThrow(media)
+        if (decodedText !== null) msg.parts.push({ kind: 'text', text: decodedText, signature: '' })
+        else msg.parts.push(media)
       } else if (isPlainObject(part.fileData)) {
         const fileUri = typeof part.fileData.fileUri === 'string' ? part.fileData.fileUri : ''
         const mimeType =
@@ -1807,7 +1834,7 @@ function parseOpenAIChatInbound(body, { headers }) {
         const fileData = part.file.file_data || part.file.data
         const media = mediaPartFromUrl(fileData, part.file.media_type || 'application/pdf')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'file part requires file_data.')
-        const decodedText = decodeBase64Utf8IfText(media)
+        const decodedText = decodeInlineTextMediaOrThrow(media)
         if (decodedText !== null) out.push({ kind: 'text', text: decodedText, signature: '' })
         else out.push(media)
       } else {
@@ -2321,7 +2348,7 @@ function parseOpenAIResponsesInbound(body, { headers }) {
         }
         const media = mediaPartFromUrl(part.file_data || part.file_url, part.media_type || 'application/pdf')
         if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'input_file requires file_data or file_url.')
-        const decodedText = decodeBase64Utf8IfText(media)
+        const decodedText = decodeInlineTextMediaOrThrow(media)
         if (decodedText !== null) out.push({ kind: 'text', text: decodedText, signature: '' })
         else out.push(media)
       } else {
@@ -2947,7 +2974,9 @@ function parseAnthropicInbound(body, { headers }) {
           } else {
             const media = parseAnthropicSource(block.source, 'application/pdf')
             if (!media) throw makeProtocolError(400, 'gemini_invalid_request', 'Invalid Anthropic document source.')
-            parts.push(media)
+            const decodedText = decodeInlineTextMediaOrThrow(media)
+            if (decodedText !== null) parts.push({ kind: 'text', text: decodedText, signature: '' })
+            else parts.push(media)
           }
         } else if (block.type === 'tool_use') {
           if (typeof block.name !== 'string' || !block.name) {
@@ -2988,7 +3017,9 @@ function parseAnthropicInbound(body, { headers }) {
               } else if (isPlainObject(sub) && (sub.type === 'image' || sub.type === 'document')) {
                 const media = parseAnthropicSource(sub.source, sub.type === 'image' ? 'image/png' : 'application/pdf')
                 if (media) {
-                  if (media.kind === 'text') chunks.push(media.text)
+                  const decodedText = decodeInlineTextMediaOrThrow(media)
+                  if (decodedText !== null) chunks.push(decodedText)
+                  else if (media.kind === 'text') chunks.push(media.text)
                   else if (media.kind === 'image') images.push(media)
                   else extraFiles.push(media)
                 }
@@ -3532,11 +3563,7 @@ function assertValidAntigravityMedia(media) {
     err.details = { reason: 'unsupported_media_type' }
     throw err
   }
-  const mime = String(media.mediaType || '')
-    .trim()
-    .toLowerCase()
-    .split(';')[0]
-    .trim()
+  const mime = normalizeMediaMimeType(media.mediaType)
   if (media.kind === 'file' || !ANTIGRAVITY_ALLOWED_IMAGE_MIMES.has(mime)) {
     const err = makeProtocolError(
       400,
@@ -3935,6 +3962,12 @@ export function buildGeminiRequest(
         }
         if (p.callId) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
         parts.push({ functionResponse: fr })
+        // A structured response bypasses merged text, so emit its attachments separately.
+        if (isPlainObject(p.rawResponse) && Object.keys(p.rawResponse).length > 0) {
+          for (const text of p.textAttachments || []) {
+            parts.push({ text: ag ? sanitizeAgText(text) : text })
+          }
+        }
         for (const media of mediaAttachments) {
           if (media.data) parts.push({ inlineData: { mimeType: media.mediaType, data: media.data } })
           else if (media.url) {
