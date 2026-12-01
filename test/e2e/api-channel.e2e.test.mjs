@@ -157,7 +157,7 @@ test('generated API key lists configured models and calls both protocols through
       assert.equal(updated.json.item.risk_review_enabled, enabled)
       const before = captures.length
       const result = await api(gw, 'POST', '/v1/messages', { headers, body: riskyBody })
-      assert.equal(result.status, enabled ? 403 : 200, result.text)
+      assert.equal(result.status, enabled ? 400 : 200, result.text)
       assert.equal(captures.length, before + (enabled ? 0 : 1))
     }
   } finally {

@@ -36,7 +36,7 @@ import {
   TOTAL_TOKENS_SQL,
   totalTokens,
 } from './usage-log-preds.mjs'
-import { collapseBlockKeywords, foldInterceptRows } from '../../protocol/intercept-stats.mjs'
+import { foldInterceptRows } from '../../protocol/intercept-stats.mjs'
 
 // Key self-service rows name the model the client sent; mapping targets stay internal.
 const CLIENT_MODEL_SQL = "COALESCE(NULLIF(model, ''), NULLIF(requested_model, ''), NULLIF(upstream_model, ''))"
@@ -1396,12 +1396,7 @@ export class UsageLogsRepo {
     }
   }
 
-  /**
-   * Shanghai-day protocol gate: blocks, passes, and the words that blocked.
-   * `total` is every inbound inference request (warmup answers included) plus
-   * gate blocks on other paths, so each stage's share uses one denominator.
-   */
-  protocolEntryStats({ since = shanghaiDayStartIso() } = {}) {
+  _protocolEntryStatsSql() {
     // COALESCE: a bare `col = x` on NULL yields NULL, and `NOT NULL` drops the row.
     const block = `(
       COALESCE(error_code, '') = 'policy_blocked'
@@ -1409,68 +1404,89 @@ export class UsageLogsRepo {
       OR COALESCE(final_state, '') IN ('policy_blocked', 'distill_blocked', 'refusal_guard', 'refusal_similar', 'refusal_device', 'refusal_session')
     )`
     const inference = `path IN ('/v1/messages', '/v1/responses', '/v1/chat/completions', '/v1/completions')`
-    const row = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN ${inference} OR ${block} THEN 1 ELSE 0 END) AS total,
-           SUM(CASE WHEN ${block} THEN 1 ELSE 0 END) AS blocked,
-           SUM(CASE WHEN ${inference}
-                     AND NOT ${block}
-                     AND COALESCE(via, '') != 'warmup-intercept'
-                THEN 1 ELSE 0 END) AS passed,
-           SUM(CASE WHEN ${inference}
-                     AND NOT ${block}
-                     AND COALESCE(attempt_count, 0) > 0
-                     AND (
-                       COALESCE(error_code, '') IN ('content_filter_refusal', 'refusal_guard')
-                       OR COALESCE(stop_reason, '') = 'refusal'
-                       OR COALESCE(final_state, '') = 'content_filter'
-                     )
-                THEN 1 ELSE 0 END) AS upstream_refusals
-         FROM usage_logs
-         WHERE created_at >= ?`,
-      )
-      .get(since)
-    const keywords = this.db
-      .prepare(
-        `SELECT error_message AS message, COUNT(*) AS count
-         FROM usage_logs
-         WHERE created_at >= ?
-           AND ${block}
-           AND error_message IS NOT NULL
-           AND error_message != ''
-         GROUP BY error_message
-         ORDER BY count DESC
-         LIMIT 50`,
-      )
-      .all(since)
-    const grouped = this.db
-      .prepare(
-        `SELECT intercept, via, error_message AS message,
-                CASE WHEN ${block} THEN 1 ELSE 0 END AS blocked,
-                CASE WHEN COALESCE(attempt_count, 0) > 0 THEN 1 ELSE 0 END AS hopped,
-                COUNT(*) AS count
-         FROM usage_logs
-         WHERE created_at >= ?
-           AND (
-             ${block}
-             OR (${inference} AND COALESCE(via, '') != 'warmup-intercept')
-           )
-         GROUP BY intercept, via, error_message, blocked, hopped`,
-      )
-      .all(since)
-    const folded = foldInterceptRows(grouped)
+    return `SELECT
+       intercept,
+       via,
+       CASE WHEN ${block} AND COALESCE(intercept, '') = '' THEN error_message ELSE NULL END AS message,
+       CASE WHEN ${block} THEN 1 ELSE 0 END AS blocked,
+       CASE WHEN COALESCE(attempt_count, 0) > 0 THEN 1 ELSE 0 END AS hopped,
+       CASE WHEN ${inference} AND NOT ${block} AND COALESCE(via, '') = 'warmup-intercept' THEN 1 ELSE 0 END AS warmup,
+       COUNT(*) AS count,
+       SUM(CASE WHEN ${inference}
+                 AND NOT ${block}
+                 AND COALESCE(attempt_count, 0) > 0
+                 AND (
+                   COALESCE(error_code, '') IN ('content_filter_refusal', 'refusal_guard')
+                   OR COALESCE(stop_reason, '') = 'refusal'
+                   OR COALESCE(final_state, '') = 'content_filter'
+                 )
+            THEN 1 ELSE 0 END) AS upstream_refusals
+     FROM usage_logs
+     WHERE created_at >= ?
+       AND (${inference} OR ${block})
+     GROUP BY 1, 2, 3, 4, 5, 6`
+  }
+
+  _formatProtocolEntryStats(since, rows) {
+    let total = 0
+    let blocked = 0
+    let passed = 0
+    let upstreamRefusals = 0
+    const interceptRows = []
+    for (const r of rows || []) {
+      const count = Number(r?.count || 0)
+      if (!count) continue
+      const isBlocked = Number(r?.blocked) === 1
+      const isWarmup = Number(r?.warmup) === 1
+      total += count
+      upstreamRefusals += Number(r?.upstream_refusals || 0)
+      if (isBlocked) {
+        blocked += count
+        interceptRows.push(r)
+      } else if (!isWarmup) {
+        passed += count
+        interceptRows.push(r)
+      }
+    }
+    const folded = foldInterceptRows(interceptRows)
     return {
       since,
-      total: Number(row?.total || 0),
-      blocked: Number(row?.blocked || 0),
-      passed: Number(row?.passed || 0),
-      upstreamRefusals: Number(row?.upstream_refusals || 0),
-      keywords: collapseBlockKeywords(keywords),
+      total,
+      blocked,
+      passed,
+      upstreamRefusals,
       blocks: folded.blocks,
       passes: folded.passes,
       routes: folded.routes,
     }
+  }
+
+  /**
+   * Shanghai-day protocol gate: blocks, passes, and the words that blocked.
+   * `total` is every inbound inference request (warmup answers included) plus
+   * gate blocks on other paths, so each stage's share uses one denominator.
+   */
+  protocolEntryStats({ since = shanghaiDayStartIso() } = {}) {
+    const rows = this.db.prepare(this._protocolEntryStatsSql()).all(since)
+    return this._formatProtocolEntryStats(since, rows)
+  }
+
+  /**
+   * Async variant of `protocolEntryStats`: prefers non-blocking `_readRowsAsync`
+   * (`pgPool` on PostgreSQL or worker read pool on SQLite), falling back to the
+   * synchronous `protocolEntryStats` when no async backend is active.
+   */
+  async protocolEntryStatsAsync(opts = {}) {
+    const hasAsyncBackend =
+      isDbOpen() &&
+      this.db === getDb() &&
+      ((this.db?.engine === 'postgres' && !!getPgPool()) || (this.db?.engine !== 'postgres' && usagePoolEnabled()))
+    if (!hasAsyncBackend && this._readRowsAsync === UsageLogsRepo.prototype._readRowsAsync) {
+      return this.protocolEntryStats(opts)
+    }
+    const { since = shanghaiDayStartIso() } = opts || {}
+    const rows = await this._readRowsAsync(this._protocolEntryStatsSql(), [since])
+    return this._formatProtocolEntryStats(since, rows)
   }
 
   /** Clear in-process billing snapshot cache and related DashboardCache namespaces. */

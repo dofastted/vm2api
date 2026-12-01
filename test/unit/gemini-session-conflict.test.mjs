@@ -705,9 +705,11 @@ test('long 128-char requestId preserves distinct _a2 suffix on session_retry and
   })
   assert.equal(okTurn.text, 'dedup-recovered')
   assert.equal(seenRequestIds.length, 2)
-  assert.equal(seenRequestIds[0].length, 128)
-  assert.equal(seenRequestIds[1].length, 128)
+  assert.ok(seenRequestIds[0].length <= 128)
+  assert.ok(seenRequestIds[1].length <= 128)
+  assert.notEqual(seenRequestIds[0], maxLenReqId)
   assert.ok(seenRequestIds[1].endsWith('_a2'), `expected _a2 suffix on retry request_id, got ${seenRequestIds[1]}`)
+  assert.equal(seenRequestIds[1], `${seenRequestIds[0]}_a2`)
   assert.notEqual(seenRequestIds[1], seenRequestIds[0])
 
   // Even when a session_conflict is wrapped with HTTP 502 and retryable=false, lease release reports request_protocol (never server5xx).

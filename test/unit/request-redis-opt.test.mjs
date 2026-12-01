@@ -844,6 +844,25 @@ test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercep
   db.prepare('DELETE FROM refusal_session_blocks WHERE session_id = ?').run('sess-cache-1')
   await invalidateRiskBanCache({ kind: 'session', db })
   assert.equal((await evaluateProtocolIntercept(baseArgs)).action, 'pass')
+
+  // Device ban cache key must include machineId so distinct machines with empty deviceId never collide
+  const machBase = {
+    ...baseArgs,
+    headers: {},
+    identity: { principal: 'key:k1', deviceId: '', machineId: 'machine-cache-a', sessionId: '' },
+  }
+  const machOther = {
+    ...baseArgs,
+    headers: {},
+    identity: { principal: 'key:k1', deviceId: '', machineId: 'machine-cache-b', sessionId: '' },
+  }
+  devices.recordViolation(machOther.identity, {
+    requestId: 'req-mach-b',
+    reason: 'jev:usage_policy',
+    steps: [10, 10, 0],
+  })
+  assert.equal((await evaluateProtocolIntercept(machBase)).action, 'pass')
+  assert.equal((await evaluateProtocolIntercept(machOther)).action, 'block')
 })
 
 test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously via enqueueWrite', async (t) => {

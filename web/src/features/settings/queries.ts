@@ -159,6 +159,7 @@ export function healthProbeQueryOptions() {
     queryKey: ['panel', 'health-probe'] as const,
     queryFn: () => api<HealthProbePayload>('/api/panel/health-probe'),
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -243,6 +244,7 @@ export function geminiDaemonStatusQueryOptions() {
     queryKey: ['panel', 'gemini', 'daemon-status'] as const,
     queryFn: () => api<GeminiDaemonStatus>('/api/panel/gemini/daemon-status'),
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   })
 }
 

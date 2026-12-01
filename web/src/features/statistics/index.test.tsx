@@ -1,6 +1,15 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  activeSessionsQueryOptions as logsActiveSessionsQueryOptions,
+  usageLogsOverviewQueryOptions,
+} from '@/features/logs/queries'
 import { StatisticsPage } from './index'
+import {
+  activeSessionsQueryOptions,
+  statisticsQueryOptions,
+  usageOverviewQueryOptions,
+} from './queries'
 
 const overviewState = vi.hoisted(() => ({
   todayAvgDurationMs: null as number | null,
@@ -29,7 +38,11 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       if (queryKey[0] === 'panel' && queryKey[1] === 'statistics') {
         return { data: EMPTY_STATISTICS, isLoading: false, error: null }
       }
-      if (queryKey[0] === 'panel' && queryKey[1] === 'usage-logs-overview') {
+      if (
+        queryKey[0] === 'panel' &&
+        queryKey[1] === 'usage-logs' &&
+        queryKey[2] === 'overview'
+      ) {
         return {
           data: {
             todayAvgDurationMs: overviewState.todayAvgDurationMs,
@@ -94,5 +107,51 @@ describe('statistics duration card', () => {
     expect(card).toContain('text-emerald-500')
     expect(card).not.toContain('>+20%<')
     expect(card).not.toContain('lucide-arrow-up')
+  })
+})
+
+describe('statistics query polling and cache unification', () => {
+  it('polls statistics only for today at 15s and pauses in background for all ranges', () => {
+    const today = statisticsQueryOptions('today', 'user', 'UTC')
+    expect(today.refetchInterval).toBe(15_000)
+    expect(today.refetchIntervalInBackground).toBe(false)
+
+    for (const range of ['7days', '30days', 'thisMonth'] as const) {
+      const opts = statisticsQueryOptions(range, 'user', 'UTC')
+      expect(opts.refetchInterval).toBe(false)
+      expect(opts.refetchIntervalInBackground).toBe(false)
+    }
+  })
+
+  it('shares overview and active-sessions queryKeys with logs/queries and slices active sessions to limit', () => {
+    const statsOverview = usageOverviewQueryOptions('Asia/Shanghai')
+    const logsOverview = usageLogsOverviewQueryOptions('Asia/Shanghai', 15_000)
+    expect(statsOverview.queryKey).toEqual(logsOverview.queryKey)
+    expect(statsOverview.refetchIntervalInBackground).toBe(false)
+
+    const statsSessions = activeSessionsQueryOptions(5, 12)
+    const logsSessions = logsActiveSessionsQueryOptions(true, 5000)
+    expect(statsSessions.queryKey).toEqual(logsSessions.queryKey)
+    expect(statsSessions.refetchIntervalInBackground).toBe(false)
+
+    const select = statsSessions.select as
+      | ((data: {
+          minutes: number
+          total: number
+          oneOffTotal: number
+          sessions: Array<{ sessionId: string }>
+        }) => { total: number; sessions: Array<{ sessionId: string }> })
+      | undefined
+    expect(select).toBeTypeOf('function')
+    const sliced = select!({
+      minutes: 5,
+      total: 20,
+      oneOffTotal: 0,
+      sessions: Array.from({ length: 20 }, (_, i) => ({
+        sessionId: `s-${i}`,
+      })),
+    })
+    expect(sliced.total).toBe(20)
+    expect(sliced.sessions).toHaveLength(12)
   })
 })

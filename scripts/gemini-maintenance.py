@@ -127,6 +127,26 @@ GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
 MAX_MEMBER = 512 * 1024 * 1024
+DEFAULT_MIN_AGY_VERSION = "1.5.20"
+
+
+def _load_min_agy_version(bundle_dir=None):
+    candidates = []
+    if bundle_dir is not None:
+        candidates.append(Path(bundle_dir) / "src/config/agy-acp-spec.json")
+    candidates.append(Path(__file__).resolve().parents[1] / "src/config/agy-acp-spec.json")
+    for spec_path in candidates:
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and SAFE_VERSION.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
+    return DEFAULT_MIN_AGY_VERSION
+
+
+MIN_AGY_VERSION = _load_min_agy_version()
 
 
 def fail(code, status=503):
@@ -961,6 +981,16 @@ class Maintenance:
                 else ("warning", "gemini_maintenance_agy_patch_unverified")
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
+        min_agy = _load_min_agy_version(self.bundle)
+        cli_ver = payload.get("cli_version")
+        if not exists(self.current):
+            check("agy_version", "warning", "gemini_payload_not_installed")
+        elif not cli_ver or version_order(cli_ver) is None:
+            check("agy_version", "warning", "gemini_maintenance_agy_version_unknown")
+        elif version_order(cli_ver) < version_order(min_agy):
+            check("agy_version", "warning", "gemini_maintenance_agy_below_min")
+        else:
+            check("agy_version", "pass", None)
         check(
             "pinned_egress",
             "pass" if egress_ok else "warning" if egress_ok is None else "fail",

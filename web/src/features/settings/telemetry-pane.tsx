@@ -50,6 +50,7 @@ import {
 import {
   vmQueryOptions,
   vmSeedUploadLogQueryOptions,
+  vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { seedSaveState } from '@/features/vm/seed-settings'
 import { telemetrySeedFlags } from '@/features/vm/telemetry-policy'
@@ -104,7 +105,7 @@ async function writeTelemetry(id: string, enabled: boolean) {
 async function refreshAfterWrite(qc: QueryClient, ids: string[]) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+    qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     ...ids.map((id) => qc.invalidateQueries({ queryKey: ['panel', 'vm', id] })),
   ])
 }
@@ -301,6 +302,7 @@ export function TelemetryPane({
     queries: probed.map((vm) => ({
       ...vmQueryOptions(vm.id),
       refetchInterval: 20_000,
+      refetchIntervalInBackground: false,
       refetchOnWindowFocus: false,
     })),
   })
@@ -920,6 +922,8 @@ function UploadPanel({
   const log = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   })
   const summary = summarizeUploads(log.data || [])
   const now = Date.now()

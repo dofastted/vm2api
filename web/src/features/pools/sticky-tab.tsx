@@ -62,7 +62,12 @@ import {
   SESSION_TTL_MIN_SECONDS,
   validateFallbackPool,
 } from './pool-rules'
-import { SCHEDULER_POOLS_KEY, schedulerStickyQueryOptions } from './queries'
+import {
+  SCHEDULER_POOLS_KEY,
+  SCHEDULER_STICKY_KEY,
+  schedulerPoolDetailKey,
+  schedulerStickyQueryOptions,
+} from './queries'
 import { TtlDurationInput } from './ttl-input'
 
 const OVERFLOW_OPTIONS: Array<{
@@ -191,7 +196,7 @@ export function PoolStickyTab({
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
-          queryKey: ['panel', 'scheduler-pools', pool.id],
+          queryKey: schedulerPoolDetailKey(pool.id),
         }),
       ])
     },
@@ -208,7 +213,7 @@ export function PoolStickyTab({
           : '已重置本池全部设备粘性绑定'
       )
       setResetConfirmOpen(false)
-      await qc.invalidateQueries({ queryKey: ['panel', 'scheduler-sticky'] })
+      await qc.invalidateQueries({ queryKey: SCHEDULER_STICKY_KEY })
     },
     onError: (err: Error) => toast.error(err.message),
   })
@@ -227,7 +232,7 @@ export function PoolStickyTab({
       }),
     onSuccess: async () => {
       toast.success('已解绑粘性记录')
-      await qc.invalidateQueries({ queryKey: ['panel', 'scheduler-sticky'] })
+      await qc.invalidateQueries({ queryKey: SCHEDULER_STICKY_KEY })
     },
     onError: (err: Error) => toast.error(err.message),
   })

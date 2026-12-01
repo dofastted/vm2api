@@ -31,13 +31,17 @@ import {
   twoFactorStatus,
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
-import { loadDistillRules, saveDistillRules, validateDistillPatch } from '../core/distill-detect.mjs'
+import {
+  loadDistillRulesFromSettings,
+  saveDistillRulesToSettings,
+  validateDistillPatch,
+} from '../core/distill-detect.mjs'
 import {
   applyRefusalGuardPatch,
-  refusalGuardPolicy,
   SESSION_BLOCK_COPY_PRESETS,
   SESSION_BLOCK_COPY_SCENARIOS,
 } from '../core/refusal-guard.mjs'
+import { readRuntimeRefusalPolicyAsync } from '../protocol/unified-pre-dispatch.mjs'
 import {
   applyJevPatch,
   buildScopeInventory,
@@ -47,7 +51,7 @@ import {
   publicJevConfig,
   publicJevKeys,
   readJevConfig,
-  resumeJevKeys,
+  resumePausedJevKeys,
 } from '../protocol/jev-intercept.mjs'
 import { invalidateRiskBanCache } from '../protocol/intercept-gate.mjs'
 import { JevUsageRepo } from '../db/repos/jev-usage-repo.mjs'
@@ -94,7 +98,7 @@ import { officialCcHome, readOfficialCcStatus, scheduleOfficialCcBootstrap } fro
 import { invalidateLiveCredentialCache } from './panel-live-credentials.mjs'
 import { ensureCodexKernel, stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
-import { jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
+import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
 import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
 import {
   getGptModelPolicy,
@@ -244,6 +248,7 @@ import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
   normalizeInferenceConfig,
   normalizeSessionSlots,
+  parseKernelDataplanePatch,
   parseSlotEnginePolicyPatch,
   parseSlotPolicyTargets,
   resolveInferenceEngine,
@@ -1335,30 +1340,42 @@ export function createPanelHandler(ctx) {
   }
 
   function distillFile() {
-    return path.join(cfg.paths.root, 'config', 'distill-rules.json')
+    const base = cfg?.paths?.root || cfg?.paths?.project
+    return base ? path.join(base, 'config', 'distill-rules.json') : null
   }
 
-  function reloadDistill() {
-    cfg.distill = loadDistillRules(distillFile())
+  async function reloadDistill() {
+    const file = distillFile()
+    cfg.distill = await loadDistillRulesFromSettings(resolvePanelDb(), null, file ? { file } : {})
     return cfg.distill
   }
 
-  function refusalGuardSnapshot() {
-    const settings = new SettingsRepo()
-    const repo = new RefusalGuardsRepo()
-    const devices = new RefusalDeviceBlocksRepo()
-    const sessions = new RefusalSessionBlocksRepo()
-    const read = (key, fallback) => settings.get(key, fallback)
+  async function refusalGuardSnapshotAsync({ bypassSettings = false } = {}) {
+    const db = resolvePanelDb()
+    const repo = new RefusalGuardsRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const nowIso = new Date().toISOString()
+    const policyOpts = bypassSettings ? { db, cache: { client: { enabled: false } } } : { db }
+    const [policy, count, items, deviceCount, deviceList, sessionCount, sessionList] = await Promise.all([
+      readRuntimeRefusalPolicyAsync(null, policyOpts),
+      repo.countAsync(nowIso),
+      repo.listAsync(200, nowIso),
+      devices.countAsync(nowIso),
+      devices.listAsync(200, nowIso),
+      sessions.countAsync(),
+      sessions.listAsync(200),
+    ])
     return {
-      ...refusalGuardPolicy(read),
+      ...policy,
       session_block_copy_presets: SESSION_BLOCK_COPY_PRESETS,
       session_block_copy_scenarios: SESSION_BLOCK_COPY_SCENARIOS,
-      count: repo.count(),
-      items: repo.list(),
-      device_count: devices.count(),
-      devices: devices.list(),
-      session_count: sessions.count(),
-      sessions: sessions.list(),
+      count,
+      items,
+      device_count: deviceCount,
+      devices: deviceList,
+      session_count: sessionCount,
+      sessions: sessionList,
     }
   }
 
@@ -1381,11 +1398,7 @@ export function createPanelHandler(ctx) {
       vms.map((vm) => ({ ...vm, quota: panel.findAccount(accountQuota, vm, accountSnap)?.unified || null })),
       selectedKeys,
     )
-    return {
-      ...inventory,
-      account_type_options: [],
-      account_plan_type_options: [],
-    }
+    return inventory
   }
 
   function withJevEndpointStatus(config) {
@@ -1945,24 +1958,6 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  const shouldSyncSchedulerOnMutation = (method, pathname) => {
-    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
-    return (
-      pathname === '/admin/routing' ||
-      pathname === '/api/panel/routing' ||
-      pathname === '/api/panel/api-keys' ||
-      pathname.startsWith('/api/panel/api-keys/') ||
-      pathname === '/api/panel/api-endpoints' ||
-      pathname.startsWith('/api/panel/api-endpoints/') ||
-      pathname === '/api/panel/vms' ||
-      pathname.startsWith('/api/panel/vms/') ||
-      pathname === '/api/panel/refusal-guards' ||
-      pathname.startsWith('/api/panel/refusal-guards/') ||
-      pathname === '/api/panel/jev-intercept' ||
-      pathname.startsWith('/api/panel/jev-intercept/')
-    )
-  }
-
   const isReadOnlyPanelPost = (method, pathname) => {
     if (method !== 'POST') return false
     if (
@@ -1986,6 +1981,26 @@ export function createPanelHandler(ctx) {
       /^\/api\/panel\/proxies\/[^/]+\/reveal$/.test(pathname) ||
       /^\/api\/panel\/api-endpoints\/[^/]+\/fetch-models$/.test(pathname) ||
       /^\/api\/panel\/vms\/[^/]+\/(desktop-ticket|shell-ticket|test-chat|count-tokens)$/.test(pathname)
+    )
+  }
+
+  const shouldSyncSchedulerOnMutation = (method, pathname) => {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
+    if (isReadOnlyPanelPost(method, pathname)) return false
+    return (
+      pathname === '/admin/routing' ||
+      pathname === '/api/panel/routing' ||
+      pathname === '/api/panel/api-keys' ||
+      pathname.startsWith('/api/panel/api-keys/') ||
+      pathname === '/api/panel/api-endpoints' ||
+      pathname.startsWith('/api/panel/api-endpoints/') ||
+      pathname === '/api/panel/vms' ||
+      pathname.startsWith('/api/panel/vms/') ||
+      pathname === '/api/panel/refusal-guards' ||
+      pathname.startsWith('/api/panel/refusal-guards/') ||
+      pathname === '/api/panel/jev-intercept' ||
+      pathname.startsWith('/api/panel/jev-intercept/') ||
+      pathname === '/api/panel/onboarding'
     )
   }
 
@@ -2027,6 +2042,7 @@ export function createPanelHandler(ctx) {
       pathname.startsWith('/api/panel/vms/') ||
       pathname.startsWith('/admin/vms/') ||
       pathname.startsWith('/admin/vm/') ||
+      pathname === '/api/panel/dataplane' ||
       pathname === '/api/panel/fleet/reconcile' ||
       pathname.startsWith('/api/panel/kernels/') ||
       pathname.startsWith('/api/panel/wrap-cli/') ||
@@ -2104,9 +2120,9 @@ export function createPanelHandler(ctx) {
       clearNamesTable = '*'
       riskBanKindToClear = 'all'
     } else if (pathname.startsWith('/api/panel/refusal-session-blocks')) {
-      tables = ['refusal_session_blocks']
+      tables = ['refusal_session_blocks', 'refusal_device_blocks']
       namespaces = ['panel']
-      riskBanKindToClear = 'session'
+      riskBanKindToClear = 'all'
     } else if (pathname.startsWith('/api/panel/refusal-device-blocks')) {
       tables = ['refusal_device_blocks', 'refusal_session_blocks']
       namespaces = ['panel']
@@ -2121,7 +2137,6 @@ export function createPanelHandler(ctx) {
       pathname.startsWith('/api/panel/settings') ||
       pathname.startsWith('/api/panel/model-policy') ||
       pathname.startsWith('/api/panel/distill') ||
-      pathname.startsWith('/api/panel/refusal-') ||
       pathname.startsWith('/api/panel/jev-intercept') ||
       pathname.startsWith('/api/panel/notify') ||
       pathname === '/api/panel/onboarding'
@@ -2822,6 +2837,7 @@ export function createPanelHandler(ctx) {
                 mode: body?.mode,
                 persistRouting: (patch) => persistRoutingPatch(patch),
                 settings,
+                db: getDb(),
                 distillFile: distillFile(),
                 setDistill: (rules) => {
                   cfg.distill = rules
@@ -4564,6 +4580,175 @@ export function createPanelHandler(ctx) {
             dataplane: resolveKernelDataplane({}, ctx.routingConfig) || 'wrap',
           }),
         )
+      }
+      if (req.method === 'POST' && p === '/api/panel/dataplane') {
+        const body = await readBody(req, 8 * 1024).catch(() => ({}))
+        const parsed = parseKernelDataplanePatch(body.dataplane)
+        if (!parsed.ok || !parsed.value) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'invalid_dataplane', message: parsed.error || 'dataplane must be wrap, cc, or crag' },
+          })
+        }
+        const targets = parseSlotPolicyTargets({
+          ids: body.ids,
+          all: body.all === true || !Array.isArray(body.ids),
+        })
+        if (!targets.ok) {
+          return json(res, 400, { ok: false, error: { message: targets.error } })
+        }
+        return await syncInstalledKernels(
+          {
+            project: cfg.paths.project,
+            restartKernel: ctx.kernelPolicyOps?.restartRustKernel,
+            body: { ids: targets.all ? undefined : targets.ids, restart: body.restart !== false },
+          },
+          async (syncArgs) => {
+            const previous = structuredClone(ctx.routingConfig)
+            if (body.restart !== false) {
+              const nextRouting = targets.all
+                ? { ...ctx.routingConfig, inference: { ...ctx.routingConfig.inference, dataplane: parsed.value } }
+                : ctx.routingConfig
+              const dpIdentity = panelIdentity(req)
+              const bindSubscription =
+                !req.apiKeyKind && dpIdentity.role === 'admin' && !!dpIdentity.user && sameOriginPost(req, cfg.base_url)
+              for (const id of syncArgs.body.ids) {
+                const vm = getVm(cfg.paths.project, id)
+                const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
+                if (resolveKernelDataplane(desired, nextRouting) === 'crag' && isNativeNodeVm(desired)) {
+                  return json(res, 400, {
+                    ok: false,
+                    error: { code: 'remote_unsupported', message: 'CRAG 切核暂不支持 macOS 原生槽' },
+                  })
+                }
+              }
+              let switchAll = async () => {
+                // Publish every KVM grant before changing the inherited default or any slot policy.
+                for (const id of syncArgs.body.ids) {
+                  const vm = getVm(cfg.paths.project, id)
+                  const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
+                  await projectKvmCragSwitchLicense(vm, desired, previous, nextRouting)
+                }
+                if (targets.all) await persistRoutingPatch({ inference: nextRouting.inference })
+                const items = []
+                for (const id of syncArgs.body.ids) {
+                  const switched = await applySlotPolicyWithRuntimeLocked(
+                    id,
+                    targets.all ? {} : { dataplane: parsed.value },
+                    {
+                      maintenance: true,
+                      previousRouting: previous,
+                      cragLicenseProjected: true,
+                      releaseBinding: true,
+                      bindSubscription,
+                    },
+                  )
+                  items.push({
+                    id,
+                    ok: switched.ok,
+                    code: switched.code,
+                    error: switched.error,
+                    ...(switched.reclaim_pending && { reclaim_pending: true }),
+                    ...(switched.deferred_start && {
+                      deferred_start: true,
+                      deferred_reason: switched.deferred_reason || null,
+                      start_error: switched.start_error || null,
+                    }),
+                  })
+                }
+                const failed = items.filter((item) => !item.ok).length
+                return {
+                  ok: failed === 0,
+                  total: items.length,
+                  ok_count: items.length - failed,
+                  failed_count: failed,
+                  items,
+                }
+              }
+              for (const id of [...syncArgs.body.ids].reverse()) {
+                if (getVm(cfg.paths.project, id)?.status !== 'running') continue
+                const operation = switchAll
+                switchAll = () =>
+                  withSlotMaintenance({
+                    projectRoot: cfg.paths.project,
+                    id,
+                    watchdog: kernelSwitchWatchdog,
+                    poolScheduler: ctx.poolScheduler,
+                    operation,
+                  })
+              }
+              try {
+                const report = await switchAll()
+                return json(res, report.ok ? 200 : 503, panel.ok({ dataplane: parsed.value, ...report }))
+              } catch (error) {
+                ctx.routingConfig = previous
+                return json(res, 503, {
+                  ok: false,
+                  error: {
+                    code: error?.code === 'crag_license_projection_failed' ? error.code : 'dataplane_persist_failed',
+                    message: String(error?.message || error),
+                  },
+                })
+              }
+            }
+            try {
+              const nextRouting = targets.all
+                ? { ...previous, inference: { ...previous.inference, dataplane: parsed.value } }
+                : previous
+              const initialize = ctx.kernelPolicyOps?.initializeSlotSeedFiles || initializeSlotSeedFiles
+              for (const id of syncArgs.body.ids) {
+                const vm = getVm(cfg.paths.project, id)
+                if (!vm || isCodexVm(vm)) continue
+                const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
+                if (resolveKernelDataplane(vm, previous) === resolveKernelDataplane(desired, nextRouting)) continue
+                if (checkCragLicense(cfg.paths.project, desired, nextRouting).ok)
+                  await initialize(cfg.paths.project, desired, slotHost(desired), { routing: nextRouting })
+              }
+            } catch {
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'kernel_seed_failed', message: 'Claude Code 初始化配置生成或发布失败' },
+              })
+            }
+            try {
+              if (targets.all) {
+                await persistRoutingPatch({
+                  inference: {
+                    ...(ctx.routingConfig.inference || {}),
+                    dataplane: parsed.value,
+                  },
+                })
+              } else {
+                for (const id of syncArgs.body.ids) {
+                  persistSlotEnginePolicy(cfg.paths.project, id, { dataplane: parsed.value })
+                }
+              }
+            } catch (error) {
+              ctx.routingConfig = previous
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'dataplane_persist_failed', message: String(error?.message || error) },
+              })
+            }
+            const report = await runKernelSync({ ...syncArgs, routingConfig: ctx.routingConfig })
+            return json(
+              res,
+              report.ok ? 200 : 503,
+              panel.ok({
+                dataplane: parsed.value,
+                ...report,
+              }),
+            )
+          },
+        )
+      }
+      if (req.method === 'POST' && p === '/api/panel/wrap-cli/crag-kernel') {
+        const raw = await readRawBody(req, 32 * 1024 * 1024)
+        const written = replaceCragKernelBinary(cfg.paths.project, raw)
+        if (!written.ok) {
+          return json(res, 400, { ok: false, error: { code: written.code, message: written.error } })
+        }
+        return json(res, 200, panel.ok(written))
       }
       if (req.method === 'POST' && p === '/api/panel/wrap-cli/make') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8477,7 +8662,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/distill') {
-        return json(res, 200, panel.ok(reloadDistill()))
+        return json(res, 200, panel.ok(await reloadDistill()))
       }
       if (req.method === 'PUT' && p === '/api/panel/distill') {
         const body = await readBody(req, 256 * 1024)
@@ -8493,11 +8678,27 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        cfg.distill = saveDistillRules(distillFile(), body)
+        const file = distillFile()
+        cfg.distill = await saveDistillRulesToSettings(resolvePanelDb(), body, null, file ? { file } : {})
         return json(res, 200, panel.ok(cfg.distill))
       }
       if (req.method === 'GET' && p === '/api/panel/refusal-guards') {
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const load = async () => panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: bypass }))
+        let dashboard = null
+        try {
+          dashboard = getCacheRuntime()?.dashboard || null
+        } catch {}
+        const payload =
+          dashboard && typeof dashboard.getOrSetSWR === 'function'
+            ? await dashboard.getOrSetSWR(
+                'panel',
+                { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
+                load,
+                { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
+              )
+            : await load()
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'PUT' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8512,7 +8713,7 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/refusal-guards\/[0-9a-f]{64}$/i.test(p)) {
         const fp = p.split('/').pop()
@@ -8523,7 +8724,7 @@ export function createPanelHandler(ctx) {
             error: { type: 'not_found_error', code: 'refusal_guard_not_found', message: '指纹不存在' },
           })
         }
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8538,20 +8739,23 @@ export function createPanelHandler(ctx) {
           })
         }
         new RefusalGuardsRepo().clear()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-session-blocks') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
         const repo = new RefusalSessionBlocksRepo()
+        const devicesRepo = new RefusalDeviceBlocksRepo()
         const sessionId = String(body?.session_id || '').trim()
         if (sessionId) {
-          if (!repo.remove(sessionId)) {
+          const removedSession = repo.remove(sessionId)
+          const removedDeviceSession = devicesRepo.removeSessionByValue(sessionId)
+          if (!removedSession && !removedDeviceSession) {
             return json(res, 404, {
               ok: false,
               error: { type: 'not_found_error', code: 'refusal_session_not_found', message: '会话不存在' },
             })
           }
-          return json(res, 200, panel.ok(refusalGuardSnapshot()))
+          return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
           return json(res, 400, {
@@ -8564,7 +8768,8 @@ export function createPanelHandler(ctx) {
           })
         }
         repo.clear()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        devicesRepo.clearSessions()
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-device-blocks') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8576,13 +8781,17 @@ export function createPanelHandler(ctx) {
           if (!repo.remove(deviceId)) {
             return json(res, 404, {
               ok: false,
-              error: { type: 'not_found_error', code: 'refusal_device_not_found', message: 'device 不存在' },
+              error: {
+                type: 'not_found_error',
+                code: 'refusal_device_not_found',
+                message: '设备或会话封禁记录不存在',
+              },
             })
           }
           if (existing?.subject_kind === 'session' && existing.session_id) {
             sessionsRepo.remove(existing.session_id)
           }
-          return json(res, 200, panel.ok(refusalGuardSnapshot()))
+          return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
           return json(res, 400, {
@@ -8590,38 +8799,81 @@ export function createPanelHandler(ctx) {
             error: {
               type: 'invalid_request_error',
               code: 'confirm_required',
-              message: '清空 device 封禁须 confirm: true，或传 device_id',
+              message: '清空设备与根会话封禁须 confirm: true，或传 device_id',
             },
           })
         }
         repo.clear()
         sessionsRepo.clear()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'GET' && p === '/api/panel/protocol-entry') {
-        return json(res, 200, panel.ok(requestLog.protocolEntryStats()))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const load = async () => {
+          const statsData =
+            typeof requestLog?.protocolEntryStatsAsync === 'function'
+              ? await requestLog.protocolEntryStatsAsync()
+              : requestLog.protocolEntryStats()
+          return panel.ok(statsData)
+        }
+        let dashboard = null
+        try {
+          dashboard = getCacheRuntime()?.dashboard || null
+        } catch {}
+        const payload =
+          dashboard && typeof dashboard.getOrSetSWR === 'function'
+            ? await dashboard.getOrSetSWR(
+                'panel',
+                {
+                  ep: 'protocol-entry',
+                  scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+                },
+                load,
+                { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+              )
+            : await load()
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'GET' && p === '/api/panel/jev-usage') {
         if (panelIdentity(req).role !== 'admin')
-          return json(res, 403, { ok: false, error: { code: 'forbidden', message: '仅管理员可查看审核用量' } })
+          return json(res, 403, {
+            ok: false,
+            error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可查看审核用量' },
+          })
+        const repo = new JevUsageRepo()
+        let page
         try {
-          const repo = new JevUsageRepo()
-          const page = repo.list(Object.fromEntries(url.searchParams))
-          const settings = new SettingsRepo()
-          const keys = repo.configuredKeys(publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback))))
-          return json(
-            res,
-            200,
-            panel.ok({ ...repo.overview(), ...page, keys, storage_errors_since_start: jevUsageStorageErrors() }),
-          )
+          page = repo.list(Object.fromEntries(url.searchParams))
         } catch (error) {
           if (error instanceof TypeError)
             return json(res, 400, {
               ok: false,
-              error: { code: 'invalid_jev_usage_query', message: '用量查询参数不正确' },
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_jev_usage_query',
+                message: '用量查询参数不正确',
+              },
             })
           throw error
         }
+        const settings = new SettingsRepo()
+        const configured = publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback)))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const keys =
+          typeof repo.configuredKeysAsync === 'function'
+            ? await repo.configuredKeysAsync(configured, { bypass })
+            : repo.configuredKeys(configured)
+        return json(
+          res,
+          200,
+          panel.ok({
+            ...repo.overview(),
+            ...page,
+            keys,
+            storage_errors_since_start: jevUsageStorageErrors(),
+            dropped_events_since_start: jevUsageDroppedEvents(),
+          }),
+        )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {
         return json(res, 200, panel.ok(jevInterceptSnapshot()))
@@ -8642,7 +8894,10 @@ export function createPanelHandler(ctx) {
         return json(
           res,
           200,
-          panel.ok({ ...patched.config, account_scope: jevScopeInventory(patched.config.account_platform_plans) }),
+          panel.ok({
+            ...withJevEndpointStatus(patched.config),
+            account_scope: jevScopeInventory(patched.config.account_platform_plans),
+          }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/models') {
@@ -8694,7 +8949,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/resume') {
         if (panelIdentity(req).role !== 'admin') {
-          return json(res, 403, { ok: false, error: { code: 'forbidden', message: '仅管理员可恢复审核密钥' } })
+          return json(res, 403, {
+            ok: false,
+            error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可恢复审核密钥' },
+          })
         }
         const body = await readBody(req, 8192).catch(() => ({}))
         const fingerprint = body?.key_fingerprint == null ? '' : String(body.key_fingerprint).trim()
@@ -8705,8 +8963,28 @@ export function createPanelHandler(ctx) {
           })
         }
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))
-        const resumed = resumeJevKeys(stored, fingerprint)
-        const keys = publicJevKeys(stored)
+        const resumed = await resumePausedJevKeys(stored, fingerprint)
+        const rawKeys = publicJevKeys(stored)
+        let keys = rawKeys
+        if (rawKeys.length) {
+          try {
+            const byFp = new Map(
+              new JevUsageRepo().configuredKeyStatuses(rawKeys).map((row) => [row.key_fingerprint, row]),
+            )
+            keys = rawKeys.map((key) => {
+              const row = byFp.get(key.key_fingerprint)
+              return row
+                ? {
+                    ...key,
+                    status: row.status,
+                    last_http_status: row.last_http_status ?? null,
+                  }
+                : key
+            })
+          } catch {
+            keys = rawKeys
+          }
+        }
         return json(res, 200, panel.ok({ resumed, keys }))
       }
       if (req.method === 'GET' && p === '/api/panel/notify') {

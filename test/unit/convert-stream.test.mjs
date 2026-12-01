@@ -732,7 +732,8 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.match(serialized, /<system-reminder>/)
   }
 
-  // Exact 190,000B passes, 190,001B fails with details.reason === 'prompt_part_too_long'
+  // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
+  // while keeping the 4 MiB OOM cap; explicit `reject` policy still enforces exact 190,000B.
   const exact190k = {
     model: 'gemini-4-neon',
     max_tokens: 64,
@@ -745,10 +746,25 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     max_tokens: 64,
     messages: [{ role: 'user', content: 'a'.repeat(190_001) }],
   }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+  )
   assert.throws(
     () =>
-      validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+      validateAntigravityTargetAdmission('anthropic', over190k, {
+        ir: parseInboundToGemini('anthropic', over190k),
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 190_000,
+  )
+  const over4m = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'a'.repeat(4 * 1024 * 1024 + 1) }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', over4m, { ir: parseInboundToGemini('anthropic', over4m) }),
+    (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 4_194_304,
   )
 
   // Table-driven 400 rejection cases across all 4 protocols

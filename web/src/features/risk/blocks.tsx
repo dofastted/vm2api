@@ -93,45 +93,6 @@ export function EmptyNotice({
   )
 }
 
-export function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T
-  options: { value: T; label: string }[]
-  onChange: (value: T) => void
-}) {
-  return (
-    <div
-      className='grid rounded-lg bg-muted p-1'
-      style={{
-        gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))`,
-      }}
-    >
-      {options.map((option) => {
-        const on = value === option.value
-        return (
-          <button
-            key={option.value}
-            type='button'
-            aria-pressed={on}
-            className={cn(
-              'cursor-pointer rounded-md px-3 py-1.5 text-sm transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-              on
-                ? 'bg-background font-medium text-foreground shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
-            )}
-            onClick={() => onChange(option.value)}
-          >
-            {option.label}
-          </button>
-        )
-      })}
-    </div>
-  )
-}
-
 /** Label sits in a fixed column so the inputs and their buttons line up. */
 export function FieldLine({
   label,
