@@ -1041,6 +1041,12 @@ test('Requirement 4: 503 sub-categorization, log field sanitization, and client 
   assert.equal(procExit.status, 503)
   assert.equal(procExit.body.error.code, 'worker_process_exit')
   assert.equal(procExit.body.error.details.sub_category, 'worker_process_exit')
+  const procExitSub = classify503Subcategory({
+    status: 503,
+    body: { error: { type: 'process_error', message: 'crag-v2 exited with code 137' } },
+  })
+  assert.equal(procExitSub.subCategory, 'worker_process_exit')
+  assert.equal(procExitSub.circuit, false)
 
   const provOverloaded = mapUpstreamError(503, {
     type: 'error',

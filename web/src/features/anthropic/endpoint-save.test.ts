@@ -3,10 +3,13 @@ import {
   DEFAULT_URL,
   API_DEFAULTS,
   DIRECT,
+  activeKeyCooldowns,
   draftFromStored,
   endpointBodyPolicyRequest,
   endpointModelRequest,
   endpointSaveRequest,
+  formatRemainingCooldown,
+  parseCooldownUntilMs,
   patchCachedApiEndpoint,
 } from './endpoint-save'
 
@@ -289,5 +292,48 @@ describe('anthropic console endpoint save', () => {
       api_key_entries: [{ id: 'ek_gem_2' }],
     })
     expect(customBearer.authScheme).toBe('authorization_bearer')
+  })
+
+  it('parses and formats read-only key cooldown_until badges while ignoring expired or disabled keys', () => {
+    const now = Date.parse('2026-12-01T04:00:00.000Z')
+    expect(parseCooldownUntilMs('2026-12-01T04:00:45.000Z')).toBe(now + 45_000)
+    expect(parseCooldownUntilMs(now + 90_000)).toBe(now + 90_000)
+    expect(parseCooldownUntilMs('')).toBeNull()
+    expect(parseCooldownUntilMs(null)).toBeNull()
+    expect(formatRemainingCooldown(now + 45_000, now)).toBe('45 秒后恢复')
+    expect(formatRemainingCooldown(now + 120_000, now)).toBe('约 2 分钟后恢复')
+
+    const draft = draftFromStored({
+      id: 'ep_cool',
+      protocol: 'anthropic',
+      api_key_entries: [
+        {
+          id: 'ek_cooling',
+          key_suffix: 'a1b2',
+          disabled: false,
+          cooldown_until: '2026-12-01T04:00:45.000Z',
+        },
+        {
+          id: 'ek_expired',
+          key_suffix: 'c3d4',
+          disabled: false,
+          cooldown_until: '2026-12-01T03:59:59.000Z',
+        },
+        {
+          id: 'ek_disabled',
+          key_suffix: 'e5f6',
+          disabled: true,
+          cooldown_until: now + 60_000,
+        },
+      ],
+    })
+    expect(activeKeyCooldowns(draft.keyEntries, now)).toEqual([
+      {
+        keyId: 'ek_cooling',
+        keySuffix: 'a1b2',
+        untilMs: now + 45_000,
+        label: '…a1b2 冷却中 · 45 秒后恢复',
+      },
+    ])
   })
 })

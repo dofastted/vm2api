@@ -15,6 +15,7 @@ export const ERROR_CLASS_TONE: Record<string, string> = {
   other: 'bad',
   distill: 'caution',
   refusal: 'bad',
+  gateway_protocol: 'caution',
 }
 
 export function statusTone(status: unknown): StatusTone {
