@@ -1,16 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  FailoverRunner as RawFailoverRunner,
-  opaque429Tracker,
-  sessionCircuitDedupe,
-} from '../../src/lib/pool/failover-runner.mjs'
+import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
-import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 import { resolveOutboundSessionId } from '../../src/lib/identity/identity-rewrite.mjs'
 import { prepareCragPrintBody } from '../../src/lib/protocol/crag-print-prompt.mjs'
 
@@ -656,10 +651,8 @@ test('slot_busy spill serves the turn elsewhere but keeps the session pinned', a
       body,
       meta: {
         sessionId: resolveOutboundSessionId(callerSession, {
-          boundSessionId: extra.stickyBound?.sessionId,
-          boundVmId: extra.stickyBound?.vmId,
           vmId: selected.vmId,
-          epoch: `${clock++}:${selected.vmId}`,
+          epoch: extra.outboundEpoch || `${clock++}:${selected.vmId}`,
         }),
       },
     }),
@@ -3105,7 +3098,6 @@ test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across s
   })
 
   const createAffinityScheduler = () => {
-    const unitCircuit = new UnitCircuit({ failureThreshold: 3, openMs: 30_000 })
     const cooled = new Map()
     const cooldowns = []
     const candidates = [
@@ -3114,7 +3106,6 @@ test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across s
       { vmId: 'vm-C', accountId: 'account-C', waitMs: 0 },
     ]
     return {
-      unitCircuit,
       cooldowns,
       async selectAndReserve({ stickyKey, deviceVmId, familyVmId, excluded, avoid = null, allowWait = true }) {
         const now = Date.now()
@@ -3130,8 +3121,7 @@ test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across s
         const open = ordered.filter((item) => {
           if (excluded.has(item.accountId) || excluded.has(item.vmId)) return false
           const until = cooled.get(item.accountId) || 0
-          if (until > now) return false
-          return unitCircuit.admit(item.accountId, now).ok
+          return until <= now
         })
         const preferred = avoid ? open.filter((item) => !avoid.has(item.accountId) && !avoid.has(item.vmId)) : open
         const selected = preferred[0] || (allowWait ? open[0] : null)
@@ -3261,7 +3251,7 @@ test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across s
     )
   }
 
-  // Subcase 2: generic pre-first-frame transport_error (no proxy keyword) -> vm-A -> vm-B -> vm-C + UnitCircuit failures
+  // Subcase 2: generic pre-first-frame transport_error (no proxy keyword) -> vm-A -> vm-B -> vm-C
   {
     const callerSession = 'sess-1562-net'
     const stickyKey = sticky.canonicalSessionKey(callerSession)
@@ -3318,8 +3308,6 @@ test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across s
     assert.equal(result.vmId, 'vm-C')
     assert.equal(result.attemptCount, 3)
     assert.deepEqual(visited, ['vm-A', 'vm-B', 'vm-C'])
-    assert.equal(scheduler.unitCircuit.snapshot('account-A').failures, 1)
-    assert.equal(scheduler.unitCircuit.snapshot('account-B').failures, 1)
   }
 })
 
@@ -3361,23 +3349,15 @@ test('timeout tracker: tripCount only counts trips inside the window and prunes 
   vmTimeoutTracker.reset()
 })
 
-test('upstream 400 stops without failover while 400 and 403 both count toward UnitCircuit and trip at threshold', async () => {
-  let now = 10_000
-  const unitCircuit = new UnitCircuit({ failureThreshold: 3, openMs: 30_000, now: () => now })
+test('upstream generic 400 stops without failover while upstream 403 fails over to the next candidate', async () => {
   const candidates = [
     { vmId: 'vm-A', accountId: 'account-A', waitMs: 0 },
     { vmId: 'vm-B', accountId: 'account-B', waitMs: 0 },
   ]
   const scheduler = {
-    unitCircuit,
     async selectAndReserve({ excluded }) {
-      const picked = candidates.find(
-        (item) =>
-          !excluded.has(item.accountId) && !excluded.has(item.vmId) && unitCircuit.inspect(item.accountId, now).ok,
-      )
+      const picked = candidates.find((item) => !excluded.has(item.accountId) && !excluded.has(item.vmId))
       if (!picked) return { ok: false, reason: 'no_eligible_accounts' }
-      const hold = unitCircuit.admit(picked.accountId, now)
-      if (!hold.ok) return { ok: false, reason: hold.reason }
       return { ...picked, ok: true, release() {} }
     },
     markCooldown() {},
@@ -3386,7 +3366,7 @@ test('upstream 400 stops without failover while 400 and 403 both count toward Un
   }
   const runner = new FailoverRunner({ scheduler, config: { same_account_retry_delay_ms: 0 } })
 
-  // 1. Upstream generic 400 stops immediately (no failover) and increments failures to 1.
+  // 1. Upstream generic 400 stops immediately on vm-A (no failover).
   const hop1Vms = []
   const r1 = await runner.run({
     requestId: 'req-400-1',
@@ -3404,31 +3384,15 @@ test('upstream 400 stops without failover while 400 and 403 both count toward Un
   })
   assert.equal(r1.status, 400)
   assert.deepEqual(hop1Vms, ['vm-A'])
-  assert.equal(unitCircuit.snapshot('account-A').failures, 1)
-  assert.equal(unitCircuit.snapshot('account-A').state, 'closed')
 
-  // 2. Local validation / refusal 400 does NOT increment failures.
-  await runner.run({
-    requestId: 'req-400-local',
-    canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
-    model: 'claude-sonnet-5',
-    callAttempt: () => ({
-      ok: false,
-      status: 400,
-      terminalState: 'rejected',
-      body: { type: 'error', error: { code: 'invalid_kernel_request', message: 'local invalid' } },
-    }),
-  })
-  assert.equal(unitCircuit.snapshot('account-A').failures, 1)
-
-  // 3. Upstream 403 fails over to vm-B and increments account-A failures to 2.
-  const hop3Vms = []
-  const r3 = await runner.run({
+  // 2. Upstream 403 fails over from vm-A to vm-B.
+  const hop2Vms = []
+  const r2 = await runner.run({
     requestId: 'req-403-2',
     canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
     model: 'claude-sonnet-5',
     callAttempt: ({ candidate }) => {
-      hop3Vms.push(candidate.vmId)
+      hop2Vms.push(candidate.vmId)
       if (candidate.vmId === 'vm-A') {
         return {
           ok: false,
@@ -3440,192 +3404,8 @@ test('upstream 400 stops without failover while 400 and 403 both count toward Un
       return success('ok-from-b')
     },
   })
-  assert.equal(r3.ok, true)
-  assert.deepEqual(hop3Vms, ['vm-A', 'vm-B'])
-  assert.equal(unitCircuit.snapshot('account-A').failures, 2)
-  assert.equal(unitCircuit.snapshot('account-A').state, 'closed')
-
-  // 4. First repairable 400 that STILL fails with 400 after repair counts once -> reaches 3 and opens circuit!
-  let repairAttempt = 0
-  const r4 = await runner.run({
-    requestId: 'req-400-3',
-    canonicalBody: {
-      model: 'claude-sonnet-5',
-      messages: [
-        { role: 'user', content: [{ type: 'text', text: 'hi' }] },
-        { role: 'assistant', content: [{ type: 'text', text: 'hello' }] },
-      ],
-    },
-    model: 'claude-sonnet-5',
-    callAttempt: () => {
-      repairAttempt += 1
-      return {
-        ok: false,
-        status: 400,
-        terminalState: 'rejected',
-        body: { type: 'error', error: { message: 'Conversation must end with a user message' } },
-      }
-    },
-  })
-  assert.equal(repairAttempt, 2)
-  assert.equal(r4.status, 400)
-  assert.equal(unitCircuit.snapshot('account-A').failures, 3)
-  assert.equal(unitCircuit.snapshot('account-A').state, 'open')
-
-  // 5. Next request bypasses tripped vm-A and goes straight to vm-B.
-  const hop5Vms = []
-  const r5 = await runner.run({
-    requestId: 'req-after-trip',
-    canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
-    model: 'claude-sonnet-5',
-    callAttempt: ({ candidate }) => {
-      hop5Vms.push(candidate.vmId)
-      return success('routed-to-b')
-    },
-  })
-  assert.equal(r5.ok, true)
-  assert.deepEqual(hop5Vms, ['vm-B'])
-})
-
-/**
- * #1796 counts upstream 400/403 toward the unit circuit on purpose. These
- * cases pin the one exception: a single session may charge a given unit only
- * once for the request-scoped stop fallback, so a client stuck on a body that
- * every slot rejects cannot park the whole pool. Cross-session evidence and
- * unit-scoped circuits are untouched.
- */
-function circuitHarness() {
-  const now = 10_000
-  const unitCircuit = new UnitCircuit({ failureThreshold: 3, openMs: 30_000, now: () => now })
-  const candidates = [
-    { vmId: 'vm-A', accountId: 'account-A', waitMs: 0 },
-    { vmId: 'vm-B', accountId: 'account-B', waitMs: 0 },
-  ]
-  const scheduler = {
-    unitCircuit,
-    async selectAndReserve({ excluded }) {
-      const picked = candidates.find(
-        (item) =>
-          !excluded.has(item.accountId) && !excluded.has(item.vmId) && unitCircuit.inspect(item.accountId, now).ok,
-      )
-      if (!picked) return { ok: false, reason: 'no_eligible_accounts' }
-      const hold = unitCircuit.admit(picked.accountId, now)
-      if (!hold.ok) return { ok: false, reason: hold.reason }
-      return { ...picked, ok: true, release() {} }
-    },
-    markCooldown() {},
-    markSuccess() {},
-    releaseAccountSessions() {},
-  }
-  return {
-    unitCircuit,
-    runner: new FailoverRunner({ scheduler, config: { same_account_retry_delay_ms: 0 } }),
-  }
-}
-
-const genericUpstream400 = () => ({
-  ok: false,
-  status: 400,
-  terminalState: 'rejected',
-  body: { type: 'error', error: { type: 'invalid_request_error', message: 'bad upstream payload' } },
-})
-
-test('#5 one session charges a unit circuit once for the stop-400 fallback', async () => {
-  sessionCircuitDedupe.reset()
-  const { unitCircuit, runner } = circuitHarness()
-
-  for (const attempt of [1, 2, 3, 4]) {
-    const result = await runner.run({
-      requestId: `req-dedupe-${attempt}`,
-      stickyKey: 'session-A',
-      canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
-      model: 'claude-sonnet-5',
-      callAttempt: genericUpstream400,
-    })
-    // The caller still gets its 400 every time; only the circuit accounting changes.
-    assert.equal(result.status, 400, `attempt ${attempt}`)
-  }
-  assert.equal(unitCircuit.snapshot('account-A').failures, 1, 'one session must not stack failures')
-  assert.equal(unitCircuit.snapshot('account-A').state, 'closed', 'the slot must stay routable')
-})
-
-test('#5 separate sessions still park a slot that rejects what others accept', async () => {
-  sessionCircuitDedupe.reset()
-  const { unitCircuit, runner } = circuitHarness()
-
-  for (const session of ['session-1', 'session-2', 'session-3']) {
-    await runner.run({
-      requestId: `req-cross-${session}`,
-      stickyKey: session,
-      canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
-      model: 'claude-sonnet-5',
-      callAttempt: genericUpstream400,
-    })
-  }
-  assert.equal(unitCircuit.snapshot('account-A').failures, 3, 'cross-session evidence must still accumulate')
-  assert.equal(unitCircuit.snapshot('account-A').state, 'open')
-})
-
-test('#5 unit-scoped circuits keep charging on every hit from one session', async () => {
-  sessionCircuitDedupe.reset()
-  const { unitCircuit, runner } = circuitHarness()
-
-  // organization_disabled is account-scoped: it describes the unit, not the
-  // request, so the dedupe must not apply to it.
-  for (const attempt of [1, 2, 3]) {
-    await runner.run({
-      requestId: `req-org-${attempt}`,
-      stickyKey: 'session-A',
-      canonicalBody: { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] },
-      model: 'claude-sonnet-5',
-      callAttempt: ({ candidate }) =>
-        candidate.vmId === 'vm-A'
-          ? {
-              ok: false,
-              status: 400,
-              terminalState: 'rejected',
-              body: { type: 'error', error: { message: 'This organization has been disabled.' } },
-            }
-          : success('ok-from-b'),
-    })
-  }
-  assert.equal(unitCircuit.snapshot('account-A').failures, 3, 'unit-scoped failures must not be deduped')
-  assert.equal(unitCircuit.snapshot('account-A').state, 'open')
-})
-
-test('#5 a verified success clears the session dedupe so later failures count again', async () => {
-  sessionCircuitDedupe.reset()
-  const { unitCircuit, runner } = circuitHarness()
-  const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] }
-
-  await runner.run({
-    requestId: 'req-clear-1',
-    stickyKey: 'session-A',
-    canonicalBody: body,
-    model: 'claude-sonnet-5',
-    callAttempt: genericUpstream400,
-  })
-  assert.equal(unitCircuit.snapshot('account-A').failures, 1)
-
-  // A success resets the circuit's own counter and the dedupe entry with it.
-  await runner.run({
-    requestId: 'req-clear-ok',
-    stickyKey: 'session-A',
-    canonicalBody: body,
-    model: 'claude-sonnet-5',
-    callAttempt: () => success(),
-  })
-  assert.equal(unitCircuit.snapshot('account-A').failures, 0)
-
-  // So the next failure is a fresh incident rather than a silenced repeat.
-  await runner.run({
-    requestId: 'req-clear-2',
-    stickyKey: 'session-A',
-    canonicalBody: body,
-    model: 'claude-sonnet-5',
-    callAttempt: genericUpstream400,
-  })
-  assert.equal(unitCircuit.snapshot('account-A').failures, 1)
+  assert.equal(r2.ok, true)
+  assert.deepEqual(hop2Vms, ['vm-A', 'vm-B'])
 })
 
 /**
@@ -3648,22 +3428,23 @@ function preflightReject(code, param = 'messages[1].content[0]') {
   }
 }
 
-function stickySpy() {
-  const unbound = []
-  return {
-    unbound,
-    router: {
-      resolve: () => null,
-      bind: () => {},
-      unbind: (key) => unbound.push(key),
+function runtimeDeleteStickySpy(scheduler) {
+  const deletedStickies = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const schedulerRuntime = {
+    ...baseRt,
+    async deleteSticky(filter) {
+      deletedStickies.push(filter)
+      return { ok: true, deleted: 1 }
     },
   }
+  return { deletedStickies, schedulerRuntime }
 }
 
 test('#3 a kernel capability rejection re-dispatches once and drops the session binding', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2)])
-  const sticky = stickySpy()
-  const runner = new FailoverRunner({ scheduler, stickyRouter: sticky.router })
+  const { deletedStickies, schedulerRuntime } = runtimeDeleteStickySpy(scheduler)
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime })
   const seen = []
   const result = await runner.run({
     requestId: 'req-kernel-mismatch',
@@ -3678,13 +3459,16 @@ test('#3 a kernel capability rejection re-dispatches once and drops the session 
   })
   assert.equal(result.ok, true, 'the other kernel must get a chance to answer')
   assert.deepEqual(seen, ['account-1', 'account-2'])
-  assert.ok(sticky.unbound.includes('session-A'), 'the session binding must be released, not just the slot seat')
+  assert.ok(
+    deletedStickies.some((entry) => entry?.scope_kind === 'session' && entry?.session_id === 'session-A'),
+    'the session binding must be released in Rust, not just the slot seat',
+  )
 })
 
 test('#3 the re-dispatch happens at most once', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
-  const sticky = stickySpy()
-  const runner = new FailoverRunner({ scheduler, stickyRouter: sticky.router })
+  const { schedulerRuntime } = runtimeDeleteStickySpy(scheduler)
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime })
   const seen = []
   const result = await runner.run({
     requestId: 'req-kernel-mismatch-all',
@@ -3705,8 +3489,8 @@ test('#3 the re-dispatch happens at most once', async () => {
 test('#3 request-shaped preflight rejections are not re-dispatched', async () => {
   for (const code of ['invalid_cache_control', 'image_too_large', 'invalid_image_url', 'invalid_tool_schema']) {
     const scheduler = new Scheduler([candidate(1), candidate(2)])
-    const sticky = stickySpy()
-    const runner = new FailoverRunner({ scheduler, stickyRouter: sticky.router })
+    const { deletedStickies, schedulerRuntime } = runtimeDeleteStickySpy(scheduler)
+    const runner = new FailoverRunner({ scheduler, schedulerRuntime })
     const seen = []
     const result = await runner.run({
       requestId: `req-fatal-${code}`,
@@ -3720,14 +3504,14 @@ test('#3 request-shaped preflight rejections are not re-dispatched', async () =>
     })
     assert.equal(seen.length, 1, `${code} is refused by every kernel; one slot is enough`)
     assert.equal(result.status, 400, code)
-    assert.deepEqual(sticky.unbound, [], `${code} must not disturb the session binding`)
+    assert.deepEqual(deletedStickies, [], `${code} must not disturb the Rust session binding`)
   }
 })
 
 test('#3 an upstream 400 with the same code is not treated as a capability mismatch', async () => {
   const scheduler = new Scheduler([candidate(1), candidate(2)])
-  const sticky = stickySpy()
-  const runner = new FailoverRunner({ scheduler, stickyRouter: sticky.router })
+  const { deletedStickies, schedulerRuntime } = runtimeDeleteStickySpy(scheduler)
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime })
   const seen = []
   // Same code, but no `via: kernel-preflight`: this came back from upstream, so
   // the slot assembled the request fine and hopping proves nothing.
@@ -3748,7 +3532,7 @@ test('#3 an upstream 400 with the same code is not treated as a capability misma
   })
   assert.equal(seen.length, 1)
   assert.equal(result.status, 400)
-  assert.deepEqual(sticky.unbound, [])
+  assert.deepEqual(deletedStickies, [])
 })
 
 test('terminal switchNode errors (422 poison_abort, 403 pool_forbidden, 429 session_*) never fall back to same-unit acquireNode', async () => {
@@ -3871,4 +3655,163 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
   assert.equal(switchFailures[0].http_status, 503)
   assert.equal(switchFailures[0].error_class, 'server5xx')
   assert.equal(switchFailures[0].error_signature, 'continuation_storage_error')
+})
+
+test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
+  const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
+  const { createSchedulerRuntime, formatNodeKey } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
+  const { listVms } = await import('../../src/lib/vm/vm-registry.mjs')
+  const { fileURLToPath } = await import('node:url')
+
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+  const binPath = [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(repoRoot, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+  ].find((p) => p && fs.existsSync(p))
+  assert.ok(binPath, 'kin-scheduler binary must exist for L2-15a PoisonAbort test (set KIN_SCHEDULER_BIN)')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
+  const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const db = createDatabase({ dbPath: path.join(schedDir, 'app.db') })
+  const runtimeRepo = new AccountRuntimeRepo(db)
+
+  const writeSlot = (id, accId, priority) => {
+    fs.mkdirSync(path.join(root, 'vms', id), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', `${id}.json`),
+      JSON.stringify({
+        id,
+        name: id,
+        platform: 'anthropic',
+        dataplane: 'wrap',
+        status: 'running',
+        schedulable: true,
+        proxy_cli_enabled: true,
+        proxy: { id: `proxy-${id}`, url: 'socks5h://127.0.0.1:10001' },
+        runtime: { worker_socket: path.join(root, 'vms', id, 'run', 'worker.sock') },
+        policy: { maxConcurrency: 4, concurrencyOverride: true, weight: 10, priority },
+        claude: {
+          account_uuid: accId,
+          account_tier: 'max',
+          access_token: `at-${accId}`,
+          refresh_token: `rt-${accId}`,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        },
+      }),
+    )
+  }
+  writeSlot('vm-a', 'acc-a', 9)
+  writeSlot('vm-b', 'acc-b', 6)
+
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { project: root, data: schedDir } },
+    getDb: () => db,
+    getVms: () => listVms(root),
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(schedDir, 'run', 'scheduler.sock'),
+      tokenPath: path.join(schedDir, 'run', 'scheduler.token'),
+      capFile: path.join(schedDir, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  t.after(async () => {
+    try {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    } catch {}
+    try {
+      db.close()
+    } catch {}
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(schedDir, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.syncConfigNow('l2_15a_init')
+  await rt.pushTelemetryNow()
+
+  const pool = new PoolScheduler({ projectRoot: root, runtimeRepo, schedulerRuntime: rt })
+  const runner = new RawFailoverRunner({
+    scheduler: pool,
+    schedulerRuntime: rt,
+    config: { max_same_account_retries: 0, max_account_switches: 3, total_retry_deadline_ms: 5000 },
+  })
+
+  // Step A: Prime provider health within Rust's 300s is_provider_recently_healthy window.
+  const primeRes = await runner.run({
+    requestId: 'l2-15a-prime',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'prime' }] },
+    callAttempt: async ({ onFirstByte }) => {
+      onFirstByte?.()
+      return success('prime-ok')
+    },
+  })
+  assert.equal(primeRes.ok, true)
+
+  // Step B: Send toxic request that triggers 403 permission_denied cooldown on Hop 1 and PoisonAbort on Hop 2.
+  const visited = []
+  const toxicRes = await runner.run({
+    requestId: 'l2-15a-toxic',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'toxic' }] },
+    callAttempt: async ({ candidate }) => {
+      visited.push(candidate.vmId)
+      return {
+        ok: false,
+        status: 403,
+        committed: false,
+        terminalState: 'rejected',
+        body: {
+          type: 'error',
+          error: {
+            type: 'permission_error',
+            code: 'toxic_forbidden_payload',
+            message: 'toxic request rejected identically across healthy slots',
+          },
+        },
+      }
+    },
+  })
+
+  assert.deepEqual(visited, ['vm-a', 'vm-b'])
+  assert.equal(toxicRes.status, 422)
+  assert.equal(toxicRes.terminalState, 'poison_abort')
+  await rt.drainPersistenceNow()
+
+  for (const [vmId, accId] of [
+    ['vm-a', 'acc-a'],
+    ['vm-b', 'acc-b'],
+  ]) {
+    const row = runtimeRepo.get(accId)
+    assert.notEqual(row?.status, 'cooldown', `${accId} must not remain in DB cooldown after PoisonAbort`)
+    assert.equal(row?.cooldown_until ?? null, null, `${accId} DB cooldown_until must be rolled back`)
+    assert.equal(row?.cooldown_reason ?? null, null, `${accId} DB cooldown_reason must be rolled back`)
+    const vmDoc = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vmId}.json`), 'utf8'))
+    assert.equal(
+      vmDoc?.claude?.temp_unschedulable_until ?? null,
+      null,
+      `${vmId}.json claude cooldown must be rolled back`,
+    )
+    assert.equal(vmDoc?.temp_unschedulable_until ?? null, null, `${vmId}.json cooldown must be rolled back`)
+  }
+  assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-a')), false)
+  assert.equal(rt.activeNodePenalties(Date.now()).has(formatNodeKey('claude_vm', 'vm-b')), false)
+  assert.equal(rt.activeNodePenalties(Date.now()).size, 0)
+
+  // Step C: Subsequent healthy request succeeds immediately on vm-a without waiting on cooldown.
+  const followRes = await runner.run({
+    requestId: 'l2-15a-followup',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'follow-up' }] },
+    callAttempt: async ({ onFirstByte }) => {
+      onFirstByte?.()
+      return success('follow-ok')
+    },
+  })
+  assert.equal(followRes.ok, true)
 })

@@ -7,7 +7,12 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
-import { SchedulerApiError } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import {
+  SchedulerApiError,
+  VIRTUAL_POOL_IDS,
+  createSchedulerRuntime,
+} from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
   estimatePromptTokens,
@@ -592,4 +597,264 @@ test('admission and the panel agree near the gate (vm-10: pro, 7d 90% of a 95% l
   const gated = panel(1)
   assert.equal(gated.accept, false)
   assert.equal(q.canAccept('vm10', { requestRisk: smallRisk }).ok, false)
+})
+
+function resolveSchedulerBin() {
+  const candidates = [
+    process.env.KIN_SCHEDULER_BIN,
+    path.resolve(process.cwd(), 'bin/kin-scheduler'),
+    path.resolve(process.cwd(), 'scheduler/target/release/kin-scheduler'),
+    path.resolve(process.cwd(), 'scheduler/target/debug/kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+  ].filter(Boolean)
+  for (const p of candidates) if (fs.existsSync(p)) return p
+  throw new Error(`kin-scheduler binary not found in candidates: ${candidates.join(', ')}`)
+}
+
+async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-band-rt-'))
+  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const state = { vms, routing }
+  const accountQuota = {
+    repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
+    snapshot: () => ({ accounts: Object.values(accounts) }),
+  }
+  const rt = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => state.vms,
+    getRoutingConfig: () => state.routing,
+    accountQuota,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: resolveSchedulerBin(),
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'sched.sock'),
+      tokenPath: path.join(tmp, 'sched.token'),
+      capFile: path.join(tmp, 'sched.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await rt.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.pushTelemetryNow()
+  return { rt, state }
+}
+
+function makeRuntimeVm(id, { priority = 8, maxConcurrency = 2 } = {}) {
+  return {
+    id,
+    name: id,
+    kind: 'claude',
+    status: 'running',
+    schedulable: true,
+    claude: { account_uuid: `acct-${id}`, account_tier: 'pro', account_tier_source: 'profile' },
+    policy: { priority, weight: 10, max_concurrency: maxConcurrency, session_slots: maxConcurrency },
+  }
+}
+
+test('SchedulerRuntime enforces quota.guard_large_cold in GATE_DRAINING and returns 429 when sole node is in band', async (t) => {
+  clearCachePrefixSessions()
+  const routing = {
+    quota: {
+      safety_ratio: 0.8,
+      weekly_safety_ratio: 0.8,
+      block_on_5h: true,
+      block_on_7d: true,
+      critical_band: 0.05,
+      gate_overshoot: 0.05,
+      large_cold_uncached_tokens: 100000,
+      guard_large_cold: true,
+    },
+    tiers: {
+      default: { limit_5h: 0.8, limit_7d: 0.8, max_concurrency: 2 },
+      pro: { limit_5h: 0.8, limit_7d: 0.8, max_concurrency: 2 },
+    },
+  }
+  const bandAccount = {
+    account_id: 'acct-vm-band',
+    unified: {
+      account_tier: 'pro',
+      headers: {
+        '5h': { utilization: 0.79, status: 'allowed', reset: null },
+        '7d': { utilization: 0.2, status: 'allowed', reset: null },
+      },
+    },
+  }
+  const openAccount = {
+    account_id: 'acct-vm-open',
+    unified: {
+      account_tier: 'pro',
+      headers: {
+        '5h': { utilization: 0.2, status: 'allowed', reset: null },
+        '7d': { utilization: 0.2, status: 'allowed', reset: null },
+      },
+    },
+  }
+  const hugeBody = {
+    model: 'claude-opus-4-6',
+    max_tokens: 1024,
+    messages: [{ role: 'user', content: 'word '.repeat(90000) }],
+  }
+
+  // 1. Sole node in draining band rejects large cold with 429 quota_guard_request_too_large,
+  // while admitting small requests and respecting guard_large_cold: false.
+  const { rt: soleRt, state: soleState } = await bootQuotaRuntime(t, {
+    vms: [makeRuntimeVm('vm-band', { priority: 10 })],
+    routing: structuredClone(routing),
+    accounts: { 'acct-vm-band': bandAccount },
+  })
+
+  const smallLease = await soleRt.acquireNode({
+    requestId: 'band-small-1',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: 'sess-band-small',
+    quotaRequest: {
+      body: { model: 'claude-opus-4-6', messages: [{ role: 'user', content: 'hi' }] },
+      sessionId: 'sess-band-small',
+    },
+  })
+  assert.equal(smallLease.selected_node.node_id, 'vm-band')
+  await soleRt.releaseLease(smallLease.lease_id, 'ok')
+
+  const explained = await soleRt.explainDispatch({
+    requestId: 'band-explain-large',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: 'sess-band-large',
+    quotaRequest: { body: hugeBody, sessionId: 'sess-band-large' },
+  })
+  assert.equal(explained.ok, false)
+  assert.equal(explained.error_code, 'quota_guard_request_too_large')
+
+  await assert.rejects(
+    () =>
+      soleRt.acquireNode({
+        requestId: 'band-large-1',
+        originPoolId: VIRTUAL_POOL_IDS.claude,
+        model: 'claude-opus-4-6',
+        sessionId: 'sess-band-large',
+        quotaRequest: { body: hugeBody, sessionId: 'sess-band-large' },
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'quota_guard_request_too_large',
+  )
+
+  soleState.routing.quota.guard_large_cold = false
+  const disabledGuardLease = await soleRt.acquireNode({
+    requestId: 'band-large-off',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: 'sess-band-large-off',
+    quotaRequest: { body: hugeBody, sessionId: 'sess-band-large-off' },
+  })
+  assert.equal(disabledGuardLease.selected_node.node_id, 'vm-band')
+  await soleRt.releaseLease(disabledGuardLease.lease_id, 'ok')
+
+  // 2. When an open lower-priority sibling exists, large cold spills cleanly to the open node.
+  const { rt: multiRt } = await bootQuotaRuntime(t, {
+    vms: [makeRuntimeVm('vm-band', { priority: 10 }), makeRuntimeVm('vm-open', { priority: 5 })],
+    routing: structuredClone(routing),
+    accounts: { 'acct-vm-band': bandAccount, 'acct-vm-open': openAccount },
+  })
+  const openLease = await multiRt.acquireNode({
+    requestId: 'band-multi-large',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: 'sess-band-multi',
+    quotaRequest: { body: hugeBody, sessionId: 'sess-band-multi' },
+  })
+  assert.equal(openLease.selected_node.node_id, 'vm-open')
+  await multiRt.releaseLease(openLease.lease_id, 'ok')
+})
+
+test('SchedulerRuntime forwards pool.session_affinity_first to keep or move sticky pin on spillover commit', async (t) => {
+  const routing = { pool: { session_affinity_first: false } }
+  const { rt, state } = await bootQuotaRuntime(t, {
+    vms: [
+      makeRuntimeVm('vm-1', { priority: 10, maxConcurrency: 1 }),
+      makeRuntimeVm('vm-2', { priority: 5, maxConcurrency: 2 }),
+    ],
+    routing,
+  })
+  const sid = '88888888-8888-4888-8888-888888888801'
+
+  const t1 = await rt.acquireNode({
+    requestId: 'aff-1',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: sid,
+  })
+  assert.equal(t1.selected_node.node_id, 'vm-1')
+  await rt.commitLease(t1.lease_id)
+  await rt.releaseLease(t1.lease_id, 'ok')
+
+  const hold1 = await rt.acquireNode({
+    requestId: 'aff-hold-1',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: '88888888-8888-4888-8888-888888888802',
+    allowedNodeKeys: ['claude_vm:vm-1'],
+  })
+  assert.equal(hold1.selected_node.node_id, 'vm-1')
+
+  // With session_affinity_first=false, committing on stood_in spillover preserves original pin on vm-1.
+  const spillFalse = await rt.acquireNode({
+    requestId: 'aff-spill-false',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: sid,
+  })
+  assert.equal(spillFalse.selected_node.node_id, 'vm-2')
+  assert.equal(spillFalse.stood_in, true)
+  assert.equal(spillFalse._request.session_affinity_first, false)
+  await rt.commitLease(spillFalse.lease_id)
+  await rt.releaseLease(spillFalse.lease_id, 'ok')
+  await rt.releaseLease(hold1.lease_id, 'ok')
+
+  const backHome = await rt.acquireNode({
+    requestId: 'aff-back-home',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: sid,
+  })
+  assert.equal(backHome.selected_node.node_id, 'vm-1')
+  assert.equal(backHome.stood_in, false)
+  await rt.releaseLease(backHome.lease_id, 'ok')
+
+  // With session_affinity_first=true (or omitted default), committing on spillover moves pin to vm-2.
+  delete state.routing.pool.session_affinity_first
+  const hold2 = await rt.acquireNode({
+    requestId: 'aff-hold-2',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: '88888888-8888-4888-8888-888888888803',
+    allowedNodeKeys: ['claude_vm:vm-1'],
+  })
+  assert.equal(hold2.selected_node.node_id, 'vm-1')
+
+  const spillDefaultTrue = await rt.acquireNode({
+    requestId: 'aff-spill-true',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: sid,
+  })
+  assert.equal(spillDefaultTrue.selected_node.node_id, 'vm-2')
+  assert.equal(spillDefaultTrue.stood_in, true)
+  assert.equal(spillDefaultTrue._request.session_affinity_first, true)
+  await rt.commitLease(spillDefaultTrue.lease_id)
+  await rt.releaseLease(spillDefaultTrue.lease_id, 'ok')
+  await rt.releaseLease(hold2.lease_id, 'ok')
+
+  const followedHome = await rt.acquireNode({
+    requestId: 'aff-followed-home',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-opus-4-6',
+    sessionId: sid,
+  })
+  assert.equal(followedHome.selected_node.node_id, 'vm-2')
+  assert.equal(followedHome.explain?.affinity?.why, 'session_hit')
+  await rt.releaseLease(followedHome.lease_id, 'ok')
 })

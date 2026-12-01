@@ -102,6 +102,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
     }
 }
 
@@ -1389,4 +1390,54 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "snapshot_required");
     assert_eq!(body["error"]["current_epoch"], "ep_ring");
+}
+
+#[tokio::test]
+async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_live"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+    let r = eng
+        .acquire(make_acquire("r-live", "sess-live", None))
+        .await
+        .unwrap();
+
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+    let (unauth_st, _) = send_router(&app, Method::GET, "/internal/v1/live", None, None).await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (st, body) = send_router(
+        &app,
+        Method::GET,
+        "/internal/v1/live",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["global_queue_depth"], 0);
+    assert_eq!(body["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(body["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["pools"][0]["pool_id"], "pool_main");
+
+    eng.release(ReleaseRequest {
+        lease_id: r.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
 }

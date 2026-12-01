@@ -489,3 +489,30 @@ test('official agent ids pass through and are not stored', () => {
   assert.equal(unofficial['x-claude-code-parent-agent-id'], undefined)
   fs.rmSync(dir, { recursive: true, force: true })
 })
+
+test('storeAccountHeaders persists kin-cc-headers.json atomically with 0600 permissions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-mode-'))
+  try {
+    const res = storeAccountHeaders(
+      dir,
+      {
+        'user-agent': 'claude-cli/2.1.321 (external, cli)',
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'oauth-2025-04-20,claude-code-20250219',
+      },
+      { officialTraffic: true },
+    )
+    assert.equal(res.stored, true)
+    assert.equal(res.wrote, true)
+    const file = path.join(dir, '.claude', 'kin-cc-headers.json')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    }
+    assert.deepEqual(
+      fs.readdirSync(path.join(dir, '.claude')).filter((name) => name.includes('.tmp')),
+      [],
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

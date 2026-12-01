@@ -79,3 +79,29 @@ func TestSignedSecretRejects(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestMaskDoesNotCorruptExistingExactTag(t *testing.T) {
+	s, err := NewScope(key32(), "key-a", "sess")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "sk-proj-Aa1Bb2Cc3Dd4Ee5Ff6Gg"
+	opts := Options{Secrets: true, Words: []string{"API_KEY"}}
+	masked, n, err := s.MaskText("token "+secret, opts)
+	if err != nil || n != 1 || !strings.Contains(masked, "{{R_API_KEY_") {
+		t.Fatalf("first pass masked=%q n=%d err=%v", masked, n, err)
+	}
+	// Re-masking text that already contains an {{R_API_KEY_<26>}} tag must NOT
+	// replace "API_KEY" inside the tag even though Words includes "API_KEY".
+	remasked, n2, err := s.MaskText(masked+" and API_KEY literal", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 1 || !strings.HasPrefix(remasked, masked+" and ") {
+		t.Fatalf("existing tag was corrupted: remasked=%q n2=%d (orig=%q)", remasked, n2, masked)
+	}
+	restored := s.RestoreText(remasked, false)
+	if restored != "token "+secret+" and API_KEY literal" {
+		t.Fatalf("restore failed after re-mask: got %q", restored)
+	}
+}

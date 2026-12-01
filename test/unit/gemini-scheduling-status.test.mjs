@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import test from 'node:test'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { normalizeStickyPlatform, scopeStickyKey } from '../../src/lib/pool/sticky-router.mjs'
@@ -29,6 +30,13 @@ import {
 } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
+import {
+  getGeminiModelPolicy,
+  saveGeminiModelPolicy,
+  setGeminiModelPolicyTestHooks,
+} from '../../src/lib/protocol/gemini-model-policy.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 function makeMockGeminiRuntime() {
@@ -1390,6 +1398,225 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
   )
 })
 
+test('environmentView collapses Google models + emits model_efforts, and panel test-chat resolves effort across loopback and direct modes', async (t) => {
+  const settings = new Map()
+  setGeminiModelPolicyTestHooks({
+    settings: { get: (k, fb) => settings.get(k) ?? fb, set: (k, v) => settings.set(k, v) },
+  })
+  t.after(() => setGeminiModelPolicyTestHooks(null))
+  saveGeminiModelPolicy({ ...getGeminiModelPolicy(), allow_third_party_models: true })
+
+  // Direct host test-chat & environmentView via panel GET /environments
+  const hostCalls = []
+  const envObj = {
+    id: 'env-tc-1',
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models_discovered: true,
+    models: [
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-image',
+      'claude-sonnet-4-6-high',
+    ],
+    call_models: ['gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-3.8-flash'],
+    capabilities: [...FULL_GEMINI_CAPABILITIES],
+  }
+  const proxyPool = () => ({
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
+    getProxyByIdWithAuth: () => ({ id: 'px-1', enabled: true, status: 'ok', url: 'socks5h://192.0.2.10:1080' }),
+  })
+  const directPanel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    proxyPool,
+    callHost: async (op, payload) => {
+      hostCalls.push([op, payload])
+      if (op === 'list') return { payload_state: 'installed', environments: [envObj] }
+      if (op === 'get') return envObj
+      if (op === 'test-chat') return { run_id: '0123456789abcdef0123456789abcdef' }
+      throw new Error(`unexpected op ${op}`)
+    },
+  })
+  const listRes = await directPanel(
+    {
+      method: 'GET',
+      url: '/api/panel/gemini',
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+    },
+    { setHeader() {} },
+    '/api/panel/gemini',
+  )
+  assert.equal(listRes.status, 200)
+  const view = listRes.body.data.environments[0]
+  assert.deepEqual(view.models, [
+    'gemini-4-neon',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-image',
+    'claude-sonnet-4-6-high',
+  ])
+  assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
+  assert.deepEqual(view.model_efforts, {
+    'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
+    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'low' },
+    'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
+  })
+  const directHigh = await directPanel(
+    {
+      method: 'POST',
+      url: '/api/panel/gemini/environments/env-tc-1/test-chat',
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+      body: { model: 'gemini-4-neon', prompt: 'hello', effort: 'high' },
+    },
+    { setHeader() {} },
+    '/api/panel/gemini/environments/env-tc-1/test-chat',
+  )
+  assert.equal(directHigh.status, 200)
+  assert.equal(hostCalls.find(([op]) => op === 'test-chat')?.[1]?.model, 'gemini-4-neon-high')
+
+  const directBad = await directPanel(
+    {
+      method: 'POST',
+      url: '/api/panel/gemini/environments/env-tc-1/test-chat',
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+      body: { model: 'no-such-model', prompt: 'hello' },
+    },
+    { setHeader() {} },
+    '/api/panel/gemini/environments/env-tc-1/test-chat',
+  )
+  assert.equal(directBad.status, 409)
+  assert.equal(directBad.body.error.code, 'gemini_model_unavailable')
+
+  // Loopback test-chat sends `/v1beta/models/<publicId>:streamGenerateContent?alt=sse` with `thinkingConfig`.
+  const loopbackCaptured = []
+  const directDispatched = []
+  const { Readable } = await import('node:stream')
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [envObj] }
+      if (op === 'get') return envObj
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    directClient: {
+      invalidate() {},
+      async cancelDirectTurn() {},
+      async resolveTarget({ id }) {
+        return {
+          kind: 'session',
+          socketPath: `/tmp/${id}.sock`,
+          token: 'tok',
+          envId: id,
+          capabilities: [...FULL_GEMINI_CAPABILITIES, 'acp_admission_v1', 'provider_result_v2'],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+            provider_result_v2: true,
+            acp_admission_v1: true,
+          },
+        }
+      },
+      async openDirectStream(_target, opts) {
+        directDispatched.push({ model: opts.model, body: opts.bodyObj })
+        const res = Readable.from([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'loop-ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 },
+          })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({
+            visible_output: true,
+            provider_complete: true,
+            finish_reason: 'STOP',
+            usage: { input_tokens: 5, output_tokens: 2 },
+          })}\n\n`,
+        ])
+        res.statusCode = 200
+        res.headers = { 'content-type': 'text/event-stream' }
+        return { ok: true, res }
+      },
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  const publicHandler = createGeminiPublicHandler({
+    json: (res, status, payload) => {
+      const raw = JSON.stringify(payload)
+      res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(raw) })
+      res.end(raw)
+    },
+    readBody: async (req) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+    },
+    scheduler,
+  })
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    req.body = rawBody ? JSON.parse(rawBody) : {}
+    loopbackCaptured.push({ url: req.url, body: req.body })
+    req.apiKeyKind = 'master'
+    await publicHandler(req, res)
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  const loopbackPanel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    proxyPool,
+    geminiScheduler: scheduler,
+    callHost: async (op) => {
+      if (op === 'get') return envObj
+      throw new Error(`unexpected op ${op}`)
+    },
+    testChatLoopback: { baseUrl, apiKey: 'test-master' },
+  })
+  const pollDone = async (rid) => {
+    for (let i = 0; i < 40; i += 1) {
+      const r = await loopbackPanel(
+        {
+          method: 'GET',
+          url: `/api/panel/gemini/environments/env-tc-1/test-chat/${rid}`,
+          headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+        },
+        { setHeader() {} },
+        `/api/panel/gemini/environments/env-tc-1/test-chat/${rid}`,
+      )
+      if (r.body.data.state !== 'running') return r.body.data
+      await new Promise((res) => setTimeout(res, 20))
+    }
+    throw new Error('loopback test-chat timed out')
+  }
+
+  const started = await loopbackPanel(
+    {
+      method: 'POST',
+      url: '/api/panel/gemini/environments/env-tc-1/test-chat',
+      headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' },
+      body: { model: 'gemini-4-neon', prompt: 'hi', reasoning_effort: 'high' },
+    },
+    { setHeader() {} },
+    '/api/panel/gemini/environments/env-tc-1/test-chat',
+  )
+  assert.equal(started.status, 200)
+  const done = await pollDone(started.body.data.run_id)
+  assert.equal(done.state, 'completed')
+  assert.equal(loopbackCaptured[0].url, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
+  assert.equal(loopbackCaptured[0].body.generationConfig.thinkingConfig.thinkingLevel, 'high')
+  assert.equal(directDispatched[0].model, 'gemini-4-neon-high')
+})
+
 test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribution, OAuth 401, worker-before-503, and helper parity', () => {
   const now = 1_700_000_000_000
 
@@ -1771,4 +1998,112 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   const resSyncAdmin = await call({ apiKeyKind: 'master', text: 'admin sync check', reqHeaders: adminDiagHeaders })
   assert.equal(resSyncAdmin.status, 503)
   assert.equal(resSyncAdmin.body.error.code, 'gemini_subscription_sync_pending')
+})
+
+test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and never reads/writes JS unitCircuit', async () => {
+  const unitCircuitCalls = []
+  const unitCircuitSpy = {
+    view: (...a) => unitCircuitCalls.push(['view', ...a]) && null,
+    reset: (...a) => unitCircuitCalls.push(['reset', ...a]),
+    recordSuccess: (...a) => unitCircuitCalls.push(['recordSuccess', ...a]),
+    recordFailure: (...a) => unitCircuitCalls.push(['recordFailure', ...a]),
+    releaseProbe: (...a) => unitCircuitCalls.push(['releaseProbe', ...a]),
+  }
+
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const dispatchCalls = []
+  const switchCalls = []
+  const unrestCalls = []
+  let acquireCount = 0
+  let scheduler = null
+
+  const runtime = {
+    invalidateGeminiEnvsCache() {},
+    async pushTelemetryNow() {},
+    enqueueTelemetry() {},
+    liveNodeState(nodeKey) {
+      if (nodeKey === 'gemini_env:env-a') {
+        return {
+          node_key: nodeKey,
+          in_cooldown: true,
+          cooldown_reason: 'quota',
+          cooldown_until_ms: 99_999_999_999_999,
+          cooldown_left_ms: 15_000,
+          probe_in_flight: false,
+        }
+      }
+      return null
+    },
+    async unrestNode(nodeKey) {
+      unrestCalls.push(nodeKey)
+      return { ok: true }
+    },
+    async acquireNode(params) {
+      acquireCount += 1
+      const id = (params.excludeNodes || []).includes('gemini_env:env-a') ? 'env-b' : 'env-a'
+      if (acquireCount === 1 && id === 'env-a') {
+        // Flip env-a quota to exhausted right after acquire returns (before dispatch).
+        scheduler.syncAccountQuotaState('env-a', {
+          ...envs[0],
+          state: 'ok',
+          eligibility: null,
+          quotas: [{ model: 'gemini-4-neon-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' }],
+        })
+      }
+      return {
+        lease_id: `gem-race-${acquireCount}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: `gemini_env:${id}` },
+        explain: { affinity: { why: 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      switchCalls.push(body)
+      return {
+        lease_id: 'gem-race-switch-1',
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: 'env-b', node_key: 'gemini_env:env-b' },
+        explain: { affinity: { why: 'failover' } },
+      }
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: { unitCircuit: unitCircuitSpy },
+    stickyRouter: makeMemoryStickyRouter(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      dispatchCalls.push(payload.id)
+      return okSse(`ok-from-${payload.id}`)
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // Rust liveNodeState drives environmentRestriction, and clearRestriction drives unrestNode with 0 unitCircuit calls.
+  const restricted = scheduler.environmentRestriction('env-a', 1_000)
+  assert.equal(restricted.restriction?.reason, 'quota')
+  assert.equal(restricted.circuit, null)
+  scheduler.clearRestriction('env-a')
+  assert.deepEqual(unrestCalls, ['gemini_env:env-a'])
+
+  const result = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hello after quota race',
+  })
+  assert.equal(result.account_id, 'env-b')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(switchCalls[0].failure?.http_status, 429)
+  assert.equal(switchCalls[0].failure?.error_class, 'quota_exhausted')
+  assert.deepEqual(dispatchCalls, ['env-b'])
+  assert.deepEqual(unitCircuitCalls, [])
 })

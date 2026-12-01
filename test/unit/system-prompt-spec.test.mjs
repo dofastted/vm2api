@@ -7,8 +7,10 @@ import {
   cragEnvFromSpec,
   isOfficialIdentityText,
   isPromptSpecV1Caps,
+  normalizeUnifiedPreset,
   resolveGlobalUnifiedPreset,
   resolveSystemPromptSpec,
+  resolveUnifiedPreset,
   sanitizePromptSpec,
   stripOfficialIdentityBlocks,
 } from '../../src/lib/identity/system-prompt-spec.mjs'
@@ -17,6 +19,8 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
+  normalizePersonaPreset,
+  parsePersonaPreset,
   presetFlagEnabled,
   selectedTemplateBlocks,
 } from '../../src/lib/identity/persona-template.mjs'
@@ -24,16 +28,23 @@ import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_CLI_SYSTEM,
   applyCrsUnofficialPersona,
+  personaPresetFromHopMode,
   personaPreviewVars,
+  personaTemplateSettingsFromRouting,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_AGENT_IDENTITY, OFFICIAL_303_HARNESS } from '../../src/lib/identity/official-profiles.mjs'
 import { prepareCragPrintBody, resolveCragPrintPersona } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { sanitizeCragBodyWhitelist } from '../../src/lib/protocol/crag-whitelist.mjs'
 import { prepareCliNodeRequest, prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
-import { resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
+import { shouldPreserveCliNodeZeroRoleSystem } from '../../src/lib/protocol/handle-protocol.mjs'
+import { normalizePoolPromptPreset, resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
 import { resolveGlobalPromptPolicy } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { workerEnvelope } from '../../src/lib/transport/go-worker-client.mjs'
-import { resolveCliSystemLayout, resolveSlotPersonaPreset } from '../../src/lib/vm/slot-engine.mjs'
+import {
+  normalizeSlotPersonaPreset,
+  resolveCliSystemLayout,
+  resolveSlotPersonaPreset,
+} from '../../src/lib/vm/slot-engine.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 
 const ALL_THREE_IDENTITIES = [
@@ -295,7 +306,7 @@ test('Mode 2 (official_full) keeps full official CC prompt and never swaps CLI_I
   )
 })
 
-test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt_version', () => {
+test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt', () => {
   const businessA = {
     type: 'text',
     text: 'You are my custom SQL tutor.',
@@ -324,7 +335,13 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
     slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
   })
   assert.equal(spec.mode, 'zero')
-  assert.deepEqual(spec.identity, { text: CLI_IDENTITY, in_system: false, in_billing: true })
+  assert.deepEqual(spec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'prompt',
+    billing_format: 'angle',
+  })
   assert.equal(spec.sections.core_prompt, false)
   assert.equal(spec.sections.behavior_guidance, false)
   assert.equal(spec.sections.environment.enabled, false)
@@ -340,8 +357,8 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   })
   assert.equal(rendered.system.length, 3)
   assert.ok(
-    rendered.system[0].text.endsWith(`prompt_version=<${CLI_IDENTITY}>`),
-    `expected billing prompt_version=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
+    rendered.system[0].text.endsWith(`prompt=<${CLI_IDENTITY}>`),
+    `expected billing prompt=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
   )
   assert.deepEqual(rendered.system.slice(1), [businessA, businessB])
   assert.equal(
@@ -367,6 +384,67 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   assert.deepEqual(cragOut.crag_prompt_spec, spec)
   assert.deepEqual(cragOut.system, [businessA, businessB])
   assert.equal('crag_env' in cragOut, false)
+})
+
+test('Mode 3 (zero) forwards panel-configured zero_billing_key/format/value dynamically to cli-node, CRAG, and HTTP without kernel rebuild', () => {
+  const routing = {
+    compatibility: {
+      persona_preset: 'zero',
+      zero_billing_key: 'custom_tag',
+      zero_billing_format: 'bare',
+      zero_billing_value: 'Custom Zero Identity',
+    },
+  }
+  const spec = resolveSystemPromptSpec({ routing })
+  assert.deepEqual(spec.identity, {
+    text: 'Custom Zero Identity',
+    in_system: false,
+    in_billing: true,
+    billing_key: 'custom_tag',
+    billing_format: 'bare',
+  })
+
+  const { promptSpec } = compileSpecForCliNode(spec, sampleBody())
+  assert.deepEqual(promptSpec.identity, spec.identity)
+
+  const cragOut = prepareCragPrintBody(sampleBody(), {
+    preset: 'zero',
+    promptSpec: spec,
+    capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1'],
+    routing,
+  })
+  assert.deepEqual(cragOut.crag_prompt_spec.identity, spec.identity)
+  assert.equal(cragOut.crag_prompt_version, 'Custom Zero Identity')
+
+  const rendered = applyCrsUnofficialPersona(sampleBody(), {
+    forceConfigured: true,
+    routing,
+    sessionId: 'dynamic-zero-field',
+  })
+  assert.ok(
+    rendered.system[0].text.endsWith('custom_tag=Custom Zero Identity'),
+    `expected dynamic custom_tag=Custom Zero Identity, got: ${rendered.system[0].text}`,
+  )
+  assert.equal(rendered.system[0].text.includes('prompt='), false)
+
+  // Template fallback when zero_billing_key is omitted but persona_templates.zero overrides the key
+  const fromTplSpec = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'zero',
+        persona_templates: {
+          zero: [{ id: 'billing', type: 'text', text: '{{billing_semi}} tpl_key=<{{identity_cli}}>' }],
+        },
+      },
+    },
+  })
+  assert.deepEqual(fromTplSpec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'tpl_key',
+    billing_format: 'angle',
+  })
 })
 
 test('cli-node envelope carries top-level prompt_spec and NEVER leaks prompt_spec inside body', async () => {
@@ -698,4 +776,55 @@ test('Cross-repo parity fixes (items 1-8): pool append/override, cli-node env de
   assert.deepEqual(reqPrepared.crag_prompt_spec, specMode1)
   const reqWithoutFlag = prepareCragRequest(withHealthFlag, { capabilities: ['headless_claude_bridge_v1'] })
   assert.equal('crag_prompt_spec' in reqWithoutFlag, false)
+})
+
+test('L1-08: shouldPreserveCliNodeZeroRoleSystem honors capability & override toggle, and validatePersonaRoutingPatch validates boolean', () => {
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, []), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({ compatibility: {} }, ['headless_claude_bridge_v1']), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, ['zero_role_system_passthrough_v1']), true)
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: true } }, []),
+    true,
+  )
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: false } }, [
+      'zero_role_system_passthrough_v1',
+    ]),
+    false,
+  )
+
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: true } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: false } }), [])
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: 'yes' } })[0],
+    /cli_node_preserve_zero_role_system/,
+  )
+})
+
+test('Batch A0: unified preset normalization converges zero aliases, slot custom rejection, legacy crag_persona_preset fallback, and pool preset aliases', () => {
+  for (const alias of ['0', 'zero', 'zero_inject', '0inject', '0-inject', ' ZERO ']) {
+    assert.equal(parsePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizeUnifiedPreset(alias), 'zero', alias)
+    assert.equal(personaPresetFromHopMode(alias), 'zero', alias)
+    assert.equal(normalizeSlotPersonaPreset(alias), 'zero', alias)
+  }
+
+  assert.equal(normalizeSlotPersonaPreset('custom'), null)
+  assert.equal(normalizeSlotPersonaPreset('custom', { inherit: true }), '')
+  const slotCustomUnified = resolveUnifiedPreset({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomUnified.mode, 'official')
+  assert.equal(slotCustomUnified.source, 'global')
+  const slotCustomSpec = resolveSystemPromptSpec({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomSpec.mode, 'official')
+
+  assert.equal(personaTemplateSettingsFromRouting({ compatibility: { crag_persona_preset: 'zero' } }).preset, 'zero')
+  assert.equal(normalizePoolPromptPreset('official_prompt'), 'official')
+  assert.equal(normalizePoolPromptPreset('OFFICIAL_303'), 'official_full')
 })

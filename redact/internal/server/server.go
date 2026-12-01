@@ -4,6 +4,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transform(w http.ResponseWriter, r *http.Request, mask bool) {
+	defer r.Body.Close()
 	if !s.allow(w, r) {
 		return
 	}
@@ -192,22 +194,11 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) allow(w http.ResponseWriter, r *http.Request) bool {
-	if subtleEq(r.Header.Get("X-Kin-Redact-Capability"), s.cap) {
+	if s.cap != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Kin-Redact-Capability")), []byte(s.cap)) == 1 {
 		return true
 	}
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
 	return false
-}
-
-func subtleEq(got, want string) bool {
-	if len(got) != len(want) || want == "" {
-		return false
-	}
-	var diff byte
-	for i := range []byte(want) {
-		diff |= got[i] ^ want[i]
-	}
-	return diff == 0
 }
 
 func policyFrom(r *http.Request) (Policy, error) {

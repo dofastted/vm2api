@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,5 +86,51 @@ func TestForwardDeliversSSEBeforeUpstreamCompletes(t *testing.T) {
 				t.Fatalf("first event = %q, error = %v", line, err)
 			}
 		})
+	}
+}
+
+func TestForwardRejectsInvalidProxyAndConcurrentPoolAccess(t *testing.T) {
+	mgr := pool.NewManager()
+	defer mgr.CloseIdleConnections()
+	h := (&Server{Token: "t", Pool: mgr}).Handler()
+
+	// Invalid proxy URL without scheme/host must fail as 400 proxy_invalid with JSON content-type.
+	env, _ := json.Marshal(forwardEnv{
+		Method:   "POST",
+		URL:      "http://127.0.0.1:1/v1/messages",
+		ProxyURL: "not-a-valid-proxy",
+		Body:     `{}`,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/internal/forward", strings.NewReader(string(env)))
+	req.Header.Set("X-Kin-Internal-Token", "t")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"proxy_invalid"`) {
+		t.Fatalf("expected 400 proxy_invalid, got %d %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("expected application/json error content-type, got %q", ct)
+	}
+
+	// Concurrent pool lookups must be race-free and return the same client instance.
+	var wg sync.WaitGroup
+	clients := make([]*http.Client, 16)
+	for i := range clients {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, err := mgr.Client("direct")
+			if err != nil {
+				t.Errorf("direct client err: %v", err)
+				return
+			}
+			clients[idx] = c
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < len(clients); i++ {
+		if clients[i] != clients[0] {
+			t.Fatalf("expected shared direct client instance")
+		}
 	}
 }

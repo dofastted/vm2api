@@ -11,7 +11,8 @@
  * Order follows 238 so the reported reason is the one 238 would have named.
  */
 import { vmNodeDataPath } from '../cluster/placement.mjs'
-import { GATE_GATED, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
+import { GATE_DRAINING, GATE_GATED, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
+import { guardLargeColdEnabled, isRequestTooLargeInBand, resolveRequestRisk } from '../pool/quota-request-risk.mjs'
 import { resolveTierPolicy } from '../pool/quota-tiers.mjs'
 import { headerHardBlocked, listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import {
@@ -54,6 +55,46 @@ export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.n
     if (gateZone(utilization, policy[`limit_${key}`], gate) === GATE_GATED) return `quota_${key}_safety`
   }
   return null
+}
+
+/**
+ * Critical-band large-cold guard matching AccountQuota.canAccept:
+ * only inspects prompt size when 5h or 7d utilization is in `GATE_DRAINING`.
+ */
+export function claudeLargeColdQuotaGate({
+  vm,
+  account = null,
+  accountId = null,
+  routing = {},
+  quotaRequest = null,
+  requestRisk = null,
+  accountQuota = null,
+  now = Date.now(),
+} = {}) {
+  const override = vmQuotaOverrideOf(vm) || vmQuotaOverrideOf({ policy: { quota: vm?.quota_override } })
+  const quota = applyVmQuotaConfig(routing.quota, override)
+  if (!guardLargeColdEnabled(quota)) return null
+  if (!quotaRequest?.body && !requestRisk) return null
+  const tier = account?.unified?.account_tier || account?.account_tier || vm?.claude?.account_tier || vm?.account_tier
+  const policy = applyVmQuotaPolicy(resolveTierPolicy(routing, tier), override)
+  const unified = account?.unified || vm?.unified || {}
+  const listed = listQuotaFromHeaders(unified, { now })
+  const gate = quotaGateOf(quota)
+  let inBand = false
+  for (const key of ['5h', '7d']) {
+    if (!quota[`block_on_${key}`]) continue
+    const raw = Number(listed[`utilization_${key}`])
+    const utilization = raw > 1.5 ? raw / 100 : raw
+    if (gateZone(utilization, policy[`limit_${key}`], gate) === GATE_DRAINING) {
+      inBand = true
+      break
+    }
+  }
+  if (!inBand) return null
+  const effectiveAccountId = accountId || account?.account_id || vm?.claude?.account_uuid || vm?.id || null
+  const risk = resolveRequestRisk({ requestRisk, quotaRequest }, effectiveAccountId, quota)
+  const stale = accountQuota?.staleSettled?.get?.(effectiveAccountId) || 0
+  return isRequestTooLargeInBand({ quotaConfig: quota, risk, stale }) ? 'quota_guard_request_too_large' : null
 }
 
 /**

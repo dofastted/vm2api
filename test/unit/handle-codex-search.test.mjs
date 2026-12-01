@@ -8,7 +8,6 @@ import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_APP_VERSION, CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { Readable } from 'node:stream'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -118,7 +117,6 @@ async function search(root, { body, headers = {}, ops = {} } = {}) {
 }
 
 function tempRoot(name) {
-  resetOpenAIAccountRuntime()
   return fs.mkdtempSync(path.join(os.tmpdir(), `kin-codex-search-${name}-`))
 }
 

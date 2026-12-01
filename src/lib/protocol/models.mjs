@@ -268,32 +268,191 @@ export function clearModelsCache() {
   cache = { at: 0, ids: [], aliases: [], source: null }
 }
 
+const PARITY_EFFORT_ORDER = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const PARITY_EFFORT_SET = new Set(PARITY_EFFORT_ORDER)
+
+function normalizeParityEfforts(rawList) {
+  if (!Array.isArray(rawList)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of rawList) {
+    const token = String(item || '')
+      .trim()
+      .toLowerCase()
+    if (!token || !PARITY_EFFORT_SET.has(token) || seen.has(token)) continue
+    seen.add(token)
+    out.push(token)
+  }
+  return out
+}
+
+function readThinkingTypeSupported(spec, key) {
+  if (!spec) return false
+  if (Array.isArray(spec)) {
+    return spec.some(
+      (v) =>
+        String(v || '')
+          .trim()
+          .toLowerCase() === key,
+    )
+  }
+  if (typeof spec === 'object') {
+    const val = spec[key]
+    if (typeof val === 'boolean') return val
+    if (val && typeof val === 'object') return val.supported === true
+  }
+  return false
+}
+
+/**
+ * Format model capabilities in Anthropic 2026 `/v1/models` parity shape while preserving
+ * existing flat gateway capability fields (`context_window`, `supports_1m`, `thinking_mode`, etc.).
+ * Kept dependency-free from Gemini policy/catalog to avoid circular imports.
+ */
+export function formatAnthropicParityCapabilities(
+  caps = {},
+  { supportedEfforts = null, defaultEffort: _defaultEffort = null, thinkingTypes = null } = {},
+) {
+  const rawCaps = caps && typeof caps === 'object' ? caps : {}
+  const rawEffortInput = Array.isArray(supportedEfforts)
+    ? supportedEfforts
+    : Array.isArray(rawCaps.supported_efforts)
+      ? rawCaps.supported_efforts
+      : null
+
+  let efforts = []
+  let effortSupported = false
+  if (rawCaps.supports_effort !== false) {
+    if (Array.isArray(rawEffortInput)) {
+      efforts = normalizeParityEfforts(rawEffortInput)
+      effortSupported = efforts.length > 0
+    } else if (rawCaps.supports_effort === true) {
+      efforts = ['low', 'medium', 'high', 'xhigh', 'max']
+      effortSupported = true
+    }
+  }
+
+  const supportsThinkingBase = rawCaps.supports_thinking !== false && rawCaps.thinking_mode !== 'none'
+  let thinkingSupported = false
+  let adaptiveSupported = false
+  let enabledSupported = false
+  if (thinkingTypes != null) {
+    adaptiveSupported = supportsThinkingBase && readThinkingTypeSupported(thinkingTypes, 'adaptive')
+    enabledSupported = supportsThinkingBase && readThinkingTypeSupported(thinkingTypes, 'enabled')
+    thinkingSupported = supportsThinkingBase && (adaptiveSupported || enabledSupported)
+  } else {
+    thinkingSupported =
+      supportsThinkingBase &&
+      (rawCaps.supports_thinking === true ||
+        Boolean(rawCaps.thinking_mode) ||
+        rawCaps.supports_adaptive === true ||
+        rawCaps.supports_interleaved === true)
+    adaptiveSupported =
+      thinkingSupported &&
+      (rawCaps.supports_adaptive === true ||
+        rawCaps.thinking_mode === 'adaptive_only' ||
+        rawCaps.thinking_mode === 'adaptive_or_enabled')
+    enabledSupported =
+      thinkingSupported && rawCaps.thinking_mode !== 'adaptive_only' && rawCaps.requires_adaptive !== true
+  }
+
+  const effortHas = (key) => effortSupported && efforts.includes(key)
+  const xhighSupported = effortHas('xhigh') || effortHas('max')
+
+  return {
+    ...rawCaps,
+    ...(Array.isArray(supportedEfforts) ? { supported_efforts: normalizeParityEfforts(supportedEfforts) } : {}),
+    thinking: {
+      supported: thinkingSupported,
+      types: {
+        adaptive: { supported: adaptiveSupported },
+        enabled: { supported: enabledSupported },
+      },
+    },
+    effort: {
+      supported: effortSupported,
+      ...(effortHas('minimal') ? { minimal: { supported: true } } : {}),
+      low: { supported: effortHas('low') },
+      medium: { supported: effortHas('medium') },
+      high: { supported: effortHas('high') },
+      xhigh: { supported: xhighSupported },
+      max: { supported: xhighSupported },
+    },
+  }
+}
+
+/**
+ * Build an Anthropic 2026 `/v1/models` parity entry while retaining existing flat gateway fields.
+ */
+export function buildAnthropicParityModelEntry(meta = {}) {
+  const m = meta && typeof meta === 'object' ? meta : {}
+  const id = String(m.id || '').trim()
+  const caps = m.capabilities && typeof m.capabilities === 'object' ? m.capabilities : {}
+  const params = m.params && typeof m.params === 'object' ? m.params : {}
+  const supportedEfforts = Array.isArray(m.supportedEfforts)
+    ? m.supportedEfforts
+    : Array.isArray(m.supported_efforts)
+      ? m.supported_efforts
+      : Array.isArray(caps.supported_efforts)
+        ? caps.supported_efforts
+        : null
+  const defaultEffort = m.defaultEffort ?? m.default_effort ?? params.default_effort ?? null
+  const thinkingTypes = m.thinkingTypes ?? m.thinking_types ?? null
+
+  const maxInputRaw = Number(m.max_input_tokens ?? caps.max_input_tokens ?? caps.context_window)
+  const maxInputTokens = Number.isFinite(maxInputRaw) && maxInputRaw > 0 ? maxInputRaw : null
+  const maxTokensRaw = Number(
+    m.max_tokens ?? caps.max_tokens ?? params.max_tokens_cap ?? params.max_tokens_default ?? params.default_max_tokens,
+  )
+  const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 ? maxTokensRaw : null
+  const ownedBy = m.owned_by || (m.family === 'codex' ? 'openai' : m.family === 'gemini' ? 'google' : 'anthropic')
+
+  return {
+    id,
+    object: 'model',
+    type: 'model',
+    display_name: m.display_name || m.label || id,
+    owned_by: ownedBy,
+    ...(m.family != null ? { family: m.family } : {}),
+    ...(typeof m.enabled === 'boolean' ? { enabled: m.enabled } : {}),
+    ...(m.source != null ? { source: m.source } : {}),
+    ...(m.created_at != null ? { created_at: m.created_at } : {}),
+    ...(maxInputTokens != null ? { max_input_tokens: maxInputTokens } : {}),
+    ...(maxTokens != null ? { max_tokens: maxTokens } : {}),
+    capabilities: formatAnthropicParityCapabilities(caps, {
+      supportedEfforts,
+      defaultEffort,
+      thinkingTypes,
+    }),
+  }
+}
+
 export function listOfficialModels() {
   try {
     loadModelPolicy()
   } catch {}
   const ids = filterPublicModelIds(cache.ids || [])
   return ids.map((id) => {
-    let display = id
-    let extra = {}
+    let meta = {
+      id,
+      display_name: id,
+      owned_by: 'anthropic',
+      source: cache.source || 'model-policy',
+    }
     try {
       const e = getModelEntry(id)
-      display = e.display_name || id
-      extra = {
+      meta = {
+        id,
+        display_name: e.display_name || id,
+        owned_by: e.family === 'codex' ? 'openai' : 'anthropic',
         family: e.family,
         enabled: e.enabled !== false,
+        source: cache.source || 'model-policy',
         capabilities: e.capabilities,
+        params: e.params,
       }
     } catch {}
-    return {
-      id,
-      object: 'model',
-      type: 'model',
-      display_name: display,
-      owned_by: extra.family === 'codex' ? 'openai' : 'anthropic',
-      source: cache.source || 'model-policy',
-      ...extra,
-    }
+    return buildAnthropicParityModelEntry(meta)
   })
 }
 
