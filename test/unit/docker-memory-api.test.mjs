@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
+  dockerRequest,
   execCapture,
   localDocker,
   updateContainerMemory,
@@ -221,4 +222,24 @@ test('capture deadline spans create, start and inspect and cleans up streams', a
   })
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(api.connections.size, 0)
+})
+
+test('dockerRequest rejects promptly when daemon closes response mid-body', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-truncated-'))
+  const socket = path.join(dir, 'docker.sock')
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-length': '1000', 'content-type': 'application/json' })
+    res.write('{"partial":true')
+    res.socket.end()
+  })
+  await new Promise((resolve) => server.listen(socket, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const started = Date.now()
+  await assert.rejects(dockerRequest(localDocker(socket), { path: '/version', timeoutMs: 5000 }), {
+    code: 'docker_io_failed',
+  })
+  assert.ok(Date.now() - started < 1500, 'truncated response must not wait for the 5s timeout')
 })

@@ -129,7 +129,12 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
 
     const cm = /^\/docker\/containers\/([^/]+)(?:\/(start|stop|restart|logs))?$/.exec(sub)
     if (cm) {
-      const cid = decodeURIComponent(cm[1])
+      let cid
+      try {
+        cid = decodeURIComponent(cm[1])
+      } catch {
+        throw new ClusterError(400, 'invalid_container', '容器 ID 不合法')
+      }
       const action = cm[2]
       if (!action && m === 'DELETE') {
         await removeContainer(manager.docker(id), cid)
@@ -174,7 +179,12 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
 
   /** @returns {boolean} whether this upgrade belonged to the cluster shell */
   function handleUpgrade(req, socket, head) {
-    const url = new URL(req.url || '/', 'http://local')
+    let url
+    try {
+      url = new URL(req.url || '/', 'http://local')
+    } catch {
+      return false
+    }
     const sm = SHELL_RE.exec(url.pathname)
     if (!sm) return false
     const id = sm[1]
@@ -209,10 +219,12 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
       if (stream) apply(msg)
       else if (pending.length < 256) pending.push(msg)
     })
-    ws.on('close', () => {
+    const onWsDone = () => {
       closed = true
       stream?.close()
-    })
+    }
+    ws.on('close', onWsDone)
+    ws.on('error', onWsDone)
     try {
       stream = await manager.openShell(id, size)
     } catch (err) {
@@ -224,6 +236,11 @@ export function createClusterRoutes({ manager, json, readBody, ok }) {
       stream.close()
       return
     }
+    stream.on('error', (err) => {
+      if (ws.readyState === ws.OPEN)
+        ws.send(JSON.stringify({ t: 'error', message: err?.message || 'shell stream error' }))
+      ws.close(1011)
+    })
     stream.on('data', (chunk) => ws.readyState === ws.OPEN && ws.send(chunk))
     stream.stderr?.on('data', (chunk) => ws.readyState === ws.OPEN && ws.send(chunk))
     stream.on('exit', (code) => ws.readyState === ws.OPEN && ws.send(JSON.stringify({ t: 'exit', code })))

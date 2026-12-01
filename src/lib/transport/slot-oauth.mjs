@@ -78,8 +78,9 @@ function spawnCapturedProcess(bin, argv, { stdin = '', timeoutMs = 45000, env, o
     let stdoutBytes = 0
     let stderrBytes = 0
     let outputLimit = false
+    let lines = null
     if (onStdoutLine) {
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
       lines.on('line', onStdoutLine)
     }
     child.stdin?.on('error', () => {})
@@ -88,6 +89,7 @@ function spawnCapturedProcess(bin, argv, { stdin = '', timeoutMs = 45000, env, o
       if (settled) return
       settled = true
       clearTimeout(timer)
+      lines?.close()
       resolve(result)
     }
 
