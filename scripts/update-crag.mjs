@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pullKernelRelease } from '../src/lib/admin/kernel-catalog.mjs'
+import { compareSemver, normalizeVersion } from '../src/lib/admin/release.mjs'
 import { listVmRecordFiles } from '../src/lib/vm/vm-file.mjs'
 import { isCodexVm } from '../src/lib/vm/vm-kind.mjs'
 import { resolveKernelDataplane, resolveCragKernelVersion } from '../src/lib/vm/slot-engine.mjs'
@@ -136,12 +137,32 @@ export async function updateCrag(
         src: pkgSrc,
         manifest: fs.readFileSync(path.join(pkgSrc, 'manifest.json')),
         expectedCore: pkgVerified.manifest.payload.plaintext_sha256,
+        version: normalizeVersion(pkgVerified.manifest.software_version || pulled.release?.version),
       }
       packagesByArch.set(resolvedArch, pkg)
       return pkg
     }
     const primaryPkg = packageForArch(targetArch)
     const { manifest } = primaryPkg
+    // A panel upgrade may have advanced individual slots beyond the app pin.
+    // Only an explicit version request authorizes rolling those slots back.
+    if (!tag) {
+      for (const entry of inventory) {
+        const { vm, action, installed } = entry
+        if (action === 'skip') continue
+        const arch = cragSlotArch(root, vm)
+        const verified = vm.node_id ? null : verifyCragV2Tree(installed, { arch })
+        const installedVersion = vm.node_id
+          ? vm.kernel_installation?.kernel === 'crag' && vm.kernel_installation.version
+          : verified.ok && verified.manifest.software_version
+        const current = normalizeVersion(installedVersion)
+        const target = packageForArch(arch).version
+        if (current && target && compareSemver(current, target) > 0) {
+          entry.action = 'skip'
+          entry.reason = 'newer_version'
+        }
+      }
+    }
     const matchingTree = (dir, vm) => {
       const slotArch = vm ? cragSlotArch(root, vm) : targetArch
       const pkg = packageForArch(slotArch)
@@ -201,10 +222,11 @@ export async function updateCrag(
     }
 
     const items = []
-    for (const { vm, action, installed } of inventory) {
+    for (const { vm, action, installed, reason } of inventory) {
       const result = results.get(vm.id)
       const status = result?.status ?? vm.status
       const item = { id: vm.id, action, status, node_id: vm.node_id || null, ok: true }
+      if (reason) item.reason = reason
       const slotArch = cragSlotArch(root, vm)
       if (action === 'cache' && !matchingTree(installed, vm))
         refreshCachedPackage(packageForArch(slotArch).src, installed, slotArch)

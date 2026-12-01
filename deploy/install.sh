@@ -1212,7 +1212,7 @@ PY
     chmod 644 "${bundle}/${file}" || return 1
   done
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, stat, subprocess, sys
 from pathlib import Path
 bundle, install = Path(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True)
 descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes())['geminiDefaultLinuxAmd64']
@@ -1221,6 +1221,38 @@ match = re.fullmatch(r'payload-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-gemini-([0-9]+\.[0-9
 if not match:
     raise SystemExit('Invalid pinned Gemini release')
 safe_ver = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}')
+def trusted_agy(agy, directory):
+    try:
+        resolved = agy.resolve(strict=True)
+        if not resolved.is_relative_to(directory.resolve(strict=True)):
+            raise ValueError('symlink escapes expected directory')
+        if not stat.S_ISREG(resolved.lstat().st_mode):
+            raise ValueError('not a regular file')
+        # Check both the link location and its target: either directory chain
+        # could otherwise let another user replace the executable after checking.
+        pending = [agy, resolved]
+        checked = set()
+        while pending:
+            candidate = pending.pop()
+            if candidate in checked:
+                continue
+            checked.add(candidate)
+            info = candidate.lstat()
+            if info.st_uid != 0:
+                raise ValueError('path is not root-owned')
+            if stat.S_ISLNK(info.st_mode):
+                link = candidate.readlink()
+                pending.append(link if link.is_absolute() else candidate.parent / link)
+            elif info.st_mode & 0o022:
+                raise ValueError('path is writable by group or others')
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                raise ValueError('not a regular file or directory')
+            if candidate != candidate.parent:
+                pending.append(candidate.parent)
+        return resolved
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'Gemini agy version unknown: {agy}: {exc}', file=sys.stderr)
+        return None
 def probe_cli_version():
     declared = descriptor.get('cli_version')
     if isinstance(declared, str) and safe_ver.fullmatch(declared):
@@ -1232,15 +1264,17 @@ def probe_cli_version():
                 return cand
         except (OSError, ValueError):
             pass
-    candidates = [install / 'share/gemini/current/agy', Path('/usr/local/lib/vm2api-gemini/current/agy')]
+    host_root = Path('/usr/local/lib/vm2api-gemini')
+    candidates = [(install / 'share/gemini/current/agy', install / 'share/gemini'), (host_root / 'current/agy', host_root)]
     defaults_root = Path('/usr/local/lib/vm2api-gemini/defaults')
     if defaults_root.is_dir():
-        candidates.extend(sorted(defaults_root.glob('*/agy'), key=lambda p: p.stat().st_mtime, reverse=True))
+        candidates.extend((p, defaults_root) for p in sorted(defaults_root.glob('*/agy'), key=lambda p: p.lstat().st_mtime, reverse=True))
     if which_agy := shutil.which('agy'):
-        candidates.append(Path(which_agy))
-    for agy in candidates:
+        candidates.append((Path(which_agy), Path(which_agy).parent))
+    for agy, directory in candidates:
         try:
-            if not agy.is_file() or not os.access(agy, os.X_OK):
+            agy = trusted_agy(agy, directory)
+            if agy is None or not os.access(agy, os.X_OK):
                 continue
             with agy.open('rb') as fh:
                 if fh.read(4) != b'\x7fELF':
