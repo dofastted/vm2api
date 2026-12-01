@@ -2552,7 +2552,7 @@ export function createPanelHandler(ctx) {
           listGeminiEnvs: async () => {
             if (afoBackendModeStore.getConfig().gemini_mock) return geminiMockStore.list()
             const hostCall = typeof ctx.callGeminiHost === 'function' ? ctx.callGeminiHost : callGeminiHost
-            const out = await hostCall('list').catch(() => null)
+            const out = await hostCall('list', {}).catch(() => null)
             return Array.isArray(out?.environments) ? out.environments : []
           },
           panel,
