@@ -303,7 +303,7 @@ export function normalizeDistillRules(raw, options = {}) {
   const listed = asStringList(src.needles, fill ? base.needles : [])
   const hardNeedles = resolveHardNeedles(src, listed, fill ? base : null)
   const hardSet = new Set(hardNeedles.map((item) => item.toLowerCase()))
-  const patterns = asStringList(src.patterns, fill ? base.patterns : []).slice(0, 80)
+  const patterns = asStringList(src.patterns, fill ? base.patterns : []).slice(0, 50)
   return {
     enabled: src.enabled == null ? base.enabled : src.enabled !== false,
     skip_official: src.skip_official == null ? base.skip_official : src.skip_official !== false,

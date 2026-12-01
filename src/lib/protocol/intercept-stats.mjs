@@ -35,6 +35,8 @@ const BLOCK_LABEL = {
 
 const PASS_LABEL = {
   jev: 'Jev 模型放行',
+  'jev-downgrade': 'Jev 降级放行',
+  trusted: '受信任分组豁免',
   regex: '正则未命中',
   'fail-open': '模型故障放行',
   classifier: '内置分类器豁免',

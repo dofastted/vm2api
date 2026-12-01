@@ -1652,7 +1652,7 @@ export async function handleCodexProtocol({
         persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
       }
 
-      if (policyRefusal && policyRefusal !== 'upstream:billing_refusal') {
+      if (policyRefusal) {
         if (!gone.signal.aborted) recordFinal400?.(result)
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result?.status) || 400 })
         stats.errors++

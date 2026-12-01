@@ -61,7 +61,6 @@ function rowToRec(row) {
 export class RefusalGuardsRepo {
   constructor(db = getDb()) {
     this.db = db
-    this._get = db.prepare('SELECT * FROM refusal_guards WHERE fingerprint = ?')
     this._allActive = db.prepare(
       `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
               source_request_id, error_message, preview, expires_at, signature
@@ -92,10 +91,6 @@ export class RefusalGuardsRepo {
       `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
               source_request_id, error_message, preview, expires_at
        FROM refusal_guards ORDER BY last_seen_at DESC, fingerprint LIMIT ?`,
-    )
-    this._signatures = db.prepare(
-      `SELECT fingerprint, signature FROM refusal_guards
-       WHERE signature IS NOT NULL AND (expires_at IS NULL OR expires_at > ?)`,
     )
     this._count = db.prepare('SELECT COUNT(*) AS n FROM refusal_guards')
     this._remove = db.prepare('DELETE FROM refusal_guards WHERE fingerprint = ?')

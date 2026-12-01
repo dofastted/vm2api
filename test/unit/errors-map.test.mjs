@@ -12,7 +12,6 @@ import {
   isWrapConnectionError,
   isUsagePolicyErrorMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
   makeRefusalGuardError,
   isAssistantMessageBody,
   isCompleteAssistantMessage,
@@ -320,11 +319,10 @@ test('third-party extra-usage 400 and 503 are non-retryable third_party_client e
   const msg =
     'HTTP 400: Third-party apps now draw from your extra usage, not your plan limits. Claim it at claude.ai/settings/usage.'
   assert.equal(isUsagePolicyErrorMessage(msg), false)
-  assert.equal(isUnanswerablePromptMessage(msg), false)
   assert.equal(isThirdPartyClientMessage(msg), true)
   assert.equal(isThirdPartyClientMessage('400 no third-party apps allowed on subscription'), true)
   assert.equal(isThirdPartyClientMessage('Extra usage required for this model'), false)
-  assert.equal(isUnanswerablePromptMessage('Extra usage required for this model'), false)
+  assert.equal(isUsagePolicyErrorMessage('Extra usage required for this model'), false)
   for (const status of [400, 503]) {
     const mapped = mapUpstreamError(status, {
       type: 'error',

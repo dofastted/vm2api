@@ -189,7 +189,7 @@ test('an auto-mode classifier refusal stays on that request; the conversation it
     assert.deepEqual(refusalSessionBlockDecision(reason, classifier), { block: false, skipped: 'auto_mode_classifier' })
     assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: true })
   }
-  for (const reason of ['', 'upstream:billing_refusal', 'upstream:configured_policy']) {
+  for (const reason of ['', 'upstream:configured_policy']) {
     assert.deepEqual(refusalSessionBlockDecision(reason, classifier), { block: false })
     assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: false })
   }
@@ -860,6 +860,28 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
     assert.equal(noSessBan, null)
     assert.equal(noSessBag.error_details.upstream_400_category, 'context_too_long')
     assert.equal(noSessBag.error_details.upstream_400_action, 'no_session')
+
+    // Risk audit diagnostic fields survive log sanitization without dropping or leaking arbitrary keys.
+    const riskSanitized = sanitizeErrorDetailsForLog(
+      {
+        reason: 'jev:distill',
+        ban_skipped: 'borderline_score',
+        session_block_ms: 600_000,
+        ban_reason: 'jev:usage_policy',
+        expires_at: '2026-11-28T12:10:00.000Z',
+        tool: 'mcp__shell__exec',
+        raw_prompt: 'must-be-dropped',
+      },
+      { status: 429 },
+    )
+    assert.deepEqual(riskSanitized, {
+      reason: 'jev:distill',
+      ban_skipped: 'borderline_score',
+      session_block_ms: 600_000,
+      ban_reason: 'jev:usage_policy',
+      expires_at: '2026-11-28T12:10:00.000Z',
+      tool: 'mcp__shell__exec',
+    })
   })
 })
 

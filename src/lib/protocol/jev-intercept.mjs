@@ -5,8 +5,9 @@
  * configured line blocks (0.5 unless the panel changes it). One score within
  * 0.08 under that line does not. The same state reuses that verdict for the
  * configured window. A dead model fails open unless fail_open is off.
- * 401 / 429 / 529 retires that key and tries the next. A network error or
- * other HTTP status skips the rest of that host for this call only.
+ * 401 pauses that key until manually resumed; 429 / 529 puts it in exponential
+ * backoff cooldown and tries the next. A network error or other HTTP status
+ * skips the rest of that host for this call only.
  * A line may be `https://host[/v1/systemone] <key>`, or a bare URL for a keyless host.
  */
 import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
@@ -55,14 +56,6 @@ export const POLICY_PROVIDERS = Object.freeze([
  * see on the slot.
  */
 export const PLAN_TYPE_NONE = 'none'
-export const ACCOUNT_TYPE_NONE = 'none'
-export const JEV_ACCOUNT_TYPES = Object.freeze([
-  { id: 'oauth', label: 'OAuth' },
-  { id: 'setup-token', label: 'Setup Token' },
-  { id: 'official-setup-token', label: '官方 Setup Token' },
-  { id: 'apikey', label: 'Console API Key' },
-  { id: ACCOUNT_TYPE_NONE, label: '无凭证' },
-])
 const GPT_PLAN_BUCKETS = Object.freeze([
   { id: 'free', label: 'Free', ids: ['free', 'free_workspace', 'guest'] },
   { id: 'go', label: 'Go', ids: ['go'] },
@@ -94,15 +87,6 @@ const SCOPE_PLAN_RANK = Object.freeze([
   'edu_plus',
   'edu_pro',
   'none',
-])
-export const JEV_PLAN_TYPES = Object.freeze([
-  { id: 'plus', label: 'Plus' },
-  { id: 'pro', label: 'Pro' },
-  { id: 'prolite', label: 'Pro Lite' },
-  { id: 'self_serve_business_prolite', label: 'Business Premium' },
-  { id: 'business', label: 'Business' },
-  { id: 'free', label: 'Free' },
-  { id: PLAN_TYPE_NONE, label: '未标注' },
 ])
 
 const TIMEOUT_MIN = 200
@@ -862,6 +846,7 @@ export function normalizeJevConfig(raw) {
     patterns.push(source)
   }
   const apiKeys = normalizeKeys(raw)
+  const questions = normalizeQuestions(raw)
   const threshold = Number(raw.safety_threshold)
   const dedup = Number(raw.dedup_sec)
   const maxState = Number(raw.max_state_chars)
@@ -885,10 +870,8 @@ export function normalizeJevConfig(raw) {
     timeout_ms:
       Number.isInteger(timeout) && timeout >= TIMEOUT_MIN && timeout <= TIMEOUT_MAX ? timeout : TIMEOUT_DEFAULT,
     safety_instruction: storedSafetyInstruction(raw.safety_instruction),
-    questions: normalizeQuestions(raw),
-    question_ids: normalizeQuestions(raw)
-      .filter((item) => item.enabled)
-      .map((item) => item.id),
+    questions,
+    question_ids: questions.filter((item) => item.enabled).map((item) => item.id),
     safety_threshold: Number.isFinite(threshold) && threshold >= 0 && threshold <= 1 ? threshold : POLICY_NOUL,
     block_if_below: raw.block_if_below !== false,
     fail_open: raw.fail_open !== false,
@@ -957,10 +940,7 @@ export function publicJevConfig(cfg) {
       account_ids: [],
       timeout_ms: TIMEOUT_DEFAULT,
     },
-    account_type_options: JEV_ACCOUNT_TYPES.map((item) => ({ ...item })),
-    account_plan_type_options: JEV_PLAN_TYPES.map((item) => ({ ...item })),
     categories: [...JEV_CATEGORIES, 'custom'],
-    builtin_patterns: HARD_POLICY_RULES.map((rule) => rule.source),
     builtin_rules: builtinHardRules(),
     rules: (c.rules || builtinHardRules()).map((rule) => ({ ...rule })),
     rules_customized: Array.isArray(c.rules),
@@ -1559,14 +1539,9 @@ export function jevCurrentAsk(document) {
 
 function buildJevModelParts(inbound, body = inbound, { interceptSession = null, ctx = null } = {}) {
   const seen = new Set(interceptSession?.modelSeen || [])
-  const parts =
-    interceptSession?.modelParts?.length && historyPrefixIntact(body, interceptSession, ctx)
-      ? [...interceptSession.modelParts]
-      : []
-  const messageStart =
-    interceptSession?.modelParts?.length && historyPrefixIntact(body, interceptSession, ctx)
-      ? interceptSession.messageIds.length
-      : 0
+  const intact = Boolean(interceptSession?.modelParts?.length && historyPrefixIntact(body, interceptSession, ctx))
+  const parts = intact ? [...interceptSession.modelParts] : []
+  const messageStart = intact ? interceptSession.messageIds.length : 0
   if (!parts.length) seen.clear()
   const push = (source, text) => {
     const norm = normalizeText(text)
@@ -2181,17 +2156,7 @@ function statusMessage(status) {
 function sampleScores(payload, cfg) {
   const decision = parsePolicyDecision(payload, cfg)
   if (!decision) return null
-  const answers = payload?.answers || {}
-  const scores = []
-  for (const id of Object.keys(questionsFor(cfg))) {
-    const score = Number(answers[id]?.noul)
-    if (Number.isFinite(score)) scores.push(score)
-  }
-  if (!scores.length) {
-    const score = Number(answers.safety?.noul)
-    if (Number.isFinite(score)) scores.push(score)
-  }
-  return { score: scores.length ? Math.min(...scores) : null, blocked: decision.hits.length > 0 }
+  return { score: decision.score, blocked: decision.hits.length > 0 }
 }
 
 function noteProbe(cfg, url, apiKey, model, started, patch) {

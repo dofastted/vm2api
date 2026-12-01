@@ -132,6 +132,7 @@ test('stored near-duplicate blocks and then the device blocks any later prompt',
     assert.equal(devices.block({ deviceId: '' }), null)
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -150,6 +151,7 @@ test('different user text under the same system is not a near match', () => {
     assert.equal(matchStoredRefusal({ inbound: other, body: other, repo: guards, devices: null }), null)
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -215,5 +217,6 @@ test('turning similarity or device block off skips that check', () => {
     )
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

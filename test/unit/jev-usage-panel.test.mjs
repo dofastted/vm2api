@@ -235,7 +235,10 @@ test('paused/cooling status overrides latest success and resume route enforces a
   assert.equal(one.status, 200)
   assert.deepEqual(one.body.data.resumed, [authKey.key_fingerprint])
   assert.equal(one.body.data.keys[0].retired, false)
+  assert.equal(one.body.data.keys[0].status, 'normal')
+  assert.equal(one.body.data.keys[0].last_http_status, 200)
   assert.equal(one.body.data.keys[1].retired, true)
+  assert.equal(one.body.data.keys[1].status, 'cooling')
 
   // Resume remaining keys.
   const all = await callPanel('POST', '/api/panel/jev-intercept/resume', admin, {})

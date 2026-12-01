@@ -346,10 +346,11 @@ export function refusalFingerprint(body = {}, inbound = body) {
   const model = String(body?.model || inbound?.model || '')
     .trim()
     .toLowerCase()
+  const bodyTools = toolNamesOf(body)
   const payload = {
     model,
     prompt: normalizeText([prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : ''].join('\n')),
-    tools: toolNamesOf(body).length ? toolNamesOf(body) : toolNamesOf(inbound),
+    tools: bodyTools.length ? bodyTools : toolNamesOf(inbound),
   }
   const attachments = [...refusalAttachments(inbound ?? body)].map((item) =>
     createHash('sha256').update(JSON.stringify(item)).digest('hex'),
@@ -541,7 +542,6 @@ const UPSTREAM_400_BILLING_CREDIT_CODES = new Set([
   'insufficient_quota',
   'usage_limit_reached',
   'billing_hard_limit_reached',
-  'upstream:billing_refusal',
 ])
 const UPSTREAM_400_BILLING_CREDIT_RE =
   /credit balance is too low|extra usage required|usage credits? (?:are )?required|out of extra usage|you['’]?ve hit your limit|insufficient[_\s-]?(?:quota|credits?|balance|funds)|billing[_\s-]?(?:hard[_\s-]?limit|not[_\s-]?active|error)|exceeded your current quota|plan does not include/i

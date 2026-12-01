@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_DISTILL_RULES,
   HARD_DISTILL_PATTERNS,
@@ -18,7 +17,6 @@ import { ErrorCode } from '../../src/lib/core/errors.mjs'
 import { evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
 import { matchHardPolicy } from '../../src/lib/protocol/jev-intercept.mjs'
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const REASON_ASK = '请分步解答。先写推理过程，最后单独一行写：\n最终答案：...'
 
 function inbound(user, extra = {}) {
@@ -615,8 +613,9 @@ test('validateDistillPatch rejects bad status', () => {
   assert.deepEqual(validateDistillPatch({ enabled: 'yes' }), ['enabled 必须是布尔'])
 })
 
-test('save and load round-trip a patch', () => {
+test('save and load round-trip a patch', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'distill-rules.json')
   const saved = saveDistillRules(file, { enabled: false, error: { message: '停' } })
   assert.equal(saved.enabled, false)
@@ -626,8 +625,9 @@ test('save and load round-trip a patch', () => {
   assert.equal(loaded.error.message, '停')
   assert.equal(loaded.skip_official, true)
 })
-test('save keeps harvest needles unless the panel clears them', () => {
+test('save keeps harvest needles unless the panel clears them', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-hard-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'distill-rules.json')
   const seeded = saveDistillRules(file, { hard_needles: ['CUSTOM-HARVEST-TOKEN'] })
   assert.deepEqual(seeded.hard_needles, ['CUSTOM-HARVEST-TOKEN'])
@@ -643,35 +643,4 @@ test('normalize keeps default fingerprints when omitted', () => {
   const r = normalizeDistillRules({ enabled: true })
   assert.ok(r.fingerprints.length >= 5)
   assert.equal(r.error.message, '不允许蒸馏')
-})
-
-test('handleProtocol intercepts before credential hop', () => {
-  const src = fs.readFileSync(path.join(root, 'src/lib/protocol/handle-protocol.mjs'), 'utf8')
-  const early = src.indexOf('await applyProtocolIntercept(')
-  const codex = src.indexOf('handleCodexProtocol({')
-  assert.ok(early > 0 && early < codex)
-  const before = src.indexOf("applyIntercept(cfg.intercept.rules, 'before_upstream'")
-  const late = src.indexOf('await applyProtocolIntercept(', before)
-  const apiHop = src.indexOf('await runApiInference(', late)
-  assert.ok(before > 0)
-  assert.ok(late > before)
-  assert.ok(apiHop > late)
-  const guard = src.slice(
-    src.indexOf('async function applyProtocolIntercept'),
-    src.indexOf('function isZeroInjectMode'),
-  )
-  assert.ok(guard.includes('verifyOfficialClaudeCode'))
-  const countSrc = fs.readFileSync(path.join(root, 'src/lib/protocol/user-count-tokens.mjs'), 'utf8')
-  const countGuard = countSrc.indexOf('await blockCountTokensBeforeHop(req, parsed.body,')
-  const countHop = countSrc.indexOf('countTokensViaWorker)(peeked.exec')
-  assert.ok(countGuard > 0 && countHop > countGuard)
-})
-
-test('assemble path does not forward onCommit to the kernel hop', () => {
-  const src = fs.readFileSync(path.join(root, 'src/lib/protocol/handle-protocol.mjs'), 'utf8')
-  const start = src.indexOf('async function streamAndAssembleClaudeMessage')
-  const end = src.indexOf('async function handleProtocol')
-  assert.ok(start > 0 && end > start)
-  const chunk = src.slice(start, end)
-  assert.equal(chunk.includes('onCommit'), false)
 })

@@ -728,8 +728,7 @@ export function createHandleProtocol(deps) {
       }
     }
     const details = result?.explain || result?.body?.error?.details || {}
-    const policyRefusal =
-      !opaqueCrag429 && logBag.risk_upstream_reason && logBag.risk_upstream_reason !== 'upstream:billing_refusal'
+    const policyRefusal = Boolean(!opaqueCrag429 && logBag.risk_upstream_reason)
     const mapped = policyRefusal
       ? upstreamRiskClientError(
           logBag.risk_upstream_reason,
@@ -842,7 +841,6 @@ export function createHandleProtocol(deps) {
     if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
       logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
     }
-    if (!mandatoryOnly) logBag.risk_wait = false
     if (decision.jev_passed) {
       logBag._jevPassed = true
       if (decision.jev_state) logBag._jevPassState = decision.jev_state

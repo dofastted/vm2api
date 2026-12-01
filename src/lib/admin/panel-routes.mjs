@@ -1393,11 +1393,7 @@ export function createPanelHandler(ctx) {
       vms.map((vm) => ({ ...vm, quota: panel.findAccount(accountQuota, vm, accountSnap)?.unified || null })),
       selectedKeys,
     )
-    return {
-      ...inventory,
-      account_type_options: [],
-      account_plan_type_options: [],
-    }
+    return inventory
   }
 
   function withJevEndpointStatus(config) {
@@ -1957,24 +1953,6 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  const shouldSyncSchedulerOnMutation = (method, pathname) => {
-    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
-    return (
-      pathname === '/admin/routing' ||
-      pathname === '/api/panel/routing' ||
-      pathname === '/api/panel/api-keys' ||
-      pathname.startsWith('/api/panel/api-keys/') ||
-      pathname === '/api/panel/api-endpoints' ||
-      pathname.startsWith('/api/panel/api-endpoints/') ||
-      pathname === '/api/panel/vms' ||
-      pathname.startsWith('/api/panel/vms/') ||
-      pathname === '/api/panel/refusal-guards' ||
-      pathname.startsWith('/api/panel/refusal-guards/') ||
-      pathname === '/api/panel/jev-intercept' ||
-      pathname.startsWith('/api/panel/jev-intercept/')
-    )
-  }
-
   const isReadOnlyPanelPost = (method, pathname) => {
     if (method !== 'POST') return false
     if (
@@ -1998,6 +1976,25 @@ export function createPanelHandler(ctx) {
       /^\/api\/panel\/proxies\/[^/]+\/reveal$/.test(pathname) ||
       /^\/api\/panel\/api-endpoints\/[^/]+\/fetch-models$/.test(pathname) ||
       /^\/api\/panel\/vms\/[^/]+\/(desktop-ticket|shell-ticket|test-chat|count-tokens)$/.test(pathname)
+    )
+  }
+
+  const shouldSyncSchedulerOnMutation = (method, pathname) => {
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false
+    if (isReadOnlyPanelPost(method, pathname)) return false
+    return (
+      pathname === '/admin/routing' ||
+      pathname === '/api/panel/routing' ||
+      pathname === '/api/panel/api-keys' ||
+      pathname.startsWith('/api/panel/api-keys/') ||
+      pathname === '/api/panel/api-endpoints' ||
+      pathname.startsWith('/api/panel/api-endpoints/') ||
+      pathname === '/api/panel/vms' ||
+      pathname.startsWith('/api/panel/vms/') ||
+      pathname === '/api/panel/refusal-guards' ||
+      pathname.startsWith('/api/panel/refusal-guards/') ||
+      pathname === '/api/panel/jev-intercept' ||
+      pathname.startsWith('/api/panel/jev-intercept/')
     )
   }
 
@@ -2116,7 +2113,6 @@ export function createPanelHandler(ctx) {
       pathname.startsWith('/api/panel/settings') ||
       pathname.startsWith('/api/panel/model-policy') ||
       pathname.startsWith('/api/panel/distill') ||
-      pathname.startsWith('/api/panel/refusal-') ||
       pathname.startsWith('/api/panel/jev-intercept') ||
       pathname.startsWith('/api/panel/notify') ||
       pathname === '/api/panel/onboarding'
@@ -8698,7 +8694,11 @@ export function createPanelHandler(ctx) {
           if (!repo.remove(deviceId)) {
             return json(res, 404, {
               ok: false,
-              error: { type: 'not_found_error', code: 'refusal_device_not_found', message: 'device 不存在' },
+              error: {
+                type: 'not_found_error',
+                code: 'refusal_device_not_found',
+                message: '设备或会话封禁记录不存在',
+              },
             })
           }
           if (existing?.subject_kind === 'session' && existing.session_id) {
@@ -8712,7 +8712,7 @@ export function createPanelHandler(ctx) {
             error: {
               type: 'invalid_request_error',
               code: 'confirm_required',
-              message: '清空 device 封禁须 confirm: true，或传 device_id',
+              message: '清空设备与根会话封禁须 confirm: true，或传 device_id',
             },
           })
         }
@@ -8725,25 +8725,33 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'GET' && p === '/api/panel/jev-usage') {
         if (panelIdentity(req).role !== 'admin')
-          return json(res, 403, { ok: false, error: { code: 'forbidden', message: '仅管理员可查看审核用量' } })
+          return json(res, 403, {
+            ok: false,
+            error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可查看审核用量' },
+          })
+        const repo = new JevUsageRepo()
+        let page
         try {
-          const repo = new JevUsageRepo()
-          const page = repo.list(Object.fromEntries(url.searchParams))
-          const settings = new SettingsRepo()
-          const keys = repo.configuredKeys(publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback))))
-          return json(
-            res,
-            200,
-            panel.ok({ ...repo.overview(), ...page, keys, storage_errors_since_start: jevUsageStorageErrors() }),
-          )
+          page = repo.list(Object.fromEntries(url.searchParams))
         } catch (error) {
           if (error instanceof TypeError)
             return json(res, 400, {
               ok: false,
-              error: { code: 'invalid_jev_usage_query', message: '用量查询参数不正确' },
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_jev_usage_query',
+                message: '用量查询参数不正确',
+              },
             })
           throw error
         }
+        const settings = new SettingsRepo()
+        const keys = repo.configuredKeys(publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback))))
+        return json(
+          res,
+          200,
+          panel.ok({ ...repo.overview(), ...page, keys, storage_errors_since_start: jevUsageStorageErrors() }),
+        )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {
         return json(res, 200, panel.ok(jevInterceptSnapshot()))
@@ -8764,7 +8772,10 @@ export function createPanelHandler(ctx) {
         return json(
           res,
           200,
-          panel.ok({ ...patched.config, account_scope: jevScopeInventory(patched.config.account_platform_plans) }),
+          panel.ok({
+            ...withJevEndpointStatus(patched.config),
+            account_scope: jevScopeInventory(patched.config.account_platform_plans),
+          }),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/models') {
@@ -8816,7 +8827,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/resume') {
         if (panelIdentity(req).role !== 'admin') {
-          return json(res, 403, { ok: false, error: { code: 'forbidden', message: '仅管理员可恢复审核密钥' } })
+          return json(res, 403, {
+            ok: false,
+            error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可恢复审核密钥' },
+          })
         }
         const body = await readBody(req, 8192).catch(() => ({}))
         const fingerprint = body?.key_fingerprint == null ? '' : String(body.key_fingerprint).trim()
@@ -8828,7 +8842,27 @@ export function createPanelHandler(ctx) {
         }
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))
         const resumed = resumeJevKeys(stored, fingerprint)
-        const keys = publicJevKeys(stored)
+        const rawKeys = publicJevKeys(stored)
+        let keys = rawKeys
+        if (rawKeys.length) {
+          try {
+            const byFp = new Map(
+              new JevUsageRepo().configuredKeyStatuses(rawKeys).map((row) => [row.key_fingerprint, row]),
+            )
+            keys = rawKeys.map((key) => {
+              const row = byFp.get(key.key_fingerprint)
+              return row
+                ? {
+                    ...key,
+                    status: row.status,
+                    last_http_status: row.last_http_status ?? null,
+                  }
+                : key
+            })
+          } catch {
+            keys = rawKeys
+          }
+        }
         return json(res, 200, panel.ok({ resumed, keys }))
       }
       if (req.method === 'GET' && p === '/api/panel/notify') {

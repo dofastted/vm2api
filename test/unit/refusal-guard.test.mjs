@@ -559,6 +559,7 @@ test('remember then lookup hits the same prompt', () => {
     assert.equal(repo.get(other), null)
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -581,6 +582,7 @@ test('timed refusal expires and no longer blocks', () => {
     assert.equal(repo.list().length, 0)
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 test('guard error is a non-retryable HTTP 400 request rejection, not a login error', () => {
@@ -634,6 +636,7 @@ test('list remove and clear', () => {
     assert.equal(repo.count(), 0)
   } finally {
     db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

@@ -405,9 +405,7 @@ export function invalidateRiskBanCache(opts = {}) {
 function attachBanRepoInvalidationHooks(repo, kind) {
   if (!repo || !repo.db) return
   const methods =
-    kind === 'session'
-      ? ['block', 'remove', 'clear']
-      : ['block', 'blockSession', 'recordViolation', 'remove', 'clear', 'linkAlias']
+    kind === 'session' ? ['block', 'remove', 'clear'] : ['block', 'blockSession', 'recordViolation', 'remove', 'clear']
   const proto = Object.getPrototypeOf(repo)
   if (proto && proto !== Object.prototype) {
     if (wrappedBanProtos.has(proto)) return
@@ -442,11 +440,8 @@ function deviceBanCacheKey(db, identity, policy) {
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
+    identity?.machineId || '',
     identity?.sessionId || '',
-    identity?.ip || '',
-    identity?.keyId || '',
-    identity?.userId || '',
-    ...(Array.isArray(identity?.aliases) ? identity.aliases : []),
   ]
   return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
 }
@@ -826,7 +821,7 @@ export function observeUpstreamRisk({
   } catch {
     console.warn('[risk-audit] failed to persist upstream refusal')
   }
-  if (reason !== 'upstream:billing_refusal' && !suspectOverRefusal) {
+  if (!suspectOverRefusal) {
     const escalated = recordBan(
       { identity: effectiveIdentity, fingerprint, reason, banDevice: true },
       { devices, policy, requestId, now },
@@ -924,19 +919,34 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
     }
   }
   if (decision.banSession && Number(decision.sessionBlockMs) > 0 && !decision.banDevice) {
-    if (policy?.session_block_enabled === false) return
-    try {
-      const ban =
-        devices?.blockSession?.(decision.identity, {
-          requestId,
-          fingerprint: decision.fingerprint || null,
-          reason: decision.sessionBlockReason || decision.reason || 'jev:distill',
-          ttlMs: Number(decision.sessionBlockMs),
-          now,
-        }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
-    } catch {
-      console.warn('[risk-audit] failed to persist session block')
+    let ban = null
+    if (policy?.session_block_enabled !== false) {
+      try {
+        ban =
+          devices?.blockSession?.(decision.identity, {
+            requestId,
+            fingerprint: decision.fingerprint || null,
+            reason: decision.sessionBlockReason || decision.reason || 'jev:distill',
+            ttlMs: Number(decision.sessionBlockMs),
+            now,
+          }) || null
+        if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
+      } catch {
+        console.warn('[risk-audit] failed to persist session block')
+      }
+    }
+    if (decision.kind === 'jev' && decision.reason === 'jev:distill') {
+      if (ban) {
+        const mins = Math.max(1, Math.round(Number(decision.sessionBlockMs) / 60_000))
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（已封锁当前会话 ${mins} 分钟）`
+      } else {
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（本次请求已拦截，未封锁会话）`
+        if (decision.errorDetails && typeof decision.errorDetails === 'object') {
+          const nextDetails = { ...decision.errorDetails }
+          delete nextDetails.session_block_ms
+          decision.errorDetails = nextDetails
+        }
+      }
     }
     return
   }
@@ -1068,7 +1078,6 @@ export async function evaluateProtocolIntercept({
   const audit = policy?.risk_audit
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
-  const rootSessionId = effectiveIdentity.sessionId || ''
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
   let scanPair = null
@@ -1104,7 +1113,6 @@ export async function evaluateProtocolIntercept({
           intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'session' }),
           sessionId: refused.sessionId,
           banDevice: false,
-          remember: false,
           reason: 'refusal_session',
         })
       }
@@ -1144,6 +1152,9 @@ export async function evaluateProtocolIntercept({
         via: 'hard-regex',
         final_state: 'policy_blocked',
         error,
+        logErrorCode: 'risk_tool_blocked',
+        errorMessage: error.body.error.message,
+        errorDetails: error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'hard-regex', keyword: tool.name, rule: 'blocked_tool' }),
         banDevice: true,
         reason: `blocked_tool:${tool.name}`,
@@ -1359,7 +1370,6 @@ export async function evaluateProtocolIntercept({
           category: 'unavailable',
           banSession: false,
           banDevice: false,
-          forceDeviceBan: false,
           reason: 'jev:unavailable',
         })
       }
@@ -1392,7 +1402,7 @@ export async function evaluateProtocolIntercept({
             session_block_ms: DISTILL_SESSION_BLOCK_MS,
             ...jevScoreDetails(verdict.scores),
           },
-          errorMessage: `${POLICY_BLOCK_MESSAGE}: distill（已封锁当前会话 10 分钟）`,
+          errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
           intercept: gateVerdict({
             kind: 'block',
             by: 'jev',
@@ -1400,12 +1410,8 @@ export async function evaluateProtocolIntercept({
           }),
           jevState: verdict.state || '',
           category: 'distill',
-          sessionId: rootSessionId,
-          model: body?.model || inbound?.model || '',
-          preview: refusalPreview(body, inbound),
           banSession: true,
           banDevice: false,
-          forceDeviceBan: false,
           sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
           sessionBlockReason: 'jev:distill',
           reason: 'jev:distill',
@@ -1440,12 +1446,8 @@ export async function evaluateProtocolIntercept({
         // Exact payload.state. Context the model scored, not a span it named.
         jevState: verdict.state || '',
         category,
-        sessionId: rootSessionId,
-        model: body?.model || inbound?.model || '',
-        preview: refusalPreview(body, inbound),
         banSession: escalateBan,
         banDevice: escalateBan,
-        forceDeviceBan: escalateBan,
         reason: `jev:${category}`,
       })
     }
