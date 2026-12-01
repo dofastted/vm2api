@@ -2970,11 +2970,11 @@ export function createHandleProtocol(deps) {
     })
     const preRelocateBody = ctx.body
     const preRelocateCragSystem = cragSystem
-    const shouldRelocateForAttempt = (policy, routingSnap, effectivePreset = null) => {
+    const shouldRelocateForAttempt = (policy, routingSnap, effectivePreset = null, { ignoreZero = false } = {}) => {
       if (apiNonAnthropic || inferenceBackend === 'api' || requestContext || officialPassthrough) return false
       if (policy?.applies && ['zero_inject', 'override', 'passthrough'].includes(policy.mode)) return false
       const resolvedPreset = effectivePreset || (!policy?.applies ? resolveGlobalUnifiedPreset(routingSnap) : null)
-      if (resolvedPreset === 'zero') return false
+      if (resolvedPreset === 'zero' && !ignoreZero) return false
       return (
         (!officialTraffic || hasForeignSystemBlock(preRelocateBody.system)) &&
         thirdPartyRelocateEnabled(routingSnap, { onlyForeign: officialTraffic === true })
@@ -3883,13 +3883,29 @@ export function createHandleProtocol(deps) {
                         block?.id === 'caller_system' ||
                         /\{\{\s*(?:caller_system|caller_agent|agent_official)\s*\}\}/i.test(String(block?.text || '')),
                     )))
+              // CRAG V4 Mode 3 (`zero`, no custom template) forwards caller system verbatim.
+              // A third-party agent prompt there still draws the subscription 400
+              // ("Third-party apps now draw from your extra usage") despite
+              // prompt_version, so move it to the first user turn like other presets.
+              // Custom zero templates keep their own {{caller_system}} placement;
+              // legacy TUI workers keep crag_prompt replace.
+              const zeroForeignRelocate =
+                headlessBridge &&
+                !strictPassthrough &&
+                !officialPassthrough &&
+                cragPersona === 'zero' &&
+                customCragTemplate == null &&
+                shouldRelocateForAttempt(attemptPoolPrompt, routingNow, 'zero', { ignoreZero: true })
               const usePreRelocate =
                 !officialPassthrough &&
+                !zeroForeignRelocate &&
                 (attemptPoolOwnsSystemDirectly ||
                   cragPersona === 'zero' ||
                   (headlessBridge && customCragTemplateUsesCallerSystem))
               const attemptRelocated =
-                !strictPassthrough && !usePreRelocate && attemptNeedsRelocate ? getRelocatedForAttempt() : null
+                !strictPassthrough && !usePreRelocate && (attemptNeedsRelocate || zeroForeignRelocate)
+                  ? getRelocatedForAttempt()
+                  : null
               const cragInput = strictPassthrough
                 ? personaIn
                 : usePreRelocate
