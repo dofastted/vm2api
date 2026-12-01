@@ -270,6 +270,14 @@ function verifiedSuccess(result) {
   return !!result?.ok && result?.terminalState === 'verified' && isCompleteAssistantMessage(result)
 }
 
+function shouldCancelAttempt(result, signal) {
+  // A downstream close after provider completion must not replace the observed terminal result.
+  return (
+    isClientCancelledResult(result) ||
+    (signal?.aborted && !(result?.ok !== false && isCompleteAssistantMessage(result)))
+  )
+}
+
 function uniqueStickyKeys(stickyKey, stickyKeys) {
   const out = []
   for (const key of [stickyKey, ...(Array.isArray(stickyKeys) ? stickyKeys : [])]) {
@@ -1575,7 +1583,7 @@ export class FailoverRunner {
           }
           adoptProviderResponseHeaders(result)
 
-          if (signal?.aborted || isClientCancelledResult(result)) {
+          if (shouldCancelAttempt(result, signal)) {
             this.attemptsRepo?.complete?.(reqId, attemptNo, {
               upstreamStatus: result?.status ?? null,
               errorScope: 'request',
