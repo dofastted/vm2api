@@ -100,14 +100,19 @@ async function handlePortMessage(port, state, msg) {
     }
 
     if (op === 'commit') {
-      if (state.txClient) {
-        const client = state.txClient
-        state.txClient = null
-        try {
-          await client.query('COMMIT')
-        } finally {
-          client.release()
-        }
+      if (!state.txClient) {
+        throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
+      }
+      const client = state.txClient
+      state.txClient = null
+      let commitFailed = false
+      try {
+        await client.query('COMMIT')
+      } catch (err) {
+        commitFailed = true
+        throw err
+      } finally {
+        client.release(commitFailed)
       }
       reply({ id, ok: true, result: { inTransaction: false } })
       return
@@ -117,11 +122,13 @@ async function handlePortMessage(port, state, msg) {
       if (state.txClient) {
         const client = state.txClient
         state.txClient = null
+        let rollbackFailed = false
         try {
           await client.query('ROLLBACK')
         } catch {
+          rollbackFailed = true
         } finally {
-          client.release()
+          client.release(Boolean(msg.destroyClient) || rollbackFailed)
         }
       }
       reply({ id, ok: true, result: { inTransaction: false } })
@@ -145,14 +152,19 @@ async function handlePortMessage(port, state, msg) {
           continue
         }
         if (/^\s*COMMIT\s*$/i.test(stmt)) {
-          if (state.txClient) {
-            const client = state.txClient
-            state.txClient = null
-            try {
-              await client.query('COMMIT')
-            } finally {
-              client.release()
-            }
+          if (!state.txClient) {
+            throw Object.assign(new Error('no active PostgreSQL transaction to commit'), { code: '25P01' })
+          }
+          const client = state.txClient
+          state.txClient = null
+          let commitFailed = false
+          try {
+            await client.query('COMMIT')
+          } catch (err) {
+            commitFailed = true
+            throw err
+          } finally {
+            client.release(commitFailed)
           }
           continue
         }
@@ -160,11 +172,13 @@ async function handlePortMessage(port, state, msg) {
           if (state.txClient) {
             const client = state.txClient
             state.txClient = null
+            let rollbackFailed = false
             try {
               await client.query('ROLLBACK')
             } catch {
+              rollbackFailed = true
             } finally {
-              client.release()
+              client.release(rollbackFailed)
             }
           }
           continue

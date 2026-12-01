@@ -120,6 +120,12 @@ export function BackupPane() {
   const patchForm = (patch: Partial<BackupScheduleConfig>) =>
     setDraft((prev) => ({ ...(prev || {}), ...patch }))
 
+  const invalidateBackups = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: backupsQueryOptions().queryKey }),
+      qc.invalidateQueries({ queryKey: backupConfigQueryOptions().queryKey }),
+    ])
+
   const saveConfig = useMutation({
     mutationFn: (next: BackupScheduleConfig) =>
       api('/api/panel/backups/config', {
@@ -129,10 +135,7 @@ export function BackupPane() {
     onSuccess: async () => {
       setDraft(null)
       toast.success('自动备份配置已保存')
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: backupConfigQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: backupsQueryOptions().queryKey }),
-      ])
+      await invalidateBackups()
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -141,10 +144,7 @@ export function BackupPane() {
     mutationFn: () => api('/api/panel/backups', { method: 'POST', body: '{}' }),
     onSuccess: async () => {
       toast.success('已创建备份')
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: backupsQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: backupConfigQueryOptions().queryKey }),
-      ])
+      await invalidateBackups()
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -160,8 +160,7 @@ export function BackupPane() {
       setRestoreId('')
       await Promise.all([
         qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: backupsQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: backupConfigQueryOptions().queryKey }),
+        invalidateBackups(),
         qc.invalidateQueries({ queryKey: ['panel'] }),
       ])
     },
@@ -176,10 +175,7 @@ export function BackupPane() {
     onSuccess: async () => {
       toast.success('备份已删除')
       setDeleteId('')
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: backupsQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: backupConfigQueryOptions().queryKey }),
-      ])
+      await invalidateBackups()
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -315,9 +311,18 @@ export function BackupPane() {
         </CardHeader>
         <CardContent className='space-y-4'>
           {items.length === 0 ? (
-            <p className='text-sm text-muted-foreground'>
-              {list.isLoading ? '读取备份记录…' : '暂无备份记录。'}
-            </p>
+            list.error ? (
+              <p role='alert' className='text-sm text-destructive'>
+                无法读取备份记录：
+                {list.error instanceof Error
+                  ? list.error.message
+                  : '请稍后重试'}
+              </p>
+            ) : (
+              <p className='text-sm text-muted-foreground'>
+                {list.isLoading ? '读取备份记录…' : '暂无备份记录。'}
+              </p>
+            )
           ) : (
             <Table>
               <TableHeader>

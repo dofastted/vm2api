@@ -39,7 +39,10 @@ import {
   CragRuntimeCounts,
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
-import { cragHostStatusQueryOptions } from '@/features/vm/queries'
+import {
+  cragHostStatusQueryOptions,
+  vmsListQueryOptions,
+} from '@/features/vm/queries'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
@@ -113,6 +116,7 @@ export function WrapSamplePage() {
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
     refetchInterval: canEdit ? 10_000 : false,
+    refetchIntervalInBackground: false,
   })
   const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
   const [versionMenuOpened, setVersionMenuOpened] = useState(false)
@@ -424,7 +428,7 @@ export function WrapSamplePage() {
           queryKey: kernelCatalogQueryOptions().queryKey,
         }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
           queryKey: cragHostStatusQueryOptions().queryKey,
         }),

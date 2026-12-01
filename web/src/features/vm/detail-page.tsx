@@ -116,6 +116,8 @@ import {
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
 
+const EMPTY_DASH = { data: undefined }
+
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
     method: 'POST',
@@ -149,14 +151,9 @@ function VmDetailBody({
   const [seedDebug, setSeedDebug] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
-  const dash = useQuery({
-    ...dashboardQueryOptions(5000),
-    enabled: perms.dashboard,
-  })
-  // 租户读不了 dashboard，槽位下拉改用自己能看到的列表。
   const slots = useQuery({
     ...vmsListQueryOptions(),
-    enabled: perms.known && !perms.dashboard,
+    enabled: perms.known,
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: perms.admin })
   const schedulerPools = useQuery({
@@ -196,8 +193,7 @@ function VmDetailBody({
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const data = detail.data || {}
-  const slotList: Vm[] =
-    (perms.dashboard ? dash.data?.vms : slots.data?.items) || []
+  const slotList: Vm[] = slots.data?.items || []
   const listVm = slotList.find((v) => v.id === id)
   const detailVm = data.vm as Vm | undefined
   const rawVm = useMemo(
@@ -418,7 +414,7 @@ function VmDetailBody({
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
   )
-  const conc = concInfo(vm, dash.data?.routing?.tiers, fableCap(dash.data))
+  const conc = concInfo(vm, undefined, fableCap(undefined))
   const rpm = rpmInfo(vm, acc)
   const todayReadCache = Number(
     acc.today_cache_read_tokens ?? vm.today_cache_read_tokens ?? 0
@@ -579,7 +575,7 @@ function VmDetailBody({
             vm={vm}
             acc={acc}
             proxy={proxy}
-            dash={dash}
+            dash={EMPTY_DASH}
             u5={u5}
             u7={u7}
             now={now}
@@ -595,7 +591,7 @@ function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={dash}
+            dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
             u5={u5}
