@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { updateCrag, cragUpdateInventory, localPanelApi, runningCragHashes } from '../../scripts/update-crag.mjs'
+import {
+  updateCrag,
+  cragUpdateInventory,
+  localPanelApi,
+  parseUpdateCragArgs,
+  runningCragHashes,
+} from '../../scripts/update-crag.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
@@ -372,4 +378,35 @@ test('mixed-arch active local CRAG slots pull and verify each slot against its o
   assert.equal(result.ok, true)
   assert.deepEqual(pulledArchs, ['primary', 'arm64'])
   assert.equal(verifyCragV2Tree(path.join(f.root, 'vms/vm-cache/cli-home/.kin/crag-v2'), { arch: 'arm64' }).ok, true)
+})
+
+test('updateCrag defaults to pinned deploy/payload.json (latest=false) unless latest=true or --latest CLI flag is given', async (t) => {
+  const f = fixture(t)
+  const seenPulls = []
+  const pull = async (_root, opts) => {
+    seenPulls.push(opts)
+    return { ok: true, release: { tag: 'payload-2026.11.20-crag-3.1.8', payload_tag: 'payload-2026.11.20-crag-3.1.8' } }
+  }
+  await updateCrag(f.root, { ...f, pull })
+  await updateCrag(f.root, { ...f, pull, latest: true })
+  assert.deepEqual(seenPulls, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+  ])
+
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: false,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: true,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', 'v5.0.0', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: 'v5.0.0',
+    latest: true,
+  })
 })

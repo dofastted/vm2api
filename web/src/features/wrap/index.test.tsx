@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
-import { WrapSamplePage } from './index'
+import { formatCragReleaseLabel, WrapSamplePage } from './index'
 import {
   installKernelTargets,
   pullKernelRelease,
@@ -31,6 +31,8 @@ const state = vi.hoisted(() => ({
   hostEnabled: false,
   hostInterval: undefined as number | false | undefined,
   cragPin: undefined as { tag: string; label?: string } | null | undefined,
+  versions: undefined as
+    { 'cli-node': string[]; crag: string[]; craggemini?: string[] } | undefined,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -90,6 +92,15 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         isLoading: false,
         isPending: false,
         isError: false,
+      }
+    }
+    if (queryKey.includes('kernel-releases')) {
+      return {
+        data: state.versions,
+        isFetching: false,
+        isError: false,
+        isSuccess: state.versions !== undefined,
+        refetch: vi.fn(),
       }
     }
     return {
@@ -173,6 +184,7 @@ beforeEach(() => {
   state.hostEnabled = false
   state.hostInterval = undefined
   state.cragPin = { tag: 'payload-2026.11.21-crag-3.1.12' }
+  state.versions = undefined
   state.values = []
   state.cursor = 0
   state.buttons = []
@@ -750,5 +762,41 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     const html = render(cragVm)
     expect(html).toContain('CRAGGemini')
     expect(html).toContain('宿主服务')
+  })
+
+  it('excludes darwin slots from bulk reinstall count/enabled state and keeps cli-node tags unmangled', () => {
+    state.versions = {
+      'cli-node': ['codex-kernel-0.4.10', 'v1.5.1'],
+      crag: ['payload-2026.12.01-crag-5.0.0'],
+    }
+    const darwinOnlyHtml = render({
+      id: 'vm-mac',
+      node_platform: 'darwin',
+      resolved_dataplane: 'wrap',
+    })
+    expect(darwinOnlyHtml).toContain('全部重装并重启')
+    expect(darwinOnlyHtml).not.toContain('全部重装并重启 · 1 台')
+    const bulkDarwinOnly = state.buttons.find((b) =>
+      Array.isArray(b.children)
+        ? b.children.join('').includes('全部重装并重启')
+        : String(b.children || '').includes('全部重装并重启')
+    )
+    expect(bulkDarwinOnly?.disabled).toBe(true)
+
+    const mixedHtml = render(
+      { id: 'vm-linux', node_platform: 'linux', resolved_dataplane: 'wrap' },
+      [{ id: 'vm-mac', node_platform: 'darwin', resolved_dataplane: 'wrap' }]
+    )
+    expect(mixedHtml).toContain('全部重装并重启 · 1 台')
+    expect(mixedHtml).not.toContain('全部重装并重启 · 2 台')
+    expect(formatCragReleaseLabel('codex-kernel-0.4.10')).toBe(
+      'codex-kernel-0.4.10'
+    )
+    expect(formatCragReleaseLabel('payload-2026.12.01-crag-5.0.0')).toBe(
+      '5.0.0'
+    )
+    expect(formatCragReleaseLabel('payload-2026.11.15-crag-3.0.5-legacy')).toBe(
+      '3.0.5-legacy'
+    )
   })
 })

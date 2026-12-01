@@ -7,9 +7,9 @@
  * `initrd.img-custom`) are verified strictly by size + sha256 (no extra
  * encryption or signature layer).
  *
- *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13]
- *   node scripts/fetch-payload.mjs --check [--crag-debian13]
- *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13]
+ *   node scripts/fetch-payload.mjs [--dest DIR] [--crag-debian13 | --skip-os]
+ *   node scripts/fetch-payload.mjs --check [--crag-debian13 | --skip-os]
+ *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 | --skip-os]
  *   node scripts/fetch-payload.mjs --pin TAG
  *   node scripts/fetch-payload.mjs --pin-crag-debian13 TAG
  *   node scripts/fetch-payload.mjs --pin-crag-debian13-custom-kernel TAG
@@ -186,6 +186,7 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
       'pin-crag-debian13': { type: 'string' },
       'pin-crag-debian13-custom-kernel': { type: 'string' },
       'crag-debian13': { type: 'boolean', default: false },
+      'skip-os': { type: 'boolean', default: false },
     },
   })
 
@@ -193,6 +194,10 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
   const pinCragDebian13 = opts['pin-crag-debian13']
   const pinCragCustomKernel = opts['pin-crag-debian13-custom-kernel']
   const onlyCragDebian13 = opts['crag-debian13'] === true
+  const skipOs = opts['skip-os'] === true
+  if (onlyCragDebian13 && skipOs) {
+    throw new Error('cannot combine --crag-debian13 with --skip-os')
+  }
 
   if (pinCragDebian13) {
     const existing =
@@ -248,7 +253,7 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     return
   }
 
-  const osFiles = cragDebian13Files(manifest)
+  const osFiles = skipOs ? [] : cragDebian13Files(manifest)
   if (onlyCragDebian13 && osFiles.length === 0) {
     throw new Error('crag_debian13_release is not pinned in payload manifest')
   }

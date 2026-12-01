@@ -92,6 +92,7 @@ export async function updateCrag(
   root,
   {
     tag = '',
+    latest = false,
     api,
     pull = pullKernelRelease,
     health = rustKernelHealth,
@@ -106,7 +107,7 @@ export async function updateCrag(
   try {
     const routing = JSON.parse(fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'))
     const inventory = cragUpdateInventory(root, routing)
-    const pulled = await pull(root, { kernel: 'crag', tag, latest: true })
+    const pulled = await pull(root, { kernel: 'crag', tag, latest: Boolean(latest) })
     if (!pulled.ok) throw new Error(pulled.code || 'crag_pull_failed')
     const targetArch = cragTargetArch(root)
     const extraArchs = new Set()
@@ -117,7 +118,11 @@ export async function updateCrag(
     }
     const pinnedTag = pulled.release?.tag || tag
     for (const arch of extraArchs) {
-      const extraPulled = await pull(root, { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag }, { arch })
+      const extraPulled = await pull(
+        root,
+        { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) },
+        { arch },
+      )
       if (!extraPulled.ok) throw new Error(extraPulled.code || 'crag_pull_failed')
     }
     const packagesByArch = new Map()
@@ -291,10 +296,24 @@ export function localPanelApi(root) {
   }
 }
 
+export function parseUpdateCragArgs(argv = process.argv.slice(2)) {
+  let latest = false
+  const positional = []
+  for (const arg of argv) {
+    if (arg === '--latest') latest = true
+    else positional.push(arg)
+  }
+  return {
+    root: path.resolve(positional[0] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api'),
+    tag: positional[1] || '',
+    latest,
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const root = path.resolve(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api')
+  const { root, tag, latest } = parseUpdateCragArgs(process.argv.slice(2))
   try {
-    console.log(JSON.stringify(await updateCrag(root, { tag: process.argv[3] || '', api: localPanelApi(root) })))
+    console.log(JSON.stringify(await updateCrag(root, { tag, latest, api: localPanelApi(root) })))
   } catch (error) {
     console.error(`CRAG update failed: ${error.message}; check slot state before submitting another update`)
     process.exitCode = 1
