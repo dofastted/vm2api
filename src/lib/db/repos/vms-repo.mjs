@@ -14,6 +14,9 @@ import { normalizeOwnerId, vmOriginOf } from '../../admin/resource-owner.mjs'
 import { isCodexVm } from '../../vm/vm-kind.mjs'
 
 const ACTIVE_VM_KEY = 'active_vm'
+const LIVE_VM_COLUMNS = `id, name, status, schedulable, email, account_uuid, org_uuid,
+  oauth_expires_at, oauth_source, proxy_id, claude_code_version, timezone, locale,
+  owner_user_id, origin, vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at`
 
 function stripCodexSecrets(codex) {
   if (!codex || typeof codex !== 'object') return codex
@@ -58,9 +61,6 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
     email,
     account_uuid: accountUuid,
     org_uuid: orgUuid,
-    access_token: null,
-    refresh_token: null,
-    session_key: null,
     oauth_expires_at: expiresRaw != null && expiresRaw !== '' ? String(expiresRaw) : null,
     oauth_source: oauthSource,
     proxy_id: vm.proxy?.id ?? null,
@@ -82,22 +82,21 @@ export class VmsRepo {
   constructor(db = getDb()) {
     this.db = db
     this.settings = new SettingsRepo(db)
-    this._get = db.prepare('SELECT * FROM vms WHERE id = ?')
-    this._list = db.prepare('SELECT * FROM vms ORDER BY id')
+    this._get = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms WHERE id = ?`)
+    this._list = db.prepare(`SELECT ${LIVE_VM_COLUMNS} FROM vms ORDER BY id`)
     this._remove = db.prepare('DELETE FROM vms WHERE id = ?')
     this._upsert = db.prepare(`
       INSERT INTO vms (
         id, name, status, schedulable, email, account_uuid, org_uuid,
-        access_token, refresh_token, session_key, oauth_expires_at, oauth_source,
+        oauth_expires_at, oauth_source,
         proxy_id, claude_code_version, timezone, locale,
         owner_user_id, origin,
         vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name, status = excluded.status, schedulable = excluded.schedulable,
         email = excluded.email, account_uuid = excluded.account_uuid, org_uuid = excluded.org_uuid,
-        access_token = excluded.access_token, refresh_token = excluded.refresh_token,
-        session_key = excluded.session_key, oauth_expires_at = excluded.oauth_expires_at,
+        oauth_expires_at = excluded.oauth_expires_at,
         oauth_source = excluded.oauth_source, proxy_id = excluded.proxy_id,
         claude_code_version = excluded.claude_code_version, timezone = excluded.timezone,
         locale = excluded.locale, owner_user_id = excluded.owner_user_id, origin = excluded.origin,
@@ -119,9 +118,6 @@ export class VmsRepo {
       p.email,
       p.account_uuid,
       p.org_uuid,
-      p.access_token,
-      p.refresh_token,
-      p.session_key,
       p.oauth_expires_at,
       p.oauth_source,
       p.proxy_id,
@@ -140,7 +136,7 @@ export class VmsRepo {
     return this.get(vm.id)
   }
 
-  /** Returns {row, vm} — row has decrypted credential columns, vm is the parsed vm.json. */
+  /** Returns decoded VM mirror metadata + parsed vm.json (token columns are never read or persisted). */
   get(id) {
     return this._decode(this._get.get(id))
   }
@@ -192,9 +188,10 @@ export class VmsRepo {
       email: row.email,
       account_uuid: row.account_uuid,
       org_uuid: row.org_uuid,
-      access_token: maybeDecrypt(row.access_token),
-      refresh_token: maybeDecrypt(row.refresh_token),
-      session_key: maybeDecrypt(row.session_key),
+      // Compatibility shape: legacy token columns remain NULL in schema and are never read/decrypted.
+      access_token: null,
+      refresh_token: null,
+      session_key: null,
       oauth_expires_at: row.oauth_expires_at,
       oauth_source: row.oauth_source,
       proxy_id: row.proxy_id,

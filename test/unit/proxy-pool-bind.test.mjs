@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import { ProxyPool, MAX_VMS_PER_PROXY, clampBindLimit } from '../../src/lib/vm/proxy-pool.mjs'
-import { reconcileProxyScheduleHold, bindVmProxy } from '../../src/lib/vm/vm-registry.mjs'
+import { reconcileProxyScheduleHold, bindVmProxy, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
 
 function tmpDir(prefix = 'kin-px-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -855,4 +855,28 @@ test('re-binding preserves a manual proxy hold and another subsystem hold (#1395
   bind('vm-maint')
   assert.equal(f.get('vm-maint').schedule_hold?.reason, 'maintenance')
   assert.equal(f.get('vm-maint').schedulable, false)
+})
+
+test('bindVmProxy and persistVmTimezone preserve 0600 file permissions (A3)', (t) => {
+  const f = holdFixture(t)
+  f.save({ id: 'vm-perm', status: 'running', schedulable: true })
+  const file = path.join(f.root, 'vms', 'vm-perm.json')
+  fs.chmodSync(file, 0o644)
+
+  bindVmProxy(f.root, 'vm-perm', {
+    id: 'proxy-sec',
+    host: '10.0.0.9',
+    port: 1080,
+    username: 'u',
+    password: 'secret-proxy-password',
+  })
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'bindVmProxy must write vm.json with 0600 mode')
+  }
+
+  fs.chmodSync(file, 0o644)
+  persistVmTimezone(f.root, 'vm-perm', 'UTC', { source: 'manual' })
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'persistVmTimezone must write vm.json with 0600 mode')
+  }
 })
