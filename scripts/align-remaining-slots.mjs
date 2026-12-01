@@ -3,14 +3,15 @@
  * rotating identities, restarting guests/egress, or generating activity.
  *
  *   node scripts/align-remaining-slots.mjs --dry
- *   node scripts/align-remaining-slots.mjs --root=/opt/kin-gateway
+ *   node scripts/align-remaining-slots.mjs --root=/opt/vm2api
  */
 import { listVms, getVm } from '../src/lib/vm/vm-registry.mjs'
 import { runFleetUpdate } from '../src/lib/vm/fleet-update.mjs'
 import { normalizeVmKind } from '../src/lib/vm/vm-kind.mjs'
 import { slotHost } from '../src/lib/vm/slot-host.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 
-const ROOT = process.argv.find((a) => a.startsWith('--root='))?.slice(7) || '/opt/kin-gateway'
+const ROOT = resolveProjectRoot(process.argv.find((a) => a.startsWith('--root='))?.slice(7))
 const DRY = process.argv.includes('--dry')
 const SKIP = new Set(
   (process.argv.find((a) => a.startsWith('--skip='))?.slice(7) || 'vm-05,vm-13,vm-30')

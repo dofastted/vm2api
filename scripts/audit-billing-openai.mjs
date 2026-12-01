@@ -1,6 +1,9 @@
+import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 
-const db = new DatabaseSync(process.argv[2] || '/opt/kin-gateway/data/kin.db', { readOnly: true })
+const defaultDb = path.join(resolveProjectRoot('', { marker: 'data/kin.db' }), 'data', 'kin.db')
+const db = new DatabaseSync(process.argv[2] || defaultDb, { readOnly: true })
 const rows = (sql) => db.prepare(sql).all()
 
 const out = {

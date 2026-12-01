@@ -129,6 +129,29 @@ export type RefusalDeviceBlock = {
   expires_at: string | null
 }
 
+export type SessionBlockCopyScenarioId =
+  | 'third_party_client'
+  | 'flagged_session'
+  | 'api_error_refusal'
+  | 'unable_to_respond'
+  | 'upstream_400'
+  | 'jev_session'
+
+export type SessionBlockCopyPresetId =
+  'commercial_warn' | 'gentle' | 'concise' | 'support' | 'bilingual'
+
+export type SessionBlockCopyPreset = {
+  id: SessionBlockCopyPresetId
+  label: string
+  description: string
+  messages: Record<SessionBlockCopyScenarioId, string>
+}
+
+export type SessionBlockCopyScenario = {
+  id: SessionBlockCopyScenarioId
+  label: string
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   blocked_tools: { name: string; message: string }[]
@@ -139,6 +162,8 @@ export type RiskAuditPolicy = {
   downgrade_model: string
   route_margin: number
   model_margin: number
+  commercial_400_notice_enabled?: boolean
+  commercial_400_preset?: SessionBlockCopyPresetId
 }
 
 export type RefusalSessionBlock = {
@@ -162,6 +187,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  session_block_copy_presets?: SessionBlockCopyPreset[]
+  session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
   items: RefusalGuardItem[]
   device_count: number

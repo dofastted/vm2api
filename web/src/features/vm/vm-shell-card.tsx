@@ -151,7 +151,7 @@ export function VmShellCard({
       },
       {
         name: '/wrap',
-        desc: '重装 wrap-cli 并重启 kernel',
+        desc: '重装 kernel 与 cli-node 并重启（API：/wrap-cli/repair）',
         run: async () => {
           const r = await postVm<{
             wrap?: {
@@ -163,7 +163,7 @@ export function VmShellCard({
           }>(id, '/wrap-cli/repair')
           onChanged()
           return [
-            `  wrap-cli  ${GREEN}✓${RESET} ${[
+            `  runtime   ${GREEN}✓${RESET} ${[
               flag('kin-kernel', r.wrap?.kernel_bin),
               flag('wrapper', r.wrap?.wrapper),
               flag('glibc shim', r.wrap?.glibc_shim),

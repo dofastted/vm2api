@@ -17,6 +17,9 @@ import {
 } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope, toolResultPruneCacheBytes } from './tool-result-prune-cache.mjs'
 import {
+  isContentPolicyErrorCode,
+  isUpstreamRefusal,
+  isUpstreamSessionBlockReason,
   refusalAuditIdentity,
   refusalGuardPolicy,
   refusalPreview,
@@ -305,7 +308,7 @@ import {
  * refused.
  */
 export function refusalSessionBlockDecision(reason, classifier = null) {
-  if (reason !== 'upstream:usage_policy' && reason !== 'upstream:flagged_session') return { block: false }
+  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
   if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
   return { block: true }
 }
@@ -728,7 +731,12 @@ export function createHandleProtocol(deps) {
     const policyRefusal =
       !opaqueCrag429 && logBag.risk_upstream_reason && logBag.risk_upstream_reason !== 'upstream:billing_refusal'
     const mapped = policyRefusal
-      ? upstreamRiskClientError(logBag.risk_upstream_reason, logBag.risk_request_id)
+      ? upstreamRiskClientError(
+          logBag.risk_upstream_reason,
+          logBag.risk_request_id,
+          logBag._riskPolicy || null,
+          logBag._riskPunishment,
+        )
       : strictPassthrough
         ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})
         : rewritePoolErrorForClient(
@@ -1163,20 +1171,21 @@ export function createHandleProtocol(deps) {
   }
 
   /** An upstream content refusal ends the caller session for good (own switch, default on). */
-  function blockRefusedSession({ inbound, body, headers, result, requestId, policy, sessions }) {
+  function blockRefusedSession({ inbound, body, headers, result, requestId, policy, sessions, reason = null }) {
     if (policy?.session_block_enabled === false) return
     const sessionId = refusalSessionId({ inbound, body, headers })
     if (!sessionId) return
     try {
-      sessions?.block?.({
+      const ban = sessions?.block?.({
         sessionId,
         requestId,
         accountId: result?.accountId || null,
         model: body?.model || inbound?.model || '',
         preview: refusalPreview(body, inbound),
-        reason: 'upstream_refusal',
+        reason: reason || 'upstream_refusal',
       })
       invalidateRiskBanCache({ kind: 'session', db: sessions?.db || null })
+      return ban
     } catch {
       /* the refusal itself still goes back to the caller */
     }
@@ -2257,7 +2266,7 @@ export function createHandleProtocol(deps) {
       const sessionBlock = refusalSessionBlockDecision(reason, logBag.classifier)
       if (sessionBlock.skipped) logBag.risk_session_block_skipped = sessionBlock.skipped
       if (sessionBlock.block) {
-        blockRefusedSession({
+        const ban = blockRefusedSession({
           inbound,
           body: inbound,
           headers: req.headers,
@@ -2265,11 +2274,14 @@ export function createHandleProtocol(deps) {
           requestId: logCtx.request_id,
           policy: riskState.policy,
           sessions: riskState.sessions,
+          reason,
         })
+        if (ban) logBag._riskPunishment.sessionBlocked = true
       }
       if (reason) {
         logBag.risk_upstream_reason = reason
         logBag.risk_request_id = logCtx.request_id
+        logBag._riskPolicy = riskState.policy
       }
       return reason
     }
@@ -3108,10 +3120,23 @@ export function createHandleProtocol(deps) {
       let apiFinalConvertedBody = ctx.body
       let result = null
 
+      const isApiContentPolicyFailure = (r) => {
+        if (!r || r.ok) return false
+        if (isUpstreamRefusal(r, { message: r?.upstreamError?.message })) return true
+        return [
+          r?.upstreamError?.code,
+          r?.upstreamError?.type,
+          r?.body?.error?.code,
+          r?.body?.error?.upstream_code,
+          r?.body?.error?.type,
+        ].some(isContentPolicyErrorCode)
+      }
+
       const isRetryableApiFailure = (r) => {
         if (!r || r.ok || res.headersSent || clientAbort.signal.aborted) return false
-        const st = Number(r.upstreamStatus ?? r.status) || 0
-        if (st === 0 || st === 408 || st === 429 || st === 529) return true
+        const st = Number(r.status ?? r.upstreamStatus) || 0
+        if (st === 0 || st === 401 || st === 408 || st === 429 || st === 529) return true
+        if (st === 403) return !isApiContentPolicyFailure(r)
         return st >= 500 && st < 600
       }
 
@@ -3302,9 +3327,9 @@ export function createHandleProtocol(deps) {
             break
           }
 
-          const failStatus = Number(result?.upstreamStatus ?? result?.status) || 0
-          const failCode = String(result?.body?.error?.code || 'upstream_error')
-          const failMsg = String(result?.body?.error?.message || '').slice(0, 300)
+          const failStatus = Number(result?.status ?? result?.upstreamStatus) || 0
+          const failCode = String(result?.upstreamError?.code || result?.body?.error?.code || 'upstream_error')
+          const failMsg = String(result?.upstreamError?.message || result?.body?.error?.message || '').slice(0, 300)
           const failureReport = {
             http_status: failStatus,
             error_class: classifyErrorClass({
@@ -3315,6 +3340,23 @@ export function createHandleProtocol(deps) {
             }),
             error_signature: failCode.slice(0, 128),
             ...(failMsg ? { error_message: failMsg } : {}),
+          }
+
+          if (
+            (failStatus === 401 || (failStatus === 403 && !isApiContentPolicyFailure(result))) &&
+            activeApiSelection?.key?.id &&
+            !activeApiSelection?.endpoint?.disable_cooling &&
+            typeof apiEndpointStore?.setKeyCooldown === 'function'
+          ) {
+            const retry = Number(result?.headers?.['retry-after'])
+            const delaySec = Number.isFinite(retry) && retry > 0 ? retry : 60
+            const coolUntil = new Date(Date.now() + delaySec * 1000).toISOString()
+            try {
+              apiEndpointStore.setKeyCooldown(activeApiSelection.key.id, coolUntil)
+            } catch {}
+            if (typeof apiScheduler?.reload === 'function' && typeof apiEndpointStore?.listRaw === 'function') {
+              apiScheduler.reload(apiEndpointStore.listRaw())
+            }
           }
 
           if (!isRetryableApiFailure(result) || apiAttempts > apiMaxSwitches) {

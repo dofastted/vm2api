@@ -6,7 +6,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { resolvePackagedBin } from '../vm/vm-file.mjs'
 import {
   CAI_AUTHORIZE_URL,
   CLIENT_ID,
@@ -19,17 +19,12 @@ import { carryOAuthAttempt, runGuestOAuthAuthService } from './guest-oauth-helpe
 
 export { CLIENT_ID, REDIRECT_URI }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-
 function findOAuthAuthBin() {
-  const named = process.env.KIN_OAUTH_AUTH_BIN
-  const candidates = [
-    named,
-    path.join(__dirname, '..', '..', '..', 'bin', 'kin-oauth-auth'),
-    '/opt/vm2api/bin/kin-oauth-auth',
-    '/opt/kin-gateway/bin/kin-oauth-auth',
-  ].filter(Boolean)
-  return candidates.find((item) => fs.existsSync(item)) || null
+  return resolvePackagedBin('kin-oauth-auth', {
+    envVars: ['KIN_OAUTH_AUTH_BIN'],
+    verifyEnvExists: true,
+    fallback: null,
+  })
 }
 
 function serviceFailure(code, message) {

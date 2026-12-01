@@ -32,7 +32,12 @@ import {
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
 import { loadDistillRules, saveDistillRules, validateDistillPatch } from '../core/distill-detect.mjs'
-import { applyRefusalGuardPatch, refusalGuardPolicy } from '../core/refusal-guard.mjs'
+import {
+  applyRefusalGuardPatch,
+  refusalGuardPolicy,
+  SESSION_BLOCK_COPY_PRESETS,
+  SESSION_BLOCK_COPY_SCENARIOS,
+} from '../core/refusal-guard.mjs'
 import {
   applyJevPatch,
   buildScopeInventory,
@@ -1358,6 +1363,8 @@ export function createPanelHandler(ctx) {
     const read = (key, fallback) => settings.get(key, fallback)
     return {
       ...refusalGuardPolicy(read),
+      session_block_copy_presets: SESSION_BLOCK_COPY_PRESETS,
+      session_block_copy_scenarios: SESSION_BLOCK_COPY_SCENARIOS,
       count: repo.count(),
       items: repo.list(),
       device_count: devices.count(),
@@ -1478,7 +1485,7 @@ export function createPanelHandler(ctx) {
     const vm = exec?.vm || getVm(cfg.paths.project, id)
     if (!exec || !vm) {
       const missing = { reachable: false, status: null, error_code: 'vm_not_found' }
-      return { go: missing, rust: missing }
+      return { rust: missing }
     }
     if (isCodexVm(vm)) {
       const health = await codexKernelHealth(exec, { timeoutMs: 600 })
@@ -4678,13 +4685,19 @@ export function createPanelHandler(ctx) {
             if (!cliNode.ok) {
               return json(res, 400, { ok: false, error: { code: cliNode.code, message: cliNode.error } })
             }
-            const ccNode = replaceCcNodeBinary(cfg.paths.project, downloaded.ccNode?.bytes)
-            if (!ccNode.ok) {
-              return json(res, 400, { ok: false, error: { code: ccNode.code, message: ccNode.error } })
+            let ccNode = null
+            if (downloaded.ccNode?.bytes) {
+              ccNode = replaceCcNodeBinary(cfg.paths.project, downloaded.ccNode.bytes)
+              if (!ccNode.ok) {
+                return json(res, 400, { ok: false, error: { code: ccNode.code, message: ccNode.error } })
+              }
             }
-            const cragWritten = replaceCragKernelBinary(cfg.paths.project, downloaded.crag?.bytes)
-            if (!cragWritten.ok) {
-              return json(res, 400, { ok: false, error: { code: cragWritten.code, message: cragWritten.error } })
+            let cragWritten = null
+            if (downloaded.crag?.bytes) {
+              cragWritten = replaceCragKernelBinary(cfg.paths.project, downloaded.crag.bytes)
+              if (!cragWritten.ok) {
+                return json(res, 400, { ok: false, error: { code: cragWritten.code, message: cragWritten.error } })
+              }
             }
             const report = await runKernelSync(syncArgs)
             const release = {
@@ -4694,11 +4707,11 @@ export function createPanelHandler(ctx) {
               size: downloaded.size,
               cli_node: downloaded.cliNode?.asset,
               cli_node_size: cliNode.size,
-              cc_node: downloaded.ccNode?.asset,
-              cc_node_size: ccNode.size,
+              cc_node: downloaded.ccNode?.asset || null,
+              cc_node_size: ccNode?.size || 0,
               crag: downloaded.crag?.asset || null,
-              crag_size: cragWritten.size || 0,
-              crag_skipped: false,
+              crag_size: cragWritten?.size || 0,
+              crag_skipped: !downloaded.crag?.bytes,
             }
             if (!report.ok) {
               return json(res, 400, {

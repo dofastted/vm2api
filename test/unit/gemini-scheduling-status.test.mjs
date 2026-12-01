@@ -63,6 +63,24 @@ function makeMockGeminiRuntime() {
   }
 }
 
+test('Gemini quota decisions preserve model cooldown and distinguish account-wide quota', () => {
+  const now = 1_700_000_000_000
+  for (const [message, scope, stateEffect] of [
+    ['model quota exhausted', 'model', 'cooldown_model'],
+    ['subscription quota exhausted', 'account', 'cooldown_account'],
+  ]) {
+    const policy = classifyGeminiFailure(
+      { code: 'gemini_quota_exhausted', upstreamStatus: 429, message, retryAfterMs: 90_000 },
+      { now, model: 'gemini-4-neon' },
+    )
+    assert.equal(policy.scope, scope)
+    assert.equal(policy.decision.scope, scope)
+    assert.equal(policy.decision.stateEffect, stateEffect)
+    assert.equal(policy.decision.cooldownUntilMs, now + 90_000)
+    assert.equal(policy.decision.action, 'next_unit')
+  }
+})
+
 function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
   return {
     statusCode,
@@ -1698,7 +1716,7 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   const resRefusal = await call({ text: 'blocked content prompt' })
   assert.equal(resRefusal.status, 429)
   assert.equal(remembered.length, 1, '429 content_rejected must persist refusal fingerprint via observeUpstreamRisk')
-  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:usage_policy')
+  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:api_error_refusal')
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 

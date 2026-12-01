@@ -13,12 +13,14 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { finalizeOfficialCcTelemetry, normalizeOfficialCcConfig } from '../src/lib/oauth/official-cc-bootstrap.mjs'
 import { NONESSENTIAL_TRAFFIC_ENV_KEY } from '../src/lib/protocol/seed-policy.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const rootGuess = path.resolve(here, '..')
-const projectRoot =
-  process.env.KIN_PROJECT_ROOT ||
-  (fs.existsSync(path.join(rootGuess, 'src/lib/oauth/official-cc-bootstrap.mjs')) ? rootGuess : '/opt/kin-gateway')
+const projectRoot = resolveProjectRoot('', {
+  candidates: [rootGuess, '/opt/vm2api', '/opt/kin-gateway'],
+  marker: 'src/lib/oauth/official-cc-bootstrap.mjs',
+})
 
 const FAKE_KEY = 'sk-kin-deadbeefdeadbeefdeadbeefdeadbeef'
 const FAKE_SESSION = 'sk-ant-sid01-FAKEVERIFYONLY-not-a-real-session'
@@ -141,7 +143,7 @@ async function fixtureFinalize() {
   record(
     'native identity preserved',
     JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8')).userID === USER &&
-    fs.existsSync(path.join(home, '.claude', '.claude.json')),
+      fs.existsSync(path.join(home, '.claude', '.claude.json')),
   )
   record(
     'credentials preserved',
@@ -190,13 +192,16 @@ function liveFiles() {
 
 // Only called in live mode; the caller decides (`--live` or VERIFY_LIVE=1).
 async function liveMasterRead() {
-  const envText = await (await import('node:child_process')).execFileSync(
-    'systemctl',
-    ['show', 'kin-gateway', '-p', 'Environment', '--value'],
-    {
-      encoding: 'utf8',
-    },
-  )
+  const { execFileSync } = await import('node:child_process')
+  let envText = ''
+  for (const unit of ['vm2api', 'kin-gateway']) {
+    try {
+      envText = execFileSync('systemctl', ['show', unit, '-p', 'Environment', '--value'], {
+        encoding: 'utf8',
+      })
+      if (masterKeyFrom(envText)) break
+    } catch {}
+  }
   const master = masterKeyFrom(envText)
   if (!master) {
     record('master key present for routing GET', false, 'KIN_API_KEY missing')
