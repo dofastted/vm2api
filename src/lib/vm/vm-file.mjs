@@ -11,6 +11,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
 /**
  * Names inside `vms/` that are not slot records: `active.json` is the active
@@ -285,4 +288,43 @@ export function writeJsonIfChanged(filePath, obj, { mode } = {}) {
   } catch {}
   atomicWriteJson(filePath, data, { mode })
   return true
+}
+
+/** Resolve controller/slot binary with `/opt/vm2api` primary and `/opt/kin-gateway` legacy compat fallback. */
+export function resolvePackagedBin(
+  binName,
+  {
+    envVars = [],
+    projectRoot = '',
+    includeRepoRoot = true,
+    includeSystemBins = true,
+    verifyEnvExists = false,
+    fallback = `/opt/vm2api/bin/${binName}`,
+  } = {},
+) {
+  for (const key of envVars) {
+    const val = String(process.env[key] || '').trim()
+    if (val && (!verifyEnvExists || fs.existsSync(val))) return val
+  }
+  const candidates = [
+    projectRoot ? path.join(projectRoot, 'bin', binName) : '',
+    includeRepoRoot ? path.join(REPO_ROOT, 'bin', binName) : '',
+    ...(includeSystemBins ? [`/opt/vm2api/bin/${binName}`, `/opt/kin-gateway/bin/${binName}`] : []),
+  ].filter(Boolean)
+  return candidates.find((candidate) => fs.existsSync(candidate)) || fallback
+}
+
+/** Resolve vm2api root preferring explicit arg / KIN_PROJECT_ROOT / `/opt/vm2api` over legacy `/opt/kin-gateway`. */
+export function resolveProjectRoot(
+  explicit = '',
+  { env = process.env, candidates = ['/opt/vm2api', '/opt/kin-gateway'], marker = '' } = {},
+) {
+  const direct = String(explicit || env?.KIN_PROJECT_ROOT || '').trim()
+  if (direct) return direct
+  for (const dir of candidates) {
+    if (!dir) continue
+    const target = marker ? path.join(dir, marker) : dir
+    if (fs.existsSync(target)) return dir
+  }
+  return candidates[0] || '/opt/vm2api'
 }
