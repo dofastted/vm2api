@@ -8,6 +8,7 @@ import {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { databaseMetricsQueryOptions } from '@/features/database/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { BackupPane } from './backup-pane'
 import {
@@ -22,6 +23,8 @@ import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
   backupsQueryOptions,
+  geminiDaemonStatusQueryOptions,
+  healthProbeQueryOptions,
   notifyQueryOptions,
   routingQueryOptions,
 } from './queries'
@@ -512,5 +515,38 @@ describe('P2-14: BackupPane localized config form, item metadata, disabled actio
     expect(recordedMutations[3].mutateSpy).not.toHaveBeenCalled()
 
     client.clear()
+  })
+
+  it('surfaces backup list load error instead of claiming no backups exist', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    await client.prefetchQuery({
+      queryKey: backupsQueryOptions().queryKey,
+      queryFn: () => Promise.reject(new Error('backups endpoint 503')),
+      retry: false,
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <BackupPane />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('无法读取备份记录：backups endpoint 503')
+      expect(html).not.toContain('暂无备份记录')
+    } finally {
+      client.clear()
+    }
+  })
+
+  it('disables background polling on ops settings and database metrics queries', () => {
+    expect(healthProbeQueryOptions().refetchIntervalInBackground).toBe(false)
+    expect(geminiDaemonStatusQueryOptions().refetchIntervalInBackground).toBe(
+      false
+    )
+    expect(databaseMetricsQueryOptions().refetchIntervalInBackground).toBe(
+      false
+    )
   })
 })

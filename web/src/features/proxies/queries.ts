@@ -2,6 +2,7 @@ import { queryOptions, useQueryClient } from '@tanstack/react-query'
 import type { ProxyPoolPayload } from '@/types/panel-proxy'
 import { api } from '@/lib/api'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 
 export function proxiesQueryOptions() {
   return queryOptions({
@@ -18,6 +19,6 @@ export function useRefreshProxies() {
       qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: ['panel', 'vm'] }),
-      qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     ])
 }

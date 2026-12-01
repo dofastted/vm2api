@@ -44,6 +44,7 @@ import { poolSummaryMetrics } from './pool-rules'
 import { PoolPromptTab } from './prompt-tab'
 import {
   SCHEDULER_POOLS_KEY,
+  schedulerPoolDetailKey,
   schedulerPoolDetailQueryOptions,
   schedulerPoolsQueryOptions,
 } from './queries'
@@ -69,7 +70,7 @@ export function PoolDetailPage() {
   const invalidate = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
-      qc.invalidateQueries({ queryKey: ['panel', 'scheduler-pools', poolId] }),
+      qc.invalidateQueries({ queryKey: schedulerPoolDetailKey(poolId) }),
     ])
   }
 
