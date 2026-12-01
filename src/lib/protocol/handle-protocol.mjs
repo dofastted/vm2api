@@ -15,7 +15,7 @@ import {
   validateBetweenToolsThinking,
   validateToolChoice,
 } from './model-policy.mjs'
-import { ToolResultPruneCache, dshPruneScope } from './tool-result-prune-cache.mjs'
+import { ToolResultPruneCache, dshPruneScope, toolResultPruneCacheBytes } from './tool-result-prune-cache.mjs'
 import {
   isUpstreamSessionBlockReason,
   refusalAuditIdentity,
@@ -465,9 +465,11 @@ export function createHandleProtocol(deps) {
   const apiScheduler = deps.apiScheduler
   const apiEndpointStore = deps.apiEndpointStore
   const stats = deps.stats
-  const toolPruneCache = new ToolResultPruneCache()
   const routingConfigPath = deps.routingConfigPath
   const getRouting = () => (typeof deps.getRoutingConfig === 'function' ? deps.getRoutingConfig() : deps.routingConfig)
+  const toolPruneCache =
+    deps.toolPruneCache ||
+    new ToolResultPruneCache({ maxBytes: toolResultPruneCacheBytes(getRouting()?.compatibility) })
   function effectiveRoutingForVerify() {
     let snap = getRouting() || {}
     if (routingConfigPath) {
@@ -2729,13 +2731,15 @@ export function createHandleProtocol(deps) {
       })
     }
 
+    const toolPruneCompat = getRouting()?.compatibility
+    toolPruneCache.setMaxBytes(toolResultPruneCacheBytes(toolPruneCompat))
     if (
       !toolPruneClosed &&
       !req.aborted &&
       !responseClosed(res) &&
       !requestContext &&
       inferenceBackend !== 'api' &&
-      getRouting()?.compatibility?.preserve_pruned_tool_results === true
+      toolPruneCompat?.preserve_pruned_tool_results === true
     ) {
       const scope = dshPruneScope({ headers: req.headers, apiKey: req.presentedApiKey })
       if (scope) {
