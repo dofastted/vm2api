@@ -92,7 +92,7 @@ import {
   quotaGuardConfigOf,
   quotaGuardLevel,
 } from '../pool/pool-scheduler.mjs'
-import { claudeNodeGate, claudeModelWaitGate, claudeQuotaGate } from './node-gates.mjs'
+import { claudeLargeColdQuotaGate, claudeModelWaitGate, claudeNodeGate, claudeQuotaGate } from './node-gates.mjs'
 
 export { SchedulerApiError, SchedulerUnavailableError }
 
@@ -820,11 +820,9 @@ const JS_GATE = Symbol('jsGate')
  * 429 `fable_requires_max`. A cooldown still names the cause first, as
  * 238's `emptyPoolFailure` did.
  */
-function fableRequiresMaxFromExhausted(explain, gate) {
-  const denied = gate?.denied?.fable_requires_max
+function gateReasonFromExhausted(explain, gate, reasonKey) {
+  const denied = gate?.denied?.[reasonKey]
   if (!denied || denied.size === 0) return false
-  // A Max slot that only waits (model cooldown, Fable window) is not "no Max":
-  // 238 queued on it instead of answering fable_requires_max.
   if (gate.waited === true) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
   if (!excluded) return gate.matchedNone === true
@@ -834,11 +832,29 @@ function fableRequiresMaxFromExhausted(explain, gate) {
   )
 }
 
+function fableRequiresMaxFromExhausted(explain, gate) {
+  return gateReasonFromExhausted(explain, gate, 'fable_requires_max')
+}
+
 function fableRequiresMaxError(explain) {
   return new SchedulerApiError({
     status: 429,
     code: 'fable_requires_max',
     message: 'Fable requires an available Max account',
+    ...(explain !== undefined ? { explain } : {}),
+  })
+}
+
+function quotaGuardTooLargeFromExhausted(explain, gate) {
+  return gateReasonFromExhausted(explain, gate, 'quota_guard_request_too_large')
+}
+
+function quotaGuardTooLargeError(explain) {
+  return new SchedulerApiError({
+    status: 429,
+    code: 'quota_guard_request_too_large',
+    message:
+      '临近额度闸线，本请求预估未命中缓存过大。请缩短上下文、等待窗口重置，或改用其他模型。Near the quota safety line, this large uncached request is not eligible on this account; shorten the context, wait for the window to reset, or switch to another model.',
     ...(explain !== undefined ? { explain } : {}),
   })
 }
@@ -1057,6 +1073,38 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
   }
 }
 
+/**
+ * Aggregate Gemini remaining quota across `quotas` and `quota_groups.windows`
+ * as used utilization percentage (0..100). Returns null when no active window has data.
+ */
+function geminiAggregateQuotaPct(account, now = Date.now()) {
+  if (!account || typeof account !== 'object') return null
+  let minRemaining = null
+  const consider = (frac, resetAt) => {
+    if (typeof frac !== 'number' || !Number.isFinite(frac) || frac < 0 || frac > 1) return
+    if (typeof resetAt === 'string' && resetAt) {
+      const ms = Date.parse(resetAt)
+      if (Number.isFinite(ms) && ms <= now) return
+    }
+    minRemaining = minRemaining === null ? frac : Math.min(minRemaining, frac)
+  }
+  for (const q of Array.isArray(account.quotas) ? account.quotas : []) {
+    if (q) consider(q.remaining_fraction, q.reset_at)
+  }
+  for (const g of Array.isArray(account.quota_groups) ? account.quota_groups : []) {
+    for (const w of Array.isArray(g?.windows) ? g.windows : []) {
+      if (w) consider(w.remaining_fraction, w.reset_at)
+    }
+  }
+  if (typeof account.quota?.remaining_fraction === 'number') {
+    consider(account.quota.remaining_fraction, account.quota.reset_at)
+  }
+  if (minRemaining === null) return null
+  return Math.max(0, Math.min(100, Math.round((1 - minRemaining) * 100)))
+}
+
+const MAX_GEMINI_QUOTA_SWITCHES = 8
+
 export class SchedulerRuntime {
   #cfg
   #client
@@ -1108,6 +1156,8 @@ export class SchedulerRuntime {
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
   #geminiEnvsCache = null
+  #liveSnapshotCache = null
+  #liveSnapshotInflight = null
   #apiEndpointsInflight = null
   #geminiOwnersInflight = null
   #unsubAuxInvalidate = null
@@ -1234,6 +1284,108 @@ export class SchedulerRuntime {
         client?.invalidate?.({ prefixes: [AUX_CACHE_PREFIX], broadcast: true })?.catch?.(() => {})
       } catch {}
     }
+  }
+
+  invalidateGeminiEnvsCache() {
+    this.#geminiEnvsCache = null
+  }
+
+  invalidateLiveSnapshot() {
+    this.#liveSnapshotCache = null
+  }
+
+  peekLiveSnapshot({ maxAgeMs = Infinity, now = Date.now() } = {}) {
+    if (!this.#liveSnapshotCache) return null
+    if (Number.isFinite(maxAgeMs) && maxAgeMs >= 0 && now - this.#liveSnapshotCache.fetchedAt > maxAgeMs) {
+      return null
+    }
+    return this.#liveSnapshotCache.data || null
+  }
+
+  async fetchLiveSnapshot({ force = false, maxAgeMs = 500, timeoutMs } = {}) {
+    if (!this.#started || this.#client.stopped) return null
+    const now = Date.now()
+    if (!force && this.#liveSnapshotCache && now - this.#liveSnapshotCache.fetchedAt < maxAgeMs) {
+      return this.#liveSnapshotCache.data
+    }
+    if (!force && this.#liveSnapshotInflight) {
+      return this.#liveSnapshotInflight
+    }
+    const p = (async () => {
+      try {
+        const data = await this.#client.liveSnapshot({ timeoutMs })
+        if (data && typeof data === 'object') {
+          this.#liveSnapshotCache = { data, fetchedAt: Date.now() }
+          return data
+        }
+        return null
+      } catch {
+        return this.#liveSnapshotCache?.data || null
+      } finally {
+        if (this.#liveSnapshotInflight === p) this.#liveSnapshotInflight = null
+      }
+    })()
+    this.#liveSnapshotInflight = p
+    return p
+  }
+
+  liveNodeState(nodeKey, now = Date.now()) {
+    const key = String(nodeKey || '').trim()
+    if (!key) return null
+    const live = this.peekLiveSnapshot({ now })
+    const node = Array.isArray(live?.nodes) ? live.nodes.find((n) => n?.node_key === key) : null
+    if (node) {
+      const nodeUntil = Number(node.node_cooldown_until_ms) || 0
+      const cooldownLeftMs = Number(node.cooldown_left_ms) || (nodeUntil > now ? nodeUntil - now : 0)
+      const inCooldown = cooldownLeftMs > 0 || nodeUntil > now
+      return {
+        node_key: key,
+        schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
+        in_cooldown: inCooldown,
+        cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
+        cooldown_left_ms: Math.max(0, cooldownLeftMs),
+        cooldown_reason: node.node_cooldown_reason || null,
+        consecutive_failures: Number(node.consecutive_failures) || 0,
+        probe_in_flight: Boolean(node.probe_in_flight),
+        in_flight: Number(node.in_flight) || 0,
+        max_concurrency: Number(node.max_concurrency) || 0,
+        max_sessions: Number(node.max_sessions) || 0,
+        sessions: Array.isArray(node.sessions) ? node.sessions : [],
+        source: 'rust-live',
+      }
+    }
+    const penalties = this.#activePenaltiesCache?.rows
+    if (Array.isArray(penalties)) {
+      const parsed = parseNodeKey(key)
+      const row = penalties.find(
+        (p) =>
+          p.node_type === parsed?.node_type &&
+          p.node_id === parsed?.node_id &&
+          (p.model_scope === '*' || p.model_scope === '') &&
+          Number(p.cooldown_until_ms) > now,
+      )
+      if (row) {
+        const untilMs = Number(row.cooldown_until_ms) || 0
+        return {
+          node_key: key,
+          schedulable: true,
+          unschedulable_reason: null,
+          in_cooldown: true,
+          cooldown_until_ms: untilMs,
+          cooldown_left_ms: Math.max(0, untilMs - now),
+          cooldown_reason: row.cooldown_reason || null,
+          consecutive_failures: 0,
+          probe_in_flight: false,
+          in_flight: 0,
+          max_concurrency: 0,
+          max_sessions: 0,
+          sessions: [],
+          source: 'rust-penalty',
+        }
+      }
+    }
+    return null
   }
 
   #stickyMapKey(binding) {
@@ -2444,6 +2596,7 @@ export class SchedulerRuntime {
       else if (!schedFlag) unschedReason = String(env?.unschedulable_reason || 'schedulable_false')
       else if (!healthy) unschedReason = String(env?.error || env?.health_error || 'unhealthy')
       const extCount = Number(externalVms?.[node_key] ?? externalVms?.[node_id] ?? 0)
+      const quotaPct = geminiAggregateQuotaPct(env?.account, now)
       updates.push({
         node_key,
         schedulable,
@@ -2453,6 +2606,7 @@ export class SchedulerRuntime {
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
+        ...(quotaPct != null ? { quota_util_5h_pct: quotaPct } : {}),
       })
     }
 
@@ -2840,6 +2994,7 @@ export class SchedulerRuntime {
           config_version: snapshot.config_version,
           config_snapshot: snapshot,
         })
+        this.invalidateLiveSnapshot()
       } while (this.#syncPending && !this.#client.stopped)
       return lastRes
     }
@@ -2938,7 +3093,9 @@ export class SchedulerRuntime {
       batch = this.buildTelemetryBatch({ snapshot })
     }
     if (!batch.length) return { ok: true, updated: 0 }
-    return this.#client.pushTelemetry(batch)
+    const res = await this.#client.pushTelemetry(batch)
+    this.invalidateLiveSnapshot()
+    return res
   }
 
   pushTelemetry(updates = null) {
@@ -2972,6 +3129,8 @@ export class SchedulerRuntime {
     pinned = false,
     gate = null,
     snapshot = null,
+    quotaRequest = null,
+    requestRisk = null,
   }) {
     const isMaster = apiKeyKind === 'master' || !apiKeyRecord
     const explicitSet = Array.isArray(explicitAllowedNodeKeys)
@@ -3082,6 +3241,20 @@ export class SchedulerRuntime {
               denyNode(wait, nodeKey)
               continue
             }
+            const tooLarge = claudeLargeColdQuotaGate({
+              vm: raw,
+              account,
+              accountId,
+              routing,
+              quotaRequest,
+              requestRisk,
+              accountQuota: this.#accountQuota,
+              now: gateNow,
+            })
+            if (tooLarge) {
+              denyNode(tooLarge, nodeKey)
+              continue
+            }
           }
         } else if (nodeCfg.node_type === 'codex_vm') {
           if (modelFamily === 'claude' || modelFamily === 'gemini') continue
@@ -3145,24 +3318,85 @@ export class SchedulerRuntime {
     return { ...scope, allowed_node_keys: eligible.length ? eligible : ['__no_eligible_node__'] }
   }
 
-  async #validateGeminiLeaseQuota(res, req, requestedEffort) {
-    const key = res.selected_node?.node_key || formatNodeKey(res.selected_node?.node_type, res.selected_node?.node_id)
-    const quota = this.#geminiQuotaState(key, req.model, requestedEffort)
-    if (!quota.exhausted) return
-    // Quota may change while Rust is waiting for capacity. Never expose the stale
-    // lease to a caller, and release without a node-wide fault/cooldown penalty.
-    await this.releaseLease(res.lease_id, 'aborted')
-    const retryAfter = quotaRetryAfter([quota])
-    const error = new SchedulerApiError({
-      status: 429,
-      code: 'gemini_quota_exhausted',
-      message: 'The selected account quota was exhausted while waiting for dispatch.',
-      retryAfterSec: retryAfter,
-      explain: { reason: 'quota_exhausted', excluded: [{ node_key: key, reason: 'quota_exhausted' }] },
-    })
-    error.retryAfter = retryAfter
-    error.upstreamReason = 'quota_exhausted'
-    throw error
+  async #ensureGeminiLeaseHasQuota(initialRes, baseReq, requestedEffort, callOpts = {}) {
+    let res = initialRes
+    let req = baseReq
+    const exhaustedExcluded = new Set(Array.isArray(baseReq?.exclude_nodes) ? baseReq.exclude_nodes : [])
+    let switches = 0
+    for (;;) {
+      const key =
+        res?.selected_node?.node_key || formatNodeKey(res?.selected_node?.node_type, res?.selected_node?.node_id)
+      const quota = this.#geminiQuotaState(key, req.model, requestedEffort)
+      if (!quota.exhausted) return { res, req }
+
+      const retryAfter = quotaRetryAfter([quota]) || 60
+      exhaustedExcluded.add(key)
+
+      if (switches < MAX_GEMINI_QUOTA_SWITCHES) {
+        switches += 1
+        let nextScope = this.#applyGeminiQuotaScope(req.api_key_scope, req.model, requestedEffort)
+        if (Array.isArray(nextScope?.allowed_node_keys) && nextScope.allowed_node_keys.length > 0) {
+          const remaining = nextScope.allowed_node_keys.filter((k) => !exhaustedExcluded.has(k))
+          nextScope = {
+            ...nextScope,
+            allowed_node_keys: remaining.length ? remaining : ['__no_eligible_node__'],
+          }
+        }
+        const next_attempt = {
+          ...req,
+          attempt_no: (Number(req.attempt_no) || 1) + 1,
+          api_key_scope: nextScope,
+          exclude_nodes: [...exhaustedExcluded],
+        }
+        try {
+          res = await this.#client.switchLease(
+            {
+              release_lease_id: res.lease_id,
+              failure: {
+                http_status: 429,
+                error_class: 'quota_exhausted',
+                retry_after_sec: retryAfter,
+              },
+              next_attempt,
+            },
+            callOpts,
+          )
+          req = next_attempt
+          continue
+        } catch (err) {
+          if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+            const error = new SchedulerApiError({
+              status: 429,
+              code: 'gemini_quota_exhausted',
+              message: 'The selected account quota was exhausted while waiting for dispatch.',
+              retryAfterSec: retryAfter,
+              explain: err.explain || {
+                reason: 'quota_exhausted',
+                excluded: [{ node_key: key, reason: 'quota_exhausted' }],
+              },
+            })
+            error.retryAfter = retryAfter
+            error.upstreamReason = 'quota_exhausted'
+            throw error
+          }
+          throw err
+        }
+      }
+
+      // Quota may change while Rust is waiting for capacity. Never expose the stale
+      // lease to a caller, and release without a node-wide fault/cooldown penalty.
+      await this.releaseLease(res.lease_id, 'aborted')
+      const error = new SchedulerApiError({
+        status: 429,
+        code: 'gemini_quota_exhausted',
+        message: 'The selected account quota was exhausted while waiting for dispatch.',
+        retryAfterSec: retryAfter,
+        explain: { reason: 'quota_exhausted', excluded: [{ node_key: key, reason: 'quota_exhausted' }] },
+      })
+      error.retryAfter = retryAfter
+      error.upstreamReason = 'quota_exhausted'
+      throw error
+    }
   }
 
   #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
@@ -3208,6 +3442,8 @@ export class SchedulerRuntime {
         pinned: Boolean(pinNodeKey),
         gate,
         snapshot,
+        quotaRequest: params.quotaRequest ?? params.quota_request ?? null,
+        requestRisk: params.requestRisk ?? params.request_risk ?? null,
       })
       api_key_scope = buildApiKeyScope({
         apiKeyRecord,
@@ -3257,6 +3493,12 @@ export class SchedulerRuntime {
     const minConfigVersion =
       Number(params.minConfigVersion ?? params.min_config_version ?? this.#configVersion ?? 0) || 0
 
+    const rawAffinity =
+      params.sessionAffinityFirst ??
+      params.session_affinity_first ??
+      this.#getRoutingConfig()?.pool?.session_affinity_first
+    const sessionAffinityFirst = rawAffinity === undefined || rawAffinity === null ? true : rawAffinity === true
+
     const req = {
       request_id: requestId,
       attempt_no: attemptNo,
@@ -3276,6 +3518,7 @@ export class SchedulerRuntime {
       no_queue: Boolean(params.noQueue ?? params.no_queue ?? false),
       skip_session_gate: Boolean(params.skipSessionGate ?? params.skip_session_gate ?? false),
       is_admin_diagnostic: isAdminDiagnostic,
+      session_affinity_first: sessionAffinityFirst,
       pin_node_key: pinNodeKey,
       exclude_nodes: Array.isArray(params.excludeNodes ?? params.exclude_nodes)
         ? [...new Set((params.excludeNodes ?? params.exclude_nodes).map(String).filter(Boolean))]
@@ -3297,12 +3540,13 @@ export class SchedulerRuntime {
   }
 
   #rethrowGated(err, req) {
-    if (
-      err instanceof SchedulerApiError &&
-      err.code === 'pool_exhausted' &&
-      fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])
-    ) {
-      throw fableRequiresMaxError(err.explain)
+    if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
+      if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
+        throw fableRequiresMaxError(err.explain)
+      }
+      if (quotaGuardTooLargeFromExhausted(err.explain, req?.[JS_GATE])) {
+        throw quotaGuardTooLargeError(err.explain)
+      }
     }
     throw err
   }
@@ -3330,10 +3574,19 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
+    this.invalidateLiveSnapshot()
+    let finalReq = req
     if (!(req.is_admin_diagnostic && req.pin_node_key)) {
-      await this.#validateGeminiLeaseQuota(res, req, params.requestedEffort ?? params.requested_effort)
+      const checked = await this.#ensureGeminiLeaseHasQuota(
+        res,
+        req,
+        params.requestedEffort ?? params.requested_effort,
+        callOpts,
+      )
+      res = checked.res
+      finalReq = checked.req
     }
-    return { ...res, _request: req }
+    return { ...res, _request: finalReq }
   }
 
   async switchNode(params = {}, opts = {}) {
@@ -3379,8 +3632,19 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, next_attempt)
     }
-    await this.#validateGeminiLeaseQuota(res, next_attempt, rawNext.requestedEffort ?? rawNext.requested_effort)
-    return { ...res, _request: next_attempt }
+    this.invalidateLiveSnapshot()
+    let finalNextAttempt = next_attempt
+    if (!(next_attempt.is_admin_diagnostic && next_attempt.pin_node_key)) {
+      const checked = await this.#ensureGeminiLeaseHasQuota(
+        res,
+        next_attempt,
+        rawNext.requestedEffort ?? rawNext.requested_effort,
+        callOpts,
+      )
+      res = checked.res
+      finalNextAttempt = checked.req
+    }
+    return { ...res, _request: finalNextAttempt }
   }
 
   switchLease(params = {}, opts = {}) {
@@ -3390,6 +3654,7 @@ export class SchedulerRuntime {
   async commitLease(leaseId, opts = {}) {
     const id = typeof leaseId === 'string' ? leaseId.trim() : String(leaseId?.lease_id || '').trim()
     if (!id) return { ok: true, committed: false, already_committed: false, lease_found: false }
+    this.invalidateLiveSnapshot()
     return this.#client.commit(id, opts)
   }
 
@@ -3452,6 +3717,7 @@ export class SchedulerRuntime {
         : {}),
       ...(raw.quota_headers || raw.quotaHeaders ? { quota_headers: raw.quota_headers || raw.quotaHeaders } : {}),
     }
+    this.invalidateLiveSnapshot()
     return this.#client.release(payload, opts)
   }
 
@@ -3465,13 +3731,13 @@ export class SchedulerRuntime {
     } catch (err) {
       this.#rethrowGated(err, req)
     }
-    if (
-      res &&
-      res.ok === false &&
-      res.error_code === 'pool_exhausted' &&
-      fableRequiresMaxFromExhausted(res.explain, req[JS_GATE])
-    ) {
-      return { ...res, error_code: 'fable_requires_max' }
+    if (res && res.ok === false && res.error_code === 'pool_exhausted') {
+      if (fableRequiresMaxFromExhausted(res.explain, req[JS_GATE])) {
+        return { ...res, error_code: 'fable_requires_max' }
+      }
+      if (quotaGuardTooLargeFromExhausted(res.explain, req[JS_GATE])) {
+        return { ...res, error_code: 'quota_guard_request_too_large' }
+      }
     }
     return res
   }
@@ -3572,6 +3838,7 @@ export class SchedulerRuntime {
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
     const rustRes = await this.#client.unrestNode(payload, opts)
+    this.invalidateLiveSnapshot()
     let dbCleared = 0
     if (opts.clearDbPenalties !== false && !this.isStandby) {
       const parsed = parseNodeKey(key)
@@ -3745,6 +4012,7 @@ export class SchedulerRuntime {
       const rustRes = await this.#client.deleteSticky(rustFilter, opts)
       rustDeleted = Number(rustRes?.deleted) || 0
     }
+    this.invalidateLiveSnapshot()
 
     let dbDeleted = 0
     if (opts.clearDb !== false && !this.isStandby) {

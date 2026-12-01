@@ -65,10 +65,10 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | 模型冷却 / Fable 族 / 7d_oi / 周拆分 | PS238:2337-2365 | — | **已补齐** 20ee66f3 | — |
 | exhaustion_guard 分档 | PS238:380-460 | — | **已补齐** 26515cbe | — |
 | 宿主内存续聊豁免 | PS238:299 | — | **已补齐** 26515cbe | — |
-| Fable 每号并发 `concurrency.fable_max_per_account` | PS238:2369、2973 | 无 | **丢失，未修** | 仅负载均衡（Pro 本来 ≤2；线上值 256 等于不限） |
-| 临界带大冷请求 `quota_guard_request_too_large`（`quota.guard_large_cold`，线上开） | account-quota@238:1105 | 无 | **丢失，未修**（需要把请求的未缓存 token 数传进调度） | 打错号/烧额度：临界号吃下大冷请求。exhaustion_guard 的新会话带已拦掉其中的新会话部分 |
+| Fable 每号并发 `concurrency.fable_max_per_account` | PS238:2369、2973 | 无 | **有意不复用（保留兼容）** | 线上值为 256 等于不限；由单节点 `max_concurrency` 统一控制，不在 M3 重做专项计数 |
+| 临界带大冷请求 `quota_guard_request_too_large`（`quota.guard_large_cold`，线上开） | account-quota@238:1105 | 原仅 AccountQuota 内建计算 | **已补齐**（B3）：`claudeLargeColdQuotaGate` + SR `#computeAllowedNodeKeys`/`#rethrowGated` → 429 | 保护临界号不吃下大冷前缀请求；命中单候选时直接返回 429 `quota_guard_request_too_large` |
 | 闸前缓冲带 quota_band_inflight | account-quota@238:1074 | 无 | 丢失，未修 | 仅负载均衡 |
-| 新号隔离 fresh_account_isolation_ms | PS238:1943 | 无 | 丢失，未修 | 线上为 0，无影响 |
+| 新号隔离 fresh_account_isolation_ms | PS238:1943 | 无 | **有意不实施（M3 不接入队拦截）** | 线上为 0（关闭）；配置键保留兼容，M3 Rust 调度不执行新号隔离窗口 |
 | 熔断 unitCircuit admit | PS238:2160、2997 | Rust 冷却阶梯 + probeOne（health.rs:23、ADM:363） | 有意替代（health.rs 冷却阶梯取代） | — |
 | 内核满载 slot_busy 等待 | PS238:2392 | Rust in_flight 记账 | 有意替代 | 仅负载均衡 |
 | kernel lease 账本 | PS238:3046 | 无 | 丢失，未修 | 线上 kernel_lease=observe，无影响 |
@@ -83,13 +83,13 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 |---|---|---|---|---|
 | 续会话回原号 | PS238 reconcileSticky 1871 | ENG L1 SessionHit | 已迁移 | — |
 | 原号忙先等 sticky_wait 45s | PS238 stickyShouldWait 569 | 虚拟池立即溢出 | 有意删除（`Locked D2 default`：types.rs:113、config.rs:188-191、ENG:729、SR:1366） | 仅负载均衡 |
-| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | commit 总是改 pin（等于 session_affinity_first=true） | 部分丢失：false 的语义没了 | 线上为 true，**无影响** |
+| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | 原 commit 总是改 pin | **已补齐**（B3）：`AcquireRequest.session_affinity_first` + SR `#buildAcquireRequest`（缺省 `true`，置 `false` 时 `stood_in` 不搬移 pin） | 开关双态与 238 一致 |
 | keep_pin_on_model_gate | PS238:1881 | — | **已补齐** 822b4a99 | — |
 | keep_session_home | FR238:1181 | — | **已补齐** e8e47d2c | — |
 | 同会话串行 | FR238 sessionTails 969 | Rust SessionGate（超时取池列，默认 60s） | 已迁移 | — |
 | batch 成员粘号、不串行 | FR238:976 | — | **已补齐** 3df438a2 | — |
 | 摘要分叉、短探针跟会话 | PS238:2711 | — | **已补齐** ac60bd63 | — |
-| 家族 home / family_affinity_first（含由 callerSession 推出的家族） | PS238 seatHomes 272、FR238:1126 | 只剩一次性的 parent_session_id 跟随，并且 parent 先于 L2 | 部分丢失：有声明 parent 的子代理已覆盖；callerSession 家族和 homeFull 排队没了 | 打错号（轻） |
+| 家族 home / family_affinity_first（含由 callerSession 推出的家族） | PS238 seatHomes 272、FR238:1126 | Rust L2 固定按 `parent_session_id` 优先 | **有意收敛（仅保留 `parent_session_id` 优先）** | 有声明 `parent_session_id` 的子代理已覆盖；不恢复基于 `callerSession` 推导的家族与 `homeFull` 排队 |
 | 设备/机器 home | PS238 machineHome 691 | ENG L2 machine stick | 已迁移 | — |
 | 设备/家族 home 满时在 home 上排队 | PS238 openNewSeat 1591 | 立即溢出 | 有意删除（ENG:926 注释 "zero-wait, zero-cooldown immediate spill"） | 仅负载均衡 |
 | 子代理锁根 VM、max_subagents_per_session 池级上限、共用根席位 | PS238:760-928、1644 | 只算同节点上限，超了就溢出 | 丢失，未修 | 线上 max_subagents_per_session 为 null，**无影响** |
@@ -172,16 +172,16 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 |---|---|---|---|
 | pool.sticky_wait_timeout_ms（面板可编辑） | sticky 等待截止 | 删除（连同面板项） | 有意删除：`Locked D2 default` |
 | pool.seat_budget_reserve_pct（面板可编辑）、seat_grace_ms | SeatPlanner | 删除（连同面板项） | 有意删除：PS:395 注释 |
-| pool.circuit_failure_threshold / circuit_open_ms（Claude 面板可编辑） | UnitCircuit admit | 删除 Claude 面板项；Gemini 仍在读，保留 | 有意替代：Rust 冷却阶梯 |
+| pool.circuit_failure_threshold / circuit_open_ms（Claude 面板可编辑） | UnitCircuit admit | Claude 面板保留兼容；Gemini 控制面已取消 `unitCircuit` 读取与配置，默认阈值改为 `0`，由 Rust 冷却阶梯接管 | 有意替代：Rust 冷却阶梯 |
 | pool.kernel_lease_queue_grace_ms、heartbeat_stale_ms | kernel lease 宽限、默认值 | 删除 | 没有读取方；kernel_lease 本身只剩面板展示 |
 | failover.session_queue_timeout_ms | 同会话排队 900s | 删除，改用池列 session_queue_timeout_ms | Rust SessionGate 取池列 |
-| pool.session_affinity_first | spill 时 pin 是否跟随 | 待接上（Rust L1），线上为 true，与现状一致 | — |
-| pool.family_affinity_first | 家族 home 顺序 | 待接上（部分），线上为 true，与 Rust 固定的 parent 优先一致 | — |
-| pool.fresh_account_isolation_ms | 新号隔离 | 待接上；线上为 0 | — |
-| concurrency.fable_max_per_account | Fable 每号并发 | 待接上；线上为 256 | — |
-| quota.guard_large_cold / large_cold_uncached_tokens | 临界带大冷请求 | 待接上（线上开） | — |
+| pool.session_affinity_first | spill 时 pin 是否跟随 | **已补齐**（B3）：Rust `AcquireRequest.session_affinity_first` + SR 透传（缺省 `true`，置 `false` 时 `stood_in` 借用不改 pin） | — |
+| pool.family_affinity_first | 家族 home 顺序 | **有意收敛**：仅保留 Rust `parent_session_id` L2 优先跟随；不再恢复 `callerSession` 推导家族 | 避免多重软亲和规则与 Rust `SessionGate` 冲突 |
+| pool.fresh_account_isolation_ms | 新号隔离 | **有意不实施**：配置键保留兼容（默认 `0`），Rust 调度引擎不据此拦截新号 | 线上为 0；详见 `docs/API.md` |
+| concurrency.fable_max_per_account | Fable 每号并发 | **有意不实施**：统一由节点 `max_concurrency` 控制，不再单设 Fable 并发计数 | 线上值为 256（等效不限） |
+| quota.guard_large_cold / large_cold_uncached_tokens | 临界带大冷请求 | **已补齐**（B3）：`claudeLargeColdQuotaGate` + SR `#computeAllowedNodeKeys`/`#rethrowGated` → 429 | 仅在 `GATE_DRAINING` 临界带触发 |
 | scheduler_pools.plan_tags_json | 只展示 | 保留，只用于展示 | — |
-| required_runtime_capabilities | Rust 会消费 | 待接上：表里没有这一列，链路断了 | — |
+| required_runtime_capabilities | Rust Stage 0 准入要求 | **已补齐**（B3）：SQLite `075` / PG `014` 落库 + CRUD 校验 + 同步至 Rust `PoolConfig` | 端到端贯通 |
 
 "删除"的几项会改动 web 面板（pool-pane.tsx、routing-draft.ts）和 normalize，单独开 PR，不和本分支的行为修复混在一起。
 

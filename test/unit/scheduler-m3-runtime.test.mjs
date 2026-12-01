@@ -1592,6 +1592,244 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
   await runtime.releaseLease(acq.lease_id, 'ok')
 })
 
+test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Stage 0 admission', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-reqcaps-')
+  const fx = makeFixtureState(tmp)
+  fx.vms[0].runtime_capabilities = { os_kvm_native_smbios: false }
+  fx.vms[1].runtime_capabilities = { os_kvm_native_smbios: true }
+
+  const pool = fx.repo.insert({
+    id: 'pool_req_caps',
+    name: 'Requires KVM SMBIOS',
+    slug: 'requires-kvm-smbios',
+    provider_scope: 'anthropic',
+    required_runtime_capabilities: ['os_kvm_native_smbios'],
+  })
+  fx.repo.setMembers(pool.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+    { node_type: 'claude_vm', node_id: 'vm-c2', enabled: true, member_role: 'active', member_order: 1 },
+  ])
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ pool: {} }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'reqcaps.sock'),
+      tokenPath: path.join(tmp, 'reqcaps.token'),
+      capFile: path.join(tmp, 'reqcaps.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const snapPool = runtime.lastSnapshot.pools.find((p) => p.id === pool.id)
+  assert.deepEqual(snapPool.required_runtime_capabilities, ['os_kvm_native_smbios'])
+
+  // Even though vm-c1 has higher priority (9 vs 5), missing os_kvm_native_smbios forces Stage 0 to admit vm-c2.
+  const acq = await runtime.acquireNode({
+    originPoolId: pool.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440092',
+  })
+  assert.equal(acq.selected_node.node_id, 'vm-c2')
+  assert.ok(acq.explain.excluded.some((e) => e.node === 'claude_vm:vm-c1' && e.reason === 'capability_mismatch'))
+  await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window exhaustion switches to healthy sibling, and throws gemini_quota_exhausted when none remain', async (t) => {
+  const binPath = process.env.KIN_SCHEDULER_BIN || path.resolve(process.cwd(), 'bin/kin-scheduler')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-gem-race-'))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+
+  let phase = 'healthy'
+  let phaseAfterAcquire = null
+  const envA = () => ({
+    id: 'gem-a',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 9,
+    max_concurrency: 4,
+    models: ['gemini-2.5-pro'],
+    account: {
+      quotas: [
+        {
+          model: 'gemini-2.5-pro',
+          remaining_fraction: phase === 'healthy' ? 0.6 : 0,
+          reset_at: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+  })
+  const envB = () => ({
+    id: 'gem-b',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 5,
+    max_concurrency: 4,
+    models: ['gemini-2.5-pro'],
+    account: {
+      quotas: [
+        {
+          model: 'gemini-2.5-pro',
+          remaining_fraction: phase === 'both_exhausted_race' ? 0 : 0.2,
+          reset_at: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+  })
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', circuit_failure_threshold: 0 } } }),
+    geminiScheduler: {
+      listEnvironments: () => [envA(), envB()],
+    },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 0,
+    clientOptions: {
+      binPath,
+      dataDir: tmpDir,
+      socketPath: path.join(tmpDir, 'sched.sock'),
+      tokenPath: path.join(tmpDir, 'sched.token'),
+      capFile: path.join(tmpDir, 'sched.cap.json'),
+    },
+  })
+
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // Verify aggregate Gemini quota utilization reached Rust /internal/v1/live
+  const live = await runtime.fetchLiveSnapshot({ force: true })
+  const nodeA = live?.nodes?.find((n) => n.node_key === 'gemini_env:gem-a')
+  const nodeB = live?.nodes?.find((n) => n.node_key === 'gemini_env:gem-b')
+  assert.equal(nodeA?.quota_util_5h_pct, 40)
+  assert.equal(nodeB?.quota_util_5h_pct, 80)
+
+  const origAcquire = runtime.client.acquire.bind(runtime.client)
+  runtime.client.acquire = async (...args) => {
+    const res = await origAcquire(...args)
+    if (phaseAfterAcquire) phase = phaseAfterAcquire
+    return res
+  }
+
+  // Race 1: gem-a exhausts while acquire is in-flight -> automatically switches to gem-b instead of throwing 429.
+  phase = 'healthy'
+  phaseAfterAcquire = 'a_exhausted'
+  const switched = await runtime.acquireNode({
+    requestId: 'gem-race-1',
+    model: 'gemini-2.5-pro',
+    modelFamily: 'gemini',
+    protocol: 'google.gemini',
+    sessionId: 'gem-race-sess-1',
+  })
+  assert.equal(switched.selected_node.node_id, 'gem-b')
+  await runtime.releaseLease(switched.lease_id, 'ok')
+
+  // Unrest gem-a & restore healthy state so second test starts with both candidates admissible in scope,
+  // then exhaust both during the race/switch window -> surfaces 429 gemini_quota_exhausted.
+  phase = 'healthy'
+  phaseAfterAcquire = null
+  await runtime.unrestNode('gemini_env:gem-a')
+  await runtime.pushTelemetryNow()
+
+  phaseAfterAcquire = 'both_exhausted_race'
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        requestId: 'gem-race-2',
+        model: 'gemini-2.5-pro',
+        modelFamily: 'gemini',
+        protocol: 'google.gemini',
+        sessionId: 'gem-race-sess-2',
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'gemini_quota_exhausted',
+  )
+})
+
+test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-live-seats-')
+  const fx = makeFixtureState(tmp)
+  const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ pool: { strategy: 'balanced' } }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'live-seats.sock'),
+      tokenPath: path.join(tmp, 'live-seats.token'),
+      capFile: path.join(tmp, 'live-seats.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const acq = await runtime.acquireNode({
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440123',
+  })
+  const selectedId = acq.selected_node.node_id
+
+  const liveSnap = await runtime.fetchLiveSnapshot({ force: true })
+  assert.equal(liveSnap?.ok, true)
+
+  const ps = new PoolScheduler({ projectRoot: tmp, schedulerRuntime: runtime })
+  const seatSnap = ps.seatSnapshot(liveSnap)
+  const activeSeat = seatSnap.seats[selectedId]
+  assert.ok(activeSeat, `expected seat row for ${selectedId}`)
+  assert.equal(activeSeat.inflight, 1)
+  assert.equal(activeSeat.seats_used, 1)
+  assert.equal(activeSeat.sessions.length, 1)
+  assert.equal(activeSeat.sessions[0].session_id, '550e8400-e29b-41d4-a716-446655440123')
+  assert.equal(Object.hasOwn(activeSeat, 'seats_grace'), false)
+  assert.equal(Object.hasOwn(activeSeat, 'conc_waiting'), false)
+
+  // Every Claude VM receives a schedule_rank or reason from Rust /internal/v1/live
+  const ranks = Object.values(seatSnap.seats)
+    .map((s) => s.schedule_rank)
+    .filter((r) => typeof r === 'number')
+  assert.ok(ranks.length >= 1 && ranks.includes(1))
+
+  await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
 test('M3 runtime: global persona_preset=custom propagates through Rust snapshot and acquireNode without folding to official', async (t) => {
   const tmp = makeTempDir('vm2api-m3-custom-')
   const fx = makeFixtureState(tmp)

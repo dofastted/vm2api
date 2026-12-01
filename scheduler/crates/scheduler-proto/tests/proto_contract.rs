@@ -303,6 +303,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             keep_pin_on_model_gate: false,
             model_gated_node_keys: vec![],
             skip_session_gate: false,
+            session_affinity_first: true,
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();
@@ -359,6 +360,20 @@ fn resolved_prompt_policy_omits_none_fields() {
     assert!(val.get("preset").is_none());
     assert!(val.get("text").is_none());
     assert!(val.get("client_system_policy").is_none());
+}
+
+#[test]
+fn acquire_request_session_affinity_first_defaults_true() {
+    let req: AcquireRequest = serde_json::from_str(
+        r#"{
+            "request_id": "r1",
+            "origin_pool_id": "pool_1",
+            "model": "claude-sonnet-4",
+            "session_id": "s1"
+        }"#,
+    )
+    .unwrap();
+    assert!(req.session_affinity_first);
 }
 
 #[test]

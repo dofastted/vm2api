@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { UnitCircuit, unitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
+import { DEFAULT_GEMINI_ROUTING } from '../../src/lib/gemini/routing-config.mjs'
 
 test('a prefix scope gives its units their own threshold and open window', () => {
   let now = 1_000
@@ -38,7 +39,8 @@ test('a scope threshold of 0 keeps that scope closed', () => {
   assert.equal(circuit.inspect('vm-b').ok, false, 'disabling Gemini leaves Claude units alone')
 })
 
-test('saving gemini.pool.circuit_* changes how Gemini environments trip', async (t) => {
+test('default Gemini circuit_failure_threshold is 0 and saving gemini.pool.circuit_* forwards to host without configuring JS unitCircuit', async (t) => {
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.circuit_failure_threshold, 0)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-circuit-config-'))
   const policies = []
   const runtime = createRoutingRuntime({
@@ -74,18 +76,15 @@ test('saving gemini.pool.circuit_* changes how Gemini environments trip', async 
     policies.map((p) => [p.action, p.pool.circuit_failure_threshold, p.pool.circuit_open_ms]),
     [['apply-policy', 1, 5_000]],
   )
+  // Gemini no longer registers a per-prefix JS unitCircuit scope; Rust cooldown owns Gemini health.
+  assert.equal(unitCircuit.view(env, t0).threshold, 3)
   unitCircuit.recordFailure(env, t0)
-  assert.equal(unitCircuit.inspect(env, t0).reason, 'circuit_open')
-  assert.equal(unitCircuit.view(env, t0).open_until, t0 + 5_000)
-
-  unitCircuit.reset(env)
-  await runtime.persistRoutingPatch({ gemini: { pool: { circuit_failure_threshold: 0 } } })
-  for (let i = 0; i < 5; i++) unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).ok, true)
 
-  // A pool-only save strips retired Claude circuit_* and leaves Gemini scope untouched.
+  // Retired Claude pool.circuit_* fields are stripped on save and never reconfigure JS unitCircuit.
   const patchRes = await runtime.persistRoutingPatch({ pool: { circuit_failure_threshold: 1 } })
   assert.equal('circuit_failure_threshold' in (patchRes.routing?.pool || {}), false)
+  assert.equal(unitCircuit.view(env, t0).threshold, 3)
   unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).ok, true)
 })

@@ -1013,6 +1013,7 @@ export async function buildVmList({
   accountQuota,
   routingConfig = {},
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   ownerUserId = null,
   role = 'admin',
@@ -1022,7 +1023,11 @@ export async function buildVmList({
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
+  const liveSnap = rt?.fetchLiveSnapshot
+    ? await rt.fetchLiveSnapshot({ force: Boolean(bypass) }).catch(() => null)
+    : null
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = filterVmsForPanel(listVms(cfg.paths.project, routingConfig), { role, userId: ownerUserId })
@@ -1080,6 +1085,7 @@ export async function buildVmDetail({
   id,
   routingConfig = {},
   poolScheduler = null,
+  schedulerRuntime = null,
   requestLog = null,
   proxyPool = null,
   kernelHealth = null,
@@ -1101,7 +1107,11 @@ export async function buildVmDetail({
     )
   }
   const active = getActiveVmId(cfg.paths.project)
-  const pool = poolScheduler?.snapshot?.() || {}
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime || null
+  const liveSnap = rt?.fetchLiveSnapshot
+    ? await rt.fetchLiveSnapshot({ force: Boolean(bypass) }).catch(() => null)
+    : null
+  const pool = poolScheduler?.snapshot?.(liveSnap) || {}
   const nodePenalties = poolScheduler?.nodePenalties?.() || null
   const poolSnap = snapshotPool(proxyPool)
   const listed = [summarizeVm(vm, cfg.paths.project, routingConfig)]
@@ -2644,10 +2654,10 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     // seats_used counts sessions holding a slot, including ones kept until sticky TTL.
     seats_used: isCodex ? null : Number(seatRow?.seats_used) || 0,
     seats_max: seatsMax,
-    seats_grace: isCodex ? null : Number(seatRow?.seats_grace) || 0,
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
     queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
-    conc_waiting: isCodex ? null : Number(seatRow?.conc_waiting) || 0,
+    schedule_rank: isCodex ? null : (seatRow?.schedule_rank ?? null),
+    schedule_rank_reason: isCodex ? null : (seatRow?.schedule_rank_reason ?? null),
     inflight: isCodex
       ? Math.max(
           getCodexKernelInFlight(v.id),

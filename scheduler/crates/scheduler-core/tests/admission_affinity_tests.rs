@@ -87,6 +87,7 @@ fn base_req(
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
     }
 }
 
@@ -2980,6 +2981,328 @@ async fn host_memory_pressure_keeps_pinned_conversations_and_refuses_new_ones() 
         ExcludeReason::MemoryPressure,
     )
     .await;
+}
+
+#[tokio::test]
+async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_readonly_swrr() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                queue_wait_ms: 400,
+                queue_max: 10,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    2,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    2,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
+    let s1 = eng.live_snapshot();
+    let s2 = eng.live_snapshot();
+    let r1: Vec<_> = s1.pools[0]
+        .ranked_nodes
+        .iter()
+        .map(|n| (n.node_key.clone(), n.rank))
+        .collect();
+    let r2: Vec<_> = s2.pools[0]
+        .ranked_nodes
+        .iter()
+        .map(|n| (n.node_key.clone(), n.rank))
+        .collect();
+    assert_eq!(r1, r2);
+    assert_eq!(r1[0].1, Some(1));
+    assert_eq!(r1[1].1, Some(2));
+
+    // Occupy vm1 with sess-1, then cool down vm2 via an error release.
+    let l1 = eng
+        .acquire(base_req(
+            "req-1",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "sess-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l1.selected_node.node_key, "claude_vm:vm1");
+
+    let l2 = eng
+        .acquire(base_req(
+            "req-2",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "sess-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l2.selected_node.node_key, "claude_vm:vm2");
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(502),
+        error_class: Some(ErrorClass::Server5xx),
+        error_signature: None,
+        error_message: Some("upstream_502".to_owned()),
+        retry_after_sec: Some(15),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
+    let eng_wait = Arc::clone(&eng);
+    let waiter = tokio::spawn(async move {
+        eng_wait
+            .acquire(base_req(
+                "req-wait",
+                "pool_1",
+                "claude-opus-4-6",
+                ModelFamily::Claude,
+                "sess-3",
+                None,
+            ))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let live = eng.live_snapshot();
+    assert!(live.ok);
+    assert_eq!(live.global_queue_depth, 1);
+    let pool = live.pools.iter().find(|p| p.pool_id == "pool_1").unwrap();
+    assert_eq!(pool.queue_depth, 1);
+
+    let vm1 = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(vm1.in_flight, 1);
+    assert_eq!(vm1.active_sessions, 1);
+    assert_eq!(vm1.sessions.len(), 1);
+    assert_eq!(vm1.sessions[0].session_id, "sess-1");
+    assert_eq!(vm1.sessions[0].inflight, 1);
+    assert!(vm1.sessions[0].is_primary);
+
+    let vm2 = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm2")
+        .unwrap();
+    assert!(vm2.cooldown_left_ms > 0);
+    assert_eq!(vm2.consecutive_failures, 1);
+
+    let vm1_rank = pool
+        .ranked_nodes
+        .iter()
+        .find(|r| r.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(vm1_rank.rank, None);
+    assert_eq!(vm1_rank.exclude_reason.as_deref(), Some("full"));
+
+    let vm2_rank = pool
+        .ranked_nodes
+        .iter()
+        .find(|r| r.node_key == "claude_vm:vm2")
+        .unwrap();
+    assert_eq!(vm2_rank.rank, None);
+    assert_eq!(vm2_rank.exclude_reason.as_deref(), Some("cooldown"));
+
+    // Release l1 so waiter wakes up and finishes cleanly.
+    release_ok(&eng, &l1.lease_id);
+    let l3 = waiter.await.unwrap().unwrap();
+    release_ok(&eng, &l3.lease_id);
+}
+
+#[tokio::test]
+async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    1,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    8,
+                    2,
+                    2,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    // Session "s-home" commits on vm1.
+    let r1 = eng
+        .acquire(base_req(
+            "r1",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+    release_ok(&eng, &r1.lease_id);
+
+    // Occupy vm1 with another session so "s-home" must spill to vm2.
+    let mut hold_req = base_req(
+        "r-hold",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder = eng.acquire(hold_req).await.unwrap();
+    assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
+
+    // 1. session_affinity_first = false -> commit on spillover node vm2 keeps pin on vm1.
+    let mut spill_req = base_req(
+        "r2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-home",
+        None,
+    );
+    spill_req.session_affinity_first = false;
+    let r2 = eng.acquire(spill_req).await.unwrap();
+    assert_eq!(r2.selected_node.node_key, "claude_vm:vm2");
+    assert!(r2.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: r2.lease_id.clone(),
+    });
+    release_ok(&eng, &r2.lease_id);
+    release_ok(&eng, &holder.lease_id);
+
+    // Next turn of "s-home" returns to vm1!
+    let r3 = eng
+        .acquire(base_req(
+            "r3",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &r3.lease_id);
+
+    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2.
+    let mut hold_req2 = base_req(
+        "r-hold2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other2",
+        None,
+    );
+    hold_req2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder2 = eng.acquire(hold_req2).await.unwrap();
+    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+
+    let r4 = eng
+        .acquire(base_req(
+            "r4",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r4.selected_node.node_key, "claude_vm:vm2");
+    eng.commit(CommitRequest {
+        lease_id: r4.lease_id.clone(),
+    });
+    release_ok(&eng, &r4.lease_id);
+    release_ok(&eng, &holder2.lease_id);
+
+    let r5 = eng
+        .acquire(base_req(
+            "r5",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r5.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng, &r5.lease_id);
 }
 
 #[tokio::test]
