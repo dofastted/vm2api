@@ -72,6 +72,7 @@ import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { isMultipartFormData, normalizeImageEditBody } from './image-edit-multipart.mjs'
 import { readRawBody } from '../http/respond.mjs'
@@ -394,6 +395,13 @@ export function prepareInboundProtocolContext({
     inboundIdentity,
   }
   return { ctx, inboundIdentity, legacyInboundIdentity }
+}
+
+export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities = []) {
+  const toggle = routing?.compatibility?.cli_node_preserve_zero_role_system
+  if (toggle === false) return false
+  if (toggle === true) return true
+  return Array.isArray(capabilities) && capabilities.includes('zero_role_system_passthrough_v1')
 }
 
 export function createHandleProtocol(deps) {
@@ -1578,9 +1586,7 @@ export function createHandleProtocol(deps) {
           ...gateArgs,
           body: inbound,
           poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-          zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-            nodeProvider: 'google',
-          }),
+          zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
           channel: 'gemini',
           enforceHardAndJev: true,
           backend: 'oauth',
@@ -1694,9 +1700,7 @@ export function createHandleProtocol(deps) {
               ...gateArgs,
               body: inbound,
               poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-              zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-                nodeProvider: 'google',
-              }),
+              zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
               channel: 'gemini',
               enforceHardAndJev: true,
               backend: 'oauth',
@@ -2208,10 +2212,24 @@ export function createHandleProtocol(deps) {
         : platform.platform === 'openai'
           ? 'openai'
           : 'anthropic'
-    const poolIsZeroInject = isPoolZeroInjectMode(effectivePool, getRouting() || {}, {
+    const routingForGate = getRouting() || {}
+    const isInternalGateCall = Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))
+    const gatePromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routingForGate, {
       nodeProvider: platform.platform,
-      isInternalCall: Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)),
+      isInternalCall: isInternalGateCall,
     })
+    const gateOfficialPassthrough =
+      officialCcVerdict.allowPassthrough === true &&
+      officialFamilyBodyPassthrough(officialTraffic, routingForGate) &&
+      !(gatePromptPolicy.applies && gatePromptPolicy.mode !== 'official')
+    const poolIsZeroInject =
+      gateChannel === 'gemini'
+        ? !isInternalGateCall &&
+          inferenceBackend !== 'api' &&
+          resolveCragGeminiPromptPolicy(routingForGate).preset === 'zero'
+        : gateOfficialPassthrough
+          ? false
+          : gatePromptPolicy.isZeroInject === true
     if (
       preReviewEnabled &&
       (await applyProtocolIntercept({
@@ -4159,9 +4177,30 @@ export function createHandleProtocol(deps) {
                   entrypoint: entrypointNow,
                 })
               } else {
-                const callerInput = !officialTraffic
-                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
-                  : shallowCopyBody(attemptPersonaIn)
+                const cliZeroInject =
+                  effectiveCliPersona === 'zero' ||
+                  (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'zero_inject')
+                const cliCaps =
+                  preparedHop.ready?.health?.capabilities || selected.exec?.workerStatus?.capabilities || []
+                const preserveZeroRoleSystem = cliZeroInject && shouldPreserveCliNodeZeroRoleSystem(routingNow, cliCaps)
+                let callerInput
+                if (officialTraffic) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                } else if (preserveZeroRoleSystem) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  const hasRoleSystem =
+                    Array.isArray(callerInput.messages) &&
+                    callerInput.messages.some((m) => m?.role === 'system' || m?.role === 'developer')
+                  if (hasRoleSystem) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'preserved' }
+                  }
+                } else {
+                  const rawCopy = shallowCopyBody(attemptPersonaIn)
+                  callerInput = foldThirdPartyRoleSystemMessages(rawCopy)
+                  if (cliZeroInject && callerInput !== rawCopy) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
+                  }
+                }
                 hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(callerInput, effectiveCliPersona), {
                   forceConfigured: true,
                   routingFile: routingConfigPath,

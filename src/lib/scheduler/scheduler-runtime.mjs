@@ -58,7 +58,8 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
 import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
-import { OFFICIAL_303_PRESET, normalizePersonaPreset } from '../identity/persona-template.mjs'
+import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
+import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
@@ -68,8 +69,6 @@ import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { fableRequiresMaxEnabled, modelMatchesAllowlist, slotAllowsModel } from '../pool/slot-model-gate.mjs'
 import { isConcurrencyPinned } from '../pool/tier-limits.mjs'
-import { normalizeCragPersonaPreset } from '../protocol/crag-print-prompt.mjs'
-import { resolveGlobalZeroInject } from '../protocol/pool-prompt-policy.mjs'
 import { peekRustHealth } from '../transport/kernel-router.mjs'
 import {
   DEFAULT_DRAIN_INTERVAL_MS,
@@ -442,63 +441,67 @@ function findAccountForVm(vm, lookup) {
   return lookup.byVmId.get(String(vm.id)) || null
 }
 
-function normalizeGlobalOfficialPreset(rawValue) {
-  const raw = String(rawValue ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw) return null
-  if (raw === OFFICIAL_303_PRESET || raw === 'official-303' || raw === '303') return 'official_full'
-  const normalized = normalizePersonaPreset(raw)
-  if (normalized === 'official') return 'official'
-  return 'official_full'
+const GLOBAL_PASSTHROUGH_MODES = new Set(['none', 'off', 'passthrough'])
+
+function globalPromptPolicyFromPreset(preset) {
+  if (preset === 'zero') {
+    return {
+      mode: 'zero_inject',
+      preset: 'zero',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  if (preset === 'custom') {
+    return {
+      mode: 'custom',
+      preset: 'custom',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  return {
+    mode: 'official',
+    preset: preset === 'official' ? 'official' : 'official_full',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  }
 }
 
 export function resolveGlobalPromptPolicy(routingConfig = {}) {
-  const compat = routingConfig?.compatibility || {}
+  const compat = canonicalPersonaCompat(routingConfig?.compatibility || {}) || {}
   const rawPersonaPreset = String(compat.persona_preset ?? '')
     .trim()
     .toLowerCase()
   const rawCragPreset = String(compat.crag_persona_preset ?? '')
     .trim()
     .toLowerCase()
-  const inject = String(compat.persona_inject || '')
+  const inject = String(compat.persona_inject ?? '')
     .trim()
     .toLowerCase()
 
-  if (resolveGlobalZeroInject(routingConfig)) {
-    return {
-      mode: 'zero_inject',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  if (
-    inject === 'none' ||
-    inject === 'off' ||
-    inject === 'passthrough' ||
-    rawPersonaPreset === 'none' ||
-    rawPersonaPreset === 'off' ||
-    rawPersonaPreset === 'passthrough'
-  ) {
-    return {
-      mode: 'passthrough',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  const preset =
-    normalizeGlobalOfficialPreset(rawPersonaPreset) ??
-    normalizeGlobalOfficialPreset(inject) ??
-    (rawCragPreset ? normalizeGlobalOfficialPreset(rawCragPreset) : null) ??
-    'official_full'
-  return {
-    mode: 'official',
-    preset,
+  const passthroughPolicy = () => ({
+    mode: 'passthrough',
+    preset: '',
     text: '',
     client_system_policy: 'prepend_pool',
+  })
+
+  if (rawPersonaPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawPersonaPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawPersonaPreset, 'official_full'))
   }
+  if (inject) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(inject)) return passthroughPolicy()
+    const direct = normalizeUnifiedPreset(inject, null)
+    const preset = direct ?? normalizeUnifiedPreset(personaPresetFromLegacyMode(inject), 'official_full')
+    return globalPromptPolicyFromPreset(preset)
+  }
+  if (rawCragPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawCragPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawCragPreset, 'official_full'))
+  }
+  return globalPromptPolicyFromPreset('official_full')
 }
 
 function normalizeEndpointProvider(ep) {

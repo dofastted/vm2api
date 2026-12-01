@@ -49,9 +49,13 @@ import { countTokensViaKernel, countTokensViaWorker, extractCragCallerHeaders } 
 import { peekRustHealth } from '../transport/kernel-router.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
-import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
-import { keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial } from '../admin/key-scope.mjs'
-import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { isHealthRealBypass } from '../admin/health-probe.mjs'
+import { keyAllowsVm, keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial } from '../admin/key-scope.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
+import { officialFamilyBodyPassthrough } from '../identity/crs-persona.mjs'
+import { resolveSlotPersonaPreset } from '../vm/slot-engine.mjs'
+import { requestedPoolIdFromHeaders, resolvePoolSystemPromptPolicy } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { validateImageDimensions } from './images.mjs'
@@ -215,11 +219,14 @@ function sendPoolFail(res, json, peeked, { panelDiagnostics = true } = {}) {
   return json(res, mapped.status, mapped.body)
 }
 
-export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {}) {
+export function sanitizeThirdPartyCountTokensBody(body, { routing = null, preserveSystem = false } = {}) {
   if (!body || typeof body !== 'object') return body
-  const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
-  const folded = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
-  const standard = toStandardAnthropicBody(folded, {
+  let prepared = body
+  if (!preserveSystem) {
+    const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
+    prepared = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
+  }
+  const standard = toStandardAnthropicBody(prepared, {
     official: false,
     rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
     preserveToolNames: false,
@@ -233,7 +240,13 @@ export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {})
 function distillContext(
   req,
   inbound,
-  { effectivePool = null, routing: routingArg = null, nodeProvider = null, official: officialOverride = null } = {},
+  {
+    effectivePool = null,
+    routing: routingArg = null,
+    nodeProvider = null,
+    official: officialOverride = null,
+    allowPassthrough: allowPassthroughOverride = null,
+  } = {},
 ) {
   let routing = routingArg
   if (!routing) {
@@ -243,12 +256,33 @@ function distillContext(
       routing = null
     }
   }
-  const official =
-    typeof officialOverride === 'boolean'
-      ? officialOverride
-      : verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-          .official === true
-  const zeroInject = isPoolZeroInjectMode(effectivePool, routing || {}, { nodeProvider })
+  let official = officialOverride === true
+  let allowPassthrough = allowPassthroughOverride === true
+  if (typeof officialOverride !== 'boolean') {
+    const verdict = verifyOfficialClaudeCode(req?.headers || {}, inbound, {
+      routing: routing || {},
+      countTokens: true,
+    })
+    official = verdict.official === true
+    allowPassthrough = verdict.allowPassthrough === true
+  } else if (typeof allowPassthroughOverride !== 'boolean') {
+    allowPassthrough = officialOverride
+  }
+  const isInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const normalizedProvider = String(nodeProvider || '')
+    .trim()
+    .toLowerCase()
+  if (normalizedProvider === 'google' || normalizedProvider === 'gemini') {
+    const zeroInject = !isInternalCall && resolveCragGeminiPromptPolicy(routing || {}).preset === 'zero'
+    return { official, zeroInject }
+  }
+  const policy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, { nodeProvider, isInternalCall })
+  const effectiveOfficialPassthrough =
+    official &&
+    allowPassthrough &&
+    officialFamilyBodyPassthrough(official, routing || {}) &&
+    !(policy.applies && policy.mode !== 'official')
+  const zeroInject = effectiveOfficialPassthrough ? false : policy.isZeroInject === true
   return { official, zeroInject }
 }
 
@@ -311,6 +345,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       routing: deps.routing || null,
       nodeProvider: deps.nodeProvider || null,
       official: deps.official,
+      allowPassthrough: deps.allowPassthrough,
     }),
     distillRules: deps.cfg?.distill,
     policy: refusalPolicy(deps),
@@ -548,8 +583,9 @@ export async function handleUserCountTokens(req, res, deps) {
   const ccVerdict =
     targetPlatform === 'anthropic'
       ? verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-      : { official: false }
+      : { official: false, allowPassthrough: false }
   const officialTraffic = ccVerdict.official === true
+  const allowOfficialPassthrough = ccVerdict.allowPassthrough === true
   if (
     claudeCodeOnlyFromRouting(routing) &&
     targetPlatform === 'anthropic' &&
@@ -618,6 +654,7 @@ export async function handleUserCountTokens(req, res, deps) {
     routing,
     nodeProvider: targetPlatform,
     official: officialTraffic,
+    allowPassthrough: allowOfficialPassthrough,
   })
   if (gate?.error) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
@@ -645,6 +682,7 @@ export async function handleUserCountTokens(req, res, deps) {
       routing,
       nodeProvider: targetPlatform,
       official: officialTraffic,
+      allowPassthrough: allowOfficialPassthrough,
       account: scopeAccountFromVm(peeked.vm, findAccount(deps.accountQuota, peeked.vm)?.unified),
     })
     if (again?.error) {
@@ -669,7 +707,25 @@ export async function handleUserCountTokens(req, res, deps) {
       devices: deviceRepo(deps),
     })
   }
-  const outboundBody = officialTraffic ? parsed.body : sanitizeThirdPartyCountTokensBody(parsed.body, { routing })
+  const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const countTokensPromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, {
+    nodeProvider: targetPlatform,
+    isInternalCall: countTokensInternalCall,
+  })
+  const countTokensSlotPersona =
+    !countTokensPromptPolicy.applies && targetPlatform === 'anthropic'
+      ? resolveSlotPersonaPreset(peeked.vm, routing || {})
+      : null
+  const preserveCountTokensSystem =
+    countTokensPromptPolicy.isZeroInject === true ||
+    (countTokensPromptPolicy.applies && countTokensPromptPolicy.mode === 'passthrough') ||
+    (!countTokensPromptPolicy.applies && countTokensSlotPersona === 'zero')
+  const outboundBody = officialTraffic
+    ? parsed.body
+    : sanitizeThirdPartyCountTokensBody(parsed.body, {
+        routing,
+        preserveSystem: preserveCountTokensSystem,
+      })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
   if (caps.includes('count_tokens_v1')) {
     const kernelHeaders = {}

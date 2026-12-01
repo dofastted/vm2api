@@ -15,7 +15,7 @@ import {
   resolveUsageWindows,
   sanitizeThirdPartyCountTokensBody,
 } from '../../src/lib/protocol/user-count-tokens.mjs'
-import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
 import { createUsageCache } from '../../src/lib/oauth/usage-cache.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -1104,4 +1104,238 @@ test('L2-12: GET /v1/usage?platform=openai routes through Rust explainDispatch, 
   const src = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/protocol/user-count-tokens.mjs'), 'utf8')
   assert.equal(/\bpickCodexSlots\b/.test(src), false, 'pickCodexSlots bypass must be removed from user-count-tokens')
   assert.equal(/\bcodexUsageVm\b/.test(src), false, 'codexUsageVm bypass must be removed from user-count-tokens')
+})
+
+test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservation, official_cc_passthrough distill, and Gemini craggemini_persona_preset=zero', async (t) => {
+  const inlineBody = {
+    model: 'claude-opus-5-5',
+    system: [{ type: 'text', text: 'Caller zero system instruction.' }],
+    tools: [{ name: 'fs_read', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'system', content: 'Caller mid-turn system context.' },
+      { role: 'user', content: 'count' },
+    ],
+  }
+  const preserved = sanitizeThirdPartyCountTokensBody(inlineBody, { routing: {}, preserveSystem: true })
+  assert.deepEqual(preserved.system, inlineBody.system)
+  assert.equal(
+    preserved.messages.some((m) => m.role === 'system'),
+    true,
+  )
+  assert.deepEqual(
+    preserved.tools.map((tool) => tool.name),
+    ['mcp__fs_read'],
+  )
+  assert.equal('max_tokens' in preserved, false)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ct-l106-db-'))
+  const store = new ApiKeyStore({ dataDir: dir })
+  t.after(() => {
+    try {
+      store.close?.()
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const poolsRepo = new SchedulerPoolsRepo(store.db)
+  const vmDefault = { id: 'vm-ct-def', platform: 'anthropic', credential_mode: 'setup-token' }
+  const vmSlotZero = {
+    id: 'vm-ct-zero',
+    platform: 'anthropic',
+    credential_mode: 'setup-token',
+    persona_preset: 'zero',
+  }
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_zero',
+      name: 'Zero Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmDefault.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_pass',
+      name: 'Passthrough Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'passthrough',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmDefault.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_inh',
+      name: 'Inherit Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'inherit_global',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_off',
+      name: 'Official Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'official',
+      system_prompt_preset: 'official_full',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  )
+
+  const runCt = async ({ poolId = null, vm = vmDefault, routing = {}, headers = {}, body = inlineBody, cfg = {} }) => {
+    const cap = jsonCapture()
+    let seenWorkerBody = null
+    await handleUserCountTokens(
+      {
+        headers,
+        apiKeyKind: 'managed',
+        apiKeyRecord: {
+          id: `key-${poolId || 'legacy'}`,
+          group_type: 'anthropic',
+          ...(poolId ? { pool_binding_mode: 'strict_pool', default_pool_id: poolId, allowed_pool_ids: [poolId] } : {}),
+        },
+      },
+      { setHeader() {} },
+      {
+        json: cap.json,
+        requireAuth: () => true,
+        readBody: async () => structuredClone(body),
+        cfg: { limits: { max_body_bytes: 1024 * 1024 }, paths: { project: dir }, ...cfg },
+        getRoutingConfig: () => ({ compatibility: { count_tokens: true, ...routing.compatibility }, ...routing }),
+        poolsRepo,
+        vms: [vmDefault, vmSlotZero],
+        settings: { get: (_k, fb = null) => fb },
+        poolScheduler: {
+          async peekAccount() {
+            return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec: { vmId: vm.id } }
+          },
+        },
+        countTokensViaWorker: async (_exec, args) => {
+          seenWorkerBody = args.body
+          return { ok: true, status: 200, body: { input_tokens: 11 } }
+        },
+      },
+    )
+    return { res: cap.calls[0], workerBody: seenWorkerBody }
+  }
+
+  for (const [label, opts] of [
+    ['zero_inject pool', { poolId: 'pool_ct_zero', vm: vmDefault }],
+    ['passthrough pool', { poolId: 'pool_ct_pass', vm: vmDefault }],
+    ['inherit pool + slot zero', { poolId: 'pool_ct_inh', vm: vmSlotZero }],
+  ]) {
+    const out = await runCt(opts)
+    assert.equal(out.res.status, 200, label)
+    assert.deepEqual(out.workerBody.system, inlineBody.system, `${label} keeps caller system`)
+    assert.equal(
+      out.workerBody.messages.some((m) => m.role === 'system'),
+      true,
+      `${label} preserves mid-turn role=system`,
+    )
+  }
+
+  const officialOverridesSlot = await runCt({ poolId: 'pool_ct_off', vm: vmSlotZero })
+  assert.equal(officialOverridesSlot.res.status, 200)
+  assert.deepEqual(officialOverridesSlot.workerBody.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
+  assert.equal(
+    officialOverridesSlot.workerBody.messages.some((m) => m.role === 'system'),
+    false,
+  )
+
+  // Official CC + official_cc_passthrough=true with global preset=zero is governed by skip_official, NOT skip_zero
+  const sessionId = '22222222-2222-4222-8222-222222222222'
+  const ccVersion = '2.1.321'
+  const firstUserText = 'distill-sentinel-token count'
+  const fp3 = computeClaudeCodeFingerprint(firstUserText, ccVersion)
+  const officialBody = {
+    model: 'claude-sonnet-5-5',
+    system: [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=${ccVersion}.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    messages: [{ role: 'user', content: firstUserText }],
+    metadata: {
+      user_id: JSON.stringify({
+        device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        account_uuid: '',
+        session_id: sessionId,
+      }),
+    },
+  }
+  const officialHeaders = {
+    'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219',
+    'x-app': 'cli',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v24.3.0',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': sessionId,
+  }
+  const makeDistill = (skipOfficial) => ({
+    enabled: true,
+    skip_official: skipOfficial,
+    skip_zero: true,
+    error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: 'distill blocked' },
+    hard_needles: [],
+    needles: ['distill-sentinel-token'],
+    patterns: [],
+    fingerprints: [],
+  })
+  const blockedPassthrough = await runCt({
+    body: officialBody,
+    headers: officialHeaders,
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(false) },
+  })
+  assert.equal(blockedPassthrough.res.status, 403)
+  assert.equal(blockedPassthrough.res.body.error.code, 'distill_blocked')
+
+  const allowedPassthrough = await runCt({
+    body: officialBody,
+    headers: officialHeaders,
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(true) },
+  })
+  assert.equal(allowedPassthrough.res.status, 200)
+
+  // Gemini count_tokens respects craggemini_persona_preset === 'zero' for skip_zero
+  const runGeminiCt = async (cragGemPreset) => {
+    const cap = jsonCapture()
+    await handleUserCountTokens(
+      {
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-gem-ct', group_type: 'gemini' },
+      },
+      { setHeader() {} },
+      {
+        json: cap.json,
+        requireAuth: () => true,
+        readBody: async () => ({
+          model: 'gemini-3-flash',
+          messages: [{ role: 'user', content: 'Please inspect distill-sentinel-token now' }],
+        }),
+        cfg: { limits: { max_body_bytes: 1024 * 1024 }, distill: makeDistill(false), paths: { project: dir } },
+        getRoutingConfig: () => ({
+          compatibility: { count_tokens: true, craggemini_persona_preset: cragGemPreset },
+        }),
+        poolsRepo,
+        geminiEnvs: [{ id: 'env-ct-1', enabled: true }],
+        settings: { get: (_k, fb = null) => fb },
+      },
+    )
+    return cap.calls[0]
+  }
+  assert.equal((await runGeminiCt('official_full')).status, 403)
+  assert.equal((await runGeminiCt('zero')).status, 200)
 })

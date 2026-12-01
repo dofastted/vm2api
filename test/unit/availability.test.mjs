@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   evaluateAccount,
-  availabilityFromQuotaRefresh,
   isUsageRefreshSuccess,
   isQuotaLimitedAccount,
   isQuotaWindowReason,
@@ -586,16 +585,6 @@ test('official 0.90 plus header 0.40 is available; header 0.90 is 5h 限制', ()
   assert.equal(shut.key, 'quota')
   assert.equal(shut.reason, 'quota_5h_safety')
   assert.equal(shut.accept, false)
-})
-
-test('availabilityFromQuotaRefresh still aliases evaluateAccount', () => {
-  const av = availabilityFromQuotaRefresh({
-    hasRefresh: true,
-    schedulable: true,
-    lastProbe: usageOk,
-    quota: { utilization_5h: 0.2, status_5h: 'allowed' },
-  })
-  assert.equal(av.key, 'ok')
 })
 
 test('rest stays restricted even with a stale cooldown left on the slot', () => {

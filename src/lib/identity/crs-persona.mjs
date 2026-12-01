@@ -78,6 +78,7 @@ import {
   normalizeOverlayPreset,
   normalizePersonaPreset,
   parsePersonaHides,
+  parsePersonaPreset,
   personaPresetFromLegacyMode,
   renderOverlayTemplate,
   renderPersonaTemplate,
@@ -110,7 +111,7 @@ export {
 
 export const CRS_OFFICIAL_CLI_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 export const CRS_OFFICIAL_SYSTEM = CRS_OFFICIAL_AGENT_IDENTITY
-/** 0注入 prompt_version 短身份句。cl100k 计 8 token，必带 Anthropic 与 Claude。 */
+/** 历史短身份句可选变量（{{identity_compact}}；默认 0注入现使用 CRS_OFFICIAL_CLI_SYSTEM）。 */
 export const CRS_COMPACT_IDENTITY = 'You are Anthropic Claude Agent SDK.'
 export const DEFAULT_CLI_VERSION = OFFICIAL_CLI_VERSION
 export const PERSONA_MODES = Object.freeze(['rewrite', 'official_prompt', 'overwrite', 'zero', 'append', 'none'])
@@ -1334,6 +1335,7 @@ export function normalizePersonaMode(value) {
     .trim()
     .toLowerCase()
   if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
+  // Legacy `persona_inject='0'` means boolean-off (`none`), distinct from preset `'0'` -> `'zero'`.
   if (raw === 'none' || raw === 'off' || raw === 'false' || raw === '0' || raw === 'disable' || raw === 'disabled')
     return 'none'
   if (raw === 'append' || raw === 'add' || raw === 'attach') return 'append'
@@ -1444,10 +1446,12 @@ function personaTemplateSettingsFallback() {
   }
 }
 
-/** No persona_preset and no persona_inject → 完整官方提示词. An explicit inject stays on the legacy map. */
+/** No persona_preset and no persona_inject -> check legacy crag_persona_preset before 完整官方提示词. */
 function presetFromUnsetCompat(compat = {}) {
   const inject = compat.persona_inject
   if (inject != null && String(inject).trim() !== '') return personaPresetFromLegacyMode(inject)
+  const legacyCrag = compat.crag_persona_preset
+  if (legacyCrag != null && String(legacyCrag).trim() !== '') return normalizePersonaPreset(legacyCrag)
   return DEFAULT_PERSONA_PRESET
 }
 
@@ -1516,22 +1520,7 @@ export function personaUsesTemplate(settings) {
  * Must run before normalizePersonaMode, which still aliases official_full to overwrite.
  */
 export function personaPresetFromHopMode(mode) {
-  const raw = String(mode ?? '')
-    .trim()
-    .toLowerCase()
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  )
-    return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return null
+  return parsePersonaPreset(mode, { fallback: null, allowCustom: true })
 }
 
 /**
