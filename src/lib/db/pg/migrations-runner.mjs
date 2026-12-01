@@ -79,6 +79,67 @@ async function releaseAdvisoryLock(client) {
   } catch {}
 }
 
+const CONCURRENT_CREATE_INDEX_RE =
+  /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$]*))\s*\.\s*)?(?:"([^"]+)"|([a-zA-Z_][a-zA-Z0-9_$]*))\s+ON\b/i
+
+function stripLeadingSqlComments(stmt) {
+  let s = String(stmt || '')
+  for (;;) {
+    s = s.replace(/^\s+/, '')
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n')
+      s = nl === -1 ? '' : s.slice(nl + 1)
+      continue
+    }
+    if (s.startsWith('/*')) {
+      const end = s.indexOf('*/', 2)
+      s = end === -1 ? '' : s.slice(end + 2)
+      continue
+    }
+    break
+  }
+  return s
+}
+
+function parseConcurrentCreateIndex(stmt) {
+  const m = stripLeadingSqlComments(stmt).match(CONCURRENT_CREATE_INDEX_RE)
+  if (!m) return null
+  const schema = m[1] || (m[2] ? m[2].toLowerCase() : null)
+  const name = m[3] || (m[4] ? m[4].toLowerCase() : null)
+  if (!name) return null
+  return { schema, name }
+}
+
+function quotePgIdent(ident) {
+  return `"${String(ident).replace(/"/g, '""')}"`
+}
+
+async function queryIndexValidity(client, { schema, name }) {
+  const sql = schema
+    ? `SELECT 1 AS pg_catalog_ok, (
+         SELECT i.indisvalid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_index i ON i.indexrelid = c.oid
+         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('i', 'I')
+         LIMIT 1
+       ) AS indisvalid`
+    : `SELECT 1 AS pg_catalog_ok, (
+         SELECT i.indisvalid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_index i ON i.indexrelid = c.oid
+         WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('i', 'I')
+         LIMIT 1
+       ) AS indisvalid`
+  const params = schema ? [schema, name] : [name]
+  const res = await client.query(sql, params)
+  const row = res?.rows?.[0]
+  if (!row || row.pg_catalog_ok !== 1) return { supported: false, exists: false, valid: true }
+  if (row.indisvalid == null) return { supported: true, exists: false, valid: false }
+  return { supported: true, exists: true, valid: Boolean(row.indisvalid) }
+}
+
 /**
  * Apply all pending PostgreSQL migrations in filename order.
  * Files ending with `_notx.sql` execute statement-by-statement outside a transaction
@@ -129,13 +190,42 @@ export async function applyPgMigrations(pool, { migrationsDir = PG_MIGRATIONS_DI
 
       if (noTx) {
         const stmts = splitSqlStatements(sql)
-        for (const stmt of stmts) {
-          await client.query(stmt)
+        let timeoutDisabled = false
+        try {
+          await client.query('SET statement_timeout = 0')
+          timeoutDisabled = true
+        } catch {}
+        try {
+          for (const stmt of stmts) {
+            const idxTarget = parseConcurrentCreateIndex(stmt)
+            if (idxTarget) {
+              const before = await queryIndexValidity(client, idxTarget)
+              if (before.supported && before.exists && !before.valid) {
+                const qualified = idxTarget.schema
+                  ? `${quotePgIdent(idxTarget.schema)}.${quotePgIdent(idxTarget.name)}`
+                  : quotePgIdent(idxTarget.name)
+                await client.query(`DROP INDEX CONCURRENTLY IF EXISTS ${qualified}`)
+              }
+            }
+            await client.query(stmt)
+            if (idxTarget) {
+              const after = await queryIndexValidity(client, idxTarget)
+              if (after.supported && (!after.exists || !after.valid)) {
+                throw new Error(
+                  `pg migration ${file} left concurrent index ${idxTarget.name} invalid (exists=${after.exists}, valid=${after.valid})`,
+                )
+              }
+            }
+          }
+          await client.query(
+            'INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)',
+            [version, file, checksum, appliedAt],
+          )
+        } finally {
+          if (timeoutDisabled) {
+            await client.query('RESET statement_timeout').catch(() => {})
+          }
         }
-        await client.query(
-          'INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, $4)',
-          [version, file, checksum, appliedAt],
-        )
       } else {
         await client.query('BEGIN')
         try {

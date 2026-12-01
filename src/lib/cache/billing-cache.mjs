@@ -14,7 +14,10 @@ const BALANCE_PREFIX = 'billing:bal:'
 const RATE_LIMIT_PREFIX = 'billing:rl:'
 const DIRTY_SET_KEY = 'billing:keyusage:dirty'
 const DIRTY_HASH_PREFIX = 'billing:keyusage:delta:'
+const DIRTY_INFLIGHT_PREFIX = 'billing:keyusage:inflight:'
+const DIRTY_INFLIGHT_ZSET_KEY = 'billing:keyusage:inflight_zset'
 const DIRTY_TTL_SEC = 86_400
+const DEFAULT_INFLIGHT_LEASE_MS = 30_000
 const DEFAULT_TTL_MS = 300_000
 const DEFAULT_JITTER_MS = 30_000
 
@@ -97,11 +100,89 @@ redis.call('EXPIRE', dirtyKey, ttlSec)
 return 1
 `
 
-// Atomically snapshot and clear one key's accumulated usage hash (prevents losing concurrent increments)
-const DRAIN_KEY_USAGE_HASH_LUA = `
-local vals = redis.call('HGETALL', KEYS[1])
-redis.call('DEL', KEYS[1])
-return vals
+// Phase 1: Atomically move one key's accumulated usage hash into an inflight staging hash
+// under a lease so a lost network response after Redis executes never drops billing deltas.
+const CLAIM_KEY_USAGE_LUA = `
+local deltaKey = KEYS[1]
+local inflightKey = KEYS[2]
+local dirtyKey = KEYS[3]
+local inflightZset = KEYS[4]
+local keyId = ARGV[1]
+local nowMs = tonumber(ARGV[2]) or 0
+local leaseUntil = tonumber(ARGV[3]) or 0
+local ttlSec = tonumber(ARGV[4]) or 86400
+
+local existingLease = redis.call('ZSCORE', inflightZset, keyId)
+if existingLease and tonumber(existingLease) > nowMs then
+  return {}
+end
+
+local deltaVals = redis.call('HGETALL', deltaKey)
+for i = 1, #deltaVals, 2 do
+  local f = deltaVals[i]
+  local v = deltaVals[i + 1]
+  if f == 'last_used_at' then
+    local prev = redis.call('HGET', inflightKey, f)
+    if (not prev) or (v > prev) then
+      redis.call('HSET', inflightKey, f, v)
+    end
+  else
+    local num = tonumber(v) or 0
+    if num ~= 0 then
+      redis.call('HINCRBYFLOAT', inflightKey, f, num)
+    end
+  end
+end
+if #deltaVals > 0 then
+  redis.call('DEL', deltaKey)
+end
+redis.call('SREM', dirtyKey, keyId)
+
+local vals = redis.call('HGETALL', inflightKey)
+if #vals > 0 then
+  redis.call('EXPIRE', inflightKey, ttlSec)
+  redis.call('ZADD', inflightZset, leaseUntil, keyId)
+  redis.call('EXPIRE', inflightZset, ttlSec)
+  return vals
+end
+redis.call('DEL', inflightKey)
+redis.call('ZREM', inflightZset, keyId)
+return {}
+`
+
+// Roll back an unacknowledged inflight staging hash additively back into the live delta hash + dirty set.
+const RECLAIM_KEY_USAGE_LUA = `
+local deltaKey = KEYS[1]
+local inflightKey = KEYS[2]
+local dirtyKey = KEYS[3]
+local inflightZset = KEYS[4]
+local keyId = ARGV[1]
+local ttlSec = tonumber(ARGV[2]) or 86400
+
+local vals = redis.call('HGETALL', inflightKey)
+if #vals > 0 then
+  for i = 1, #vals, 2 do
+    local f = vals[i]
+    local v = vals[i + 1]
+    if f == 'last_used_at' then
+      local prev = redis.call('HGET', deltaKey, f)
+      if (not prev) or (v > prev) then
+        redis.call('HSET', deltaKey, f, v)
+      end
+    else
+      local num = tonumber(v) or 0
+      if num ~= 0 then
+        redis.call('HINCRBYFLOAT', deltaKey, f, num)
+      end
+    end
+  end
+  redis.call('EXPIRE', deltaKey, ttlSec)
+  redis.call('SADD', dirtyKey, keyId)
+  redis.call('EXPIRE', dirtyKey, ttlSec)
+end
+redis.call('DEL', inflightKey)
+redis.call('ZREM', inflightZset, keyId)
+return #vals > 0 and 1 or 0
 `
 
 function normalizeUsageDelta(delta = {}) {
@@ -163,12 +244,18 @@ function parseRedisHashReply(raw) {
 }
 
 export class BillingCache {
-  constructor(cacheClient, { ttlMs = DEFAULT_TTL_MS, jitterMs = DEFAULT_JITTER_MS } = {}) {
+  constructor(
+    cacheClient,
+    { ttlMs = DEFAULT_TTL_MS, jitterMs = DEFAULT_JITTER_MS, inflightLeaseMs = DEFAULT_INFLIGHT_LEASE_MS } = {},
+  ) {
     this.cache = cacheClient
     this.ttlMs = Math.max(5_000, Number(ttlMs) || DEFAULT_TTL_MS)
     this.jitterMs = Math.max(0, Number(jitterMs) || DEFAULT_JITTER_MS)
+    this._inflightLeaseMs = Math.max(100, Number(inflightLeaseMs) || DEFAULT_INFLIGHT_LEASE_MS)
     /** Fallback in-process dirty set when Redis is unavailable: keyId -> normalized delta */
     this._localDirtyUsage = new Map()
+    /** Keys whose claim response or reclaim failed transiently and should be reclaimed next pass */
+    this._pendingRecoverKeyIds = new Set()
   }
 
   async getUserBalance(userId, loader) {
@@ -303,47 +390,146 @@ export class BillingCache {
     return true
   }
 
+  async _reclaimInflightKeys(redis, dirtyRedisKey, inflightZsetKey, keyIds) {
+    if (!keyIds.length) return
+    const pipe = redis.pipeline()
+    if (typeof pipe?.eval !== 'function') return
+    for (const keyId of keyIds) {
+      const dKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
+      const iKey = this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
+      pipe.eval(RECLAIM_KEY_USAGE_LUA, 4, dKey, iKey, dirtyRedisKey, inflightZsetKey, keyId, String(DIRTY_TTL_SEC))
+    }
+    const results = await pipe.exec()
+    if (Array.isArray(results)) {
+      for (let i = 0; i < keyIds.length; i += 1) {
+        const [err] = results[i] || []
+        if (!err) this._pendingRecoverKeyIds.delete(keyIds[i])
+      }
+    }
+  }
+
   /**
    * Pop up to `batchSize` dirty API key usage entries for asynchronous DB write-behind flush.
-   * Uses `SPOP` + Pipeline atomic `HGETALL`+`DEL` on Redis and merges any local fallback entries.
+   * Uses a lossless two-phase claim/ack staging hash (`CLAIM_KEY_USAGE_LUA` -> receive -> `DEL`/`ZREM`)
+   * with lease-based reclaim so a lost response or failed compensation never drops billing deltas.
    */
   async popDirtyKeyUsage(batchSize = 200) {
     const limit = Math.max(1, Math.min(5_000, Number(batchSize) || 200))
     const merged = new Map()
 
     if (this.cache?.hasRedis) {
+      const redis = this.cache.redis
+      const dirtyRedisKey = this.cache.redisKey(DIRTY_SET_KEY)
+      const inflightZsetKey = this.cache.redisKey(DIRTY_INFLIGHT_ZSET_KEY)
+      let candidateKeyIds = []
+      let usedSpopFallback = false
       try {
-        const dirtyRedisKey = this.cache.redisKey(DIRTY_SET_KEY)
-        const popped = await this.cache.redis.spop(dirtyRedisKey, limit)
-        const keyIds = Array.isArray(popped) ? popped.filter(Boolean).map(String) : popped ? [String(popped)] : []
+        const nowMs = Date.now()
+        // Step A: Reclaim any previously unacknowledged or lease-expired inflight hashes first.
+        const toReclaim = new Set(this._pendingRecoverKeyIds)
+        if (typeof redis.zrangebyscore === 'function') {
+          try {
+            const expired = await redis.zrangebyscore(inflightZsetKey, '-inf', nowMs, 'LIMIT', 0, limit)
+            if (Array.isArray(expired)) {
+              for (const k of expired) if (k) toReclaim.add(String(k))
+            }
+          } catch {}
+        }
+        if (toReclaim.size > 0) {
+          await this._reclaimInflightKeys(redis, dirtyRedisKey, inflightZsetKey, [...toReclaim])
+        }
+
+        // Step B: Peek candidate dirty keyIds without destructively popping them.
+        let picked = null
+        if (typeof redis.srandmember === 'function') {
+          picked = await redis.srandmember(dirtyRedisKey, limit)
+        } else if (typeof redis.spop === 'function') {
+          usedSpopFallback = true
+          picked = await redis.spop(dirtyRedisKey, limit)
+        }
+        const keyIds = Array.isArray(picked) ? picked.filter(Boolean).map(String) : picked ? [String(picked)] : []
+        candidateKeyIds = keyIds
 
         if (keyIds.length > 0) {
-          const pipe = this.cache.redis.pipeline()
+          const leaseUntil = nowMs + this._inflightLeaseMs
+          const pipe = redis.pipeline()
           const canPipeEval = typeof pipe.eval === 'function'
           for (const keyId of keyIds) {
-            const hKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
+            const dKey = this.cache.redisKey(`${DIRTY_HASH_PREFIX}${keyId}`)
+            const iKey = this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`)
             if (canPipeEval) {
-              pipe.eval(DRAIN_KEY_USAGE_HASH_LUA, 1, hKey)
+              pipe.eval(
+                CLAIM_KEY_USAGE_LUA,
+                4,
+                dKey,
+                iKey,
+                dirtyRedisKey,
+                inflightZsetKey,
+                keyId,
+                String(nowMs),
+                String(leaseUntil),
+                String(DIRTY_TTL_SEC),
+              )
             } else {
-              pipe.hgetall(hKey)
-              pipe.del(hKey)
+              pipe.hgetall(dKey)
+              pipe.del(dKey)
             }
           }
           const results = await pipe.exec()
+          const failedKeyIds = []
+          const ackedKeyIds = []
           if (Array.isArray(results)) {
             for (let i = 0; i < keyIds.length; i += 1) {
               const idx = canPipeEval ? i : i * 2
               const [err, raw] = results[idx] || []
-              if (err) continue
+              if (err) {
+                failedKeyIds.push(keyIds[i])
+                continue
+              }
               const parsed = parseRedisHashReply(raw)
               if (parsed && isNonEmptyUsageDelta(parsed)) {
                 merged.set(keyIds[i], { keyId: keyIds[i], ...parsed })
+                if (canPipeEval) ackedKeyIds.push(keyIds[i])
               }
             }
+          } else {
+            failedKeyIds.push(...keyIds)
           }
+
+          // Step C: Acknowledge claimed keys ONLY after the client received their payloads.
+          if (ackedKeyIds.length > 0) {
+            try {
+              const ackPipe = redis.pipeline()
+              if (typeof ackPipe?.del === 'function' && typeof ackPipe?.zrem === 'function') {
+                for (const keyId of ackedKeyIds) {
+                  ackPipe.del(this.cache.redisKey(`${DIRTY_INFLIGHT_PREFIX}${keyId}`))
+                }
+                ackPipe.zrem(inflightZsetKey, ...ackedKeyIds)
+                await ackPipe.exec()
+              }
+            } catch {
+              this.cache.l2Errors += 1
+            }
+          }
+
+          if (failedKeyIds.length > 0) {
+            for (const id of failedKeyIds) this._pendingRecoverKeyIds.add(id)
+            if (usedSpopFallback && typeof redis.sadd === 'function') {
+              await redis.sadd(dirtyRedisKey, ...failedKeyIds).catch(() => {})
+            }
+            await this._reclaimInflightKeys(redis, dirtyRedisKey, inflightZsetKey, failedKeyIds).catch(() => {})
+          }
+          candidateKeyIds = []
         }
       } catch {
         this.cache.l2Errors += 1
+        if (candidateKeyIds.length > 0) {
+          for (const id of candidateKeyIds) this._pendingRecoverKeyIds.add(id)
+          if (usedSpopFallback && typeof redis?.sadd === 'function') {
+            await redis.sadd(dirtyRedisKey, ...candidateKeyIds).catch(() => {})
+          }
+          await this._reclaimInflightKeys(redis, dirtyRedisKey, inflightZsetKey, candidateKeyIds).catch(() => {})
+        }
       }
     }
 

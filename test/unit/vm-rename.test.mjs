@@ -3,7 +3,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { renameVmId } from '../../src/lib/vm/vm-rename.mjs'
+import { closeDatabase, getDb, openDatabase } from '../../src/lib/db/database.mjs'
+import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
+import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
+import { CodexRuntimeRepo } from '../../src/lib/db/repos/codex-runtime-repo.mjs'
+import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
+import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
+import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
+import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
+import { renameVmId, retargetVmId } from '../../src/lib/vm/vm-rename.mjs'
 
 function seed(root, id, extra = {}) {
   const dir = path.join(root, 'vms', id)
@@ -64,6 +73,68 @@ test('renameVmId refuses an invalid id without writing', () => {
     assert.equal(renameVmId(root, 'slot-a', '../slot').code, 'invalid_id')
     assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-a.json')), true)
   } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('renameVmId and retargetVmId update all SQLite tables atomically when DB is open', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-db-'))
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir, { recursive: true })
+  const now = new Date().toISOString()
+  try {
+    openDatabase({ dataDir })
+    const db = getDb()
+    new VmsRepo(db).upsertFromVmJson({ id: 'slot-a', name: 'Slot A', status: 'stopped', created_at: now })
+    new AccountsRepo(db).insert({ account_id: 'acc-1', vm_id: 'slot-a', created_at: now, updated_at: now })
+    new AccountRuntimeRepo(db).upsert({ account_id: 'acc-1', vm_id: 'slot-a', status: 'ready', updated_at: now })
+    new CodexRuntimeRepo(db).upsert({ vm_id: 'slot-a', plan_type: 'pro', updated_at: now })
+    new StickyRepo(db).upsert('sess:rename', { account_id: 'acc-1', vm_id: 'slot-a', bound_at: 1750000000000 })
+    new ProxiesRepo(db).replaceAll([
+      {
+        id: 'px-1',
+        scheme: 'socks5',
+        host: '198.51.100.20',
+        port: 1080,
+        bound_vm_id: 'slot-a',
+        created_at: now,
+        updated_at: now,
+      },
+    ])
+    const vmPools = new VmPoolsRepo(db)
+    const pool = vmPools.insert({ name: 'Rename Pool' })
+    vmPools.setMembers(pool.id, ['slot-a'])
+    new ApiKeysRepo(db).insert({
+      id: 'k-1',
+      name: 'Key 1',
+      key: 'sk-rename-1',
+      key_hash: 'hash-rename-1',
+      key_prefix: 'sk-rename',
+      status: 'active',
+      allowed_vms: JSON.stringify(['slot-a', 'slot-keep']),
+      created_at: now,
+      updated_at: now,
+    })
+
+    seed(root, 'slot-a')
+    const renamed = renameVmId(root, 'slot-a', 'slot-b')
+    assert.equal(renamed.ok, true, `renameVmId failed: ${JSON.stringify(renamed)}`)
+    assert.equal(renamed.id, 'slot-b')
+
+    assert.equal(new AccountsRepo(db).get('acc-1').vm_id, 'slot-b')
+    assert.equal(new AccountRuntimeRepo(db).get('acc-1').vm_id, 'slot-b')
+    assert.equal(new CodexRuntimeRepo(db).get('slot-a'), null)
+    assert.equal(new CodexRuntimeRepo(db).get('slot-b')?.plan_type, 'pro')
+    assert.equal(new StickyRepo(db).get('sess:rename').vm_id, 'slot-b')
+    assert.equal(new ProxiesRepo(db).loadAll()[0].bound_vm_id, 'slot-b')
+    assert.deepEqual(vmPools.get(pool.id).vm_ids, ['slot-b'])
+    assert.deepEqual(JSON.parse(new ApiKeysRepo(db).getById('k-1').allowed_vms), ['slot-b', 'slot-keep'])
+
+    // Direct retargetVmId call must also succeed on SQLite (no db.transaction TypeError)
+    retargetVmId('slot-b', 'slot-c')
+    assert.equal(new AccountsRepo(db).get('acc-1').vm_id, 'slot-c')
+  } finally {
+    closeDatabase()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
