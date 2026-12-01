@@ -1,6 +1,7 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
 import { evidenceOf, riskSearch, stageViaFilter } from './model'
+import { formatBanReasonLabel } from './upstream-400'
 
 describe('risk audit navigation', () => {
   it.each(['distill', 'hard-regex', 'refusal'])(
@@ -10,9 +11,12 @@ describe('risk audit navigation', () => {
     }
   )
 
-  it('keeps explicit Jev and preflight deep links', () => {
+  it('keeps explicit Jev, copy, and preflight deep links', () => {
     expect(riskSearch({ view: 'jev', rule: 'refusal' })).toEqual({
       view: 'jev',
+    })
+    expect(riskSearch({ view: 'copy', rule: 'refusal' })).toEqual({
+      view: 'copy',
     })
     expect(riskSearch({ view: 'preflight', rule: 'refusal' })).toEqual({
       view: 'preflight',
@@ -41,5 +45,20 @@ describe('risk audit navigation', () => {
         finalState: 'refusal_session',
       } as UsageLogRow)
     ).toBe('封禁会话')
+  })
+
+  it('formats fine-grained upstream refusal and 400 ban reasons cleanly', () => {
+    expect(formatBanReasonLabel('upstream:flagged_session')).toContain(
+      'Flag Session'
+    )
+    expect(formatBanReasonLabel('upstream:api_error_refusal')).toContain(
+      'API Error Refusal'
+    )
+    expect(formatBanReasonLabel('upstream:unable_to_respond')).toContain(
+      'Unable to Respond'
+    )
+    expect(formatBanReasonLabel('upstream_400:third_party_client')).toContain(
+      '第三方客户端计费拒绝'
+    )
   })
 })

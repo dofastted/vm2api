@@ -32,7 +32,12 @@ import {
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
 import { loadDistillRules, saveDistillRules, validateDistillPatch } from '../core/distill-detect.mjs'
-import { applyRefusalGuardPatch, refusalGuardPolicy } from '../core/refusal-guard.mjs'
+import {
+  applyRefusalGuardPatch,
+  refusalGuardPolicy,
+  SESSION_BLOCK_COPY_PRESETS,
+  SESSION_BLOCK_COPY_SCENARIOS,
+} from '../core/refusal-guard.mjs'
 import {
   applyJevPatch,
   buildScopeInventory,
@@ -1358,6 +1363,8 @@ export function createPanelHandler(ctx) {
     const read = (key, fallback) => settings.get(key, fallback)
     return {
       ...refusalGuardPolicy(read),
+      session_block_copy_presets: SESSION_BLOCK_COPY_PRESETS,
+      session_block_copy_scenarios: SESSION_BLOCK_COPY_SCENARIOS,
       count: repo.count(),
       items: repo.list(),
       device_count: devices.count(),
