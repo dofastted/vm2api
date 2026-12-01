@@ -14,6 +14,7 @@
  */
 
 import crypto from 'node:crypto'
+import { getDb } from '../db/database.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { decryptString, encryptString } from '../db/secure.mjs'
 import { DEFAULT_OPTIONS, buildOtpauthUri, generateSecret, matchCounter, normalizeSecret } from './totp.mjs'
@@ -100,11 +101,21 @@ export function isTwoFactorEnabled(username) {
 
 /** Batch form of {@link isTwoFactorEnabled} for the user list. */
 export function twoFactorEnabledFor(usernames = []) {
-  const repo = settings()
   const out = new Map()
+  if (!Array.isArray(usernames) || !usernames.length) return out
+  const rows = getDb().prepare("SELECT key, value FROM settings WHERE key LIKE 'panel_2fa:%'").all()
+  const enabledKeys = new Set()
+  for (const row of rows) {
+    try {
+      const rec = row?.value ? JSON.parse(row.value) : null
+      if (rec && typeof rec === 'object' && rec.enabled && rec.secret) {
+        enabledKeys.add(String(row.key))
+      }
+    } catch {}
+  }
   for (const name of usernames) {
-    const rec = loadRecord(name, repo)
-    out.set(name, !!(rec?.enabled && rec?.secret))
+    const trimmed = String(name || '').trim()
+    out.set(name, !!trimmed && enabledKeys.has(twoFactorKey(trimmed)))
   }
   return out
 }

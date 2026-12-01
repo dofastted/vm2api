@@ -463,9 +463,10 @@ function mutedClasses(filters, defaults) {
  * Query-string filters (snake_case, see `UsageLogFilters`) → SQL fragment +
  * the JS predicate for what SQL cannot express (read-time error classes).
  */
-function buildFilter(filters, defaultMuted) {
+function buildFilter(filters, defaultMuted, { splitOr = false } = {}) {
   const where = []
   const params = []
+  let orSplit = null
   const own = ownerPred(filters.owner_user_id)
   if (own.sql) {
     where.push(own.sql)
@@ -492,12 +493,20 @@ function buildFilter(filters, defaultMuted) {
   else if (filters.upstream_400) where.push('upstream_status = 400')
   eq('request_id', filters.request_id)
   if (filters.account_id) {
-    where.push('(account_id = ? OR final_account_id = ?)')
-    params.push(filters.account_id, filters.account_id)
+    if (splitOr && !orSplit) {
+      orSplit = { colA: 'account_id', colB: 'final_account_id', value: String(filters.account_id) }
+    } else {
+      where.push('(account_id = ? OR final_account_id = ?)')
+      params.push(filters.account_id, filters.account_id)
+    }
   }
   if (filters.model) {
-    where.push('(model = ? OR requested_model = ?)')
-    params.push(filters.model, filters.model)
+    if (splitOr && !orSplit) {
+      orSplit = { colA: 'model', colB: 'requested_model', value: String(filters.model) }
+    } else {
+      where.push('(model = ? OR requested_model = ?)')
+      params.push(filters.model, filters.model)
+    }
   }
   const statusCode = clampInt(filters.status_code, 0, 999, null)
   if (statusCode != null) {
@@ -509,7 +518,7 @@ function buildFilter(filters, defaultMuted) {
   if (filters.model_mismatch) where.push('model_mismatch = 1')
   const minAttempts = clampInt(filters.min_attempt_count, 0, 1000, null)
   if (minAttempts != null) {
-    where.push('IFNULL(attempt_count, 0) >= ?')
+    where.push('COALESCE(attempt_count, 0) >= ?')
     params.push(minAttempts)
   }
   if (filters.debug_only) where.push("log_mode = 'debug'")
@@ -548,6 +557,7 @@ function buildFilter(filters, defaultMuted) {
   return {
     where,
     params,
+    orSplit,
     keep,
     sqlOnlySummary: !errorClass && !filters.model_mismatch && muted.every((c) => c === 'auth'),
   }
@@ -727,23 +737,23 @@ function normalizeLiveRawEntry(entry, now) {
 
 /**
  * Apply tenant isolation and active query filters to a Redis/local live or recent entry.
- * Filters that only make sense for completed responses (status_code, error_class,
- * failed_only, min_latency, upstream_400, etc.) automatically exclude in-flight entries.
+ * Returns the normalized (and enriched) row on match so callers can reuse it without
+ * running `normalizeLiveRawEntry` / `enrichLogRow` twice, or `null` when filtered out.
  */
-function matchesLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), getOwnerKeyIds = null } = {}) {
-  if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return false
-  if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, getOwnerKeyIds)) return false
+function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), getOwnerKeyIds = null } = {}) {
+  if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return null
+  if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, getOwnerKeyIds)) return null
 
   const inFlight = rawEntry.in_flight === true
   const row = normalizeLiveRawEntry(rawEntry, now)
 
-  if (filters.user_id && String(row.user_id || '') !== String(filters.user_id)) return false
+  if (filters.user_id && String(row.user_id || '') !== String(filters.user_id)) return null
   const keyFilter = filters.key_id ?? filters.api_key_id
-  if (keyFilter && String(row.api_key_id || '') !== String(keyFilter)) return false
-  if (filters.vm_id && String(row.vm_id || '') !== String(filters.vm_id)) return false
+  if (keyFilter && String(row.api_key_id || '') !== String(keyFilter)) return null
+  if (filters.vm_id && String(row.vm_id || '') !== String(filters.vm_id)) return null
   if (filters.account_id) {
     const targetAcc = String(filters.account_id)
-    if (String(row.account_id || '') !== targetAcc && String(row.final_account_id || '') !== targetAcc) return false
+    if (String(row.account_id || '') !== targetAcc && String(row.final_account_id || '') !== targetAcc) return null
   }
   const sessionFilter = filters.session_id ?? filters.session_key
   if (sessionFilter) {
@@ -753,81 +763,81 @@ function matchesLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), g
       String(row.session_id || '') !== targetSess &&
       String(rawEntry.session_key || '') !== targetSess
     ) {
-      return false
+      return null
     }
   }
-  if (filters.endpoint && String(row.path || '') !== String(filters.endpoint)) return false
-  if (filters.protocol && String(row.protocol || '') !== String(filters.protocol)) return false
-  if (filters.via && String(row.via || '') !== String(filters.via)) return false
+  if (filters.endpoint && String(row.path || '') !== String(filters.endpoint)) return null
+  if (filters.protocol && String(row.protocol || '') !== String(filters.protocol)) return null
+  if (filters.via && String(row.via || '') !== String(filters.via)) return null
   if (filters.final_state) {
-    if (inFlight || String(row.final_state || '') !== String(filters.final_state)) return false
+    if (inFlight || String(row.final_state || '') !== String(filters.final_state)) return null
   }
-  if (filters.request_id && String(row.request_id || '') !== String(filters.request_id)) return false
+  if (filters.request_id && String(row.request_id || '') !== String(filters.request_id)) return null
   if (filters.model) {
     const targetModel = String(filters.model)
-    if (String(row.model || '') !== targetModel && String(row.requested_model || '') !== targetModel) return false
+    if (String(row.model || '') !== targetModel && String(row.requested_model || '') !== targetModel) return null
   }
 
   const statusCode = clampInt(filters.status_code ?? filters.statusCode, 0, 999, null)
   if (statusCode != null) {
-    if (inFlight || row.status == null || Number(row.status) !== statusCode) return false
+    if (inFlight || row.status == null || Number(row.status) !== statusCode) return null
   } else if (filters.status != null && filters.status !== '') {
     const rawStatus = String(filters.status).trim().toLowerCase()
     if (rawStatus === 'in_flight' || rawStatus === 'inflight') {
-      if (!inFlight) return false
+      if (!inFlight) return null
     } else if (rawStatus === 'ok' || rawStatus === 'success') {
       if (inFlight || row.status == null || Number(row.status) < 200 || Number(row.status) >= 400 || isErrorRow(row)) {
-        return false
+        return null
       }
     } else if (rawStatus === 'error') {
-      if (inFlight || !isErrorRow(row)) return false
+      if (inFlight || !isErrorRow(row)) return null
     } else if (/^\d+$/.test(rawStatus)) {
-      if (inFlight || row.status == null || Number(row.status) !== Number(rawStatus)) return false
+      if (inFlight || row.status == null || Number(row.status) !== Number(rawStatus)) return null
     }
   } else if (filters.exclude_status_200) {
-    if (inFlight) return false
-    if (row.status != null && Number(row.status) >= 200 && Number(row.status) < 300) return false
+    if (inFlight) return null
+    if (row.status != null && Number(row.status) >= 200 && Number(row.status) < 300) return null
   }
 
   if (filters.upstream_risk_errors) {
-    if (inFlight || !UPSTREAM_RISK_STATUSES.has(Number(row.upstream_status))) return false
+    if (inFlight || !UPSTREAM_RISK_STATUSES.has(Number(row.upstream_status))) return null
   } else if (filters.upstream_400) {
-    if (inFlight || Number(row.upstream_status) !== 400) return false
+    if (inFlight || Number(row.upstream_status) !== 400) return null
   }
 
   if (filters.model_mismatch) {
-    if (inFlight || effectiveModelMismatch(row) !== 1) return false
+    if (inFlight || effectiveModelMismatch(row) !== 1) return null
   }
 
   const minAttempts = clampInt(filters.min_attempt_count, 0, 1000, null)
   if (minAttempts != null) {
-    if ((Number(row.attempt_count) || 0) < minAttempts) return false
+    if ((Number(row.attempt_count) || 0) < minAttempts) return null
   }
 
   const rawMinLatency = filters.min_latency ?? filters.minLatency ?? filters.min_duration_ms
   if (rawMinLatency != null && rawMinLatency !== '') {
     const minLatency = Number(rawMinLatency)
     if (Number.isFinite(minLatency) && minLatency > 0) {
-      if (inFlight || row.duration_ms == null || Number(row.duration_ms) < minLatency) return false
+      if (inFlight || row.duration_ms == null || Number(row.duration_ms) < minLatency) return null
     }
   }
 
-  if (filters.debug_only && row.log_mode !== 'debug') return false
-  if (filters.errors_only && (inFlight || !isErrorRow(row))) return false
+  if (filters.debug_only && row.log_mode !== 'debug') return null
+  if (filters.errors_only && (inFlight || !isErrorRow(row))) return null
   if (filters.failed_only) {
-    if (inFlight) return false
+    if (inFlight) return null
     const non2xx = row.status == null || Number(row.status) < 200 || Number(row.status) >= 300
     const badFinal = row.final_state != null && row.final_state !== '' && row.final_state !== 'verified'
-    if (!non2xx && !badFinal && !isErrorRow(row)) return false
+    if (!non2xx && !badFinal && !isErrorRow(row)) return null
   }
 
   const start = isoOrNull(filters.start_time)
   const end = isoOrNull(filters.end_time)
   if (start || end) {
     const entryMs = Date.parse(row.created_at)
-    if (!Number.isFinite(entryMs)) return false
-    if (start && entryMs < Date.parse(start)) return false
-    if (end && entryMs >= Date.parse(end)) return false
+    if (!Number.isFinite(entryMs)) return null
+    if (start && entryMs < Date.parse(start)) return null
+    if (end && entryMs >= Date.parse(end)) return null
   }
 
   if (filters.q) {
@@ -835,23 +845,23 @@ function matchesLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), g
     const hay = [row.path, row.error_code, row.error_message, row.request_id, row.upstream_type]
       .filter((v) => v != null && v !== '')
       .map((v) => String(v).toLowerCase())
-    if (!hay.some((s) => s.includes(needle))) return false
+    if (!hay.some((s) => s.includes(needle))) return null
   }
 
   const errorClass = filters.error_class ? String(filters.error_class) : null
   if (errorClass) {
-    if (inFlight || row.error_class !== errorClass) return false
+    if (inFlight || row.error_class !== errorClass) return null
   } else {
     const muted = mutedClasses(filters, defaultMuted)
-    if (muted.length && !inFlight && row.error_class && muted.includes(row.error_class)) return false
+    if (muted.length && !inFlight && row.error_class && muted.includes(row.error_class)) return null
   }
 
-  return true
+  return row
 }
 
-function liveEntryToUsageLogRow(rawEntry, names, now = Date.now()) {
+function liveEntryToUsageLogRow(rawEntry, names, now = Date.now(), normalizedRow = null) {
   const inFlight = rawEntry.in_flight === true
-  const row = normalizeLiveRawEntry(rawEntry, now)
+  const row = normalizedRow || normalizeLiveRawEntry(rawEntry, now)
   const viewRow = toUsageLogRow(row, names, [])
   if (inFlight) {
     const live = rawEntry._live && typeof rawEntry._live === 'object' ? rawEntry._live : {}
@@ -939,7 +949,7 @@ export class UsageLogsView {
    */
   listBatch(filters = {}) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const { where, params, keep } = buildFilter(filters, this.mutedErrorClasses)
+    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, { splitOr: true })
     let cursor =
       filters.cursor_created_at && filters.cursor_id
         ? { createdAt: String(filters.cursor_created_at), id: String(filters.cursor_id) }
@@ -956,9 +966,27 @@ export class UsageLogsView {
         w.push('(created_at < ? OR (created_at = ? AND id < ?))')
         p.push(cursor.createdAt, cursor.createdAt, cursor.id)
       }
-      const rows = this.db
-        .prepare(`SELECT * FROM usage_logs ${whereSql(w)} ORDER BY created_at DESC, id DESC LIMIT ?`)
-        .all(...p, want)
+      let rows
+      if (orSplit) {
+        // Two mutually exclusive top-N branches avoid PG single-OR selectivity blowups
+        // and dormant-entity full scans without adding high-write-amplification indexes.
+        const wA = [...w, `${orSplit.colA} = ?`]
+        const pA = [...p, orSplit.value, want]
+        const wB = [...w, `${orSplit.colB} = ?`, `(${orSplit.colA} IS NULL OR ${orSplit.colA} <> ?)`]
+        const pB = [...p, orSplit.value, orSplit.value, want]
+        rows = this.db
+          .prepare(
+            `SELECT * FROM (SELECT * FROM usage_logs ${whereSql(wA)} ORDER BY created_at DESC, id DESC LIMIT ?) AS u1 ` +
+              `UNION ALL ` +
+              `SELECT * FROM (SELECT * FROM usage_logs ${whereSql(wB)} ORDER BY created_at DESC, id DESC LIMIT ?) AS u2 ` +
+              `ORDER BY created_at DESC, id DESC LIMIT ?`,
+          )
+          .all(...pA, ...pB, want)
+      } else {
+        rows = this.db
+          .prepare(`SELECT * FROM usage_logs ${whereSql(w)} ORDER BY created_at DESC, id DESC LIMIT ?`)
+          .all(...p, want)
+      }
       for (const raw of rows) {
         scanned++
         lastScanned = raw
@@ -1076,13 +1104,38 @@ export class UsageLogsView {
       return ownerKeyIds
     }
 
-    const filteredLive = hasCursor
-      ? []
-      : rawLiveEntries.filter((entry) =>
-          matchesLiveEntry(entry, filters, this.mutedErrorClasses, { now, getOwnerKeyIds }),
-        )
+    // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
+    // entries, and keep each normalized row so `_mergeFirstPageWithLive` never enriches twice.
+    const pgRequestIds = new Set()
+    if (baseRes && baseRes._rawRows === true) {
+      for (const r of Array.isArray(baseRes.rows) ? baseRes.rows : []) {
+        const reqId = String(r?.request_id || '')
+        if (reqId) pgRequestIds.add(reqId)
+      }
+    } else {
+      for (const r of Array.isArray(baseRes?.logs) ? baseRes.logs : []) {
+        const reqId = String(r?.requestId || r?.request_id || '')
+        if (reqId) pgRequestIds.add(reqId)
+      }
+    }
 
-    // Hydrate DB rows + filtered live/recent entries using ONE batched EntityCache lookup.
+    const filteredLive = []
+    if (!hasCursor) {
+      const seenLive = new Set()
+      for (const entry of rawLiveEntries) {
+        const reqId = String(entry?.request_id || '')
+        if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
+        const normalizedRow = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, {
+          now,
+          getOwnerKeyIds,
+        })
+        if (!normalizedRow) continue
+        seenLive.add(reqId)
+        filteredLive.push({ entry, row: normalizedRow })
+      }
+    }
+
+    // Hydrate DB rows + deduplicated filtered live/recent entries using ONE batched EntityCache lookup.
     let pgLogs
     if (baseRes && baseRes._rawRows === true) {
       const rows = Array.isArray(baseRes.rows) ? baseRes.rows : []
@@ -1090,17 +1143,19 @@ export class UsageLogsView {
       const names = await lookupNamesAsync(
         this.db,
         {
-          userIds: [...rows.map((r) => r.user_id), ...filteredLive.map((e) => e.user_id)],
-          keyIds: [...rows.map((r) => r.api_key_id), ...filteredLive.map((e) => e.api_key_id)],
+          userIds: [...rows.map((r) => r.user_id), ...filteredLive.map((item) => item.entry.user_id)],
+          keyIds: [...rows.map((r) => r.api_key_id), ...filteredLive.map((item) => item.entry.api_key_id)],
           vmIds: [
             ...rows.map((r) => r.vm_id),
             ...attempts.map((a) => a.vm_id),
-            ...filteredLive.map((e) => e._live?.vm_id ?? e.vm_id),
+            ...filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
           ],
           accountIds: [
             ...rows.map((r) => r.final_account_id || r.account_id),
             ...attempts.map((a) => a.account_id),
-            ...filteredLive.map((e) => e._live?.account_id ?? e.final_account_id ?? e.account_id),
+            ...filteredLive.map(
+              (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
+            ),
           ],
         },
         { cache },
@@ -1143,10 +1198,12 @@ export class UsageLogsView {
     const liveNames = await lookupNamesAsync(
       this.db,
       {
-        userIds: filteredLive.map((e) => e.user_id),
-        keyIds: filteredLive.map((e) => e.api_key_id),
-        vmIds: filteredLive.map((e) => e._live?.vm_id ?? e.vm_id),
-        accountIds: filteredLive.map((e) => e._live?.account_id ?? e.final_account_id ?? e.account_id),
+        userIds: filteredLive.map((item) => item.entry.user_id),
+        keyIds: filteredLive.map((item) => item.entry.api_key_id),
+        vmIds: filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
+        accountIds: filteredLive.map(
+          (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
+        ),
       },
       { cache },
     )
@@ -1165,11 +1222,13 @@ export class UsageLogsView {
     const pgRequestIds = new Set(pgLogs.map((r) => r.requestId).filter(Boolean))
     const liveRows = []
     const seenLive = new Set()
-    for (const entry of filteredLive) {
-      const reqId = String(entry.request_id || '')
+    for (const item of filteredLive) {
+      const entry = item?.entry ?? item
+      const normalizedRow = item?.row ?? null
+      const reqId = String(entry?.request_id || '')
       if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
       seenLive.add(reqId)
-      liveRows.push(liveEntryToUsageLogRow(entry, names, now))
+      liveRows.push(liveEntryToUsageLogRow(entry, names, now, normalizedRow))
     }
 
     if (!liveRows.length) {

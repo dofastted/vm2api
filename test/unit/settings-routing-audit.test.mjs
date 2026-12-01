@@ -386,3 +386,111 @@ test('P2-13: PUT /api/panel/routing rejects out-of-range logging bounds and debu
     assert.equal(res.body?.error?.code, 'invalid_logging_config', JSON.stringify(logging))
   }
 })
+
+test('P4: PUT /admin/routing shares validation and rollback behavior with PUT /api/panel/routing', async () => {
+  let restored = 0
+  let persistCalls = 0
+  const routingConfig = {
+    concurrency: {},
+    tiers: {},
+    redaction: { enabled: false, secrets: true, personal: true, words: [], rules: [] },
+  }
+  const makeAdminInvoke = (persistImpl) => async (method, body) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: os.tmpdir() }, limits: { max_body_bytes: 32 * 1024 * 1024 } },
+      routingConfig,
+      stickyRouter: { stats: () => ({}), reloadConfig() {} },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      requestLog: { setConfig() {} },
+      persistRoutingPatch: persistImpl,
+      restoreRoutingRuntime: async () => {
+        restored += 1
+      },
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+    })
+    await handlePanel({ method }, {}, new URL('http://localhost/admin/routing'))
+    return response
+  }
+
+  // Invalid redaction policy must be rejected with 400 before calling persistRoutingPatch
+  const invokeReject = makeAdminInvoke(async () => {
+    persistCalls += 1
+    return { concurrency: {}, rpm: {} }
+  })
+  const badRedaction = await invokeReject('PUT', {
+    redaction: { enabled: true, secrets: false, personal: false, words: [], rules: [] },
+  })
+  assert.equal(badRedaction.status, 400)
+  assert.equal(badRedaction.body?.error?.code, 'invalid_redaction_config')
+  assert.equal(persistCalls, 0)
+
+  // Invalid VM config patch must also be rejected with 400 on /admin/routing
+  const badVm = await invokeReject('PUT', { vm: { default_kernel: 'invalid-kernel' } })
+  assert.equal(badVm.status, 400)
+  assert.equal(badVm.body?.error?.code, 'invalid_vm_config')
+  assert.equal(persistCalls, 0)
+
+  // Persist failure throwing status=400 must return 400 (not 500) and restore prior routing runtime
+  let reloaded = 0
+  const invokeFail = async (method, body) => {
+    const response = {}
+    const ctx = {
+      cfg: { paths: { project: os.tmpdir() }, limits: { max_body_bytes: 32 * 1024 * 1024 } },
+      routingConfig: {
+        concurrency: { max: 3 },
+        tiers: {},
+        redaction: { enabled: false, secrets: true, personal: true, words: [], rules: [] },
+      },
+      stickyRouter: {
+        stats: () => ({}),
+        reloadConfig() {
+          reloaded += 1
+        },
+      },
+      accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+      requestLog: { setConfig() {} },
+      persistRoutingPatch: async () => {
+        ctx.routingConfig.concurrency.max = 99
+        const err = new Error('invalid_redaction_regex')
+        err.status = 400
+        err.code = 'invalid_redaction_config'
+        throw err
+      },
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+        return true
+      },
+    }
+    const handlePanel = createPanelHandler(ctx)
+    await handlePanel({ method }, {}, new URL('http://localhost/admin/routing'))
+    return { response, ctx }
+  }
+  const { response: failed, ctx: failCtx } = await invokeFail('POST', { concurrency: { max: 99 } })
+  assert.equal(failed.status, 400)
+  assert.equal(failed.body?.error?.code, 'invalid_redaction_config')
+  assert.equal(
+    failCtx.routingConfig.concurrency.max,
+    3,
+    'failed /admin/routing persist must restore prior routingConfig',
+  )
+  assert.ok(reloaded >= 1, 'failed /admin/routing persist must trigger restoreRoutingRuntime reload')
+  void restored
+})

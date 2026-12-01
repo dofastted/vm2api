@@ -30,6 +30,7 @@ import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
@@ -1210,6 +1211,155 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     retargetVmId('vm-codex-parity', 'vm-codex-parity-renamed')
     assert.equal(codexRepo.get('vm-codex-parity'), null)
     assert.equal(codexRepo.get('vm-codex-parity-renamed')?.plan_type, 'pro')
+
+    // 5. Verify 016 pre-agg columns + actual_cost IS NULL parity + repriceRangeAsync immediate stats refresh
+    //    + windowStats ORDER BY minute ASC + UsageLogsView UNION ALL account_id/model parity against SQLite
+    const sqliteDir = path.join(tmpDir, 'sqlite-stats-parity')
+    fs.mkdirSync(sqliteDir, { recursive: true })
+    const sqliteDb = (await import('../../src/lib/db/database.mjs')).createDatabase({
+      dbPath: path.join(sqliteDir, 'parity.db'),
+    })
+    try {
+      const pgUsageRepo = new UsageLogsRepo(db)
+      const sqUsageRepo = new UsageLogsRepo(sqliteDb)
+      const parityNow = Date.parse('2026-06-15T12:30:00.000Z')
+      const fixtures = [
+        // Sealed prior day (hits usage_dashboard_daily + usage_dashboard_hourly_models) with actual_cost IS NULL
+        {
+          id: 'p-stat-1',
+          request_id: 'req-p-stat-1',
+          created_at: '2026-06-14T10:15:00.000Z',
+          model: 'claude-sonnet-4-5',
+          upstream_model: 'claude-sonnet-4-5',
+          requested_model: 'sonnet-alias',
+          account_id: 'acc-p1',
+          final_account_id: 'acc-p1',
+          status: 200,
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_tokens: 200,
+          cache_creation_tokens: 100,
+          cache_creation_5m_tokens: 60,
+          cache_creation_1h_tokens: 40,
+          duration_ms: 1200,
+          first_token_ms: 300,
+          total_cost: 0.1,
+          actual_cost: null,
+          pricing_model: 'stale-price',
+        },
+        // Sealed same-day hour (hits usage_dashboard_hourly + usage_dashboard_hourly_models)
+        {
+          id: 'p-stat-2',
+          request_id: 'req-p-stat-2',
+          created_at: '2026-06-15T09:20:00.000Z',
+          model: 'claude-sonnet-4-5',
+          upstream_model: 'claude-sonnet-4-5',
+          requested_model: 'claude-sonnet-4-5',
+          account_id: 'acc-p2',
+          final_account_id: 'acc-p1',
+          status: 200,
+          input_tokens: 2000,
+          output_tokens: 1000,
+          cache_read_tokens: 400,
+          cache_creation_tokens: 200,
+          cache_creation_5m_tokens: 150,
+          cache_creation_1h_tokens: 50,
+          duration_ms: 1800,
+          first_token_ms: 500,
+          total_cost: 0.2,
+          actual_cost: 0.4,
+          pricing_model: 'stale-price',
+        },
+        // Unsealed tail after watermark (hits usage_logs tail)
+        {
+          id: 'p-stat-3',
+          request_id: 'req-p-stat-3',
+          created_at: '2026-06-15T12:10:00.000Z',
+          model: 'claude-sonnet-4-5',
+          upstream_model: 'claude-sonnet-4-5',
+          requested_model: 'claude-sonnet-4-5',
+          account_id: null,
+          final_account_id: 'acc-p1',
+          status: 200,
+          input_tokens: 500,
+          output_tokens: 250,
+          cache_read_tokens: 100,
+          cache_creation_tokens: 50,
+          cache_creation_5m_tokens: 30,
+          cache_creation_1h_tokens: 20,
+          duration_ms: 900,
+          first_token_ms: 200,
+          total_cost: 0.05,
+          actual_cost: 0.1,
+          pricing_model: 'stale-price',
+        },
+      ]
+      for (const rowFixture of fixtures) {
+        pgUsageRepo.insertSummary(rowFixture)
+        sqUsageRepo.insertSummary(rowFixture)
+      }
+      // Run real PG dashboard aggregation so sealed buckets are populated in 016 columns
+      await runDashboardAggregation(pgPool, { fullBackfill: true })
+      // Move watermark to 2026-06-15T11:30:00.000Z so 14th (daily) + 09:00 (hourly) use pre-agg and 12:10 uses tail
+      await pgPool.query(`UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = $1 WHERE id = 1`, [
+        '2026-06-15T11:30:00.000Z',
+      ])
+
+      const pgStatsRepo = new StatisticsRepo(db)
+      const sqStatsRepo = new StatisticsRepo(sqliteDb)
+      const pgStat = pgStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
+      const sqStat = sqStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
+      assert.deepEqual(pgStat.totals, sqStat.totals, 'PG pre-agg+tail totals must match SQLite with 0 error')
+
+      const pgLb = pgStatsRepo.leaderboard({ range: '7days', scope: 'model', tz: 'UTC', now: parityNow })
+      const sqLb = sqStatsRepo.leaderboard({ range: '7days', scope: 'model', tz: 'UTC', now: parityNow })
+      assert.deepEqual(pgLb.entries, sqLb.entries, 'PG pre-agg+tail model leaderboard must match SQLite with 0 error')
+
+      // Reprice sealed historical range via repriceRangeAsync and verify stats reflect new prices immediately
+      const repriceRes = await pgUsageRepo.repriceRangeAsync({
+        since: '2026-06-14T00:00:00.000Z',
+        until: '2026-06-15T23:59:59.000Z',
+        awaitAggregation: true,
+      })
+      sqUsageRepo.repriceRange({
+        since: '2026-06-14T00:00:00.000Z',
+        until: '2026-06-15T23:59:59.000Z',
+      })
+      assert.equal(repriceRes.changed, 3)
+      const pgAfterReprice = pgStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
+      const sqAfterReprice = sqStatsRepo.statistics({ range: '7days', dimension: 'model', tz: 'UTC', now: parityNow })
+      assert.ok(
+        Math.abs(pgAfterReprice.totals.cost - sqAfterReprice.totals.cost) < 1e-9,
+        `expected PG post-reprice cost ${pgAfterReprice.totals.cost} === SQLite ${sqAfterReprice.totals.cost}`,
+      )
+      assert.notEqual(pgAfterReprice.totals.cost, pgStat.totals.cost, 'repriceRangeAsync must update statistics cost')
+
+      // UsageLogsView UNION ALL account_id & model parity on real PG18 vs SQLite
+      const pgView = new UsageLogsView(db)
+      const sqView = new UsageLogsView(sqliteDb)
+      assert.deepEqual(
+        pgView.listBatch({ account_id: 'acc-p1', limit: 10 }).logs.map((r) => r.id),
+        sqView.listBatch({ account_id: 'acc-p1', limit: 10 }).logs.map((r) => r.id),
+      )
+      assert.deepEqual(
+        pgView.listBatch({ model: 'sonnet-alias', limit: 10 }).logs.map((r) => r.id),
+        sqView.listBatch({ model: 'sonnet-alias', limit: 10 }).logs.map((r) => r.id),
+      )
+
+      // windowStats ORDER BY minute ASC parity on real PG18
+      const pgWin = pgUsageRepo.windowStats({
+        since: '2026-06-14T00:00:00.000Z',
+        until: '2026-06-15T23:59:59.000Z',
+      })
+      const sqWin = sqUsageRepo.windowStats({
+        since: '2026-06-14T00:00:00.000Z',
+        until: '2026-06-15T23:59:59.000Z',
+      })
+      assert.equal(pgWin.qps.current, sqWin.qps.current)
+      assert.equal(pgWin.tps.current, sqWin.tps.current)
+    } finally {
+      sqliteDb.close()
+    }
   } finally {
     await closeDatabaseAsync().catch(() => {})
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})

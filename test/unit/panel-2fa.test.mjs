@@ -236,11 +236,28 @@ test('state is keyed case-insensitively, like the users table', () => {
   assert.equal(isTwoFactorEnabled('Admin'), false)
 })
 
-test('the batch lookup matches the single-account one', () => {
+test('the batch lookup matches the single-account one in a single settings query', () => {
   enroll('alice')
-  const map = twoFactorEnabledFor(['alice', 'bob'])
+  enroll('carol')
+  const db = getDb()
+  const origPrepare = db.prepare.bind(db)
+  const queries = []
+  db.prepare = (sql) => {
+    queries.push(String(sql))
+    return origPrepare(sql)
+  }
+  let map
+  try {
+    map = twoFactorEnabledFor(['alice', 'bob', 'CAROL', ''])
+  } finally {
+    db.prepare = origPrepare
+  }
+  assert.equal(queries.length, 1, 'twoFactorEnabledFor must issue a single prefix query')
+  assert.match(queries[0], /LIKE 'panel_2fa:%'/)
   assert.equal(map.get('alice'), true)
   assert.equal(map.get('bob'), false)
+  assert.equal(map.get('CAROL'), true)
+  assert.equal(map.get(''), false)
   assert.equal(map.get('alice'), isTwoFactorEnabled('alice'))
 })
 

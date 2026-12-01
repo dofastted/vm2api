@@ -245,7 +245,6 @@ import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
   normalizeInferenceConfig,
   normalizeSessionSlots,
-  parseKernelDataplanePatch,
   parseSlotEnginePolicyPatch,
   parseSlotPolicyTargets,
   resolveInferenceEngine,
@@ -282,14 +281,7 @@ import {
   startHostUpgrade,
 } from './release.mjs'
 import { downloadReleaseKernel, kernelReleaseHttpStatus, listKernelReleaseVersions } from './release-kernel.mjs'
-import {
-  cragReleasePin,
-  describeKernelCatalog,
-  geminiReleasePin,
-  listKernelReleases,
-  pullKernelRelease,
-  selectKernelRelease,
-} from './kernel-catalog.mjs'
+import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRelease } from './kernel-catalog.mjs'
 import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
@@ -2023,12 +2015,22 @@ export function createPanelHandler(ctx) {
     let vmIdToClear = null
     let riskBanKindToClear = null
 
+    const NON_VM_ID_SEGMENTS = new Set([
+      'create',
+      'import',
+      'fleet-update',
+      'slot-policy',
+      'pool-policy',
+      'package',
+      'schedule',
+      'reconcile-fingerprints',
+    ])
+
     if (
       pathname === '/api/panel/vms' ||
       pathname.startsWith('/api/panel/vms/') ||
       pathname.startsWith('/admin/vms/') ||
       pathname.startsWith('/admin/vm/') ||
-      pathname === '/api/panel/dataplane' ||
       pathname === '/api/panel/fleet/reconcile' ||
       pathname.startsWith('/api/panel/kernels/') ||
       pathname.startsWith('/api/panel/wrap-cli/') ||
@@ -2037,16 +2039,23 @@ export function createPanelHandler(ctx) {
       pathname === '/api/panel/usage-probe'
     ) {
       tables = ['vms', 'accounts', 'account_runtime']
-      namespaces = ['panel', 'overview', 'filter-options']
+      namespaces = ['panel', 'overview', 'stats', 'filter-options']
       clearNamesTable = 'vms'
       const m = pathname.match(/^\/api\/panel\/vms\/([^/]+)/)
-      if (m) vmIdToClear = decodeURIComponent(m[1])
+      if (m) {
+        const seg = decodeURIComponent(m[1])
+        if (!NON_VM_ID_SEGMENTS.has(seg)) vmIdToClear = seg
+      }
+    } else if (pathname === '/api/panel/gemini' || pathname.startsWith('/api/panel/gemini/')) {
+      tables = ['vms', 'accounts', 'account_runtime', 'settings']
+      namespaces = ['panel', 'overview', 'stats', 'filter-options']
+      clearNamesTable = 'vms'
     } else if (pathname === '/api/panel/proxies' || pathname.startsWith('/api/panel/proxies/')) {
       tables = ['proxies', 'settings']
       namespaces = ['panel']
     } else if (pathname === '/api/panel/api-keys' || pathname.startsWith('/api/panel/api-keys/')) {
       tables = ['api_keys', 'api_key_pool_bindings']
-      namespaces = ['panel', 'filter-options']
+      namespaces = ['panel', 'stats', 'filter-options']
       clearPoolAccess = true
       clearNamesTable = 'api_keys'
     } else if (pathname === '/api/panel/vm-pools' || pathname.startsWith('/api/panel/vm-pools/')) {
@@ -2149,6 +2158,118 @@ export function createPanelHandler(ctx) {
     }
   }
 
+  async function applyValidatedRoutingPatch(body) {
+    if (body?.compatibility) body.compatibility = canonicalPersonaCompat(body.compatibility)
+    const previousRoutingConfig = structuredClone(ctx.routingConfig)
+    try {
+      validateNotifyRoutingPatch(body)
+      if (body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')) {
+        validateOpenAIQuotaPatch(body.codex.quota)
+      }
+      validateInferenceWebsocketPatch(body)
+      validateGeminiRoutingPatch(body)
+      validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
+      validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
+      validateRedactionPatch(body)
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError || error?.status === 400) {
+        return {
+          ok: false,
+          status: 400,
+          body: {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: error.code || 'invalid_openai_quota',
+              message: error.message,
+            },
+          },
+        }
+      }
+      throw error
+    }
+    if (body && Object.prototype.hasOwnProperty.call(body, 'vm')) {
+      const checked = validateVmConfigPatch(body.vm)
+      if (!checked.ok) {
+        return {
+          ok: false,
+          status: 400,
+          body: {
+            ok: false,
+            error: { type: 'invalid_request_error', code: 'invalid_vm_config', message: checked.error },
+          },
+        }
+      }
+    }
+    const personaProblems = [
+      ...panel.validatePersonaRoutingPatch(body),
+      ...validateInferenceRoutingPatch(body),
+      ...validateTelemetryRoutingPatch(body),
+    ]
+    if (personaProblems.length) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          error: {
+            type: 'invalid_request_error',
+            code: 'invalid_persona_template',
+            message: personaProblems.join('；'),
+            problems: personaProblems,
+          },
+        },
+      }
+    }
+    const engineRuntime = await prepareInheritedInferenceEngine(body)
+    if (!engineRuntime.ok) {
+      return {
+        ok: false,
+        status: 503,
+        body: {
+          ok: false,
+          error: {
+            code: engineRuntime.code,
+            message: engineRuntime.error,
+            failed_vm: engineRuntime.failed_vm,
+          },
+        },
+      }
+    }
+    const { applied: appliedDuringSwitch, ...publicEngineRuntime } = engineRuntime
+    let applied
+    try {
+      applied = appliedDuringSwitch ?? (await persistRoutingPatch(body))
+    } catch (error) {
+      await restoreRoutingRuntime(previousRoutingConfig)
+      const isBadRequest = error instanceof TypeError || error instanceof RangeError || error?.status === 400
+      const status = isBadRequest
+        ? 400
+        : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+          ? error.status
+          : 503
+      return {
+        ok: false,
+        status,
+        body: {
+          ok: false,
+          error: {
+            ...(status === 400 ? { type: 'invalid_request_error' } : {}),
+            code:
+              error?.code ||
+              (status === 400
+                ? error instanceof TypeError || error instanceof RangeError
+                  ? 'invalid_openai_quota'
+                  : 'invalid_redaction_config'
+                : 'routing_persist_failed'),
+            message: String(error?.message || error),
+          },
+        },
+      }
+    }
+    return { ok: true, applied, publicEngineRuntime }
+  }
+
   async function handlePanelInner(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
@@ -2183,27 +2304,13 @@ export function createPanelHandler(ctx) {
     if (p === '/admin/routing' && (req.method === 'PUT' || req.method === 'POST')) {
       if (!requireAuth(req, res)) return
       const body = await readBody(req, cfg.limits.max_body_bytes)
-      let applied
-      try {
-        applied = await persistRoutingPatch(body)
-      } catch (error) {
-        if (error instanceof TypeError || error instanceof RangeError) {
-          return json(res, 400, {
-            ok: false,
-            error: {
-              type: 'invalid_request_error',
-              code: error.code || 'invalid_openai_quota',
-              message: error.message,
-            },
-          })
-        }
-        throw error
-      }
+      const result = await applyValidatedRoutingPatch(body)
+      if (!result.ok) return json(res, result.status, result.body)
       return json(res, 200, {
         ok: true,
         routing: publicRoutingNotify(ctx.routingConfig),
-        applied_concurrency: applied.concurrency,
-        applied_rpm: applied.rpm,
+        applied_concurrency: result.applied.concurrency,
+        applied_rpm: result.applied.rpm,
       })
     }
     if (p === '/admin/quota' && req.method === 'GET') {
@@ -3765,8 +3872,14 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && /^\/api\/panel\/request-logs\/[^/]+\/attempts$/.test(p)) {
         const requestId = p.split('/')[4]
         const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
-        if (owner_user_id && !requestLog.getDebug(requestId, { owner_user_id })) {
-          return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
+        if (owner_user_id) {
+          const allowed =
+            typeof requestLog?.repo?.belongsToOwner === 'function'
+              ? requestLog.repo.belongsToOwner(requestId, owner_user_id)
+              : Boolean(requestLog.getDebug(requestId, { owner_user_id }))
+          if (!allowed) {
+            return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
+          }
         }
         return json(
           res,
@@ -3955,6 +4068,15 @@ export function createPanelHandler(ctx) {
         const groupBy = u.searchParams.get('group_by') === 'key' ? 'key' : 'vm'
         const since = u.searchParams.get('from') || u.searchParams.get('since') || null
         const until = u.searchParams.get('until') || null
+        if (
+          (since != null && !Number.isFinite(Date.parse(since))) ||
+          (until != null && !Number.isFinite(Date.parse(until)))
+        ) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'invalid_range', message: 'since/until must be valid ISO timestamps' },
+          })
+        }
         const bypass = u.searchParams.get('refresh') === '1'
         let data
         if (typeof requestLog?.ownerBillingAsync === 'function') {
@@ -4076,7 +4198,6 @@ export function createPanelHandler(ctx) {
 
       // GET /api/panel/dashboard
       if (req.method === 'GET' && p === '/api/panel/dashboard') {
-        const ident = panelIdentity(req)
         const bypass = url.searchParams.get('refresh') === '1'
         const payload = await getCacheRuntime().dashboard.getOrSetSWR(
           'panel',
@@ -4084,7 +4205,6 @@ export function createPanelHandler(ctx) {
             ep: 'dashboard',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
             project: cfg?.paths?.project || null,
-            role: ident.role,
           },
           () =>
             panel.buildDashboard({
@@ -4111,7 +4231,7 @@ export function createPanelHandler(ctx) {
         const filterSupplier =
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
-        const payload = await getCacheRuntime().dashboard.getOrSetSWR(
+        const built = await getCacheRuntime().dashboard.getOrSetSWR(
           'panel',
           {
             ep: 'vms',
@@ -4119,11 +4239,9 @@ export function createPanelHandler(ctx) {
             project: cfg?.paths?.project || null,
             role: ident.role,
             ownerUserId: normalizeOwnerId(ownerUserId),
-            filterOwner,
-            filterSupplier,
           },
-          async () => {
-            const built = await panel.buildVmList({
+          () =>
+            panel.buildVmList({
               cfg,
               accountQuota,
               routingConfig: ctx.routingConfig,
@@ -4135,28 +4253,28 @@ export function createPanelHandler(ctx) {
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
               bypass,
-            })
-            if ((filterOwner || filterSupplier) && built?.data) {
-              const matches = (v) => {
-                if (filterOwner && vmOwnerId(v) !== filterOwner) return false
-                if (filterSupplier && (v.supplier_id || v.supplier?.supplier_id || null) !== filterSupplier) {
-                  return false
-                }
-                return true
-              }
-              return {
-                ...built,
-                data: {
-                  ...built.data,
-                  ...(Array.isArray(built.data.items) ? { items: built.data.items.filter(matches) } : {}),
-                  ...(Array.isArray(built.data.vms) ? { vms: built.data.vms.filter(matches) } : {}),
-                },
-              }
-            }
-            return built
-          },
+            }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
         )
+        let payload = built
+        if ((filterOwner || filterSupplier) && built?.data && Array.isArray(built.data.items)) {
+          const matches = (v) => {
+            if (filterOwner && vmOwnerId(v) !== filterOwner) return false
+            if (filterSupplier && (v.supplier_id || v.supplier?.supplier_id || null) !== filterSupplier) {
+              return false
+            }
+            return true
+          }
+          const filteredItems = built.data.items.filter(matches)
+          payload = {
+            ...built,
+            data: {
+              ...built.data,
+              items: filteredItems,
+              total: filteredItems.length,
+            },
+          }
+        }
         return sendCachedJson(req, res, 200, payload)
       }
       // GET /api/panel/pool/stream — live seat / queue snapshots (SSE over fetch).
@@ -4297,32 +4415,6 @@ export function createPanelHandler(ctx) {
             error: { code: 'kernel_releases_unavailable', message: '暂时无法读取发行版本' },
           })
         }
-      }
-      // Several cached releases side by side.
-      if (req.method === 'GET' && p === '/api/panel/kernels/cached') {
-        const result = listKernelReleases(cfg.paths.project, url.searchParams.get('kernel') || 'crag')
-        if (!result.ok)
-          return json(res, 400, {
-            ok: false,
-            error: { code: result.code, message: result.error },
-          })
-        return json(res, 200, panel.ok({ releases: result.releases }))
-      }
-      if (req.method === 'POST' && p === '/api/panel/kernels/select') {
-        const body = await readBody(req, 8 * 1024)
-        const result = selectKernelRelease(cfg.paths.project, {
-          kernel: body?.kernel,
-          tag: body?.tag,
-        })
-        if (!result.ok) {
-          const status =
-            result.code === 'kernel_pull_busy' ? 409 : result.code === 'kernel_release_not_cached' ? 404 : 400
-          return json(res, status, {
-            ok: false,
-            error: { code: result.code, message: result.error },
-          })
-        }
-        return json(res, 200, panel.ok({ kernel: result.kernel, release: result.release }))
       }
       if (req.method === 'POST' && p === '/api/panel/kernels/pull') {
         const body = await readBody(req, 8 * 1024)
@@ -4468,175 +4560,6 @@ export function createPanelHandler(ctx) {
             dataplane: resolveKernelDataplane({}, ctx.routingConfig) || 'wrap',
           }),
         )
-      }
-      if (req.method === 'POST' && p === '/api/panel/dataplane') {
-        const body = await readBody(req, 8 * 1024).catch(() => ({}))
-        const parsed = parseKernelDataplanePatch(body.dataplane)
-        if (!parsed.ok || !parsed.value) {
-          return json(res, 400, {
-            ok: false,
-            error: { code: 'invalid_dataplane', message: parsed.error || 'dataplane must be wrap, cc, or crag' },
-          })
-        }
-        const targets = parseSlotPolicyTargets({
-          ids: body.ids,
-          all: body.all === true || !Array.isArray(body.ids),
-        })
-        if (!targets.ok) {
-          return json(res, 400, { ok: false, error: { message: targets.error } })
-        }
-        return await syncInstalledKernels(
-          {
-            project: cfg.paths.project,
-            restartKernel: ctx.kernelPolicyOps?.restartRustKernel,
-            body: { ids: targets.all ? undefined : targets.ids, restart: body.restart !== false },
-          },
-          async (syncArgs) => {
-            const previous = structuredClone(ctx.routingConfig)
-            if (body.restart !== false) {
-              const nextRouting = targets.all
-                ? { ...ctx.routingConfig, inference: { ...ctx.routingConfig.inference, dataplane: parsed.value } }
-                : ctx.routingConfig
-              const dpIdentity = panelIdentity(req)
-              const bindSubscription =
-                !req.apiKeyKind && dpIdentity.role === 'admin' && !!dpIdentity.user && sameOriginPost(req, cfg.base_url)
-              for (const id of syncArgs.body.ids) {
-                const vm = getVm(cfg.paths.project, id)
-                const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
-                if (resolveKernelDataplane(desired, nextRouting) === 'crag' && isNativeNodeVm(desired)) {
-                  return json(res, 400, {
-                    ok: false,
-                    error: { code: 'remote_unsupported', message: 'CRAG 切核暂不支持 macOS 原生槽' },
-                  })
-                }
-              }
-              let switchAll = async () => {
-                // Publish every KVM grant before changing the inherited default or any slot policy.
-                for (const id of syncArgs.body.ids) {
-                  const vm = getVm(cfg.paths.project, id)
-                  const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
-                  await projectKvmCragSwitchLicense(vm, desired, previous, nextRouting)
-                }
-                if (targets.all) await persistRoutingPatch({ inference: nextRouting.inference })
-                const items = []
-                for (const id of syncArgs.body.ids) {
-                  const switched = await applySlotPolicyWithRuntimeLocked(
-                    id,
-                    targets.all ? {} : { dataplane: parsed.value },
-                    {
-                      maintenance: true,
-                      previousRouting: previous,
-                      cragLicenseProjected: true,
-                      releaseBinding: true,
-                      bindSubscription,
-                    },
-                  )
-                  items.push({
-                    id,
-                    ok: switched.ok,
-                    code: switched.code,
-                    error: switched.error,
-                    ...(switched.reclaim_pending && { reclaim_pending: true }),
-                    ...(switched.deferred_start && {
-                      deferred_start: true,
-                      deferred_reason: switched.deferred_reason || null,
-                      start_error: switched.start_error || null,
-                    }),
-                  })
-                }
-                const failed = items.filter((item) => !item.ok).length
-                return {
-                  ok: failed === 0,
-                  total: items.length,
-                  ok_count: items.length - failed,
-                  failed_count: failed,
-                  items,
-                }
-              }
-              for (const id of [...syncArgs.body.ids].reverse()) {
-                if (getVm(cfg.paths.project, id)?.status !== 'running') continue
-                const operation = switchAll
-                switchAll = () =>
-                  withSlotMaintenance({
-                    projectRoot: cfg.paths.project,
-                    id,
-                    watchdog: kernelSwitchWatchdog,
-                    poolScheduler: ctx.poolScheduler,
-                    operation,
-                  })
-              }
-              try {
-                const report = await switchAll()
-                return json(res, report.ok ? 200 : 503, panel.ok({ dataplane: parsed.value, ...report }))
-              } catch (error) {
-                ctx.routingConfig = previous
-                return json(res, 503, {
-                  ok: false,
-                  error: {
-                    code: error?.code === 'crag_license_projection_failed' ? error.code : 'dataplane_persist_failed',
-                    message: String(error?.message || error),
-                  },
-                })
-              }
-            }
-            try {
-              const nextRouting = targets.all
-                ? { ...previous, inference: { ...previous.inference, dataplane: parsed.value } }
-                : previous
-              const initialize = ctx.kernelPolicyOps?.initializeSlotSeedFiles || initializeSlotSeedFiles
-              for (const id of syncArgs.body.ids) {
-                const vm = getVm(cfg.paths.project, id)
-                if (!vm || isCodexVm(vm)) continue
-                const desired = targets.all ? vm : vmWithSlotPolicyPatch(vm, { dataplane: parsed.value })
-                if (resolveKernelDataplane(vm, previous) === resolveKernelDataplane(desired, nextRouting)) continue
-                if (checkCragLicense(cfg.paths.project, desired, nextRouting).ok)
-                  await initialize(cfg.paths.project, desired, slotHost(desired), { routing: nextRouting })
-              }
-            } catch {
-              return json(res, 503, {
-                ok: false,
-                error: { code: 'kernel_seed_failed', message: 'Claude Code 初始化配置生成或发布失败' },
-              })
-            }
-            try {
-              if (targets.all) {
-                await persistRoutingPatch({
-                  inference: {
-                    ...(ctx.routingConfig.inference || {}),
-                    dataplane: parsed.value,
-                  },
-                })
-              } else {
-                for (const id of syncArgs.body.ids) {
-                  persistSlotEnginePolicy(cfg.paths.project, id, { dataplane: parsed.value })
-                }
-              }
-            } catch (error) {
-              ctx.routingConfig = previous
-              return json(res, 503, {
-                ok: false,
-                error: { code: 'dataplane_persist_failed', message: String(error?.message || error) },
-              })
-            }
-            const report = await runKernelSync({ ...syncArgs, routingConfig: ctx.routingConfig })
-            return json(
-              res,
-              report.ok ? 200 : 503,
-              panel.ok({
-                dataplane: parsed.value,
-                ...report,
-              }),
-            )
-          },
-        )
-      }
-      if (req.method === 'POST' && p === '/api/panel/wrap-cli/crag-kernel') {
-        const raw = await readRawBody(req, 32 * 1024 * 1024)
-        const written = replaceCragKernelBinary(cfg.paths.project, raw)
-        if (!written.ok) {
-          return json(res, 400, { ok: false, error: { code: written.code, message: written.error } })
-        }
-        return json(res, 200, panel.ok(written))
       }
       if (req.method === 'POST' && p === '/api/panel/wrap-cli/make') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -6287,44 +6210,48 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/reset-fingerprint$/.test(p)) {
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
-        if (!fs.existsSync(vmPath)) {
-          return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-        }
-        let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-        const generated = assignComputerFingerprint(cfg.paths.project, vm, {
-          taken: takenFingerprintKeys(listVms(cfg.paths.project), { exceptId: id }),
+        return await withVmLock(vmPath, async () => {
+          if (!fs.existsSync(vmPath)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const generated = assignComputerFingerprint(cfg.paths.project, vm, {
+            taken: takenFingerprintKeys(listVms(cfg.paths.project), { exceptId: id }),
+          })
+          vm.timezone = generated.timezone
+          vm.locale = generated.locale
+          vm.fingerprint = applyGeneratedFingerprint({}, generated)
+          vm.updated_at = generated.reset_at
+          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
+          applyOfficialFingerprintToVm(vmPath, path.join(cfg.paths.project, 'vms', id, 'cli-home'))
+          try {
+            vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          } catch {}
+          return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
         })
-        vm.timezone = generated.timezone
-        vm.locale = generated.locale
-        vm.fingerprint = applyGeneratedFingerprint({}, generated)
-        vm.updated_at = generated.reset_at
-        atomicWriteJson(vmPath, vm, { mode: 0o600 })
-        writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
-        applyOfficialFingerprintToVm(vmPath, path.join(cfg.paths.project, 'vms', id, 'cli-home'))
-        try {
-          vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-        } catch {}
-        return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/reconcile-fingerprint$/.test(p)) {
         const id = p.split('/')[4]
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
-        if (!fs.existsSync(vmPath)) {
-          return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-        }
-        const result = applyOfficialFingerprintToVm(vmPath, officialCcHome(cfg.paths.project, id))
-        const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-        return json(
-          res,
-          200,
-          panel.ok({
-            vm_id: id,
-            ...result,
-            identity_source: vm.fingerprint?.identity_source || null,
-            has_official_user: !!vm.fingerprint?.official_user_id,
-            has_official_machine: !!vm.fingerprint?.official_machine_id,
-          }),
-        )
+        return await withVmLock(vmPath, async () => {
+          if (!fs.existsSync(vmPath)) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          const result = applyOfficialFingerprintToVm(vmPath, officialCcHome(cfg.paths.project, id))
+          const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          return json(
+            res,
+            200,
+            panel.ok({
+              vm_id: id,
+              ...result,
+              identity_source: vm.fingerprint?.identity_source || null,
+              has_official_user: !!vm.fingerprint?.official_user_id,
+              has_official_machine: !!vm.fingerprint?.official_machine_id,
+            }),
+          )
+        })
       }
 
       // GET /api/panel/vms/:id/health?range=24h|7d — request success / error buckets for the row detail.
@@ -6458,25 +6385,36 @@ export function createPanelHandler(ctx) {
             }
             timezone = synced.timezone
           }
-          // Only patch owned fields on the latest record, never an object held across geo/publication awaits.
-          vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-          const next = defaultSeedPolicy({ ...(vm.seed_policy || {}), ...patch })
-          const unsupported = slotHost(vm).native || isCodexVm(vm)
-          if (isCodexVm(vm) || (unsupported && isTelemetryEnabled(next))) {
+          // Only patch owned fields on the latest record under the shared VM lock,
+          // never an object held across geo/publication awaits or racing with PATCH/stop.
+          const persisted = await withVmLock(vmPath, () => {
+            if (!fs.existsSync(vmPath)) return { missing: true }
+            const latest = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+            const nextPolicy = defaultSeedPolicy({ ...(latest.seed_policy || {}), ...patch })
+            const isUnsupported = slotHost(latest).native || isCodexVm(latest)
+            if (isCodexVm(latest) || (isUnsupported && isTelemetryEnabled(nextPolicy))) {
+              return { unsupportedTelemetry: true }
+            }
+            if (timezone) {
+              latest.timezone = timezone
+              latest.timezone_source = hasTimezone ? 'manual' : 'proxy_geo'
+              if (latest.fingerprint && typeof latest.fingerprint === 'object') latest.fingerprint.timezone = timezone
+            }
+            if (locale) latest.locale = locale
+            latest.seed_policy = nextPolicy
+            latest.updated_at = new Date().toISOString()
+            atomicWriteJson(vmPath, latest, { mode: 0o600 })
+            return { vm: latest, next: nextPolicy, unsupported: isUnsupported }
+          })
+          if (persisted.missing) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          if (persisted.unsupportedTelemetry) {
             return json(res, 409, {
               ok: false,
               error: { code: 'telemetry_unsupported', message: '此槽不支持 VM 原生遥测' },
             })
           }
-          if (timezone) {
-            vm.timezone = timezone
-            vm.timezone_source = hasTimezone ? 'manual' : 'proxy_geo'
-            if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = timezone
-          }
-          if (locale) vm.locale = locale
-          vm.seed_policy = next
-          vm.updated_at = new Date().toISOString()
-          atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          vm = persisted.vm
+          const { next, unsupported } = persisted
           if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
             try {
               const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
@@ -7410,9 +7348,11 @@ export function createPanelHandler(ctx) {
         const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
         return await withVmLock(vmPath, async () => {
           if (!fs.existsSync(vmPath)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
-          const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-          const halt = await stopSlot(vm)
+          const initialVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const halt = await (ctx.kernelPolicyOps?.stopSlot || stopSlot)(initialVm)
           if (!halt.ok) return json(res, 500, { ok: false, error: { message: halt.error || 'runtime stop failed' } })
+          // Re-read latest vm.json after await so hot-path cooldown/credential writes during stop are never clobbered.
+          const vm = fs.existsSync(vmPath) ? JSON.parse(fs.readFileSync(vmPath, 'utf8')) : initialVm
           vm.status = 'stopped'
           migrateScheduleRecord(vm)
           applyScheduleOff(vm, true, { reason: 'stopped' })
@@ -8090,9 +8030,6 @@ export function createPanelHandler(ctx) {
         if (!data.ok) return json(res, 502, { ok: false, error: data.error, data })
         return json(res, 200, panel.ok(data))
       }
-      if (req.method === 'GET' && p === '/api/panel/oauth') {
-        return json(res, 200, panel.ok(await oauthStatusWithWorker()))
-      }
 
       // POST /api/panel/probe
       if (req.method === 'POST' && p === '/api/panel/probe') {
@@ -8176,7 +8113,6 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
-        const ident = panelIdentity(req)
         const bypass = url.searchParams.get('refresh') === '1'
         const payload = await getCacheRuntime().dashboard.getOrSetSWR(
           'panel',
@@ -8184,7 +8120,6 @@ export function createPanelHandler(ctx) {
             ep: 'usage',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
             project: cfg?.paths?.project || null,
-            role: ident.role,
           },
           () => panel.buildUsageAsync({ accountQuota, cfg, requestLog, bypass }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
@@ -8383,10 +8318,14 @@ export function createPanelHandler(ctx) {
             error: { code: 'invalid_range', message: 'since/until must be ISO times with since < until' },
           })
         }
-        const result = requestLog.repo.repriceRange({
+        const rangeArgs = {
           since: new Date(since).toISOString(),
           until: new Date(until).toISOString(),
-        })
+        }
+        const result =
+          typeof requestLog.repo.repriceRangeAsync === 'function'
+            ? await requestLog.repo.repriceRangeAsync(rangeArgs)
+            : requestLog.repo.repriceRange(rangeArgs)
         return json(res, 200, panel.ok(result))
       }
       // POST /api/panel/model-policy/sync-codex — ChatGPT GPT catalog via a Codex OAuth slot
@@ -8504,84 +8443,9 @@ export function createPanelHandler(ctx) {
       // PUT /api/panel/routing
       if (req.method === 'PUT' && p === '/api/panel/routing') {
         const body = await readBody(req, cfg.limits.max_body_bytes)
-        if (body?.compatibility) body.compatibility = canonicalPersonaCompat(body.compatibility)
-        const previousRoutingConfig = structuredClone(ctx.routingConfig)
-        try {
-          validateNotifyRoutingPatch(body)
-          if (body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')) {
-            validateOpenAIQuotaPatch(body.codex.quota)
-          }
-          validateInferenceWebsocketPatch(body)
-          validateGeminiRoutingPatch(body)
-          validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
-          validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
-          validateRedactionPatch(body)
-        } catch (error) {
-          if (error instanceof TypeError || error instanceof RangeError || error?.status === 400) {
-            return json(res, 400, {
-              ok: false,
-              error: {
-                type: 'invalid_request_error',
-                code: error.code || 'invalid_openai_quota',
-                message: error.message,
-              },
-            })
-          }
-          throw error
-        }
-        if (body && Object.prototype.hasOwnProperty.call(body, 'vm')) {
-          const checked = validateVmConfigPatch(body.vm)
-          if (!checked.ok) {
-            return json(res, 400, {
-              ok: false,
-              error: { type: 'invalid_request_error', code: 'invalid_vm_config', message: checked.error },
-            })
-          }
-        }
-        const personaProblems = [
-          ...panel.validatePersonaRoutingPatch(body),
-          ...validateInferenceRoutingPatch(body),
-          ...validateTelemetryRoutingPatch(body),
-        ]
-        if (personaProblems.length) {
-          return json(res, 400, {
-            ok: false,
-            error: {
-              type: 'invalid_request_error',
-              code: 'invalid_persona_template',
-              message: personaProblems.join('；'),
-              problems: personaProblems,
-            },
-          })
-        }
-        const engineRuntime = await prepareInheritedInferenceEngine(body)
-        if (!engineRuntime.ok) {
-          return json(res, 503, {
-            ok: false,
-            error: {
-              code: engineRuntime.code,
-              message: engineRuntime.error,
-              failed_vm: engineRuntime.failed_vm,
-            },
-          })
-        }
-        const { applied: appliedDuringSwitch, ...publicEngineRuntime } = engineRuntime
-        let applied
-        try {
-          applied = appliedDuringSwitch ?? (await persistRoutingPatch(body))
-        } catch (error) {
-          await restoreRoutingRuntime(previousRoutingConfig)
-          const status =
-            Number.isInteger(error?.status) && error.status >= 400 && error.status < 600 ? error.status : 503
-          return json(res, status, {
-            ok: false,
-            error: {
-              ...(status === 400 ? { type: 'invalid_request_error' } : {}),
-              code: error?.code || (status === 400 ? 'invalid_redaction_config' : 'routing_persist_failed'),
-              message: String(error?.message || error),
-            },
-          })
-        }
+        const result = await applyValidatedRoutingPatch(body)
+        if (!result.ok) return json(res, result.status, result.body)
+        const { applied, publicEngineRuntime } = result
         return json(
           res,
           200,
