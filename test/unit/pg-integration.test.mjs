@@ -26,7 +26,8 @@ import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
-import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
+import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { readAll, usagePoolEnabled, usageRead } from '../../src/lib/db/sqlite-pool.mjs'
 import { enqueueWrite, flushWrites } from '../../src/lib/db/write-behind.mjs'
 import { buildPgToolInvocation } from '../../src/lib/admin/backup-core.mjs'
@@ -245,6 +246,173 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
       )
       assert.equal(hourlyErrors, 1, 'client_aborted must not be counted as an error in dashboard rollup')
 
+      // 9b. Verify 015/016 migrations (idempotent re-run, indexes, dropped redundant indexes, new agg cols),
+      //     boundary `:00:00.001Z` zero-drop incremental aggregation, actual_cost NULL parity, and resetWatermarkBefore.
+      const reapplied = await applyPgMigrations(pool)
+      assert.deepEqual(reapplied, [], 'applyPgMigrations must be idempotent on second run')
+      const idxRows = (
+        await pool.query(
+          `SELECT c.relname AS indexname, i.indisvalid
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = current_schema()
+             AND c.relname IN (
+               'idx_usage_logs_session_created',
+               'idx_request_attempts_started_at',
+               'idx_udh_users_bucket',
+               'idx_udd_users_bucket',
+               'idx_udh_models_bucket'
+             )`,
+        )
+      ).rows
+      const idxMap = new Map(idxRows.map((r) => [r.indexname, Boolean(r.indisvalid)]))
+      assert.equal(
+        idxMap.get('idx_usage_logs_session_created'),
+        true,
+        '015 must create valid idx_usage_logs_session_created (indisvalid=true)',
+      )
+      assert.equal(
+        idxMap.get('idx_request_attempts_started_at'),
+        true,
+        '015 must create valid idx_request_attempts_started_at (indisvalid=true)',
+      )
+      assert.equal(idxMap.has('idx_udh_users_bucket'), false, '015 must drop redundant idx_udh_users_bucket')
+      assert.equal(idxMap.has('idx_udd_users_bucket'), false, '015 must drop redundant idx_udd_users_bucket')
+      assert.equal(idxMap.has('idx_udh_models_bucket'), false, '015 must drop redundant idx_udh_models_bucket')
+
+      // Insert a boundary row at :00:00.001Z in a historical UTC hour with 5m/1h cache tokens, TTFT, and actual_cost=NULL
+      const boundaryHour = '2026-05-10T10:00:00.000Z'
+      const boundaryTs = '2026-05-10T10:00:00.001Z'
+      const laterTs = '2026-05-10T11:30:00.000Z'
+      logs.insertSummary({
+        id: 'log_pg_boundary_1',
+        request_id: 'req_pg_boundary_1',
+        ts: boundaryTs,
+        model: 'claude-sonnet-4-5',
+        status: 200,
+        duration_ms: 350,
+        first_token_ms: 85,
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_creation_tokens: 300,
+        cache_creation_5m_tokens: 200,
+        cache_creation_1h_tokens: 100,
+        total_cost: 1.25,
+        actual_cost: null,
+        user_id: 'u_pg_1',
+        api_key_id: created.id,
+      })
+      logs.insertSummary({
+        id: 'log_pg_boundary_2',
+        request_id: 'req_pg_boundary_2',
+        ts: laterTs,
+        model: 'claude-sonnet-4-5',
+        status: 200,
+        duration_ms: 250,
+        first_token_ms: 65,
+        input_tokens: 50,
+        output_tokens: 25,
+        cache_creation_tokens: 60,
+        cache_creation_5m_tokens: 40,
+        cache_creation_1h_tokens: 20,
+        total_cost: 0.75,
+        actual_cost: 0.5,
+        user_id: 'u_pg_1',
+        api_key_id: created.id,
+      })
+      await resetWatermarkBefore(pool, '2026-05-10T12:15:00.000Z')
+      const incAgg = await runDashboardAggregation(pool, { fullBackfill: false })
+      assert.equal(incAgg.skipped, false)
+
+      const hBoundary = (
+        await pool.query(
+          `SELECT total_requests, cache_creation_5m_tokens, cache_creation_1h_tokens,
+                  total_ttft_ms, ttft_count, total_cost, actual_cost
+           FROM usage_dashboard_hourly
+           WHERE bucket_start = $1::timestamptz`,
+          [boundaryHour],
+        )
+      ).rows[0]
+      assert.ok(hBoundary, ':00:00.001Z boundary row must not be dropped by incremental aggregation')
+      assert.equal(Number(hBoundary.total_requests), 1)
+      assert.equal(Number(hBoundary.cache_creation_5m_tokens), 200)
+      assert.equal(Number(hBoundary.cache_creation_1h_tokens), 100)
+      assert.equal(Number(hBoundary.total_ttft_ms), 85)
+      assert.equal(Number(hBoundary.ttft_count), 1)
+      assert.equal(Number(hBoundary.total_cost), 1.25)
+      assert.equal(Number(hBoundary.actual_cost), 0, 'actual_cost NULL must sum to 0 (aligned with StatisticsRepo)')
+
+      const mBoundary = (
+        await pool.query(
+          `SELECT total_requests, cache_creation_5m_tokens, cache_creation_1h_tokens,
+                  total_ttft_ms, ttft_count, total_duration_ms, duration_count, actual_cost
+           FROM usage_dashboard_hourly_models
+           WHERE bucket_start = $1::timestamptz AND model = 'claude-sonnet-4-5'`,
+          [boundaryHour],
+        )
+      ).rows[0]
+      assert.equal(Number(mBoundary.total_requests), 1)
+      assert.equal(Number(mBoundary.cache_creation_5m_tokens), 200)
+      assert.equal(Number(mBoundary.cache_creation_1h_tokens), 100)
+      assert.equal(Number(mBoundary.total_ttft_ms), 85)
+      assert.equal(Number(mBoundary.ttft_count), 1)
+      assert.equal(Number(mBoundary.total_duration_ms), 350)
+      assert.equal(Number(mBoundary.duration_count), 1)
+      assert.equal(Number(mBoundary.actual_cost), 0)
+
+      // Invalid date input must NOT clear watermark
+      const wmBeforeInvalid = (
+        await pool.query('SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1')
+      ).rows[0]?.last_aggregated_at
+      const badRewind = await resetWatermarkBefore(pool, 'not-a-date')
+      assert.deepEqual(badRewind, { reset: false, watermark: '' })
+      const wmAfterInvalid = (
+        await pool.query('SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1')
+      ).rows[0]?.last_aggregated_at
+      assert.equal(wmAfterInvalid, wmBeforeInvalid, 'invalid timestamp must not reset watermark')
+
+      // Concurrent serialization: resetWatermarkBefore waits for the aggregator advisory lock
+      // so an in-flight aggregation pass cannot clobber the rewind.
+      const lockHolder = await pool.connect()
+      try {
+        await lockHolder.query("SELECT pg_advisory_lock(hashtext('vm2api_dashboard_aggregator_v1'))")
+        let rewindResolved = false
+        const concurrentRewind = resetWatermarkBefore(pool, boundaryTs).then((r) => {
+          rewindResolved = true
+          return r
+        })
+        await new Promise((r) => setTimeout(r, 60))
+        assert.equal(rewindResolved, false, 'resetWatermarkBefore must wait while aggregator holds advisory lock')
+        // Simulate in-flight aggregator finishing and advancing watermark before releasing lock
+        await lockHolder.query(
+          "UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = '2026-06-20T00:00:00.000Z', last_aggregated_id = 'late-row' WHERE id = 1",
+        )
+        await lockHolder.query("SELECT pg_advisory_unlock(hashtext('vm2api_dashboard_aggregator_v1'))")
+        const rwDone = await concurrentRewind
+        assert.equal(rwDone.reset, true)
+        const wmAfterConcurrent = (
+          await pool.query('SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1')
+        ).rows[0]?.last_aggregated_at
+        assert.equal(wmAfterConcurrent, boundaryTs, 'rewind must win after in-flight aggregation releases lock')
+      } finally {
+        await lockHolder.query("SELECT pg_advisory_unlock(hashtext('vm2api_dashboard_aggregator_v1'))").catch(() => {})
+        lockHolder.release()
+      }
+
+      // Simulate reprice of historical boundary row -> resetWatermarkBefore -> incremental re-agg picks up new cost
+      await pool.query("UPDATE usage_logs SET total_cost = 9.99 WHERE id = 'log_pg_boundary_1'")
+      await runDashboardAggregation(pool, { fullBackfill: false })
+      const hRepriced = (
+        await pool.query('SELECT total_cost FROM usage_dashboard_hourly WHERE bucket_start = $1::timestamptz', [
+          boundaryHour,
+        ])
+      ).rows[0]
+      assert.ok(
+        Math.abs(Number(hRepriced.total_cost) - 9.99) < 1e-6,
+        'resetWatermarkBefore must refresh repriced bucket',
+      )
+
       // 10. CacheClient falls back to PG LISTEN/NOTIFY when configured Redis is unreachable
       const fallbackCache = new MultiTierCacheClient({
         redisConfig: {
@@ -276,15 +444,82 @@ test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and 
       assert.ok(metrics.database.pg_dashboard_watermark?.last_aggregated_at)
       assert.ok(metrics.cache)
 
-      // 12. PG tool invocation helper strips password from URI and passes via PGPASSWORD env
-      const inv = buildPgToolInvocation('postgresql://vm2api:s%40cret%2Fpw@127.0.0.1:5432/vm2api?sslmode=disable')
+      // 12. PG tool invocation helper strips password from URI and encodes query spaces as %20 for libpq
+      const inv = buildPgToolInvocation(
+        'postgresql://vm2api:s%40cret%2Fpw@127.0.0.1:5432/vm2api?sslmode=disable&options=-c+search_path%3Dtest_s',
+      )
       assert.equal(inv.env.PGPASSWORD, 's@cret/pw')
       assert.doesNotMatch(inv.uri, /s%40cret/)
       assert.doesNotMatch(inv.uri, /s@cret/)
+      assert.match(inv.uri, /options=-c%20search_path%3Dtest_s/)
+      assert.doesNotMatch(inv.uri, /\+search_path/)
     } finally {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 })
       } catch {}
+    }
+  })
+})
+
+test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by an interrupted _notx migration', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpMigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-invalid-idx-'))
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      // 1. Copy migrations 001..014 and apply them first
+      for (const f of fs.readdirSync(PG_MIGRATIONS_DIR).sort()) {
+        if (/^\d+.*\.sql$/.test(f) && Number(f.split('_')[0]) < 15) {
+          fs.copyFileSync(path.join(PG_MIGRATIONS_DIR, f), path.join(tmpMigDir, f))
+        }
+      }
+      await applyPgMigrations(pool, { migrationsDir: tmpMigDir })
+
+      // 2. Insert duplicate (session_id, created_at) rows and run a failing CREATE UNIQUE INDEX CONCURRENTLY
+      //    so PostgreSQL natively leaves behind an INVALID index named idx_usage_logs_session_created.
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, session_id, created_at)
+         VALUES ('dup_1', 'r_dup_1', 'sess_dup', '2026-06-01T00:00:00.000Z'),
+                ('dup_2', 'r_dup_2', 'sess_dup', '2026-06-01T00:00:00.000Z')`,
+      )
+      await assert.rejects(
+        pool.query(
+          `CREATE UNIQUE INDEX CONCURRENTLY idx_usage_logs_session_created
+           ON usage_logs (session_id, created_at) WHERE session_id IS NOT NULL`,
+        ),
+        /unique/i,
+      )
+
+      const invalidRow = (
+        await pool.query(
+          `SELECT i.indisvalid
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = current_schema() AND c.relname = 'idx_usage_logs_session_created'`,
+        )
+      ).rows[0]
+      assert.equal(invalidRow?.indisvalid, false, 'precondition: PG must leave an INVALID index after failure')
+
+      // 3. Running applyPgMigrations with full migrations (015 + 016) must drop the INVALID index,
+      //    rebuild it validly, and record 015 in schema_migrations.
+      const newlyApplied = await applyPgMigrations(pool)
+      assert.ok(newlyApplied.includes('015_pg_perf_indexes_notx.sql'))
+
+      const validRow = (
+        await pool.query(
+          `SELECT i.indisvalid
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = current_schema() AND c.relname = 'idx_usage_logs_session_created'`,
+        )
+      ).rows[0]
+      assert.equal(validRow?.indisvalid, true, '015 runner must rebuild INVALID concurrent index to indisvalid=true')
+    } finally {
+      await pool.end()
+      fs.rmSync(tmpMigDir, { recursive: true, force: true })
     }
   })
 })

@@ -15,7 +15,6 @@ export function useLocalProxyLabelOpts(
   const revealNode = me.data?.role === 'admin' || me.data?.role === 'super'
   const nodes = useQuery({
     ...clusterNodesQueryOptions(),
-    refetchInterval: false,
     enabled: revealNode && !!nodeId,
   })
   if (!revealNode) return { revealNode: false }

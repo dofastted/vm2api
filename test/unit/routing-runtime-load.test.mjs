@@ -8,6 +8,7 @@ import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
 import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
+import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 
 function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
@@ -896,4 +897,221 @@ test('persistRoutingPatch merges and normalizes batch_group and loadRoutingConfi
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('applyRoutingOpenAIQuota and legacy OpenAI migration read disk VM without persisting CodexRuntimeStore overlay (m2)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-codex-overlay-'))
+  const vmsDir = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  const vmFile = path.join(vmsDir, 'vm-codex-m2.json')
+  fs.mkdirSync(vmsDir, { recursive: true })
+  const diskVm = {
+    id: 'vm-codex-m2',
+    name: 'codex-m2',
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    status: 'running',
+    refresh_error: 'disk_refresh_err',
+    codex: {
+      email: 'disk@example.com',
+      plan_type: 'plus',
+      refresh_error: 'disk_refresh_err',
+      refresh_error_at: '2026-01-01T00:00:00.000Z',
+    },
+    policy: { maxConcurrency: 2, maxRpm: 0, maxSessions: 0 },
+  }
+  fs.writeFileSync(vmFile, JSON.stringify(diskVm, null, 2))
+  fs.writeFileSync(routingFile, JSON.stringify({ codex: {} }))
+
+  const runtimeRecord = {
+    vm_id: 'vm-codex-m2',
+    email: 'runtime-overlay@example.com',
+    plan_type: 'pro',
+    refresh_error: null,
+    refresh_error_at: null,
+    extra: {
+      codex_5h_used_percent: 42,
+      codex_7d_used_percent: 15,
+    },
+    used_5h_pct: 42,
+    used_7d_pct: 15,
+    usage_updated_at: '2026-02-01T00:00:00.000Z',
+    updated_at: '2026-02-01T00:00:00.000Z',
+  }
+  setActiveCodexRuntimeStore({
+    mergeVm(vm) {
+      return vm?.id === 'vm-codex-m2' ? mergeCodexRuntimeIntoVm(vm, runtimeRecord) : vm
+    },
+  })
+
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig: { codex: { quota: { max_concurrency: 5, max_rpm: 30, max_sessions: 4 } } },
+    })
+
+    // 1. Legacy migration via loadRoutingConfig (routing.json lacks codex.quota)
+    runtime.loadRoutingConfig()
+    let saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+
+    // 2. applyRoutingOpenAIQuota updates policy without leaking runtime overlay into vm.json
+    const applied = runtime.applyRoutingOpenAIQuota({ max_concurrency: 5, max_rpm: 30, max_sessions: 4 })
+    assert.equal(applied.concurrency, 1)
+    assert.equal(applied.rpm, 1)
+    assert.equal(applied.sessions, 1)
+    saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.policy.maxConcurrency, 5)
+    assert.equal(saved.policy.maxRpm, 30)
+    assert.equal(saved.policy.maxSessions, 4)
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+  } finally {
+    setActiveCodexRuntimeStore(null)
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and avoids mutating live routingConfig on failure', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-p4-queue-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { sticky: { enabled: true }, gemini: { pool: { circuit_failure_threshold: 3 } } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+
+  let releaseFirstGemini = null
+  const firstGeminiGate = new Promise((resolve) => {
+    releaseFirstGemini = resolve
+  })
+  const hostCalls = []
+
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+    callGeminiHost: async (op, payload) => {
+      hostCalls.push({ op, threshold: payload?.policy?.pool?.circuit_failure_threshold })
+      if (hostCalls.length === 1) await firstGeminiGate
+      return { shards_updated: 1, shards_total: 1 }
+    },
+  })
+
+  // Launch two concurrent patches: first awaits callGeminiHost while second touches sticky
+  const p1 = runtime.persistRoutingPatch({ gemini: { pool: { circuit_failure_threshold: 7 } } })
+  const p2 = runtime.persistRoutingPatch({ sticky: { enabled: false } })
+  await new Promise((r) => setTimeout(r, 15))
+  // Second patch must still be queued behind first patch
+  assert.equal(routingConfig.sticky.enabled, true, 'concurrent patch #2 must not interleave before patch #1 finishes')
+  releaseFirstGemini()
+  await Promise.all([p1, p2])
+
+  // Both patches preserved cleanly on disk and in live routingConfig
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  assert.equal(saved.gemini.pool.circuit_failure_threshold, 7)
+  assert.equal(saved.sticky.enabled, false)
+  assert.equal(routingConfig.gemini.pool.circuit_failure_threshold, 7)
+  assert.equal(routingConfig.sticky.enabled, false)
+
+  // Failed persistence (invalid path target = directory) must leave live routingConfig completely untouched
+  const badDirPath = path.join(root, 'is-a-directory')
+  fs.mkdirSync(badDirPath)
+  const snapshotBefore = structuredClone(routingConfig)
+  const failingRuntime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: badDirPath,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  await assert.rejects(failingRuntime.persistRoutingPatch({ sticky: { enabled: true } }))
+  assert.deepEqual(routingConfig, snapshotBefore, 'failed disk persist must not half-mutate ctx.routingConfig')
+
+  // Production `setRoutingConfig` replacement branch (matches server.mjs:485) + queue recovery:
+  // when queued patch #1 rejects, queued patch #2 must still run and atomically replace liveRef.
+  const prodFile = path.join(root, 'routing-prod.json')
+  let liveRef = { sticky: { enabled: true }, logging: { mode: 'normal', retain_days: 7 } }
+  fs.writeFileSync(prodFile, JSON.stringify(liveRef))
+  const initialRef = liveRef
+  const prodRuntime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: prodFile,
+    getRoutingConfig: () => liveRef,
+    setRoutingConfig: (next) => {
+      liveRef = next
+    },
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const badPatch = prodRuntime.persistRoutingPatch({ logging: { mode: 'invalid_mode' } })
+  const goodPatch = prodRuntime.persistRoutingPatch({ sticky: { enabled: false } })
+  await assert.rejects(badPatch, /logging\.mode/)
+  await goodPatch
+  assert.notEqual(liveRef, initialRef, 'setRoutingConfig branch must replace liveRef with new snapshot')
+  assert.equal(liveRef.sticky.enabled, false, 'patch #2 must succeed after patch #1 rejects')
+  assert.equal(liveRef.logging.mode, 'normal', 'rejected patch #1 must not leak into subsequent patch')
+  assert.equal(JSON.parse(fs.readFileSync(prodFile, 'utf8')).sticky.enabled, false)
+})
+
+test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine is postgres', async (t) => {
+  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-pg2-init-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const quota = new AccountQuota({ db })
+  const origEngine = db.engine
+  let attemptsCleanupRan = false
+  const origPrepare = db.prepare.bind(db)
+  db.prepare = (sql) => {
+    const stmt = origPrepare(sql)
+    if (String(sql).includes('DELETE FROM request_attempts WHERE started_at < ?')) {
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = (...args) => {
+        attemptsCleanupRan = true
+        return origRun(...args)
+      }
+    }
+    return stmt
+  }
+  const ctx = {
+    cfg: { paths: { project: root } },
+    routingConfig: { logging: { retain_days: 7 } },
+    accountQuota: quota,
+  }
+  const runtime = createRoutingRuntime(ctx)
+  t.after(async () => {
+    db.engine = origEngine
+    ctx.poolScheduler?.stopMaintenance()
+    await ctx.poolScheduler?.maintenanceFlight
+    closeDatabase()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // Under PG engine: initPoolRuntime must NOT execute sync DELETE FROM request_attempts
+  getDb().engine = 'postgres'
+  runtime.initPoolRuntime()
+  assert.equal(attemptsCleanupRan, false, 'PG mode must skip blocking startup attemptsRepo.cleanup')
+
+  // Under SQLite engine: startup cleanup still runs
+  getDb().engine = 'sqlite'
+  runtime.initPoolRuntime()
+  assert.equal(attemptsCleanupRan, true, 'SQLite mode retains startup attemptsRepo.cleanup')
 })

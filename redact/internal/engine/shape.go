@@ -198,31 +198,6 @@ func restoreShapes(s string, put map[string]int) string {
 	return s
 }
 
-// shapeTail is how much of the end of s may be the start of a made-up
-// key, which the next piece of a stream goes on with: the longest end of s
-// that one of them starts with, after the last whole one in s. A key that
-// ends as one starts (…sqZs, sk_…) has come whole, and is put back whole.
-func shapeTail(s string) int {
-	cur().mu.RLock()
-	defer cur().mu.RUnlock()
-	whole := 0
-	for f := range cur().shapes {
-		if i := strings.LastIndex(s, f); i >= 0 {
-			whole = max(whole, i+len(f))
-		}
-	}
-	best := 0
-	for f := range cur().shapes {
-		for k := min(len(f)-1, len(s)-whole); k > best; k-- {
-			if strings.HasSuffix(s, f[:k]) {
-				best = k
-				break
-			}
-		}
-	}
-	return best
-}
-
 // hasShapes says some made-up key is in b. With none made, as while
 // Options.Shape is off, a whole reply isn't copied to find out.
 func hasShapes(b []byte) bool {

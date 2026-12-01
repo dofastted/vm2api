@@ -290,9 +290,13 @@ export class StatisticsRepo {
         acc.output_tokens += num(row.output_tokens)
         acc.cache_read_tokens += cacheRead
         acc.cache_creation_tokens += cacheCreation
+        acc.cache_creation_5m_tokens += num(row.cache_creation_5m_tokens)
+        acc.cache_creation_1h_tokens += num(row.cache_creation_1h_tokens)
         acc.prompt_tokens += input + cacheRead + cacheCreation
         acc.total_duration_ms += num(row.total_duration_ms)
         acc.duration_count += num(row.duration_count)
+        acc.total_ttft_ms += num(row.total_ttft_ms)
+        acc.ttft_count += num(row.ttft_count)
       }
       const addTail = (row) => {
         if (!row) return
@@ -325,8 +329,12 @@ export class StatisticsRepo {
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                    COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                   COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+                   COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                    COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
-                   COALESCE(SUM(duration_count), 0) AS duration_count
+                   COALESCE(SUM(duration_count), 0) AS duration_count,
+                   COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+                   COALESCE(SUM(ttft_count), 0) AS ttft_count
             FROM usage_dashboard_daily
             WHERE bucket_date >= ?::date AND bucket_date < ?::date
           `)
@@ -344,8 +352,12 @@ export class StatisticsRepo {
                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                 COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+                 COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                  COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
-                 COALESCE(SUM(duration_count), 0) AS duration_count
+                 COALESCE(SUM(duration_count), 0) AS duration_count,
+                 COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+                 COALESCE(SUM(ttft_count), 0) AS ttft_count
           FROM usage_dashboard_hourly
           WHERE bucket_start >= ?::timestamptz AND bucket_start < ?::timestamptz
         `)
@@ -436,8 +448,14 @@ export class StatisticsRepo {
                COALESCE(SUM(output_tokens), 0) AS output_tokens,
                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+               COALESCE(SUM(cache_creation_5m_tokens), 0) AS cache_creation_5m_tokens,
+               COALESCE(SUM(cache_creation_1h_tokens), 0) AS cache_creation_1h_tokens,
                COALESCE(SUM(total_cost), 0) AS cost,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
+               COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms,
+               COALESCE(SUM(duration_count), 0) AS duration_count,
+               COALESCE(SUM(total_ttft_ms), 0) AS total_ttft_ms,
+               COALESCE(SUM(ttft_count), 0) AS ttft_count
         FROM usage_dashboard_hourly_models
         WHERE bucket_start >= ?::timestamptz AND bucket_start < ?::timestamptz
         GROUP BY 1
@@ -515,9 +533,15 @@ export class StatisticsRepo {
         cur.output_tokens += num(row.output_tokens)
         cur.cache_read_tokens += cacheRead
         cur.cache_creation_tokens += cacheCreation
+        cur.cache_creation_5m_tokens += num(row.cache_creation_5m_tokens)
+        cur.cache_creation_1h_tokens += num(row.cache_creation_1h_tokens)
         cur.prompt_tokens += input + cacheRead + cacheCreation
         cur.cost += num(row.cost)
         cur.actual_cost += num(row.actual_cost)
+        cur.total_duration_ms += num(row.total_duration_ms)
+        cur.duration_count += num(row.duration_count)
+        cur.total_ttft_ms += num(row.total_ttft_ms)
+        cur.ttft_count += num(row.ttft_count)
       }
 
       for (const row of tailRows) {

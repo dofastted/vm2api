@@ -13,6 +13,7 @@ import { carryOAuthAttempt } from './guest-oauth-helper.mjs'
 
 export const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 export const SESSION_TTL_MS = 30 * 60 * 1000
+export const MAX_OAUTH_SESSIONS = 1000
 
 export const OAUTH_FLAVORS = Object.freeze({
   cai: {
@@ -128,6 +129,11 @@ export function generateAuthUrl({ vmId, proxyUrl, flavor } = {}) {
   const codeChallenge = generateCodeChallenge(codeVerifier)
   const sessionId = generateSessionId()
   const createdAt = Date.now()
+  while (sessions.size >= MAX_OAUTH_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
   sessions.set(sessionId, {
     state,
     codeVerifier,
@@ -173,7 +179,6 @@ async function exchangeCodeForToken(authCode, codeVerifier, state, session, opti
     ...options,
   })
 }
-
 
 /**
  * The helper already ran the README's post-token sequence (profile → eval →

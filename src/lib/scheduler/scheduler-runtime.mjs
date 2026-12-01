@@ -55,12 +55,22 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
-import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import {
+  indexAccountModelCatalog,
+  resolveGeminiModelAlias,
+  resolveUpstreamModel,
+  stripAntigravityPrefix,
+} from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
-import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
+import {
+  getGeminiPolicyAliasMap,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from '../protocol/gemini-model-policy.mjs'
 import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
 import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
@@ -378,21 +388,13 @@ function extractQuotaPctsForVm(vm, acct, now) {
   return { u5, u7 }
 }
 
-function parseTempUnschedulableUntilMs(vm) {
-  const raw = vm?.temp_unschedulable_until ?? vm?.claude?.temp_unschedulable_until
-  if (raw == null || raw === '') return null
-  const asNum = Number(raw)
-  if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum)
-  const parsed = Date.parse(String(raw))
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
-}
-
 function tempUnschedulableState(vm, now = Date.now()) {
-  const untilMs = parseTempUnschedulableUntilMs(vm)
-  const reasonRaw = vm?.temp_unschedulable_reason ?? vm?.claude?.temp_unschedulable_reason ?? null
-  const reason = reasonRaw != null && String(reasonRaw).trim() ? String(reasonRaw).trim() : null
-  const active = untilMs != null && untilMs > now
-  return { active, untilMs: active ? untilMs : null, reason }
+  const park = readVmTempPark(vm, { now })
+  return {
+    active: park.active,
+    untilMs: park.active ? park.until : null,
+    reason: park.reason,
+  }
 }
 
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */
@@ -576,7 +578,10 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
       allowUnprefixedNonGemini: allowUnprefixedGemini3p,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(cleaned) ? resolveGeminiDefaultEffort(cleaned) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(cleaned, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     })
   ) {
     return true
@@ -1341,6 +1346,8 @@ export class SchedulerRuntime {
       return {
         node_key: key,
         schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        permanent_unschedulable: Boolean(node.permanent_unschedulable),
+        permanent_reason: node.permanent_reason || null,
         unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
         in_cooldown: inCooldown,
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
@@ -3302,7 +3309,10 @@ export class SchedulerRuntime {
       allowUnprefixedNonGemini: true,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     }) || { publicId: model, upstreamModel: model }
     return evaluateGeminiQuota(env.account, resolved)
   }
@@ -3401,8 +3411,9 @@ export class SchedulerRuntime {
 
   #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
     const model = String(params.model || '').trim()
+    const dispatchModel = resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() })
     const protocol = String(params.protocol || '').trim()
-    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(model, protocol)
+    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(dispatchModel, protocol)
     const nodeTypes = params.nodeTypes || params.node_types || null
     const poolAccess = params.poolAccess || params.pool_access || null
     const apiKeyRecord = params.apiKeyRecord || params.api_key_record || null
@@ -3507,7 +3518,7 @@ export class SchedulerRuntime {
       origin_pool_id: originPoolId,
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
-      model,
+      model: dispatchModel,
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),

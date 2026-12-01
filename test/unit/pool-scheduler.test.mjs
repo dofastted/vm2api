@@ -654,8 +654,13 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   assert.ok(upsertCall, 'PG vm-db-sync must use async UNNEST upsert')
   assert.deepEqual(upsertCall.params[0], ['vm-01'], 'must only upsert the single changed vmId')
   assert.deepEqual(upsertCall.params[1], ['vm-01-updated'])
-  assert.equal(upsertCall.params[7][0], null, 'access_token column must stay null')
-  const storedJson = JSON.parse(upsertCall.params[18][0])
+  assert.equal(
+    /access_token|refresh_token|session_key/i.test(upsertCall.sql),
+    false,
+    'dead token columns must not be written by PG UNNEST',
+  )
+  assert.equal(upsertCall.params.length, 21)
+  const storedJson = JSON.parse(upsertCall.params[15][0])
   assert.equal(storedJson.claude.access_token, undefined, 'vm_json must strip credential secrets')
   assert.equal(storedJson.claude.has_access, true)
 

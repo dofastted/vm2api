@@ -5,18 +5,21 @@ import {
   normalizeGeminiOutboundPrompt,
 } from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
+import { DEFAULT_GEMINI_EFFORT } from '../../src/lib/protocol/gemini-model-policy.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
   SKIP_THOUGHT_SIGNATURE,
   buildGeminiRequest,
+  buildThinkingConfig,
   classifyGeminiCapabilities,
   createGeminiCollector,
   createGeminiEventDecoder,
   createGeminiProtocolStreamEncoder,
   createGeminiRestoreTransform,
   createSseFrameSplitter,
+  escapeLeadingCliSlashCommands,
   escapeNativeTuiSlashes,
   formatGeminiProtocolError,
   formatGeminiProtocolStreamError,
@@ -43,6 +46,39 @@ import {
   unsignedToolCallId,
   validateAntigravityTargetAdmission,
 } from '../../src/lib/protocol/gemini-convert.mjs'
+
+test('R7 duplicate exact tool result cannot steal another same-name call', () => {
+  for (const withName of [true, false]) {
+    const ir = parseInboundToGemini('openai-chat', {
+      model: 'gemini-4-hydrogen',
+      messages: [
+        { role: 'user', content: 'lookup both' },
+        {
+          role: 'assistant',
+          tool_calls: [
+            { id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{"q":1}' } },
+            { id: 'c2', type: 'function', function: { name: 'lookup', arguments: '{"q":2}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c1', ...(withName ? { name: 'lookup' } : {}), content: 'A' },
+        { role: 'tool', tool_call_id: 'c1', ...(withName ? { name: 'lookup' } : {}), content: 'A-duplicate' },
+        { role: 'tool', tool_call_id: 'c2', ...(withName ? { name: 'lookup' } : {}), content: 'B-real' },
+      ],
+    })
+    const results = ir.messages.flatMap((m) => m.parts).filter((p) => p.kind === 'tool_result')
+    assert.equal(results.find((p) => p.callId === 'c2')?.text, 'B-real', 'IR c2 keeps its actual result')
+    for (const target of ['gemini', 'antigravity']) {
+      const wire = buildGeminiRequest(ir, { target })
+      const responses = wire.contents
+        .flatMap((m) => m.parts)
+        .filter((p) => p.functionResponse)
+        .map((p) => p.functionResponse)
+      assert.equal(responses.filter((p) => p.id === 'c2').length, 1)
+      assert.match(JSON.stringify(responses.find((p) => p.id === 'c2')), /B-real/)
+      assert.doesNotMatch(JSON.stringify(responses.find((p) => p.id === 'c2')), /A-duplicate/)
+    }
+  }
+})
 
 test('geminiCamelCase converts proto keys while preserving caller-owned payloads', () => {
   const input = {
@@ -2195,10 +2231,11 @@ test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh 
     assert.equal(envelope.body.generationConfig.thinkingConfig.thinkingLevel, c.thinkingLevel)
   }
 
-  // Untiered catalog preserves gemini-4-neon-xhigh while still clamping non-xhigh families (e.g. carbon).
+  // Untiered catalog resolves canonical publicId while preserving resolvedEffort (and clamping non-xhigh families).
   const untieredNeon = resolveUpstreamModel('gemini-4-neon-xhigh[1m]', ['gemini-4-neon'])
   assert.equal(untieredNeon.upstreamModel, 'gemini-4-neon')
-  assert.equal(untieredNeon.publicId, 'gemini-4-neon-xhigh')
+  assert.equal(untieredNeon.publicId, 'gemini-4-neon')
+  assert.equal(untieredNeon.resolvedEffort, 'xhigh')
 
   const untieredNeonBare = resolveUpstreamModel('gemini-4-neon', ['gemini-4-neon'], { requestedEffort: 'xhigh' })
   assert.equal(untieredNeonBare.upstreamModel, 'gemini-4-neon')
@@ -2220,7 +2257,8 @@ test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh 
 
   const untieredCarbon = resolveUpstreamModel('gemini-4-carbon-xhigh[1m]', ['gemini-4-carbon'])
   assert.equal(untieredCarbon.upstreamModel, 'gemini-4-carbon')
-  assert.equal(untieredCarbon.publicId, 'gemini-4-carbon-high')
+  assert.equal(untieredCarbon.publicId, 'gemini-4-carbon')
+  assert.equal(untieredCarbon.resolvedEffort, 'xhigh')
 
   const carbonIr = parseInboundToGemini('anthropic', {
     model: 'gemini-4-carbon',
@@ -2612,15 +2650,22 @@ test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforce
   })
   assert.deepEqual(anthCanon.body.messages[0].content, [{ type: 'text', text: mdText }])
 
-  // 2. Decoded text MUST still be enforced by Antigravity 190,000-byte single-turn text gate (no bypass)
+  // 2. Decoded text obeys effective prompt_overflow_policy:
+  //    - default `truncate` delegates >190,000B to CRAGGemini layered truncation while enforcing the 4 MiB OOM cap
+  //    - explicit `reject` still enforces the 190,000-byte single-turn text gate (no bypass)
   const overTurnLimitB64 = Buffer.from('a'.repeat(MAX_ANTIGRAVITY_TURN_TEXT_BYTES + 1), 'utf8').toString('base64')
   const overTurnBody = {
     model: 'gemini-4-hydrogen',
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: overTurnLimitB64 } }] }],
   }
   const overTurnIr = parseInboundToGemini('gemini', overTurnBody)
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', overTurnBody, { ir: overTurnIr }))
   assert.throws(
-    () => validateAntigravityTargetAdmission('gemini', overTurnBody, { ir: overTurnIr }),
+    () =>
+      validateAntigravityTargetAdmission('gemini', overTurnBody, {
+        ir: overTurnIr,
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
   )
 
@@ -2698,4 +2743,942 @@ test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforce
     validateAntigravityTargetAdmission('gemini', imgBody, { ir: imgIr })
     assert.deepEqual(imgIr.messages[0].parts, [{ kind: 'image', mediaType: mimeType, data: pngB64 }])
   }
+})
+
+test('ACP 190K truncation alignment, K2 FIFO unconsumedByName + scoped continuationBinding, and K4 SSE RPC details/rawPayload', async () => {
+  const { mapCragWorkerError } = await import('../../src/lib/gemini/direct-client.mjs')
+
+  // 1. Default `truncate` allows >190KB (for CRAGGemini layered truncation) but still enforces 4 MiB OOM cap
+  const body200k = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'x'.repeat(200_000) }] }],
+  }
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', body200k))
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('gemini', body200k, {
+        targetProtocolCapabilities: { prompt_overflow_policy: 'reject', max_acp_prompt_text_bytes: 190_000 },
+      }),
+    (err) =>
+      err?.status === 400 && err?.details?.reason === 'prompt_part_too_long' && err?.details?.policy === 'reject',
+  )
+  const bodyOver4MiB = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'y'.repeat(4 * 1024 * 1024 + 1) }] }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('gemini', bodyOver4MiB),
+    (err) =>
+      err?.status === 400 && err?.details?.reason === 'prompt_part_too_long' && err?.details?.policy === 'truncate',
+  )
+
+  // 2. K2: Gemini parallel same-name tool_results with mismatched synthetic IDs rewrite FIFO to actual call IDs
+  const fifoBody = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read two files' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'fc_real_1', name: 'read_file', args: { path: 'a.txt' } } },
+          { functionCall: { id: 'fc_real_2', name: 'read_file', args: { path: 'b.txt' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: 'wrong_synthetic_1', name: 'read_file', response: { content: 'A' } } },
+          { functionResponse: { id: 'wrong_synthetic_2', name: 'read_file', response: { content: 'B' } } },
+        ],
+      },
+    ],
+  }
+  const fifoIr = parseInboundToGemini('gemini', fifoBody)
+  validateAntigravityTargetAdmission('gemini', fifoBody, { ir: fifoIr })
+  const toolResults = fifoIr.messages[2].parts.filter((p) => p.kind === 'tool_result')
+  assert.deepEqual(
+    toolResults.map((p) => p.callId),
+    ['fc_real_1', 'fc_real_2'],
+  )
+
+  // 3. K2: continuationBinding orphan exemption is scoped to continuationBinding.accountId === targetAccountId
+  const orphanToolResultBody = {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_suspended_1', content: 'done' }] }],
+  }
+  const binding = { accountId: 'env-a', conversationId: 'conv_1', sessionId: 'sess_1' }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', orphanToolResultBody, {
+      continuationBinding: binding,
+      targetAccountId: 'env-a',
+    }),
+  )
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('anthropic', orphanToolResultBody, {
+        continuationBinding: binding,
+        targetAccountId: 'env-b',
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
+  )
+
+  // 4. K4: parseGeminiSseFrame preserves rawPayload and parses Google RPC array details[].metadata.{retryable,failoverable}
+  const rpcCancelledFrame = `data: ${JSON.stringify({
+    error: {
+      code: 499,
+      status: 'CANCELLED',
+      message: 'Turn cancelled by client',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'cancelled',
+          metadata: { retryable: 'false', failoverable: 'false' },
+        },
+      ],
+    },
+  })}\n\n`
+  const parsedSse = parseGeminiSseFrame(rpcCancelledFrame)
+  assert.equal(parsedSse.kind, 'error')
+  assert.equal(parsedSse.reason, 'cancelled')
+  assert.equal(parsedSse.retryable, false)
+  assert.equal(parsedSse.failoverable, false)
+  assert.ok(parsedSse.rawPayload && typeof parsedSse.rawPayload === 'object')
+  const mappedCancelled = mapCragWorkerError(parsedSse.status, parsedSse.rawPayload)
+  assert.equal(mappedCancelled.status, 499)
+  assert.equal(mappedCancelled.code, 'gemini_inference_cancelled')
+  assert.equal(mappedCancelled.retryable, false)
+  assert.equal(mappedCancelled.failoverable, false)
+})
+
+test('adaptive thinking omits hardcoded medium effort and respects injected defaultEffort & thinkingDisabled across protocols', () => {
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+
+  // 1. Anthropic `thinking: { type: 'adaptive' }` without `output_config.effort` leaves `effort: ''` so runtime default takes effect.
+  const adaptiveNoEffort = parseInboundToGemini('anthropic', {
+    model: 'gemini-3-flash',
+    max_tokens: 1024,
+    thinking: { type: 'adaptive' },
+    messages: [{ role: 'user', content: 'Explain concisely' }],
+  })
+  assert.equal(adaptiveNoEffort.thinking?.enabled, true)
+  assert.equal(adaptiveNoEffort.thinking?.disabled, false)
+  assert.equal(adaptiveNoEffort.thinking?.effort, '')
+  assert.equal(adaptiveNoEffort.thinkingDisabled, false)
+  assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash'), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+  assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash', { defaultEffort: 'minimal' }), {
+    includeThoughts: true,
+    thinkingLevel: 'minimal',
+  })
+  assert.deepEqual(
+    buildGeminiRequest(adaptiveNoEffort, { target: 'antigravity', includeThinkingConfig: true }).generationConfig
+      .thinkingConfig,
+    { includeThoughts: true, thinkingLevel: 'low' },
+  )
+
+  // Explicit `output_config.effort` still takes precedence over runtime default.
+  const adaptiveHigh = parseInboundToGemini('anthropic', {
+    model: 'gemini-3-flash',
+    max_tokens: 1024,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'Explain deeply' }],
+  })
+  assert.equal(adaptiveHigh.thinking?.effort, 'high')
+  assert.deepEqual(buildThinkingConfig(adaptiveHigh, 'gemini-3-flash', { defaultEffort: 'low' }), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+
+  // 2. OpenAI Chat `thinking: { type: 'adaptive' }` without effort leaves `effort: ''`.
+  const chatAdaptive = parseInboundToGemini('openai-chat', {
+    model: 'gemini-3-flash',
+    thinking: { type: 'adaptive' },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(chatAdaptive.thinking?.enabled, true)
+  assert.equal(chatAdaptive.thinking?.effort, '')
+  assert.equal(chatAdaptive.thinkingDisabled, false)
+  assert.deepEqual(buildThinkingConfig(chatAdaptive, 'gemini-3-flash', { defaultEffort: 'low' }), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+
+  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to `low`.
+  const bareIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-3-flash',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'off' }), null)
+  assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'auto' }), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+  assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'high' }), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+  assert.equal(buildThinkingConfig(bareIr, 'gemini-3.1-flash-image', { defaultEffort: 'low' }), null)
+
+  // 4. `thinkingDisabled: true` accuracy across all disabled inputs.
+  const disabledCases = [
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        thinking: { type: 'disabled' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        output_config: { effort: 'none' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        output_config: { effort: 'off' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        thinking: { type: 'adaptive' },
+        output_config: { effort: 'none' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    ['openai-chat', { model: 'gemini-3-flash', reasoning_effort: 'none', messages: [{ role: 'user', content: 'hi' }] }],
+    [
+      'openai-chat',
+      { model: 'gemini-3-flash', thinking: { type: 'disabled' }, messages: [{ role: 'user', content: 'hi' }] },
+    ],
+    ['openai-responses', { model: 'gemini-3-flash', reasoning: { effort: 'none' }, input: 'hi' }],
+    [
+      'gemini',
+      {
+        model: 'gemini-3-flash',
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+      },
+    ],
+  ]
+  for (const [proto, payload] of disabledCases) {
+    const parsed = parseInboundToGemini(proto, payload)
+    assert.equal(parsed.thinkingDisabled, true, `${proto} disabled thinking`)
+    assert.equal(parsed.thinking?.disabled, true, `${proto} ir.thinking.disabled`)
+    assert.equal(parsed.thinking?.enabled, false, `${proto} ir.thinking.enabled`)
+    assert.deepEqual(buildThinkingConfig(parsed, 'gemini-3-flash', { defaultEffort: 'high' }), {
+      thinkingLevel: 'low',
+      includeThoughts: false,
+    })
+  }
+})
+
+test('capability-driven buildThinkingConfig & buildGeminiRequest convert thinking/effort across level, budget, 3P, and non-thinking models', () => {
+  const xhighIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-neon',
+    reasoning_effort: 'xhigh',
+    messages: [{ role: 'user', content: 'analyze' }],
+  })
+  assert.deepEqual(buildThinkingConfig(xhighIr, 'gemini-4-neon'), {
+    includeThoughts: true,
+    thinkingLevel: 'xhigh',
+  })
+  assert.deepEqual(buildThinkingConfig(xhighIr, 'gemini-4-carbon'), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+  assert.deepEqual(buildThinkingConfig(xhighIr, 'gemini-3.8-flash'), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+  assert.deepEqual(buildThinkingConfig(xhighIr, 'gemini-2.5-pro'), {
+    includeThoughts: true,
+    thinkingBudget: 24576,
+  })
+
+  const minimalIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-3-flash',
+    effort: 'minimal',
+    input: 'quick check',
+  })
+  assert.deepEqual(buildThinkingConfig(minimalIr, 'gemini-3-flash'), {
+    includeThoughts: true,
+    thinkingLevel: 'minimal',
+  })
+  assert.deepEqual(buildThinkingConfig(minimalIr, 'gemini-4-argon'), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+
+  // Non-thinking image models strip explicit thinking/budget/effort instead of emitting invalid thinkingConfig
+  const explicitImageIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-3.1-flash-image',
+    max_tokens: 1024,
+    thinking: { type: 'enabled', budget_tokens: 8192 },
+    output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'draw a cat' }],
+  })
+  assert.equal(buildThinkingConfig(explicitImageIr, 'gemini-3.1-flash-image', { defaultEffort: 'high' }), null)
+  assert.equal(buildThinkingConfig(explicitImageIr, 'nano-banana-2', { defaultEffort: 'high' }), null)
+  const directImgReq = buildGeminiRequest(explicitImageIr, { target: 'gemini', model: 'gemini-3.1-flash-image' })
+  assert.equal(directImgReq.generationConfig?.thinkingConfig, undefined)
+  const agImgReq = buildGeminiRequest(explicitImageIr, {
+    target: 'antigravity',
+    model: 'gemini-3.1-flash-image',
+    includeThinkingConfig: true,
+    defaultEffort: 'high',
+  })
+  assert.equal(agImgReq.generationConfig?.thinkingConfig, undefined)
+
+  // Claude Haiku (`enabled_only` budget) and OpenAI 3P (`effort` mode) via IR fallback
+  const haikuIr = parseInboundToGemini('anthropic', {
+    model: 'ag-claude-haiku-4-5',
+    max_tokens: 4096,
+    thinking: { type: 'adaptive' },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.deepEqual(buildThinkingConfig(haikuIr, 'claude-haiku-4-5', { target: 'antigravity' }), {
+    includeThoughts: true,
+    thinkingBudget: 4096,
+  })
+  const gpt3pIr = parseInboundToGemini('openai-chat', {
+    model: 'gpt-oss-120b-medium',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.deepEqual(buildThinkingConfig(gpt3pIr, 'gpt-oss-120b-medium', { target: 'antigravity' }), {
+    includeThoughts: true,
+    thinkingLevel: 'medium',
+  })
+})
+
+test('inline plain-text media decodes to UTF-8 across all 4 protocols while single-violation invalid/binary cases fail with exact 400 reason', () => {
+  const mdBase64 = Buffer.from('# Design Spec\n- item 1', 'utf8').toString('base64')
+  const csvBase64 = Buffer.from('id,name\n1,alice', 'utf8').toString('base64')
+  const jsonBase64 = Buffer.from('{"ok":true}', 'utf8').toString('base64')
+  const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+  // 1. Gemini inlineData + functionResponse.parts[].inlineData
+  const gemIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'text/markdown; charset=utf-8', data: mdBase64 } },
+          { inlineData: { mimeType: 'image/png', data: pngBase64 } },
+        ],
+      },
+      { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'fetch_csv', args: {} } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'c1',
+              name: 'fetch_csv',
+              response: { status: 'ok' },
+              parts: [{ inlineData: { mimeType: 'text/csv', data: csvBase64 } }],
+            },
+          },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: gemIr }))
+  assert.equal(gemIr.messages[0].parts[0].kind, 'text')
+  assert.match(gemIr.messages[0].parts[0].text, /# Design Spec/)
+  assert.equal(gemIr.messages[0].parts[1].kind, 'image')
+  assert.match(gemIr.messages[2].parts[0].text, /id,name\n1,alice/)
+
+  // 2. Anthropic document (base64, data: URL, and nested inside tool_result)
+  const anthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'document', source: { type: 'base64', media_type: 'text/markdown', data: mdBase64 } },
+          { type: 'document', source: { type: 'url', url: `data:application/json;base64,${jsonBase64}` } },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'read_doc', input: {} }] },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: [{ type: 'document', source: { type: 'base64', media_type: 'text/csv', data: csvBase64 } }],
+          },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', {}, { ir: anthIr }))
+  assert.equal(anthIr.messages[0].parts.length, 2)
+  assert.match(anthIr.messages[0].parts[0].text, /# Design Spec/)
+  assert.equal(anthIr.messages[0].parts[1].text, '{"ok":true}')
+  assert.match(anthIr.messages[2].parts[0].text, /1,alice/)
+
+  // 3. OpenAI Chat file (data URI, bare base64 + media_type, bare base64 + filename inference)
+  const chatIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-neon',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'file', file: { file_data: `data:text/markdown;base64,${mdBase64}` } },
+          { type: 'file', file: { media_type: 'application/json', data: jsonBase64 } },
+          { type: 'file', file: { filename: 'table.csv', file_data: csvBase64 } },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('openai-chat', {}, { ir: chatIr }))
+  assert.equal(chatIr.messages[0].parts.length, 3)
+  assert.ok(chatIr.messages[0].parts.every((p) => p.kind === 'text'))
+
+  // 4. OpenAI Responses input_file (file_data, file_url data URI, top-level input_file, and inside function_call_output)
+  const respIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-neon',
+    input: [
+      { type: 'input_file', filename: 'README.md', file_data: mdBase64 },
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_file', file_url: `data:text/csv;base64,${csvBase64}` }],
+      },
+      { type: 'function_call', call_id: 'fc_doc', name: 'load_cfg', arguments: '{}' },
+      {
+        type: 'function_call_output',
+        call_id: 'fc_doc',
+        output: [{ type: 'input_file', media_type: 'application/json', file_data: jsonBase64 }],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('openai-responses', {}, { ir: respIr }))
+  assert.match(respIr.messages[0].parts[0].text, /# Design Spec/)
+  assert.match(respIr.messages[1].parts[0].text, /1,alice/)
+  assert.equal(respIr.messages[3].parts[0].text, '{"ok":true}')
+
+  // Direct Gemini API preserves binary PDF/audio inlineData while decoding text/markdown
+  const directMixedIr = parseInboundToGemini('gemini', {
+    model: 'gemini-2.5-pro',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'application/pdf', data: Buffer.from('%PDF-1.4').toString('base64') } },
+          { inlineData: { mimeType: 'audio/wav', data: Buffer.from('RIFF').toString('base64') } },
+          { inlineData: { mimeType: 'text/markdown', data: mdBase64 } },
+        ],
+      },
+    ],
+  })
+  const directMixedReq = buildGeminiRequest(directMixedIr, { target: 'gemini' })
+  assert.equal(directMixedReq.contents[0].parts[0].inlineData.mimeType, 'application/pdf')
+  assert.equal(directMixedReq.contents[0].parts[1].inlineData.mimeType, 'audio/wav')
+  assert.match(directMixedReq.contents[0].parts[2].text, /# Design Spec/)
+
+  // Independent single-rule 400 negative cases
+  assert.throws(
+    () =>
+      parseInboundToGemini('gemini', {
+        model: 'gemini-4-neon',
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: '%%%not-base64%%%' } }] }],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'invalid_media',
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini('anthropic', {
+        model: 'gemini-4-neon',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'document',
+                source: {
+                  type: 'base64',
+                  media_type: 'text/plain',
+                  data: Buffer.from([0xff, 0xfe, 0xfd]).toString('base64'),
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'invalid_media',
+  )
+  const over2MiBBase64 = Buffer.alloc(MAX_INLINE_TEXT_DECODE_BYTES + 32, 0x61).toString('base64')
+  assert.throws(
+    () =>
+      parseInboundToGemini('openai-chat', {
+        model: 'gemini-4-neon',
+        messages: [
+          { role: 'user', content: [{ type: 'file', file: { media_type: 'text/plain', data: over2MiBBase64 } }] },
+        ],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
+  )
+  const over190KbBase64 = Buffer.alloc(MAX_ANTIGRAVITY_TURN_TEXT_BYTES + 64, 0x62).toString('base64')
+  assert.throws(
+    () => {
+      const ir = parseInboundToGemini('gemini', {
+        model: 'gemini-4-neon',
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: over190KbBase64 } }] }],
+      })
+      validateAntigravityTargetAdmission('gemini', {}, { ir, routingOverrides: { prompt_overflow_policy: 'reject' } })
+    },
+    (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
+  )
+  assert.throws(
+    () => {
+      const ir = parseInboundToGemini('gemini', {
+        model: 'gemini-4-neon',
+        contents: [
+          {
+            role: 'user',
+            parts: [{ inlineData: { mimeType: 'image/svg+xml', data: Buffer.from('<svg/>').toString('base64') } }],
+          },
+        ],
+      })
+      validateAntigravityTargetAdmission('gemini', {}, { ir, routingOverrides: { prompt_overflow_policy: 'reject' } })
+    },
+    (err) => err?.status === 400 && err?.details?.reason === 'unsupported_media_type',
+  )
+  assert.throws(
+    () => {
+      const ir = parseInboundToGemini('openai-responses', {
+        model: 'gemini-4-neon',
+        input: [
+          { type: 'function_call', call_id: 'fc_pdf', name: 'gen_pdf', arguments: '{}' },
+          {
+            type: 'function_call_output',
+            call_id: 'fc_pdf',
+            output: [
+              {
+                type: 'input_file',
+                media_type: 'application/pdf',
+                file_data: Buffer.from('%PDF-1.4').toString('base64'),
+              },
+            ],
+          },
+        ],
+      })
+      validateAntigravityTargetAdmission('openai-responses', {}, { ir })
+    },
+    (err) => err?.status === 400 && err?.details?.reason === 'unsupported_media_type',
+  )
+})
+
+test('tool schema cleaning, MODE_UNSPECIFIED normalization, and missing tool name 400s across all 4 protocols', () => {
+  const dirtySchema = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    $id: 'https://example.com/tool.json',
+    $comment: 'internal note',
+    examples: [{ query: 'hello' }],
+    unevaluatedProperties: false,
+    type: 'OBJECT',
+    properties: {
+      query: { type: 'str', examples: ['foo'], deprecated: true, pattern: '^(?!bad)[a-z]+$' },
+      limit: { type: 'int64', exclusiveMinimum: 0, exclusiveMaximum: 100 },
+      payload: {
+        type: 'dict',
+        properties: { ok: { type: 'bool' } },
+        required: ['ok', 'non_existent_prop', 'ok'],
+      },
+      anything: { type: 'any' },
+    },
+    required: ['query', 'missing_root_prop'],
+  }
+
+  for (const plain of [false, true]) {
+    const cleaned = sanitizeGeminiSchema(dirtySchema, { plain })
+    assert.equal(cleaned.$schema, undefined)
+    assert.equal(cleaned.$id, undefined)
+    assert.equal(cleaned.$comment, undefined)
+    assert.equal(cleaned.examples, undefined)
+    assert.equal(cleaned.unevaluatedProperties, undefined)
+    assert.equal(cleaned.type, 'object')
+    assert.equal(cleaned.properties.query.type, 'string')
+    assert.equal(cleaned.properties.query.pattern, undefined)
+    assert.equal(cleaned.properties.limit.type, 'integer')
+    assert.equal(cleaned.properties.limit.minimum, 0)
+    assert.equal(cleaned.properties.limit.maximum, 100)
+    assert.equal(cleaned.properties.payload.type, 'object')
+    assert.deepEqual(cleaned.properties.payload.required, ['ok'])
+    assert.equal(cleaned.properties.anything.type, undefined)
+    assert.deepEqual(cleaned.required, ['query'])
+    assert.deepEqual(sanitizeGeminiSchema({}, { plain }), { type: 'object', properties: {} })
+  }
+
+  // Gemini MODE_UNSPECIFIED normalizes to auto (or required/name when allowedFunctionNames is set)
+  const unspecAuto = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    tools: [{ functionDeclarations: [{ name: 'ping', parameters: {} }] }],
+    toolConfig: { functionCallingConfig: { mode: 'MODE_UNSPECIFIED' } },
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+  })
+  assert.equal(unspecAuto.toolChoice, 'auto')
+  assert.deepEqual(
+    buildGeminiRequest(unspecAuto, { target: 'antigravity' }).tools[0].functionDeclarations[0].parameters,
+    {
+      type: 'object',
+      properties: {},
+    },
+  )
+
+  const unspecAllowed = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    tools: [
+      {
+        functionDeclarations: [
+          { name: 'ping', parameters: {} },
+          { name: 'pong', parameters: {} },
+        ],
+      },
+    ],
+    toolConfig: { functionCallingConfig: { mode: 'MODE_UNSPECIFIED', allowedFunctionNames: ['ping'] } },
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+  })
+  assert.equal(unspecAllowed.toolChoice, 'name:ping')
+
+  // Anthropic string / function tool_choice variants
+  const anthChoice = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    tools: [{ name: 'lookup', input_schema: {} }],
+    tool_choice: { type: 'function', function: { name: 'lookup' } },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(anthChoice.toolChoice, 'name:lookup')
+
+  // Independent single-rule 400s for missing tool declaration name across all 4 protocols
+  const missingNameCases = [
+    [
+      'gemini',
+      {
+        model: 'gemini-4-neon',
+        tools: [{ functionDeclarations: [{ description: 'no name', parameters: { type: 'object' } }] }],
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      },
+    ],
+    [
+      'openai-chat',
+      {
+        model: 'gemini-4-neon',
+        tools: [{ type: 'function', function: { description: 'no name', parameters: { type: 'object' } } }],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'openai-responses',
+      {
+        model: 'gemini-4-neon',
+        tools: [{ type: 'function', description: 'no name', parameters: { type: 'object' } }],
+        input: 'hi',
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-4-neon',
+        tools: [{ description: 'no name', input_schema: { type: 'object' } }],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+  ]
+  for (const [proto, badPayload] of missingNameCases) {
+    assert.throws(
+      () => parseInboundToGemini(proto, badPayload),
+      (err) => err?.status === 400 && err?.code === 'gemini_invalid_request',
+      `expected 400 for missing tool name in ${proto}`,
+    )
+  }
+})
+
+test('K2 & P1 tool call ID pairing: id-less/mismatched FIFO binding, legacy function_call, and historical orphan degradation vs single-turn orphan 400', () => {
+  // 1. Gemini id-less functionCall + functionResponse carrying explicit fr.id -> adopt identical canonical id
+  const idlessAdoptIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read config' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'a.json' } } }] },
+      {
+        role: 'user',
+        parts: [{ functionResponse: { id: 'client_fr_77', name: 'read_file', response: { result: '{}' } } }],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: idlessAdoptIr }))
+  const agIdless = buildGeminiRequest(idlessAdoptIr, { target: 'antigravity' })
+  assert.equal(agIdless.contents[1].parts[0].functionCall.id, 'client_fr_77')
+  assert.equal(agIdless.contents[2].parts[0].functionResponse.id, 'client_fr_77')
+
+  // 2. Gemini explicit fc.id + mismatched fr.id + parallel same-name FIFO binding
+  const fifoIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read two files' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'fc_alpha', name: 'read_file', args: { path: '1.txt' } } },
+          { functionCall: { id: 'fc_beta', name: 'read_file', args: { path: '2.txt' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: 'wrong_1', name: 'mcp_crag_read_file', response: { result: 'one' } } },
+          { functionResponse: { name: 'read_file', response: { result: 'two' } } },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: fifoIr }))
+  const agFifo = buildGeminiRequest(fifoIr, { target: 'antigravity' })
+  assert.equal(agFifo.contents[2].parts[0].functionResponse.id, 'fc_alpha')
+  assert.equal(agFifo.contents[2].parts[1].functionResponse.id, 'fc_beta')
+
+  // 3. Legacy OpenAI Chat assistant.function_call + role:function pairs to identical canonical call_id
+  const legacyIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-neon',
+    functions: [{ name: 'get_time', parameters: { type: 'object', properties: {} } }],
+    messages: [
+      { role: 'user', content: 'what time is it?' },
+      { role: 'assistant', content: null, function_call: { name: 'get_time', arguments: '{}' } },
+      { role: 'function', name: 'get_time', content: '12:00 UTC' },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('openai-chat', {}, { ir: legacyIr }))
+  const agLegacy = buildGeminiRequest(legacyIr, { target: 'antigravity' })
+  assert.equal(agLegacy.contents[1].parts[0].functionCall.id, agLegacy.contents[2].parts[0].functionResponse.id)
+
+  // 4. Context-window-truncated historical orphan tool_result degrades safely to text instead of 400
+  const truncatedAnthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'truncated_old_call', content: 'old tool output' }],
+      },
+      { role: 'assistant', content: 'Understood old output.' },
+      { role: 'user', content: 'Now answer the next question.' },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('anthropic', {}, { ir: truncatedAnthIr }))
+  assert.equal(truncatedAnthIr.messages[0].parts[0].kind, 'text')
+  assert.match(
+    truncatedAnthIr.messages[0].parts[0].text,
+    /\[Historical tool result \(truncated_old_call\)\]: old tool output/,
+  )
+
+  // 5. Pure single-turn orphan tool_result without continuationBinding still fails with 400 unmatched_tool_result
+  const singleOrphanIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'orphan_only', content: 'x' }] }],
+  })
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', {}, { ir: singleOrphanIr }),
+    (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
+  )
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission(
+      'anthropic',
+      {},
+      { ir: singleOrphanIr, continuationBinding: { accountId: 'a1' } },
+    ),
+  )
+})
+
+test('K1 & K3 control-char stripping, surgical CLI slash escaping, media-only fallback, and strict multi-turn prefix byte stability', () => {
+  // 1. Control chars: C0, DEL, Unicode C1, and ANSI OSC/CSI/DCS stripped cleanly
+  const noisy = 'A\x00\x07\x08\x0b\x0c\x1f\x7f\u0085\u009b31m\x1b]0;title\x07\x1bP1$r\x1b\\B\n\tC'
+  assert.equal(stripIllegalControlChars(noisy), 'AB\n\tC')
+
+  // 2. Surgical CLI /slash line escaping vs filesystem paths & code fences
+  const slashSample = [
+    '/help me debug',
+    '  /compact now',
+    'Check /mnt/x/vm2api/src/server.mjs and /etc/hosts',
+    '// JS comment line',
+    '```sh',
+    '/clear',
+    '```',
+  ].join('\n')
+  const escapedOnce = escapeLeadingCliSlashCommands(slashSample)
+  assert.equal(escapedOnce.split('\n')[0], '\u200B/help me debug')
+  assert.equal(escapedOnce.split('\n')[1], '  \u200B/compact now')
+  assert.equal(escapedOnce.split('\n')[2], 'Check /mnt/x/vm2api/src/server.mjs and /etc/hosts')
+  assert.equal(escapedOnce.split('\n')[3], '// JS comment line')
+  assert.equal(escapedOnce.split('\n')[5], '/clear')
+  assert.equal(
+    escapeLeadingCliSlashCommands(escapedOnce),
+    escapedOnce,
+    'escapeLeadingCliSlashCommands must be idempotent',
+  )
+
+  // 3. Media-only user turn synthesizes '.' and preserves bit-for-bit prefix stability across appended turns
+  const pngData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const turn1Messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngData } },
+        { type: 'text', text: '' },
+      ],
+    },
+  ]
+  const reqTurn1 = buildGeminiRequest(
+    parseInboundToGemini('anthropic', { model: 'gemini-4-neon', messages: turn1Messages }),
+    { target: 'antigravity', escapeSlashes: false },
+  )
+  assert.equal(
+    reqTurn1.contents[0].parts.some((p) => p.text === '.'),
+    true,
+    'media-only user turn must synthesize minimal non-empty text',
+  )
+
+  const turn3Messages = [
+    ...turn1Messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'I see a 1x1 pixel.' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Describe its color.' }] },
+  ]
+  const reqTurn3 = buildGeminiRequest(
+    parseInboundToGemini('anthropic', { model: 'gemini-4-neon', messages: turn3Messages }),
+    { target: 'antigravity', escapeSlashes: false },
+  )
+  assert.equal(
+    JSON.stringify(reqTurn3.contents[0]),
+    JSON.stringify(reqTurn1.contents[0]),
+    'Turn 0 bytes must not drift when later turns are appended',
+  )
+
+  // Also verify Turn 0 with functionResponse-only does not drift when Turn 2 is appended
+  const frTurn1 = buildGeminiRequest(
+    {
+      model: 'gemini-4-neon',
+      system: '',
+      tools: [],
+      toolChoice: '',
+      googleTools: [],
+      generationConfig: {},
+      extraGenConfig: {},
+      messages: [
+        {
+          role: 'user',
+          parts: [{ kind: 'tool_result', callId: 'c_resume', name: 'ping', text: 'pong', isError: false, images: [] }],
+        },
+      ],
+    },
+    { target: 'antigravity', escapeSlashes: false },
+  )
+  const frTurn3 = buildGeminiRequest(
+    {
+      model: 'gemini-4-neon',
+      system: '',
+      tools: [],
+      toolChoice: '',
+      googleTools: [],
+      generationConfig: {},
+      extraGenConfig: {},
+      messages: [
+        {
+          role: 'user',
+          parts: [{ kind: 'tool_result', callId: 'c_resume', name: 'ping', text: 'pong', isError: false, images: [] }],
+        },
+        { role: 'assistant', parts: [{ kind: 'text', text: 'Ack.', signature: '' }] },
+        { role: 'user', parts: [{ kind: 'text', text: 'Next.', signature: '' }] },
+      ],
+    },
+    { target: 'antigravity', escapeSlashes: false },
+  )
+  assert.equal(
+    JSON.stringify(frTurn3.contents[0]),
+    JSON.stringify(frTurn1.contents[0]),
+    'functionResponse-only Turn 0 bytes must stay identical when subsequent turns are appended',
+  )
+})
+
+test('IR inbound ID locking: id-less Gemini omits synthetic IDs on antigravity build, reserves exact IDs, and blocks explicit unknown ID hijack', () => {
+  // 1. Gemini native id-less functionCall + id-less functionResponse: IR fallback for antigravity must NOT emit synthetic call_* IDs.
+  const idlessIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'check repo' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'README.md' } } }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { result: 'ok' } } }] },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: idlessIr }))
+  const agIdless = buildGeminiRequest(idlessIr, { target: 'antigravity' })
+  assert.equal(agIdless.contents[1].parts[0].functionCall.id, undefined)
+  assert.equal(agIdless.contents[2].parts[0].functionResponse.id, undefined)
+  // Direct Gemini API target still preserves internal paired IDs.
+  const directGem = buildGeminiRequest(idlessIr, { target: 'gemini' })
+  assert.ok(directGem.contents[1].parts[0].functionCall.id)
+  assert.equal(directGem.contents[1].parts[0].functionCall.id, directGem.contents[2].parts[0].functionResponse.id)
+
+  // 2. Reserved exact ID in the same user turn cannot be stolen by an earlier id-less same-name functionResponse.
+  const reservedIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read two' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'fc_lock_1', name: 'read_file', args: { path: '1.txt' } } },
+          { functionCall: { id: 'fc_lock_2', name: 'read_file', args: { path: '2.txt' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'read_file', response: { result: 'two' } } },
+          { functionResponse: { id: 'fc_lock_1', name: 'read_file', response: { result: 'one' } } },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: reservedIr }))
+  const agReserved = buildGeminiRequest(reservedIr, { target: 'antigravity' })
+  assert.equal(agReserved.contents[2].parts[0].functionResponse.id, 'fc_lock_2')
+  assert.equal(agReserved.contents[2].parts[1].functionResponse.id, 'fc_lock_1')
+
+  // 3. Explicit unknown Anthropic tool_use_id cannot hijack an unrelated preceding tool_use.
+  const hijackedIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [
+      { role: 'user', content: 'run' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_real_1', name: 'bash', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_unknown_9', content: 'out' }] },
+    ],
+  })
+  assert.equal(hijackedIr.messages[2].parts[0].callId, 'tu_unknown_9')
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', {}, { ir: hijackedIr }),
+    (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
+  )
 })

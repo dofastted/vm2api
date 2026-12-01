@@ -58,6 +58,11 @@ import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
 import { finishOAuthImport } from './guest-oauth-helper.mjs'
 
 export function createImportCommit(ctx) {
+  const warn = (stage, err) => {
+    const logger = ctx.logger || console
+    logger.warn?.(`[import-commit] ${stage} failed: ${err?.message || err}`)
+  }
+
   function routing() {
     return typeof ctx.getRoutingConfig === 'function' ? ctx.getRoutingConfig() : ctx.routingConfig
   }
@@ -65,7 +70,7 @@ export function createImportCommit(ctx) {
   function rebindOauthAccount(vm) {
     const uuid = vm?.claude?.account_uuid
     if (!uuid || !vm?.id) return
-    ctx.accountQuota.rebindToVm(uuid, vm.id, { email: vm.claude?.email || null })
+    ctx.accountQuota?.rebindToVm?.(uuid, vm.id, { email: vm.claude?.email || null })
   }
 
   function requireSlotProxy(existing, body = {}) {
@@ -153,7 +158,9 @@ export function createImportCommit(ctx) {
               ...(accountId === initialAccountId && resetGenerations ? { resetGenerations } : {}),
             },
           )
-        } catch {}
+        } catch (err) {
+          warn(`ingestOAuthUsage(${vmId})`, err)
+        }
       }
       if (
         (stats?.account_tier === 'pro' || stats?.account_tier === 'max') &&
@@ -162,10 +169,14 @@ export function createImportCommit(ctx) {
         const source = stats.account_tier_source === 'profile' ? 'profile' : 'usage'
         try {
           ctx.accountQuota.setAccountTier(accountId, stats.account_tier, { source })
-        } catch {}
+        } catch (err) {
+          warn(`setAccountTier(${vmId})`, err)
+        }
         try {
           persistAccountTier(ctx.cfg.paths.project, vmId, stats.account_tier, { source })
-        } catch {}
+        } catch (err) {
+          warn(`persistAccountTier(${vmId})`, err)
+        }
         try {
           const vm = getVm(ctx.cfg.paths.project, vmId)
           if (vm && !vm.policy?.concurrencyOverride) {
@@ -178,7 +189,9 @@ export function createImportCommit(ctx) {
               ctx.applyVmConcurrency(vmId, next, { override: false })
             }
           }
-        } catch {}
+        } catch (err) {
+          warn(`applyVmConcurrency(${vmId})`, err)
+        }
       }
     }
   }
@@ -341,13 +354,17 @@ export function createImportCommit(ctx) {
       )
       try {
         const accountId = importedCredential.account_uuid || existing.claude?.account_uuid || vmId
-        ctx.accountQuota.clearGrantRevokeLeftover(accountId)
+        ctx.accountQuota?.clearGrantRevokeLeftover?.(accountId)
         ctx.poolScheduler?.clearAuthCooldownFor?.(vmId, accountId)
         ctx.poolScheduler?.clearGrantRevokeCooldownFor?.(vmId, accountId)
-      } catch {}
+      } catch (err) {
+        warn(`clearCooldown(${vmId})`, err)
+      }
       try {
         rebindOauthAccount({ ...existing, ...JSON.parse(fs.readFileSync(vmPath, 'utf8')), id: vmId })
-      } catch {}
+      } catch (err) {
+        warn(`rebindOauthAccount(${vmId})`, err)
+      }
       // Warm-up onboarding: a fresh or swapped Claude account starts (or restarts)
       // the rpm ramp when routing.warmup.enabled is true. Same-account credential
       // refreshes (nextUuid === prevUuid) leave an in-flight warm-up untouched.
@@ -364,7 +381,9 @@ export function createImportCommit(ctx) {
           }
           warmupStarted = true
         }
-      } catch {}
+      } catch (err) {
+        warn(`startWarmup(${vmId})`, err)
+      }
       const refreshed = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
       if (name && refreshed.name !== name) {
         const written = patchVmRecord(ctx.cfg.paths.project, vmId, { name })
@@ -528,7 +547,9 @@ export function createImportCommit(ctx) {
       try {
         const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
         await rt?.syncConfigNow?.('warmup_start')
-      } catch {}
+      } catch (err) {
+        warn(`syncConfigNow(${vmId})`, err)
+      }
     }
     const clientSync = await syncClaudeClientCredentials(workerExec)
     if (!clientSync.ok) return clientSync

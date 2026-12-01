@@ -295,13 +295,14 @@ function statePath(projectRoot) {
 function withFileLock(key, fn) {
   const prev = fileLocks.get(key) || Promise.resolve()
   const run = prev.then(fn, fn)
-  fileLocks.set(
-    key,
-    run.then(
-      () => {},
-      () => {},
-    ),
+  const settled = run.then(
+    () => {},
+    () => {},
   )
+  const tail = settled.finally(() => {
+    if (fileLocks.get(key) === tail) fileLocks.delete(key)
+  })
+  fileLocks.set(key, tail)
   return run
 }
 

@@ -35,11 +35,16 @@ import {
   type ModelPlatform,
   type ModelPolicy,
   type Pass1mMode,
+  DEFAULT_GEMINI_EFFORT,
   catalogFacts,
   contextWindowLabel,
   fastAliasState,
+  geminiDefaultEffort,
+  geminiSupportedEfforts,
+  geminiSupportsEffort,
   passContext1mEffective,
   passContext1mMode,
+  sortGeminiEfforts,
   thinkingPolicyLabel,
 } from './policy'
 import {
@@ -105,8 +110,29 @@ export function ModelRow({
   const facts = openai ? catalogFacts(model) : null
   const fast =
     !openai || /-fast$/i.test(model.id) ? null : fastAliasState(model)
-  const geminiDefaultEffort =
-    params.default_effort === 'off' ? '不补' : params.default_effort || 'medium'
+  const googleSupportedEfforts = google ? geminiSupportedEfforts(model) : []
+  const googleSupportsEffort = google && geminiSupportsEffort(model)
+  const googleDefaultEffort = google ? geminiDefaultEffort(model) : ''
+  const googleRecommendedEffort = google
+    ? caps.min_effort || googleSupportedEfforts[0] || DEFAULT_GEMINI_EFFORT
+    : DEFAULT_GEMINI_EFFORT
+  const googleEffortOptions = google
+    ? sortGeminiEfforts([
+        ...googleSupportedEfforts,
+        ...(googleDefaultEffort && googleDefaultEffort !== 'off'
+          ? [googleDefaultEffort]
+          : []),
+      ])
+    : []
+  const googleDefaultEffortLabel =
+    googleDefaultEffort === 'off'
+      ? '关闭'
+      : googleSupportsEffort
+        ? googleDefaultEffort
+        : '不支持'
+  const googleMaxTokensDefault =
+    params.max_tokens_default ?? params.default_max_tokens ?? 16384
+  const googleMaxTokensCap = params.max_tokens_cap ?? 65536
 
   return (
     <Dialog
@@ -167,10 +193,18 @@ export function ModelRow({
             {facts ? (
               <OpenaiCardMetrics facts={facts} />
             ) : google ? (
-              <div className='grid gap-2 text-xs sm:grid-cols-3'>
+              <div className='grid gap-2 text-xs sm:grid-cols-4'>
                 <Metric label='上下文' value={win.text} strong />
-                <Metric label='缺省思考' value={geminiDefaultEffort} />
-                <Metric label='适用范围' value='Gemini 槽位' />
+                <Metric label='输出上限' value={formatK(googleMaxTokensCap)} />
+                <Metric
+                  label='支持思考等级'
+                  value={
+                    googleSupportedEfforts.length
+                      ? googleSupportedEfforts.join(' / ')
+                      : '不支持'
+                  }
+                />
+                <Metric label='缺省 effort' value={googleDefaultEffortLabel} />
               </div>
             ) : (
               <div className='grid gap-2 text-xs sm:grid-cols-3'>
@@ -197,7 +231,7 @@ export function ModelRow({
               </div>
             )}
 
-            {claude ? (
+            {claude || google ? (
               <div className='flex flex-wrap gap-1.5'>
                 {(model.aliases || []).slice(0, 4).map((alias) => (
                   <Badge key={alias} variant='outline' className='font-mono'>
@@ -263,7 +297,7 @@ export function ModelRow({
         <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]'>
           <section className='space-y-4'>
             <Panel
-              title={claude ? '模型覆写' : '目录'}
+              title={claude || google ? '模型覆写' : '目录'}
               icon={<SlidersHorizontal className='size-4' />}
             >
               <EditorRow label='对外启用'>
@@ -312,6 +346,21 @@ export function ModelRow({
                 </>
               ) : google ? (
                 <div className='space-y-3'>
+                  <div className='space-y-2'>
+                    <span className='text-xs font-medium text-muted-foreground'>
+                      别名
+                    </span>
+                    <Textarea
+                      className='min-h-20 font-mono text-xs'
+                      value={(model.aliases || []).join('\n')}
+                      placeholder='每行一个别名，例如 nano-banana-2'
+                      onChange={(event) =>
+                        onModel((rec) => {
+                          rec.aliases = splitList(event.target.value)
+                        })
+                      }
+                    />
+                  </div>
                   <p className='text-xs leading-5 text-muted-foreground'>
                     此模型仅用于 Google Gemini 系列模型与 Gemini
                     系列槽位；关闭后将不再进入 Gemini 公开目录，也不会调度到
@@ -434,30 +483,57 @@ export function ModelRow({
                 )}
               </Panel>
             ) : google ? (
-              <Panel title='思考等级参数' icon={<Gauge className='size-4' />}>
+              <Panel title='模型参数' icon={<Gauge className='size-4' />}>
+                <EditorRow label='默认 max_tokens'>
+                  <NumberInput
+                    value={googleMaxTokensDefault}
+                    onChange={(value) => onParam('max_tokens_default', value)}
+                  />
+                </EditorRow>
+                <EditorRow label='max_tokens 上限'>
+                  <NumberInput
+                    value={googleMaxTokensCap}
+                    onChange={(value) => onParam('max_tokens_cap', value)}
+                  />
+                </EditorRow>
                 <EditorRow label='缺省思考等级'>
                   <Select
-                    value={params.default_effort || 'medium'}
+                    value={googleSupportsEffort ? googleDefaultEffort : 'off'}
                     onValueChange={(value) => onParam('default_effort', value)}
+                    disabled={!googleSupportsEffort}
                   >
                     <SelectTrigger className='h-8 w-full sm:w-[220px]'>
-                      <SelectValue />
+                      <SelectValue>
+                        {!googleSupportsEffort || googleDefaultEffort === 'off'
+                          ? '关闭 (off)'
+                          : googleDefaultEffort === googleRecommendedEffort
+                            ? `${googleDefaultEffort}（默认）`
+                            : googleDefaultEffort}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value='off'>不补</SelectItem>
-                      <SelectItem value='minimal'>minimal</SelectItem>
-                      <SelectItem value='low'>low</SelectItem>
-                      <SelectItem value='medium'>medium（默认）</SelectItem>
-                      <SelectItem value='high'>high</SelectItem>
-                      <SelectItem value='xhigh'>xhigh</SelectItem>
-                      <SelectItem value='max'>max</SelectItem>
+                      <SelectItem value='off'>关闭 (off)</SelectItem>
+                      {googleEffortOptions.map((tier) => (
+                        <SelectItem key={tier} value={tier}>
+                          {tier === googleRecommendedEffort
+                            ? `${tier}（默认）`
+                            : tier}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <p className='text-xs leading-5 text-muted-foreground'>
-                  Gemini 请求未携带思考等级（thinkingLevel / reasoning_effort /
-                  thinking 等）时自动使用此缺省值，默认一律为 medium。
-                </p>
+                {googleSupportsEffort ? (
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    Gemini 请求未携带思考等级（thinkingLevel / reasoning_effort
+                    / output_config.effort 等）时自动使用此缺省值，默认{' '}
+                    {googleRecommendedEffort}（最低可用档或 low）。
+                  </p>
+                ) : (
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    该模型不支持思考等级（effort），已固定关闭。
+                  </p>
+                )}
               </Panel>
             ) : null}
           </section>
@@ -553,7 +629,16 @@ export function ModelRow({
               ) : google ? (
                 <>
                   <Fact label='上下文' value={win.text} />
-                  <Fact label='缺省思考等级' value={geminiDefaultEffort} />
+                  <Fact label='输出上限' value={formatK(googleMaxTokensCap)} />
+                  <Fact
+                    label='支持思考等级'
+                    value={
+                      googleSupportedEfforts.length
+                        ? googleSupportedEfforts.join(' / ')
+                        : '不支持'
+                    }
+                  />
+                  <Fact label='缺省思考等级' value={googleDefaultEffortLabel} />
                   <Fact
                     label='目录状态'
                     value={live ? '对外可见' : '未进入目录'}

@@ -85,13 +85,19 @@ function makeReq({ method = 'POST', url, body, headers = {}, groupType = 'gemini
 test('#2436 Responses context overflow uses a failed SSE terminal only before streaming output', async (t) => {
   const model = 'gemini-4-neon'
   const overflowBody = { model, input: 'x'.repeat(190001), stream: true }
+  const rejectOpts = { routingOverrides: { prompt_overflow_policy: 'reject' } }
   const admissionError = () => {
     try {
-      validateAntigravityTargetAdmission('openai-responses', overflowBody)
+      validateAntigravityTargetAdmission('openai-responses', overflowBody, rejectOpts)
       assert.fail('expected real admission overflow')
     } catch (error) {
       assert.equal(error.code, 'gemini_invalid_request')
-      assert.deepEqual(error.details, { reason: 'prompt_part_too_long', limit: 190000, actual: 190001 })
+      assert.deepEqual(error.details, {
+        reason: 'prompt_part_too_long',
+        limit: 190000,
+        actual: 190001,
+        policy: 'reject',
+      })
       return error
     }
   }
@@ -121,7 +127,8 @@ test('#2436 Responses context overflow uses a failed SSE terminal only before st
       readBody: async () => ({}),
       scheduler: {
         stream: async (options) => {
-          if (dispatchAdmission) validateAntigravityTargetAdmission(options.inboundProtocol, options.rawInboundBody)
+          if (dispatchAdmission)
+            validateAntigravityTargetAdmission(options.inboundProtocol, options.rawInboundBody, rejectOpts)
           if (emitted) options.onEvent({ kind: 'text', text: 'already written' })
           throw error
         },
@@ -215,6 +222,7 @@ test('#2436 Responses context overflow uses a failed SSE terminal only before st
                         reason: 'prompt_part_too_long',
                         limit: '190000',
                         actual: '190001',
+                        policy: 'reject',
                         retryable: 'false',
                       },
                     },
@@ -1164,7 +1172,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
     resControl,
   )
   assert.equal(resControl.statusCode, 200)
-  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen-high')
+  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen')
 
   assert.deepEqual(dispatched, [
     'gemini-4-hydrogen-high',
@@ -1182,12 +1190,13 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
 
   // Streaming, non-streaming, and late-chunk mismatch all record Neon + model_mismatch = 1, while preserving effort from dispatched Hydrogen-high.
   for (const row of rows.slice(0, 3)) {
-    assert.equal(row.model, 'gemini-4-hydrogen-high')
+    assert.equal(row.model, 'gemini-4-hydrogen')
     assert.equal(row.requested_model, 'gemini-4-hydrogen-high')
     assert.equal(row.upstream_model, 'gemini-4-neon')
     assert.equal(row.model_mismatch, 1)
     assert.equal(row.reasoning_effort, 'high')
   }
+  assert.equal(rows[3].model, 'gemini-4-hydrogen')
   assert.equal(rows[3].requested_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].upstream_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].model_mismatch, 0)

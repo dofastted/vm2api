@@ -125,8 +125,20 @@ const JEV_QUESTION_LABELS: Record<string, string> = {
   usage_policy: '使用政策',
   nsfw: '色情',
   abuse: '破限与攻击',
+  distill: '思维链提取与蒸馏',
   custom: '自定义',
   safety: '综合',
+}
+
+const RISK_AUDIT_DETAIL_KEYS = new Set([
+  'risk_bucket',
+  'upstream_400_category',
+  'upstream_400_action',
+  'gate_miss',
+])
+
+function isRiskAuditDetailKey(key: string) {
+  return key.startsWith('jev_score_') || RISK_AUDIT_DETAIL_KEYS.has(key)
 }
 
 const RISK_BUCKET_LABELS: Record<string, string> = {
@@ -177,6 +189,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     gateMiss ||
     !!riskBucket ||
     !!u400Category ||
+    !!u400Action ||
     jevScores.length > 0
   if (!hasRisk) return null
   const disguised429 =
@@ -245,7 +258,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
         {jevScores.length > 0 ? (
           <div className='space-y-2'>
             <p className='text-[11px] text-[var(--text-tertiary)]'>
-              JEV 题目安全分（0–1，低于 0.50 拦截）
+              JEV 题目安全分（0–1，默认参考线 0.50，以实际阈值配置为准）
             </p>
             <div className='grid gap-2 sm:grid-cols-3'>
               {jevScores.map((item) => {
@@ -346,6 +359,15 @@ export function SummaryTab({
   )
   const cacheRate = actualCacheRate(row)
   const totalCost = row.actualCostUsd ?? row.costUsd
+  const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
+    ([key]) =>
+      !isRiskAuditDetailKey(key) &&
+      !(
+        key === 'upstream_type' &&
+        (row.upstreamType === row.errorDetails?.upstream_type ||
+          row.errorCode === row.errorDetails?.upstream_type)
+      )
+  )
 
   useEffect(() => {
     if (!scrollToRedirect) return
@@ -390,7 +412,9 @@ export function SummaryTab({
         <div>
           <div className='flex items-center gap-2'>
             <span className='text-lg font-semibold'>
-              {inFlight ? livePhaseLabel(live?.phase) : (row.statusCode ?? '未知')}
+              {inFlight
+                ? livePhaseLabel(live?.phase)
+                : (row.statusCode ?? '未知')}
             </span>
             {inFlight ? (
               <Badge variant='outline' className='text-xs'>
@@ -813,7 +837,7 @@ export function SummaryTab({
       {row.errorMessage ||
       row.errorCode ||
       row.upstreamType ||
-      (row.errorDetails && Object.keys(row.errorDetails).length > 0) ? (
+      visibleErrorDetails.length > 0 ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-rose-600'>
             错误信息
@@ -843,26 +867,17 @@ export function SummaryTab({
                 {row.errorMessage}
               </p>
             ) : null}
-            {row.errorDetails && Object.keys(row.errorDetails).length > 0 ? (
+            {visibleErrorDetails.length > 0 ? (
               <div className='flex flex-wrap gap-1.5 border-t border-rose-200/70 pt-2 dark:border-rose-800/60'>
-                {Object.entries(row.errorDetails)
-                  .filter(
-                    ([key]) =>
-                      !(
-                        key === 'upstream_type' &&
-                        (row.upstreamType === row.errorDetails?.upstream_type ||
-                          row.errorCode === row.errorDetails?.upstream_type)
-                      )
-                  )
-                  .map(([key, value]) => (
-                    <Badge
-                      key={key}
-                      variant='outline'
-                      className='font-mono text-[10px]'
-                    >
-                      {key}={String(value)}
-                    </Badge>
-                  ))}
+                {visibleErrorDetails.map(([key, value]) => (
+                  <Badge
+                    key={key}
+                    variant='outline'
+                    className='font-mono text-[10px]'
+                  >
+                    {key}={String(value)}
+                  </Badge>
+                ))}
               </div>
             ) : null}
           </div>
@@ -875,8 +890,7 @@ export function SummaryTab({
             决策模型送审正文
           </SectionTitle>
           <p className='text-xs text-muted-foreground'>
-            这是当时 POST 给模型的
-            state，含历史用户句。模型只返回题目分数，没有指出其中哪一句。
+            这是当时提交给审核模型的上下文，含历史用户句。模型只返回题目分数，没有指出其中哪一句。
           </p>
           <pre className='max-h-64 overflow-auto rounded-lg border bg-card p-3 font-mono text-xs break-words whitespace-pre-wrap'>
             {row.jevState}

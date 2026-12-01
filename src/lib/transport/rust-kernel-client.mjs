@@ -615,6 +615,7 @@ export async function dispatchRustAgentSession(opts = {}) {
           let bytes = 0
           res.on('data', (chunk) => {
             if (settled) return
+            armTimer()
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             bytes += buf.length
             if (bytes > AGENT_SESSION_MAX_RESPONSE_BYTES) {
@@ -674,6 +675,11 @@ export async function dispatchRustAgentSession(opts = {}) {
                 },
               },
             })
+          })
+          res.once('close', () => {
+            if (settled || res.complete) return
+            if (signal?.aborted) return onAbort()
+            finish(incomplete())
           })
           return
         }
@@ -778,6 +784,11 @@ export async function dispatchRustAgentSession(opts = {}) {
               },
             },
           })
+        })
+        res.once('close', () => {
+          if (settled || res.complete) return
+          if (signal?.aborted) return onAbort()
+          finish(incomplete())
         })
       },
     )
