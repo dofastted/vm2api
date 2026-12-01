@@ -4,6 +4,12 @@
  */
 
 import {
+  DEFAULT_GEMINI_ACP_OVERRIDES,
+  mergeGeminiAcpOverrides,
+  normalizeGeminiAcpOverrides,
+  validateGeminiAcpOverridesPatch,
+} from './agy-acp-spec.mjs'
+import {
   DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
   mergeGeminiToolDescriptionRules,
   normalizeGeminiToolDescriptionRules,
@@ -56,6 +62,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     response_mb: 16,
   }),
   tool_description_rules: DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
+  acp_overrides: DEFAULT_GEMINI_ACP_OVERRIDES,
 })
 
 const PROTOCOL_KEYS = Object.freeze(Object.keys(DEFAULT_GEMINI_ROUTING.protocols))
@@ -205,6 +212,10 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'tool_description_rules') && gem.tool_description_rules !== undefined) {
     validateGeminiToolDescriptionRulesPatch(gem.tool_description_rules, 'gemini.tool_description_rules')
   }
+
+  if (Object.hasOwn(gem, 'acp_overrides') && gem.acp_overrides !== undefined) {
+    validateGeminiAcpOverridesPatch(gem.acp_overrides, 'gemini.acp_overrides')
+  }
 }
 
 export function mergeGeminiRouting(previous = {}, patch = {}) {
@@ -227,6 +238,7 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     failover: { ...prev.failover, ...(asObject(src.failover) || {}) },
     shm: { ...prev.shm, ...(asObject(src.shm) || {}) },
     tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
+    acp_overrides: mergeGeminiAcpOverrides(prev.acp_overrides, src.acp_overrides),
   })
 }
 
@@ -312,6 +324,7 @@ export function normalizeGeminiRouting(raw = {}) {
     failover,
     shm,
     tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
+    acp_overrides: normalizeGeminiAcpOverrides(src.acp_overrides),
   }
 }
 

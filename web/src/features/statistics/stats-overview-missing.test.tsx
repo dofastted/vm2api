@@ -9,7 +9,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     ...actual,
     useQuery: (options: { queryKey?: unknown[] }) =>
       options.queryKey?.[0] === 'panel' &&
-      options.queryKey?.[1] === 'usage-logs-overview'
+      options.queryKey?.[1] === 'usage-logs' &&
+      options.queryKey?.[2] === 'overview'
         ? state
         : { data: { metrics: { cost: [] } }, isLoading: false, isError: false },
   }

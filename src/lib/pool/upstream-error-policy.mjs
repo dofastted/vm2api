@@ -10,7 +10,7 @@ import {
   isClientCancelledResult,
   isIncompleteAssistantMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
+  isUsagePolicyErrorMessage,
   isWrapConnectionError,
   ErrorCode,
 } from '../core/errors.mjs'
@@ -591,7 +591,7 @@ function classifyUpstreamResultRaw(
   // Claude Code wraps an AUP refusal as "API Error" and the kernel often
   // surfaces it as HTTP 400. That is the prompt, not a repairable request
   // and not an account failure: stop, do not hop again, cache forever.
-  if (isUnanswerablePromptMessage(message) || isUnanswerablePromptMessage(hay)) {
+  if (isUsagePolicyErrorMessage(message) || isUsagePolicyErrorMessage(hay)) {
     return cacheRefusal('usage_policy_refusal')
   }
   if (refusalCodes(result, code, workerCode).some(isContentPolicyErrorCode)) {

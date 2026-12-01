@@ -5,7 +5,6 @@ import type {
   JevInterceptConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import type { StatusTone } from '@/types/status'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -19,6 +18,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
+import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 
@@ -28,18 +28,6 @@ const EXAMPLES = [
   { id: 'laya', label: 'Laya', base_url: 'http://127.0.0.1:8000' },
   { id: 'modernbert', label: 'ModernBERT', base_url: 'http://127.0.0.1:8000' },
 ] as const
-
-const KEY_STATUS: Record<string, StatusTone> = {
-  normal: { key: 'ok', cls: 'ok', text: '正常' },
-  unrequested: { key: 'none', cls: 'none', text: '未请求' },
-  paused: { key: 'bad', cls: 'bad', text: '已暂停（需人工）' },
-  cooling: { key: 'warn', cls: 'warn', text: '冷却中' },
-  auth_error: { key: 'bad', cls: 'bad', text: '鉴权失败' },
-  insufficient_balance: { key: 'bad', cls: 'bad', text: '额度用尽' },
-  rate_limited: { key: 'warn', cls: 'warn', text: '限流' },
-  request_error: { key: 'caution', cls: 'caution', text: '异常' },
-  unsupported: { key: 'caution', cls: 'caution', text: '无余额接口' },
-}
 
 /** Fields this stage owns. Hard-regex fields on the same config stay untouched. */
 const OWNED = [
@@ -171,20 +159,6 @@ function blankForm(base = ''): EndpointForm {
     expanded: true,
     clearSaved: false,
   }
-}
-
-function toneOf(
-  status: string | undefined,
-  row?: Pick<JevEndpointKey, 'seconds_left'>
-): StatusTone {
-  if (status === 'cooling' && row?.seconds_left != null) {
-    return {
-      key: 'warn',
-      cls: 'warn',
-      text: `冷却中 · 剩余 ${row.seconds_left} 秒`,
-    }
-  }
-  return KEY_STATUS[status || ''] || KEY_STATUS.request_error
 }
 
 function scoreOf(value: number | null) {
@@ -328,7 +302,7 @@ export function ModelSettings({
           base_url: base,
           api_keys: typed,
           model: draft.model,
-          timeout_ms: Number(draft.timeout_ms) || 2000,
+          timeout_ms: Number(draft.timeout_ms) || 4000,
         }),
       })
       const results = data.results || []
@@ -424,7 +398,7 @@ export function ModelSettings({
         body: JSON.stringify({
           base_url: base,
           api_key: typed,
-          timeout_ms: Number(draft?.timeout_ms) || 2000,
+          timeout_ms: Number(draft?.timeout_ms) || 4000,
         }),
       })
     },
@@ -531,7 +505,7 @@ export function ModelSettings({
         <ToggleList>
           <ToggleItem
             label='决策模型'
-            desc='三题各自打分，任一题低于阈值就拦。色情命中会封设备'
+            desc='内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 10 分钟。'
           >
             <Switch
               checked={draft.enabled}
@@ -558,7 +532,7 @@ export function ModelSettings({
 
       <Group
         title='连接'
-        hint='按地址管理，不再切换 Jev / Laya / ModernBERT。默认示例是 TypeSafe。同一地址下填写的 Key 会追加；勾选清除才替换。判断基准用的是已保存的题库和阈值。'
+        hint='按地址管理，默认示例为 TypeSafe。同一地址下填写的 Key 会追加，勾选清除才替换；判断基准使用已保存的题库和阈值。'
       >
         <div className='space-y-4'>
           {forms.map((form, index) => {
@@ -571,7 +545,8 @@ export function ModelSettings({
             const hiddenSummary = hidden
               .map(
                 (row) =>
-                  toneOf(live[row.key_fingerprint] || row.status, row).text
+                  jevKeyStatusTone(live[row.key_fingerprint] || row.status, row)
+                    .text
               )
               .join('、')
             const adding = savedKeys.length > 0
@@ -1005,7 +980,7 @@ function SavedKey({
   return (
     <span className='flex min-w-40 flex-1 items-center gap-2'>
       <span className='font-mono text-sm'>{row.masked_key}</span>
-      <StatusMark tone={toneOf(status, row)} />
+      <StatusMark tone={jevKeyStatusTone(status, row)} />
       {canResume ? (
         <Button
           type='button'

@@ -85,13 +85,19 @@ function makeReq({ method = 'POST', url, body, headers = {}, groupType = 'gemini
 test('#2436 Responses context overflow uses a failed SSE terminal only before streaming output', async (t) => {
   const model = 'gemini-4-neon'
   const overflowBody = { model, input: 'x'.repeat(190001), stream: true }
+  const rejectOpts = { routingOverrides: { prompt_overflow_policy: 'reject' } }
   const admissionError = () => {
     try {
-      validateAntigravityTargetAdmission('openai-responses', overflowBody)
+      validateAntigravityTargetAdmission('openai-responses', overflowBody, rejectOpts)
       assert.fail('expected real admission overflow')
     } catch (error) {
       assert.equal(error.code, 'gemini_invalid_request')
-      assert.deepEqual(error.details, { reason: 'prompt_part_too_long', limit: 190000, actual: 190001 })
+      assert.deepEqual(error.details, {
+        reason: 'prompt_part_too_long',
+        limit: 190000,
+        actual: 190001,
+        policy: 'reject',
+      })
       return error
     }
   }
@@ -121,7 +127,8 @@ test('#2436 Responses context overflow uses a failed SSE terminal only before st
       readBody: async () => ({}),
       scheduler: {
         stream: async (options) => {
-          if (dispatchAdmission) validateAntigravityTargetAdmission(options.inboundProtocol, options.rawInboundBody)
+          if (dispatchAdmission)
+            validateAntigravityTargetAdmission(options.inboundProtocol, options.rawInboundBody, rejectOpts)
           if (emitted) options.onEvent({ kind: 'text', text: 'already written' })
           throw error
         },
@@ -215,6 +222,7 @@ test('#2436 Responses context overflow uses a failed SSE terminal only before st
                         reason: 'prompt_part_too_long',
                         limit: '190000',
                         actual: '190001',
+                        policy: 'reject',
                         retryable: 'false',
                       },
                     },

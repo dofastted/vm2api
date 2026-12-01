@@ -12,6 +12,7 @@
  */
 
 import crypto from 'node:crypto'
+import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   clampEffortToSupported,
   effortFromThinkingBudget,
@@ -1163,63 +1164,12 @@ function prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts) {
 
 /**
  * Top-level keys permitted to reach CRAGGemini after gateway canonicalization.
+ * Loaded from the Gemini ACP protocol SSOT (`src/config/agy-acp-spec.json`).
  * Client session/internal control keys (`STRIPPED_CLIENT_CONTROL_KEYS`) and cosmetic
  * non-ACP metadata keys (`STRIPPED_COSMETIC_KEYS`) are stripped explicitly; any
- * remaining key outside `ALLOWED_ANTIGRAVITY_BODY_KEYS` is handled by `observe_strip_7d`.
+ * remaining key outside the effective allowlist is handled by `observe_strip_7d`.
  */
-export const ALLOWED_ANTIGRAVITY_BODY_KEYS = new Set([
-  'model',
-  'stream',
-  'contents',
-  'messages',
-  'input',
-  'system',
-  'systemInstruction',
-  'instructions',
-  'system_prompt_mode',
-  'tools',
-  'toolConfig',
-  'tool_config',
-  'tool_choice',
-  'generationConfig',
-  'generation_config',
-  'web_search_options',
-  'thinking',
-  'thinking_budget',
-  'thinkingBudget',
-  'output_config',
-  'output_format',
-  'extra_body',
-  'include',
-  'text',
-  'stream_options',
-  'max_tokens',
-  'max_completion_tokens',
-  'max_output_tokens',
-  'max_tokens_to_sample',
-  'temperature',
-  'top_p',
-  'top_k',
-  'stop',
-  'stop_sequences',
-  'parallel_tool_calls',
-  'reasoning',
-  'reasoning_effort',
-  'response_format',
-  'modalities',
-  'store',
-  'truncation',
-  'service_tier',
-  'frequency_penalty',
-  'presence_penalty',
-  'seed',
-  'n',
-  'functions',
-  'function_call',
-  'effort',
-  'verbosity',
-  'max_tool_calls',
-])
+export const ALLOWED_ANTIGRAVITY_BODY_KEYS = new Set(AGY_ACP_ALLOWED_BODY_KEYS)
 
 const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'conversation_id',
@@ -1424,7 +1374,7 @@ export function normalizeMediaMimeType(rawMime) {
   return normalizeGeminiMediaMime(rawMime)
 }
 
-export function isInlinePlainTextMime(rawMime) {
+export function isInlinePlainTextMime(rawMime, { extraDecodableTextMimes = null } = {}) {
   const clean = normalizeMediaMimeType(rawMime)
   if (!clean) return false
   if (clean.startsWith('image/') || clean.startsWith('audio/') || clean.startsWith('video/')) return false
@@ -1439,7 +1389,11 @@ export function isInlinePlainTextMime(rawMime) {
   ) {
     return false
   }
-  return isDecodableInlineTextMime(clean) || EXTRA_INLINE_TEXT_APP_MIMES.has(clean)
+  return (
+    isAcpDecodableTextMime(clean, { extraMimes: extraDecodableTextMimes }) ||
+    isDecodableInlineTextMime(clean) ||
+    EXTRA_INLINE_TEXT_APP_MIMES.has(clean)
+  )
 }
 
 export function inferPlainTextMimeFromFilename(filename) {
@@ -1459,10 +1413,10 @@ export function inferPlainTextMimeFromFilename(filename) {
 export function decodeInlinePlainTextBase64(
   rawData,
   mimeType = undefined,
-  { maxBytes = MAX_INLINE_TEXT_DECODE_BYTES } = {},
+  { maxBytes = MAX_INLINE_TEXT_DECODE_BYTES, extraDecodableTextMimes = null } = {},
 ) {
   const mime = mimeType === undefined ? '' : normalizeMediaMimeType(mimeType)
-  if (mimeType !== undefined && !isInlinePlainTextMime(mime)) {
+  if (mimeType !== undefined && !isInlinePlainTextMime(mime, { extraDecodableTextMimes })) {
     return { ok: false, reason: 'unsupported_mime', mime }
   }
   if (typeof rawData !== 'string') {
@@ -1506,15 +1460,20 @@ export function decodeInlinePlainTextBase64(
   }
 }
 
-export function decodeInlineTextDataUri(rawUrl, fallbackMime = '', filename = '') {
+export function decodeInlineTextDataUri(
+  rawUrl,
+  fallbackMime = '',
+  filename = '',
+  { extraDecodableTextMimes = null } = {},
+) {
   if (typeof rawUrl !== 'string' || !rawUrl) return null
   const trimmed = rawUrl.trim()
   const m = /^data:([^,]*?)(;base64)?,([\s\S]*)$/i.exec(trimmed)
   if (m) {
     const mime = m[1] || fallbackMime || inferPlainTextMimeFromFilename(filename)
-    if (!isInlinePlainTextMime(mime)) return null
+    if (!isInlinePlainTextMime(mime, { extraDecodableTextMimes })) return null
     if (m[2]) {
-      const decoded = decodeInlinePlainTextBase64(m[3], mime)
+      const decoded = decodeInlinePlainTextBase64(m[3], mime, { extraDecodableTextMimes })
       return decoded.ok ? decoded.text : null
     }
     try {
@@ -1525,8 +1484,8 @@ export function decodeInlineTextDataUri(rawUrl, fallbackMime = '', filename = ''
     }
   }
   const effectiveMime = fallbackMime || inferPlainTextMimeFromFilename(filename)
-  if (isInlinePlainTextMime(effectiveMime) && !/^(?:https?|gs|file|s3):/i.test(trimmed)) {
-    const decoded = decodeInlinePlainTextBase64(trimmed, effectiveMime)
+  if (isInlinePlainTextMime(effectiveMime, { extraDecodableTextMimes }) && !/^(?:https?|gs|file|s3):/i.test(trimmed)) {
+    const decoded = decodeInlinePlainTextBase64(trimmed, effectiveMime, { extraDecodableTextMimes })
     return decoded.ok ? decoded.text : null
   }
   return null
@@ -2914,6 +2873,8 @@ export function canonicalizeInboundForAntigravity(
     targetSupportsAcpAdmission = false,
     escapeSlashes = false,
     observeUnknownFields = true,
+    acpOverrides = null,
+    targetProtocolCapabilities = null,
     model = null,
     publicModel = null,
     resolvedModel = null,
@@ -2922,6 +2883,13 @@ export function canonicalizeInboundForAntigravity(
   if (!isPlainObj(rawBody)) {
     return { body: rawBody, report: null, calibration: null, toolSchemasByName: new Map() }
   }
+
+  const effectiveAcpPolicy = resolveEffectiveAgyAcpPolicy({
+    routingOverrides: acpOverrides,
+    targetProtocolCapabilities,
+  })
+  const effectiveAllowedBodyKeys = effectiveAcpPolicy.allowedBodyKeys
+  const extraDecodableTextMimes = effectiveAcpPolicy.extraDecodableTextMimes
 
   const appliedRules = new Set()
   const scopesTouched = new Set()
@@ -3001,7 +2969,6 @@ export function canonicalizeInboundForAntigravity(
     const openByName = new Map()
     const seenIds = new Set()
     let prevBatch = []
-    let autoCounter = 0
 
     const removeEntry = (entry) => {
       if (!entry) return
@@ -3020,17 +2987,17 @@ export function canonicalizeInboundForAntigravity(
     }
 
     return {
-      nextAutoId() {
-        let cand = ''
-        do {
-          autoCounter += 1
-          cand = `call_auto_${autoCounter}`
-        } while (seenIds.has(cand))
-        seenIds.add(cand)
-        return cand
-      },
       startNewAssistantBatch() {
         prevBatch = []
+      },
+      collectReservedIds(ids) {
+        const reserved = new Set()
+        if (!ids) return reserved
+        for (const raw of ids) {
+          const clean = typeof raw === 'string' ? raw.trim() : ''
+          if (clean && openById.has(clean)) reserved.add(clean)
+        }
+        return reserved
       },
       registerCall({ id, name, autoId = false, legacy = false, adoptId = null }) {
         const cleanId = typeof id === 'string' ? id.trim() : ''
@@ -3048,7 +3015,7 @@ export function canonicalizeInboundForAntigravity(
         prevBatch.push(entry)
         return entry
       },
-      matchResult({ id, name }) {
+      matchResult({ id, name, reservedExactIds = null }) {
         const rawId = typeof id === 'string' ? id.trim() : ''
         const normName = cleanMcpToolNameForMatch(name)
         if (rawId && openById.has(rawId)) {
@@ -3060,11 +3027,12 @@ export function canonicalizeInboundForAntigravity(
           const matched = consumedById.get(rawId)
           return { matched, canonicalId: matched.id, rewroteCall: false, duplicate: true }
         }
+        const isEligible = (entry) => !(entry.id && reservedExactIds?.has(entry.id))
         let matched = null
         if (normName && openByName.has(normName) && openByName.get(normName).length > 0) {
-          matched = openByName.get(normName)[0]
-        } else if (prevBatch.length > 0) {
-          matched = prevBatch[0]
+          matched = openByName.get(normName).find(isEligible) || null
+        } else if (!rawId && !normName && prevBatch.length > 0) {
+          matched = prevBatch.find(isEligible) || null
         }
         if (!matched) return null
         removeEntry(matched)
@@ -3072,6 +3040,7 @@ export function canonicalizeInboundForAntigravity(
           if (matched.id) consumedById.delete(matched.id)
           seenIds.add(rawId)
           matched.id = rawId
+          matched.autoId = false
           consumedById.set(rawId, matched)
           matched.adoptId(rawId)
           return { matched, canonicalId: rawId, rewroteCall: true }
@@ -3281,12 +3250,16 @@ export function canonicalizeInboundForAntigravity(
     const decodeAnthropicDocText = (source) => {
       if (!isPlainObj(source)) return null
       if (source.type === 'text' && typeof source.data === 'string') return source.data
-      if (source.type === 'base64' && typeof source.data === 'string' && isInlinePlainTextMime(source.media_type)) {
-        const res = decodeInlinePlainTextBase64(source.data)
+      if (
+        source.type === 'base64' &&
+        typeof source.data === 'string' &&
+        isInlinePlainTextMime(source.media_type, { extraDecodableTextMimes })
+      ) {
+        const res = decodeInlinePlainTextBase64(source.data, undefined, { extraDecodableTextMimes })
         return res.ok ? res.text : null
       }
       if (source.type === 'url' && typeof source.url === 'string' && source.url.trim().startsWith('data:')) {
-        return decodeInlineTextDataUri(source.url, source.media_type)
+        return decodeInlineTextDataUri(source.url, source.media_type, '', { extraDecodableTextMimes })
       }
       return null
     }
@@ -3327,6 +3300,11 @@ export function canonicalizeInboundForAntigravity(
         continue
       }
       if (Array.isArray(m.content)) {
+        const reservedExactIds = isUser
+          ? tracker.collectReservedIds(
+              m.content.filter((b) => isPlainObj(b) && b.type === 'tool_result').map((b) => b.tool_use_id),
+            )
+          : null
         let contentChanged = false
         const nextContent = []
         for (const blk of m.content) {
@@ -3381,11 +3359,6 @@ export function canonicalizeInboundForAntigravity(
             let nextBlk = blk
             const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
             const autoId = !rawId
-            const callId = rawId || tracker.nextAutoId()
-            if (autoId) {
-              contentChanged = true
-              nextBlk = { ...nextBlk, id: callId }
-            }
             if (isPlainObj(blk.input)) {
               const schema = toolSchemasByName.get(blk.name)
               const nextInput = rewriteSerializedToolArgs(blk.input, schema)
@@ -3398,7 +3371,7 @@ export function canonicalizeInboundForAntigravity(
             nextContent.push(nextBlk)
             const hostMsgIdx = msgIdx
             tracker.registerCall({
-              id: callId,
+              id: rawId,
               name: blk.name,
               autoId,
               adoptId(adopted) {
@@ -3469,7 +3442,7 @@ export function canonicalizeInboundForAntigravity(
               }
             }
             const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
-            const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '' })
+            const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
             if (match) {
               if (match.canonicalId && match.canonicalId !== nextBlk.tool_use_id) {
                 contentChanged = true
@@ -3664,6 +3637,7 @@ export function canonicalizeInboundForAntigravity(
               part.file.file_data || part.file.data,
               part.file.media_type || part.file.mime_type,
               part.file.filename,
+              { extraDecodableTextMimes },
             )
             if (decoded !== null) {
               cChanged = true
@@ -3712,11 +3686,6 @@ export function canonicalizeInboundForAntigravity(
           const fnName = curTc.function?.name || curTc.custom?.name || curTc.name || ''
           const rawId = typeof curTc.id === 'string' ? curTc.id.trim() : ''
           const autoId = !rawId
-          const callId = rawId || tracker.nextAutoId()
-          if (autoId) {
-            tcChanged = true
-            curTc = { ...curTc, id: callId }
-          }
           if (isPlainObj(curTc.function) && typeof curTc.function.name === 'string') {
             const schema = toolSchemasByName.get(curTc.function.name)
             const nextArgs = rewriteSerializedToolArgs(curTc.function.arguments, schema)
@@ -3726,7 +3695,7 @@ export function canonicalizeInboundForAntigravity(
             }
           }
           tracker.registerCall({
-            id: callId,
+            id: rawId,
             name: fnName,
             autoId,
             adoptId(adopted) {
@@ -3757,6 +3726,20 @@ export function canonicalizeInboundForAntigravity(
       }
 
       if (isTool) {
+        const batchToolIds = []
+        for (let k = msgIdx; k < foldedMsgs.length; k += 1) {
+          const km = foldedMsgs[k]
+          const kr = typeof km?.role === 'string' ? km.role.toLowerCase() : ''
+          if (kr !== 'tool' && kr !== 'function') break
+          const kid =
+            typeof km.tool_call_id === 'string' && km.tool_call_id.trim()
+              ? km.tool_call_id.trim()
+              : typeof km.id === 'string'
+                ? km.id.trim()
+                : ''
+          if (kid) batchToolIds.push(kid)
+        }
+        const reservedExactIds = tracker.collectReservedIds(batchToolIds)
         const rawToolId =
           typeof nextMsg.tool_call_id === 'string' && nextMsg.tool_call_id.trim()
             ? nextMsg.tool_call_id.trim()
@@ -3764,7 +3747,7 @@ export function canonicalizeInboundForAntigravity(
               ? nextMsg.id.trim()
               : ''
         const rawToolName = typeof nextMsg.name === 'string' ? nextMsg.name.trim() : ''
-        const match = tracker.matchResult({ id: rawToolId, name: rawToolName })
+        const match = tracker.matchResult({ id: rawToolId, name: rawToolName, reservedExactIds })
         if (match) {
           if (
             !match.matched.legacy &&
@@ -4009,6 +3992,7 @@ export function canonicalizeInboundForAntigravity(
                 part.file_data || part.file_url,
                 part.media_type || part.mime_type,
                 part.filename,
+                { extraDecodableTextMimes },
               )
               if (decoded !== null) {
                 cChanged = true
@@ -4064,9 +4048,8 @@ export function canonicalizeInboundForAntigravity(
                 ? nextItem.id.trim()
                 : ''
           const autoId = !rawCallId
-          const callId = rawCallId || tracker.nextAutoId()
-          if (autoId || !nextItem.call_id) {
-            nextItem = { ...nextItem, call_id: callId }
+          if (rawCallId && !nextItem.call_id) {
+            nextItem = { ...nextItem, call_id: rawCallId }
           }
           if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
             const schema = toolSchemasByName.get(nextItem.name)
@@ -4088,7 +4071,7 @@ export function canonicalizeInboundForAntigravity(
           const hostIdx = itemIdx
           mappedItems[itemIdx] = nextItem
           tracker.registerCall({
-            id: callId,
+            id: rawCallId,
             name: builtinName,
             autoId,
             adoptId(adopted) {
@@ -4163,7 +4146,20 @@ export function canonicalizeInboundForAntigravity(
                     : nextItem.type === 'tool_search_output'
                       ? 'tool_search'
                       : nextItem.name || ''
-          const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName })
+          const batchRespIds = []
+          for (let k = itemIdx; k < foldedItems.length; k += 1) {
+            const ki = foldedItems[k]
+            if (!isPlainObj(ki) || !isRespOutputType(ki.type)) break
+            const kid =
+              typeof ki.call_id === 'string' && ki.call_id.trim()
+                ? ki.call_id.trim()
+                : typeof ki.id === 'string' && ki.id.trim()
+                  ? ki.id.trim()
+                  : ''
+            if (kid) batchRespIds.push(kid)
+          }
+          const reservedExactIds = tracker.collectReservedIds(batchRespIds)
+          const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName, reservedExactIds })
           if (match) {
             if (match.canonicalId && match.canonicalId !== nextItem.call_id) {
               nextItem = { ...nextItem, call_id: match.canonicalId }
@@ -4325,6 +4321,19 @@ export function canonicalizeInboundForAntigravity(
             })
           : stripIllegalControlChars(rawStr)
 
+      const reservedExactIds = isUser
+        ? tracker.collectReservedIds(
+            c.parts.map((part) => {
+              if (!isPlainObj(part)) return ''
+              const fr = isPlainObj(part.functionResponse)
+                ? part.functionResponse
+                : isPlainObj(part.function_response)
+                  ? part.function_response
+                  : null
+              return fr?.id
+            }),
+          )
+        : null
       let turnChanged = false
       const nextParts = []
       for (const p of c.parts) {
@@ -4336,8 +4345,8 @@ export function canonicalizeInboundForAntigravity(
         if (rawInline) {
           const mime = rawInline.mimeType ?? rawInline.mime_type ?? ''
           const b64 = rawInline.data
-          if (typeof b64 === 'string' && isInlinePlainTextMime(mime)) {
-            const dec = decodeInlinePlainTextBase64(b64, mime)
+          if (typeof b64 === 'string' && isInlinePlainTextMime(mime, { extraDecodableTextMimes })) {
+            const dec = decodeInlinePlainTextBase64(b64, mime, { extraDecodableTextMimes })
             if (dec.ok) {
               turnChanged = true
               nextParts.push({ text: formatTurnText(dec.text || '.') })
@@ -4361,9 +4370,9 @@ export function canonicalizeInboundForAntigravity(
           let fcChanged = p.function_call !== undefined
           const rawId = typeof rawFc.id === 'string' ? rawFc.id.trim() : ''
           const autoId = !rawId
-          const callId = rawId || tracker.nextAutoId()
-          if (autoId) {
-            nextFc = { ...nextFc, id: callId }
+          if (autoId && rawFc.id !== undefined) {
+            nextFc = { ...nextFc }
+            delete nextFc.id
             fcChanged = true
           }
           const schema = toolSchemasByName.get(rawFc.name)
@@ -4382,7 +4391,7 @@ export function canonicalizeInboundForAntigravity(
           const hostTurnIdx = turnIdx
           nextParts.push(nextPart)
           tracker.registerCall({
-            id: callId,
+            id: rawId,
             name: rawFc.name,
             autoId,
             adoptId(adopted) {
@@ -4411,6 +4420,7 @@ export function canonicalizeInboundForAntigravity(
             const cleanResp = sanitizeJsonControlCharsDeep(nextFr.response)
             if (cleanResp !== nextFr.response) {
               nextFr = { ...nextFr, response: cleanResp }
+              appliedRules.add('transport_control_chars')
               frChanged = true
             }
           }
@@ -4426,8 +4436,8 @@ export function canonicalizeInboundForAntigravity(
                   : null
               if (nInline) {
                 const nMime = nInline.mimeType ?? nInline.mime_type ?? ''
-                if (typeof nInline.data === 'string' && isInlinePlainTextMime(nMime)) {
-                  const dec = decodeInlinePlainTextBase64(nInline.data)
+                if (typeof nInline.data === 'string' && isInlinePlainTextMime(nMime, { extraDecodableTextMimes })) {
+                  const dec = decodeInlinePlainTextBase64(nInline.data, undefined, { extraDecodableTextMimes })
                   if (dec.ok) {
                     nestedChanged = true
                     return { text: stripIllegalControlChars(dec.text) || '.' }
@@ -4440,6 +4450,7 @@ export function canonicalizeInboundForAntigravity(
                 const cleanN = stripIllegalControlChars(np.text)
                 if (cleanN !== np.text) {
                   nestedChanged = true
+                  appliedRules.add('transport_control_chars')
                   return { ...np, text: cleanN }
                 }
               }
@@ -4452,10 +4463,14 @@ export function canonicalizeInboundForAntigravity(
           }
           const rawFrId = typeof nextFr.id === 'string' ? nextFr.id.trim() : ''
           const rawFrName = typeof nextFr.name === 'string' ? nextFr.name.trim() : ''
-          const match = tracker.matchResult({ id: rawFrId, name: rawFrName })
+          const match = tracker.matchResult({ id: rawFrId, name: rawFrName, reservedExactIds })
           if (match) {
             if (match.canonicalId && match.canonicalId !== nextFr.id) {
               nextFr = { ...nextFr, id: match.canonicalId }
+              frChanged = true
+            } else if (!match.canonicalId && !rawFrId && nextFr.id !== undefined) {
+              nextFr = { ...nextFr }
+              delete nextFr.id
               frChanged = true
             }
             if (frChanged) {
@@ -4524,7 +4539,7 @@ export function canonicalizeInboundForAntigravity(
       delete out[key]
       continue
     }
-    if (observeUnknownFields && !ALLOWED_ANTIGRAVITY_BODY_KEYS.has(key)) {
+    if (observeUnknownFields && !effectiveAllowedBodyKeys.has(key)) {
       unknownTopFieldsObserved.add(key)
       delete out[key]
     }

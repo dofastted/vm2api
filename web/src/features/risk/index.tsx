@@ -41,7 +41,7 @@ import { RiskStatus } from './status-panel'
 
 const PAGES = [
   { id: 'preflight', label: '前置', icon: ShieldCheck, hint: '硬规则与封禁' },
-  { id: 'jev', label: 'Jev', icon: ScanText, hint: '模型与降级策略' },
+  { id: 'jev', label: 'JEV', icon: ScanText, hint: '模型与降级策略' },
   {
     id: 'copy',
     label: '封禁文案',
@@ -118,7 +118,7 @@ export function RiskAuditPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.risk}
-      description='先执行前置规则，再由 Jev 审核；在状态页查看拦截、放行和上游响应。'
+      description='先执行前置规则，再由 JEV 审核；在状态页查看拦截、放行和上游响应。'
     >
       <PipelineStrip
         activeView={view}
@@ -231,7 +231,7 @@ function PipelineStrip({
     },
     {
       id: 'jev',
-      label: 'Jev 审核模型',
+      label: 'JEV 审核模型',
       tone: jevTone,
       meta: regex.data?.model || null,
       active: activeView === 'jev',

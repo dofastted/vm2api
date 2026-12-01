@@ -1346,6 +1346,8 @@ export class SchedulerRuntime {
       return {
         node_key: key,
         schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        permanent_unschedulable: Boolean(node.permanent_unschedulable),
+        permanent_reason: node.permanent_reason || null,
         unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
         in_cooldown: inCooldown,
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,

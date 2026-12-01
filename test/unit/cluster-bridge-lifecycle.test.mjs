@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import ssh2 from 'ssh2'
 import { ClusterManager, HEALTH_STALE_MS } from '../../src/lib/cluster/cluster-manager.mjs'
 import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
-import { connectUnixSocket, execCollect } from '../../src/lib/cluster/ssh-link.mjs'
+import { connectUnixSocket, execCollect, SshLink } from '../../src/lib/cluster/ssh-link.mjs'
 
 const { Client, Server } = ssh2
 const DOCKER = '/var/run/docker.sock'
@@ -287,4 +287,58 @@ test('a healthy bridge keeps listeners it did not attach', async () => {
   stream.emit('exit', 0)
   stream.emit('close')
   assert.deepEqual(foreign, ['exit', 'close'])
+})
+
+test('SshLink destroys jump socket if stopped while resolveTarget is in flight', async () => {
+  let resolveTargetPromise
+  const link = new SshLink({
+    id: 'n-jump',
+    resolveTarget: () =>
+      new Promise((resolve) => {
+        resolveTargetPromise = resolve
+      }),
+  })
+  link.start()
+  link.stop()
+  let destroyed = false
+  resolveTargetPromise({
+    host: '127.0.0.1',
+    port: 22,
+    username: 'root',
+    authType: 'password',
+    password: 'secret',
+    sock: {
+      destroy() {
+        destroyed = true
+      },
+    },
+  })
+  await delay(20)
+  assert.equal(destroyed, true)
+})
+
+test('ensureSlotRelays stops partially started relay when sibling start fails', async () => {
+  const manager = Object.create(ClusterManager.prototype)
+  manager.slotRelays = new Map()
+  manager.links = new Map([['n1', { state: 'ready', client: null }]])
+  manager.socketDir = '/tmp/nonexistent-r4-slot-relays'
+  const origStart = SocketRelay.prototype.start
+  const origStop = SocketRelay.prototype.stop
+  let startCalls = 0
+  let stopCalls = 0
+  SocketRelay.prototype.start = async function () {
+    startCalls += 1
+    if (startCalls === 2) throw new Error('worker relay bind failed')
+  }
+  SocketRelay.prototype.stop = async function () {
+    stopCalls += 1
+  }
+  try {
+    await assert.rejects(() => manager.ensureSlotRelays('n1', 'vm-1'), /worker relay bind failed/)
+    assert.equal(stopCalls, 2)
+    assert.equal(manager.slotRelays.has('vm-1'), false)
+  } finally {
+    SocketRelay.prototype.start = origStart
+    SocketRelay.prototype.stop = origStop
+  }
 })

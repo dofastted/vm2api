@@ -106,3 +106,20 @@ test('oversized protocol body returns 413 before scheduling', async () => {
   assert.equal(res.statusCode, 413)
   assert.equal(res.body.error.code, 'body_too_large')
 })
+
+test('readBody rejects immediately when client aborts or closes before completion', async () => {
+  const abortedReq = new EventEmitter()
+  abortedReq.resume = () => {}
+  const abortedPromise = readBody(abortedReq, 1024)
+  abortedReq.emit('data', Buffer.from('{"partial":'))
+  abortedReq.emit('aborted')
+  await assert.rejects(abortedPromise, (err) => err?.body?.error?.code === 'request_aborted' && err?.status === 400)
+
+  const closedReq = new EventEmitter()
+  closedReq.complete = false
+  closedReq.resume = () => {}
+  const closedPromise = readBody(closedReq, 1024)
+  closedReq.emit('data', Buffer.from('{"partial":'))
+  closedReq.emit('close')
+  await assert.rejects(closedPromise, (err) => err?.body?.error?.code === 'request_aborted' && err?.status === 400)
+})
