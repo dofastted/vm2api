@@ -12,14 +12,18 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 // Only a dead grant / operator disable should keep the slot out of the pool.
 // Stale access 401 (`authentication_failed_after_refresh`) is not fatal when
 // a refresh token still exists — the worker must be allowed to rotate and retry.
-export const AUTH_COOLDOWN_REASON = /authentication_failed_after_refresh|permission_denied/i
+const AUTH_COOLDOWN_REASON = /authentication_failed_after_refresh|permission_denied/i
 const FATAL_CREDENTIAL_COOLDOWN =
   /oauth_invalid_grant|invalid_grant|refresh_token_missing|organization_disabled|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token/i
-/** Panel VM test probes are not grant-death. Stale access 401 must not eject a live ticket. */
-export const TEST_PROBE_SOURCES = new Set(['test-chat', 'kin-console-test'])
+/** Panel / health probes are not scheduler hops; failures there must not eject a live grant. */
+export const TEST_PROBE_SOURCES = new Set(['test-chat', 'kin-console-test', 'health-probe', 'kin-health-probe'])
 
 export function isTestProbeSource(probe = null, source = null) {
-  return TEST_PROBE_SOURCES.has(String(probe?.source || source || ''))
+  return TEST_PROBE_SOURCES.has(
+    String(probe?.source || source || '')
+      .trim()
+      .toLowerCase(),
+  )
 }
 
 export function isAuthCooldownReason(reason) {
@@ -27,9 +31,10 @@ export function isAuthCooldownReason(reason) {
 }
 const REFRESH_FAILURE =
   /credential_refresh_failed|oauth_refresh|refresh_token_missing|refresh_token_invalid|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|worker_output_invalid|refresh_rejected|refresh_denied/i
-const GRANT_REVOKED = /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
+const GRANT_REVOKED =
+  /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 
-export function isRefreshFailure(workerStatus) {
+function isRefreshFailure(workerStatus) {
   if (String(workerStatus?.last_error_class || workerStatus?.refresh_class || '').toLowerCase() === 'retryable')
     return false
   const credential = workerStatus?.credential || {}
@@ -115,7 +120,7 @@ export function evaluateSlotGate(vm) {
 }
 
 /** Unknown means the caller did not read worker.json. null/'' means it is empty. */
-export const WORKER_PROXY_UNKNOWN = undefined
+const WORKER_PROXY_UNKNOWN = undefined
 
 export function evaluateProxySync({ vm, workerProxyEndpoint = WORKER_PROXY_UNKNOWN, egressMode = '' } = {}) {
   if (isLocalEgressProxy(vm?.proxy)) return { ok: true }
@@ -169,7 +174,7 @@ export function isGrantRevoked(extras = {}, quota = {}) {
 }
 
 /** Access is live only when TTL is still in the future and the grant is not revoked. */
-export function isLiveAccess({ extras = {}, expiresAt = null, now = Date.now(), requireTtl = false } = {}) {
+function isLiveAccess({ extras = {}, expiresAt = null, now = Date.now(), requireTtl = false } = {}) {
   if (isGrantRevoked(extras)) return false
   const cred = extras.worker_credential || {}
   const expMs = accessTtlMs(expiresAt, cred)
@@ -228,42 +233,7 @@ export function evaluateCredentialEligibility({ vm, workerStatus = null, now = D
   return { ok: true }
 }
 
-export function hasLivePanelCredential(extras = {}, expiresAt = null, now = Date.now()) {
-  return isLiveAccess({ extras, expiresAt, now })
-}
-
 /** True only when the slot really has no refresh — not just a stripped vm.json. */
 export function shouldMarkMissingRefresh(vm) {
   return !hasRefreshPresence(vm?.claude)
-}
-export function credPanelUnavailable(extras = {}, expiresAt = null, now = Date.now()) {
-  if (isGrantRevoked(extras)) return true
-  const expMs = accessTtlMs(expiresAt, extras.worker_credential)
-  const refreshPresent = !!(extras.has_refresh || extras.worker_credential?.has_refresh)
-  if (expMs && expMs <= now && !refreshPresent) return true
-  const reason = String(extras.schedule_disabled_reason || '')
-  const err = String(
-    extras.worker_credential?.last_error ||
-      extras.runtime?.worker_status?.last_error ||
-      extras.runtime?.worker_status?.error ||
-      '',
-  )
-  const refreshFailure = isRefreshFailure({
-    last_error: `${extras.refresh_error || ''} ${err}`,
-    last_error_class: extras.worker_credential?.last_error_class || extras.runtime?.worker_status?.last_error_class,
-  })
-  if (refreshFailure && !isLiveAccess({ extras, expiresAt, now, requireTtl: true })) return true
-  const fatalGrant = /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh token not found/i.test(
-    `${reason} ${err}`,
-  )
-  if (fatalGrant && !isLiveAccess({ extras, expiresAt, now, requireTtl: true })) return true
-  if (/^oauth_/.test(reason) && !fatalGrant) {
-    const leftover = reason === 'oauth_cleared' || reason === 'oauth_no_refresh'
-    const live =
-      isLiveAccess({ extras, expiresAt, now }) ||
-      !!(leftover && (extras.has_token || refreshPresent || extras.worker_credential?.has_access))
-    if (!live) return true
-  }
-  if (isCredentialRuntimeBlocked(extras.runtime || extras.state, now)) return true
-  return false
 }

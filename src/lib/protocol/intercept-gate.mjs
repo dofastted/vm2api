@@ -24,6 +24,7 @@ import {
   refusalAuditIdentity,
   refusalSessionId,
   resolveAuditSessionIdentity,
+  resolveSessionBlockCopy,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -729,6 +730,7 @@ export function observeUpstreamRisk({
     result.body?.message ||
     (typeof result.body === 'string' ? result.body : '')
   const classified = classifyUpstreamError(result, policy?.risk_audit?.upstream_policy_phrases)
+  logBag._riskPunishment = { sessionBlocked: false, deviceBlocked: false }
   const isBadRequest = classified.status === 400 && result.ok !== true
   const reason = classified.bucket === 'policy' ? classified.reason : ''
   if (
@@ -745,7 +747,7 @@ export function observeUpstreamRisk({
     logBag.audit_upstream_400 = true
     logBag.audit_upstream_400_message ||= message
     if (blockSessionOn400) {
-      recordUpstream400SessionBlock({
+      const ban = recordUpstream400SessionBlock({
         inbound,
         body,
         headers,
@@ -758,6 +760,7 @@ export function observeUpstreamRisk({
         classifier,
         now,
       })
+      logBag._riskPunishment.sessionBlocked = !!ban
     }
   }
   if (classified.bucket === 'protocol') {
@@ -798,7 +801,9 @@ export function observeUpstreamRisk({
   // (no global MinHash pollution and no device strike yet).
   const suspectOverRefusal =
     !!logBag._jevPassed &&
-    reason === 'upstream:usage_policy' &&
+    (reason === 'upstream:usage_policy' ||
+      reason === 'upstream:api_error_refusal' ||
+      reason === 'upstream:unable_to_respond') &&
     minScore !== null &&
     minScore >= OVER_REFUSAL_SAFE_FLOOR &&
     !alreadyKnown
@@ -826,6 +831,14 @@ export function observeUpstreamRisk({
       { identity: effectiveIdentity, fingerprint, reason, banDevice: true },
       { devices, policy, requestId, now },
     )
+    if (escalated) {
+      logBag._riskPunishment.deviceBlocked = escalated.subject_kind === 'device' || !escalated.subject_kind
+      logBag._riskPunishment.sessionBlocked ||=
+        escalated.subject_kind === 'session' ||
+        (typeof devices?.recordViolation === 'function' &&
+          policy?.session_block_enabled !== false &&
+          !!effectiveIdentity.sessionId)
+    }
     if (isBadRequest && blockSessionOn400 && escalated && logBag?.error_details) {
       const nextDetails = { ...logBag.error_details, upstream_400_action: 'permanent_kept' }
       delete nextDetails.punishment
@@ -835,15 +848,30 @@ export function observeUpstreamRisk({
   return reason
 }
 
-export function upstreamRiskClientError(reason, requestId) {
-  return makeRefusalGuardError({
-    requestId,
-    message:
-      reason === 'upstream:flagged_session'
-        ? '上游已标记此会话，请勿继续使用此会话。'
+export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
+    return makeRefusalGuardError({
+      requestId,
+      message: resolved.message,
+      details: {
+        ban_reason: String(reason || '').slice(0, 80),
+        session_block_scenario: resolved.scenario,
+        ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      },
+    })
+  }
+  const message =
+    reason === 'upstream:flagged_session'
+      ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
+      : reason === 'upstream:unable_to_respond'
+        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
         : reason === 'upstream:configured_policy'
           ? '上游因内容策略拒绝了此请求，请勿重试。'
-          : '上游因使用政策拒绝了此请求，请勿重试。',
+          : '上游因使用政策拒绝了此请求，请勿重试。'
+  return makeRefusalGuardError({
+    requestId,
+    message,
   })
 }
 
@@ -918,7 +946,7 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   const ban = recordBan(decision, { devices, policy, requestId, now })
   if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'device') {
     if (!ban.expires_at) {
-      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban })
+      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
       decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
     } else {
       decision.error = makePolicyOverloadError({
@@ -1064,7 +1092,7 @@ export async function evaluateProtocolIntercept({
     if (policy?.session_block_enabled !== false && sessions) {
       const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
       if (refused) {
-        const error = refusalGuardError(requestId, refused)
+        const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
           via: 'refusal-guard',
@@ -1072,6 +1100,7 @@ export async function evaluateProtocolIntercept({
           error,
           logErrorCode: 'refusal_guard',
           errorMessage: error.body?.error?.message,
+          errorDetails: error.errorDetails || error.body?.error?.details || null,
           intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'session' }),
           sessionId: refused.sessionId,
           banDevice: false,
@@ -1085,7 +1114,7 @@ export async function evaluateProtocolIntercept({
       const tempJevBan = banned.subject_kind === 'device' && isJevReason(banned.reason) && !!banned.expires_at
       const error = tempJevBan
         ? makePolicyOverloadError({ requestId, retryAfterSec: retryAfterFromExpiry(banned.expires_at, now) })
-        : refusalGuardError(requestId, { kind: 'device', row: banned })
+        : refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
       const errorMessage = tempJevBan
         ? `此设备因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
         : error.body.error.message
@@ -1098,7 +1127,7 @@ export async function evaluateProtocolIntercept({
         error,
         logErrorCode: 'refusal_guard',
         errorMessage,
-        errorDetails: error.body?.error?.details || null,
+        errorDetails: error.errorDetails || error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: banned.subject_kind }),
       })
     }
@@ -1277,7 +1306,7 @@ export async function evaluateProtocolIntercept({
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
     if (match) {
-      const error = refusalGuardError(requestId, match)
+      const error = refusalGuardError(requestId, match, policy)
       return reject({
         kind: match.kind,
         via: 'refusal-guard',

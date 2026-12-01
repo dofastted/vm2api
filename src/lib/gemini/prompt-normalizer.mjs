@@ -1221,39 +1221,93 @@ function wrapMidTurnSystemReminder(rawText, { mode, appliedRules }) {
   return `<system-reminder>\n${cleaned}\n</system-reminder>`
 }
 
+export const MAX_INLINE_TEXT_DECODE_BYTES = 2 * 1024 * 1024
+
+const INLINE_TEXT_BASE64_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true })
+
+export function normalizeMediaMimeType(mimeType) {
+  return String(mimeType || '')
+    .trim()
+    .toLowerCase()
+    .split(';')[0]
+    .trim()
+}
+
+export function isInlinePlainTextMime(mimeType) {
+  const m = normalizeMediaMimeType(mimeType)
+  return (
+    m.startsWith('text/') ||
+    m === 'application/json' ||
+    m === 'application/ld+json' ||
+    m === 'application/xml' ||
+    m === 'application/x-yaml' ||
+    m === 'application/yaml'
+  )
+}
+
+/**
+ * Strictly decode an inline base64 payload when `mimeType` is a plain-text MIME.
+ * Enforces base64 grammar, pre-decode byte ceiling (anti-OOM), and fatal UTF-8 validation.
+ */
+export function decodeInlinePlainTextBase64(rawData, mimeType = '', { maxBytes = MAX_INLINE_TEXT_DECODE_BYTES } = {}) {
+  const mime = normalizeMediaMimeType(mimeType)
+  if (!isInlinePlainTextMime(mime)) return { ok: false, reason: 'unsupported_mime', mime }
+  if (typeof rawData !== 'string') return { ok: false, reason: 'invalid_base64', mime }
+  const clean = rawData.replace(/\s+/g, '')
+  if (
+    !clean ||
+    clean.length < 2 ||
+    clean.length % 4 === 1 ||
+    !INLINE_TEXT_BASE64_RE.test(clean) ||
+    (/[+/]/.test(clean) && /[-_]/.test(clean))
+  ) {
+    return { ok: false, reason: 'invalid_base64', mime }
+  }
+  const paddingLen = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  const estimatedBytes = Math.floor((clean.length * 3) / 4) - paddingLen
+  if (estimatedBytes > maxBytes) {
+    return { ok: false, reason: 'too_large', mime, maxBytes, actualBytes: estimatedBytes }
+  }
+  const normalized = clean.includes('-') || clean.includes('_') ? clean.replace(/-/g, '+').replace(/_/g, '/') : clean
+  let buf
+  try {
+    buf = Buffer.from(normalized, 'base64')
+  } catch {
+    return { ok: false, reason: 'invalid_base64', mime }
+  }
+  if (buf.byteLength > maxBytes) {
+    return { ok: false, reason: 'too_large', mime, maxBytes, actualBytes: buf.byteLength }
+  }
+  try {
+    const text = UTF8_FATAL_DECODER.decode(buf)
+    return { ok: true, text, mime, bytes: buf.byteLength }
+  } catch {
+    return { ok: false, reason: 'invalid_utf8', mime }
+  }
+}
+
 function decodeInlineTextDataUri(rawUrl, fallbackMime = '') {
   if (typeof rawUrl !== 'string' || !rawUrl) return null
-  const isTextMime = (m) => {
-    const clean = String(m || '')
-      .trim()
-      .toLowerCase()
-      .split(';')[0]
-      .trim()
-    return (
-      clean.startsWith('text/') ||
-      clean === 'application/json' ||
-      clean === 'application/ld+json' ||
-      clean === 'application/xml' ||
-      clean === 'application/x-yaml' ||
-      clean === 'application/yaml'
-    )
-  }
-  const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(rawUrl.trim())
+  const trimmed = rawUrl.trim()
+  const m = /^data:([^,]*?)(;base64)?,([\s\S]*)$/i.exec(trimmed)
   if (m) {
     const mime = m[1] || fallbackMime
-    if (!isTextMime(mime)) return null
+    if (!isInlinePlainTextMime(mime)) return null
+    if (m[2]) {
+      const decoded = decodeInlinePlainTextBase64(m[3], mime)
+      return decoded.ok ? decoded.text : null
+    }
     try {
-      return m[2] ? Buffer.from(m[3].replace(/\s+/g, ''), 'base64').toString('utf8') : decodeURIComponent(m[3])
+      const text = decodeURIComponent(m[3])
+      return Buffer.byteLength(text, 'utf8') <= MAX_INLINE_TEXT_DECODE_BYTES ? text : null
     } catch {
       return null
     }
   }
-  if (isTextMime(fallbackMime) && !/^(?:https?|gs|file):/i.test(rawUrl.trim())) {
-    try {
-      return Buffer.from(rawUrl.replace(/\s+/g, ''), 'base64').toString('utf8')
-    } catch {
-      return null
-    }
+  if (isInlinePlainTextMime(fallbackMime) && !/^(?:https?|gs|file):/i.test(trimmed)) {
+    const decoded = decodeInlinePlainTextBase64(trimmed, fallbackMime)
+    return decoded.ok ? decoded.text : null
   }
   return null
 }
@@ -1768,6 +1822,25 @@ export function canonicalizeInboundForAntigravity(
               })
               continue
             }
+            if (blk.source.type === 'base64' && typeof blk.source.data === 'string') {
+              const decoded = decodeInlinePlainTextBase64(blk.source.data, blk.source.media_type)
+              if (decoded.ok) {
+                contentChanged = true
+                nextContent.push({
+                  type: 'text',
+                  text: isUser
+                    ? cleanTurnUserString(decoded.text, {
+                        isFirstUserNoSystem,
+                        mode,
+                        appliedRules,
+                        scopesTouched,
+                        escapeSlashes,
+                      })
+                    : stripIllegalControlChars(decoded.text),
+                })
+                continue
+              }
+            }
             if (blk.source.type === 'content' && Array.isArray(blk.source.content)) {
               contentChanged = true
               for (const sub of blk.source.content) {
@@ -1817,6 +1890,19 @@ export function canonicalizeInboundForAntigravity(
             } else if (Array.isArray(blk.content)) {
               let subChanged = false
               const nextSub = blk.content.map((sub) => {
+                if (
+                  isPlainObj(sub) &&
+                  sub.type === 'document' &&
+                  isPlainObj(sub.source) &&
+                  sub.source.type === 'base64' &&
+                  typeof sub.source.data === 'string'
+                ) {
+                  const decoded = decodeInlinePlainTextBase64(sub.source.data, sub.source.media_type)
+                  if (decoded.ok) {
+                    subChanged = true
+                    return { type: 'text', text: stripIllegalControlChars(decoded.text) }
+                  }
+                }
                 if (isPlainObj(sub) && typeof sub.text === 'string') {
                   const cleanSub = stripIllegalControlChars(sub.text)
                   if (cleanSub !== sub.text) {
@@ -2313,6 +2399,25 @@ export function canonicalizeInboundForAntigravity(
       let turnChanged = false
       const nextParts = c.parts.map((p) => {
         if (!isPlainObj(p)) return p
+        const inline = isPlainObj(p.inlineData) ? p.inlineData : isPlainObj(p.inline_data) ? p.inline_data : null
+        if (inline) {
+          const decoded = decodeInlinePlainTextBase64(inline.data, inline.mimeType ?? inline.mime_type)
+          if (decoded.ok) {
+            turnChanged = true
+            return {
+              text: isUser
+                ? cleanTurnUserString(decoded.text, {
+                    isFirstUserNoSystem,
+                    mode,
+                    appliedRules,
+                    scopesTouched,
+                    escapeSlashes,
+                  })
+                : stripIllegalControlChars(decoded.text),
+            }
+          }
+          return p
+        }
         if (typeof p.text === 'string' && p.thought !== true) {
           const nextText = isUser
             ? cleanTurnUserString(p.text, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
@@ -2327,6 +2432,32 @@ export function canonicalizeInboundForAntigravity(
           if (nextArgs !== p.functionCall.args) {
             turnChanged = true
             return { ...p, functionCall: { ...p.functionCall, args: nextArgs } }
+          }
+        } else if (isPlainObj(p.functionResponse) || isPlainObj(p.function_response)) {
+          const frKey = isPlainObj(p.functionResponse) ? 'functionResponse' : 'function_response'
+          const fr = p[frKey]
+          if (Array.isArray(fr.parts)) {
+            let frChanged = false
+            const nextFrParts = fr.parts.map((sub) => {
+              if (!isPlainObj(sub)) return sub
+              const subInline = isPlainObj(sub.inlineData)
+                ? sub.inlineData
+                : isPlainObj(sub.inline_data)
+                  ? sub.inline_data
+                  : null
+              if (subInline) {
+                const decoded = decodeInlinePlainTextBase64(subInline.data, subInline.mimeType ?? subInline.mime_type)
+                if (decoded.ok) {
+                  frChanged = true
+                  return { text: stripIllegalControlChars(decoded.text) }
+                }
+              }
+              return sub
+            })
+            if (frChanged) {
+              turnChanged = true
+              return { ...p, [frKey]: { ...fr, parts: nextFrParts } }
+            }
           }
         }
         return p

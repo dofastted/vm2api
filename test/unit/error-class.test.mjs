@@ -555,3 +555,58 @@ for (const route of routes) {
     }
   }
 }
+
+test('classifyRequestError maps Gemini, Codex, license_*, local_slot_*, and API upstream 401/403 without silent drops', async () => {
+  for (const [row, expected] of [
+    [{ status: 401, error_code: 'gemini_oauth_required' }, 'credential'],
+    [{ status: 403, error_code: 'gemini_auth_failed' }, 'credential'],
+    [{ status: 403, error_code: 'gemini_account_suspended' }, 'credential'],
+    [{ status: 403, error_code: 'gemini_account_ineligible' }, 'credential'],
+    [{ status: 403, error_code: 'gemini_location_unsupported' }, 'credential'],
+    [{ status: 403, error_code: 'gemini_account_verification_required' }, 'credential'],
+    [{ status: 502, error_code: 'gemini_proxy_error' }, 'proxy'],
+    [{ status: 503, error_code: 'gemini_proxy_unavailable' }, 'proxy'],
+    [{ status: 429, error_code: 'gemini_quota_exhausted' }, 'quota'],
+    [{ status: 429, error_code: 'gemini_content_rejected' }, 'refusal'],
+    [{ status: 409, error_code: 'gemini_session_conflict' }, 'request'],
+    [{ status: 400, error_code: 'gemini_invalid_request' }, 'request'],
+    [{ status: 400, error_code: 'gemini_unsupported_turn' }, 'request'],
+    [{ status: 403, error_code: 'token_revoked' }, 'credential'],
+    [{ status: 401, error_code: 'oauth_revoked' }, 'credential'],
+    [{ status: 429, error_code: 'usage_limit_reached' }, 'quota'],
+    [{ status: 403, error_code: 'image_generation_unavailable' }, 'request'],
+    // license_* and local_slot_* stay 'other' even when vm_id is populated.
+    [{ status: 403, error_code: 'license_invalid', vm_id: 'gemini:env-1', error_message: 'invalid' }, 'other'],
+    [{ status: 403, error_code: 'license_custom_future', vm_id: 'vm-1' }, 'other'],
+    [{ status: 503, error_code: 'local_slot_custom_fault', vm_id: 'vm-1' }, 'other'],
+    // API channel upstream 401/403 must classify as credential, not muted ingress auth.
+    [{ status: 401, vm_id: null, endpoint_id: 'ep_1', error_message: 'Invalid API key' }, 'credential'],
+    [{ status: 403, vm_id: null, via: 'api-kernel', error_code: 'upstream_error' }, 'credential'],
+    [{ status: 401, vm_id: null, via: 'api-kernel', error_code: 'invalid_api_key' }, 'credential'],
+    [{ status: 401, vm_id: null, error_code: 'http_401' }, 'credential'],
+    // Proxy 403 still wins over credential even on api-kernel.
+    [{ status: 403, vm_id: null, via: 'api-kernel', error_message: 'Cloudflare Just a moment' }, 'proxy'],
+    // Inbound client bad API key remains auth.
+    [{ status: 401, vm_id: null, error_code: 'invalid_api_key', error_message: 'Invalid API key' }, 'auth'],
+  ]) {
+    assert.equal(classifyRequestError(row).error_class, expected, JSON.stringify(row))
+  }
+
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  db.exec('CREATE TABLE logs (status INTEGER, error_code TEXT, vm_id TEXT)')
+  const insert = db.prepare('INSERT INTO logs VALUES (?, ?, ?)')
+  for (const row of [
+    [401, 'invalid_api_key', null],
+    [403, null, null],
+    [401, 'http_401', null],
+    [403, 'license_invalid', null],
+  ]) {
+    insert.run(...row)
+  }
+  const kept = db
+    .prepare(`SELECT error_code FROM logs WHERE ${excludeErrorClassSql('auth')}`)
+    .all()
+    .map((r) => r.error_code)
+  assert.deepEqual(kept.sort(), ['http_401', 'license_invalid'])
+})

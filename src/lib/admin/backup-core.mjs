@@ -196,10 +196,6 @@ export function resolvePgTool(
   return null
 }
 
-export function pgDumpAvailable(opts = {}) {
-  return resolvePgTool('pg_dump', opts) !== null
-}
-
 export function pgRestoreAvailable(opts = {}) {
   return resolvePgTool('pg_restore', opts) !== null
 }

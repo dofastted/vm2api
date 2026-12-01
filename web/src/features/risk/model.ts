@@ -3,7 +3,7 @@ import type { UsageLogRow } from '@/types/panel-usage-logs'
 
 export type PreflightRule = 'distill' | 'hard-regex' | 'refusal'
 export type StageId = PreflightRule | 'jev'
-export type RiskView = 'preflight' | 'jev' | 'status'
+export type RiskView = 'preflight' | 'jev' | 'copy' | 'status'
 
 export const PREFLIGHT_RULES = [
   {
@@ -39,7 +39,9 @@ export function riskSearch(search: Record<string, unknown>): {
       rule: isPreflightRule(search.rule) ? search.rule : 'distill',
     }
   }
-  return { view: search.view === 'jev' ? 'jev' : 'status' }
+  if (search.view === 'jev') return { view: 'jev' }
+  if (search.view === 'copy') return { view: 'copy' }
+  return { view: 'status' }
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {

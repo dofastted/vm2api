@@ -542,6 +542,44 @@ test('ensureRustKernel on custom-erofs KVM uses agent.sock exclusively (zero sys
   )
 })
 
+test('syncSharedStoreGuestBins falls back to the legacy system worker for a custom project root', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-system-worker-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const storeDir = path.join(root, 'store')
+  fs.mkdirSync(storeDir)
+  const worker = path.join(root, 'system-worker')
+  const bytes = fakeLinuxAmd64Elf('legacy-system-worker')
+  fs.writeFileSync(worker, bytes, { mode: 0o755 })
+  assert.equal(process.env.KIN_WORKER_BIN, undefined)
+  assert.equal(fs.existsSync(path.join(root, 'bin', 'kin-worker')), false)
+
+  // Map only the system worker to a temporary file; no writes under /opt.
+  const existsSync = fs.existsSync
+  const statSync = fs.statSync
+  const realpathSync = fs.realpathSync
+  const legacyWorker = '/opt/kin-gateway/bin/kin-worker'
+  t.mock.method(fs, 'existsSync', (file) => {
+    if (file === '/opt/vm2api/bin/kin-worker') return false
+    if (file === legacyWorker) return true
+    return existsSync(file)
+  })
+  t.mock.method(fs, 'statSync', (file, ...args) => statSync(file === legacyWorker ? worker : file, ...args))
+  t.mock.method(fs, 'realpathSync', (file, ...args) => realpathSync(file === legacyWorker ? worker : file, ...args))
+
+  assert.deepEqual(
+    syncSharedStoreGuestBins(root, { sharedStoreHostDir: storeDir, includeSystemBins: false }).present,
+    [],
+    'tests can explicitly disable host fallback',
+  )
+  const result = syncSharedStoreGuestBins(root, { sharedStoreHostDir: storeDir })
+  assert.deepEqual(result.synced, ['kin-worker'])
+  assert.deepEqual(result.present, ['kin-worker'])
+  const dest = path.join(storeDir, 'bin', 'kin-worker')
+  assert.deepEqual(fs.readFileSync(dest), bytes, 'custom-OS shared store must contain the fallback worker')
+  assert.equal(fs.lstatSync(dest).isFile(), true)
+  if (process.platform !== 'win32') assert.equal(fs.statSync(dest).mode & 0o777, 0o555)
+})
+
 test('slotHost bins, syncSharedStoreGuestBins, writeWorkerFiles, and runGuestOAuthAuthService custom-erofs KVM closure', async (t) => {
   // 1. slotHost bins separation between custom-erofs KVM and legacy KVM
   const customHost = slotHost({ id: 'vm-c1', kernel: 'crag-debian13', runtime: { type: 'kvm' } })
@@ -558,7 +596,10 @@ test('slotHost bins, syncSharedStoreGuestBins, writeWorkerFiles, and runGuestOAu
   const storeDir = path.join(root, 'share', 'claude-store')
   fs.mkdirSync(storeDir, { recursive: true })
   // Missing host bins skip cleanly.
-  assert.deepEqual(syncSharedStoreGuestBins(root, { sharedStoreHostDir: storeDir }).synced, [])
+  assert.deepEqual(
+    syncSharedStoreGuestBins(root, { sharedStoreHostDir: storeDir, includeSystemBins: false }).synced,
+    [],
+  )
 
   const binDir = path.join(root, 'bin')
   fs.mkdirSync(binDir, { recursive: true })

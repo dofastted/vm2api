@@ -112,7 +112,7 @@ function slotVerdict(
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
-  const hop = kernel?.rust_health || kernel?.go_health
+  const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
     !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
@@ -168,7 +168,7 @@ function slotVerdict(
 
 function workerLabel(value: unknown) {
   const raw = String(value || '').trim()
-  if (raw === 'go' || raw === 'rust') return 'Rust'
+  if (raw === 'rust') return 'Rust'
   return raw || '—'
 }
 
@@ -176,7 +176,6 @@ function topologyLabel(
   topology: VmKernelSnapshot['process_topology'] | undefined
 ) {
   if (topology?.rust_pid1) return 'kernel PID1'
-  if (topology?.go_worker_pid1) return '旧拓扑'
   return '未知'
 }
 
@@ -481,7 +480,6 @@ export function VmStatusBoard(props: Props) {
                 </Field>
                 <Field label='拓扑' compact>
                   {topologyLabel(topology)}
-                  {topology?.go_telemetry ? ' · Go telemetry' : ''}
                 </Field>
                 <Field label='遥测' compact>
                   {telemetryStatusLabel(

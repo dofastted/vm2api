@@ -7,7 +7,7 @@
  *   node scripts/egress-switch-mode.mjs to-shared --vm=vm-01 --apply
  *   node scripts/egress-switch-mode.mjs to-per-vm --vm=vm-01 --apply    # rollback
  *
- *   --root=PATH   install directory (default /opt/kin-gateway)
+ *   --root=PATH   install directory (default /opt/vm2api; fallback /opt/kin-gateway if present)
  *   --json        machine-readable output
  *
  * This writes the mode onto the VM record and nothing else. The container is
@@ -26,6 +26,7 @@
 import path from 'node:path'
 import { ProxyPool } from '../src/lib/vm/proxy-pool.mjs'
 import { getVm, listVms, patchVmRecord } from '../src/lib/vm/vm-registry.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 import { boundProxyUrl, inspectSharedEgressNetwork, sharedEndpointIps } from '../src/lib/vm/egress.mjs'
 import {
   isSharedModeVm,
@@ -40,7 +41,7 @@ const action = argv.find((a) => !a.startsWith('-')) || 'status'
 const flag = (name) => argv.includes(`--${name}`)
 const value = (name) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3)
 
-const projectRoot = value('root') || '/opt/kin-gateway'
+const projectRoot = resolveProjectRoot(value('root'))
 const dataDir = path.join(projectRoot, 'data')
 const vmId = value('vm') || ''
 const apply = flag('apply')

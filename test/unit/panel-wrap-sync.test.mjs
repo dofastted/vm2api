@@ -465,3 +465,54 @@ test('concurrent wrap syncs run one after another', async () => {
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
+
+test('github kernel release without retired cc-node and kin-kernel-crag skips both cleanly', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-kernel-release-v15-'))
+  const elf = fakeElf64Amd64('v15-kernel')
+  const cli = fakeElf64Amd64('v15-cli')
+  try {
+    seedWrapTemplate(project)
+    fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+    const fetchImpl = async (url) => {
+      const href = String(url)
+      if (href.endsWith('/releases/tags/v1.5.1')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.5.1',
+            assets: [
+              {
+                name: 'kin-kernel',
+                size: elf.length,
+                url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/9',
+              },
+              {
+                name: 'cli-node',
+                size: cli.length,
+                url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/8',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (href.endsWith('/releases/assets/9')) return new Response(elf, { status: 200 })
+      if (href.endsWith('/releases/assets/8')) return new Response(cli, { status: 200 })
+      throw new Error(`unexpected ${href}`)
+    }
+    const { response, handlePanel } = panelFor(project, {
+      readBody: async () => ({ tag: 'v1.5.1' }),
+      fetchImpl,
+    })
+    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/kernel/release'))
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.equal(response.body.data.release.cc_node, null)
+    assert.equal(response.body.data.release.cc_node_size, 0)
+    assert.equal(response.body.data.release.crag, null)
+    assert.equal(response.body.data.release.crag_size, 0)
+    assert.equal(response.body.data.release.crag_skipped, true)
+    assert.equal(fs.readFileSync(path.join(project, 'share', 'wrap-cli', 'cc-node'), 'utf8'), 'cc-node')
+    assert.equal(fs.existsSync(path.join(project, 'share', 'crag', 'kin-kernel')), false)
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})

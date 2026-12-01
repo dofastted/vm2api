@@ -722,4 +722,14 @@ describe('VM page kernel switch feedback', () => {
     expect(deferredHtml).toContain('内核切换完成（暂未启动）')
     expect(deferredHtml).toContain('运行中的 CRAG 槽位已达订阅上限')
   })
+
+  it('drops obsolete cc-node, legacy crag and Go HTTP forwarding copy', () => {
+    const html = render({
+      resolved_dataplane: 'crag',
+      resolved_crag_kernel_version: 'v2',
+    })
+    expect(html).not.toContain('Go HTTP')
+    expect(html).not.toContain('cc-node')
+    expect(html).not.toContain('crag legacy')
+  })
 })

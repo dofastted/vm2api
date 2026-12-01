@@ -5,7 +5,6 @@ import {
   evaluateProxySync,
   evaluateSlotGate,
   slotHasBoundProxy,
-  credPanelUnavailable,
   shouldMarkMissingRefresh,
   isCredentialRuntimeBlocked,
   isGrantRevoked,
@@ -188,123 +187,6 @@ test('presence flags count as a credential without leftover tokens', () => {
   assert.equal(r.ok, true)
 })
 
-test('panel treats expired access with refresh as refreshable', () => {
-  assert.equal(credPanelUnavailable({ has_refresh: true }, Date.now() - 60_000), false)
-  assert.equal(credPanelUnavailable({}, Date.now() - 60_000), true)
-})
-
-test('panel does not paint an expired credential with worker_output_invalid as refreshable', () => {
-  assert.equal(
-    credPanelUnavailable({ has_refresh: true, refresh_error: 'worker_output_invalid' }, Date.now() - 6 * 3600_000),
-    true,
-  )
-})
-
-test('operator schedule off is not credential-unavailable', () => {
-  assert.equal(credPanelUnavailable({ schedulable: false, schedule_disabled_reason: 'disabled' }), false)
-  assert.equal(credPanelUnavailable({ schedulable: false, schedule_disabled_reason: 'oauth_no_refresh' }), true)
-})
-
-test('leftover oauth_cleared with expired refreshable access remains available', () => {
-  assert.equal(
-    credPanelUnavailable(
-      {
-        schedulable: false,
-        schedule_disabled_reason: 'oauth_cleared',
-        has_refresh: true,
-        has_token: true,
-      },
-      Date.now() - 60_000,
-    ),
-    false,
-  )
-})
-
-test('leftover oauth_cleared is not unavailable after a live credential', () => {
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_cleared',
-      has_refresh: true,
-    }),
-    false,
-  )
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_cleared',
-      has_token: true,
-    }),
-    false,
-  )
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_cleared',
-    }),
-    true,
-  )
-})
-
-test('leftover oauth_no_refresh is not unavailable when refresh is present', () => {
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_no_refresh',
-      has_refresh: true,
-    }),
-    false,
-  )
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_no_refresh',
-      worker_credential: { has_access: true, has_refresh: true },
-    }),
-    false,
-  )
-})
-
-test('oauth_invalid_grant stays unavailable until access TTL is live', () => {
-  assert.equal(
-    credPanelUnavailable({
-      schedulable: false,
-      schedule_disabled_reason: 'oauth_invalid_grant',
-      has_refresh: true,
-    }),
-    true,
-  )
-  assert.equal(
-    credPanelUnavailable(
-      {
-        schedulable: false,
-        schedule_disabled_reason: 'oauth_invalid_grant',
-        has_refresh: true,
-        worker_credential: { has_access: true, has_refresh: true, needs_refresh: true },
-      },
-      Date.now() - 60_000,
-    ),
-    true,
-  )
-  assert.equal(
-    credPanelUnavailable(
-      {
-        schedulable: false,
-        schedule_disabled_reason: 'oauth_invalid_grant',
-        has_token: true,
-        worker_credential: {
-          has_access: true,
-          has_refresh: true,
-          needs_refresh: false,
-          expires_at: Date.now() + 3600_000,
-        },
-      },
-      Date.now() + 3600_000,
-    ),
-    false,
-  )
-})
-
 test('proxy desync is fail-closed before hop', () => {
   const v = vm()
   v.proxy = { host: '72.1.181.43', port: 5437, url: 'socks5://u:p@72.1.181.43:5437' }
@@ -357,16 +239,19 @@ test('shouldMarkMissingRefresh ignores stripped presence flags', () => {
 })
 
 test('test-chat last_probe revoked is not a dead grant', () => {
-  assert.equal(
-    isGrantRevoked({
-      last_probe: {
-        ok: false,
-        source: 'test-chat',
-        error: 'OAuth access token has been revoked.',
-      },
-    }),
-    false,
-  )
+  for (const source of ['test-chat', 'kin-console-test', 'health-probe', 'Kin-Health-Probe']) {
+    assert.equal(
+      isGrantRevoked({
+        last_probe: {
+          ok: false,
+          source,
+          error: 'OAuth access token has been revoked.',
+        },
+      }),
+      false,
+      `source=${source}`,
+    )
+  }
   assert.equal(
     isGrantRevoked({
       last_probe: {

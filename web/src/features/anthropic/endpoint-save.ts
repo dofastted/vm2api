@@ -53,6 +53,69 @@ export function patchCachedApiEndpoint(
   }
 }
 
+export type StoredApiKeyEntry = {
+  id?: string
+  key_suffix?: string
+  proxy_id?: string
+  disabled?: boolean
+  cooldown_until?: number | string | null
+}
+
+export type ActiveKeyCooldown = {
+  keyId: string
+  keySuffix: string
+  untilMs: number
+  label: string
+}
+
+export function parseCooldownUntilMs(
+  value: number | string | null | undefined
+): number | null {
+  if (typeof value === 'number')
+    return Number.isFinite(value) && value > 0 ? value : null
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    const asNum = Number(trimmed)
+    if (Number.isFinite(asNum) && asNum > 0) return asNum
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  }
+  return null
+}
+
+export function formatRemainingCooldown(
+  untilMs: number,
+  now = Date.now()
+): string {
+  const diffSec = Math.max(1, Math.ceil((untilMs - now) / 1000))
+  if (diffSec < 60) return `${diffSec} 秒后恢复`
+  const mins = Math.ceil(diffSec / 60)
+  return `约 ${mins} 分钟后恢复`
+}
+
+export function activeKeyCooldowns(
+  entries: readonly StoredApiKeyEntry[] | undefined | null,
+  now = Date.now()
+): ActiveKeyCooldown[] {
+  if (!Array.isArray(entries)) return []
+  const out: ActiveKeyCooldown[] = []
+  for (const entry of entries) {
+    if (!entry || entry.disabled) continue
+    const untilMs = parseCooldownUntilMs(entry.cooldown_until)
+    if (untilMs == null || untilMs <= now) continue
+    const keySuffix = String(entry.key_suffix || '').trim()
+    const prefix = keySuffix ? `…${keySuffix} ` : ''
+    out.push({
+      keyId: String(entry.id || ''),
+      keySuffix,
+      untilMs,
+      label: `${prefix}冷却中 · ${formatRemainingCooldown(untilMs, now)}`,
+    })
+  }
+  return out
+}
+
 /** 载入时的服务端值；保存已存地址只发和它不同的字段。 */
 export type StoredSnapshot = {
   protocol?: ApiProtocol
@@ -70,6 +133,7 @@ export type EndpointDraft = {
   bodyPolicy?: BodyPolicy
   fetchedModels?: string[]
   savedModels?: string[]
+  keyEntries?: StoredApiKeyEntry[]
   id: string
   storedId?: string
   keyId?: string
@@ -88,7 +152,7 @@ type StoredItem = {
   base_url?: string
   auth_scheme?: string
   headers?: Record<string, string>
-  api_key_entries?: { id?: string; proxy_id?: string; disabled?: boolean }[]
+  api_key_entries?: StoredApiKeyEntry[]
   models?: { id?: string; name?: string; alias?: string }[]
 }
 export function draftFromStored(item: StoredItem): EndpointDraft {
@@ -126,6 +190,7 @@ export function draftFromStored(item: StoredItem): EndpointDraft {
     id: item.id,
     storedId: item.id,
     keyId: key?.id || '',
+    keyEntries: item.api_key_entries,
     apiKey: '',
     savedModels: existingModels,
     ...stored,

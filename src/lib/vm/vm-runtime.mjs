@@ -13,7 +13,7 @@ import { slotHost } from './slot-host.mjs'
 import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../core/config.mjs'
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
 import { runtimeKind, isKvmRuntime, RUNTIME_KVM } from './runtime-kind.mjs'
-import { isValidVmId } from './vm-file.mjs'
+import { isValidVmId, resolvePackagedBin } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
@@ -123,7 +123,10 @@ import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { clearKvmCragSubscription, kvmCragSubscriptionStatusCommand } from './kvm-crag-subscription.mjs'
 
 export const RUNTIME = 'docker'
-const WORKER_BIN = process.env.KIN_WORKER_BIN || '/opt/kin-gateway/bin/kin-worker'
+const WORKER_BIN = resolvePackagedBin('kin-worker', {
+  envVars: ['KIN_WORKER_BIN'],
+  includeRepoRoot: false,
+})
 const GID = String(process.env.KIN_VM_GID || 987)
 const UID_BASE = Number(process.env.KIN_VM_UID_BASE || 10000)
 const KVM_MEMORY_OVERHEAD_MIB = 512
@@ -1321,16 +1324,27 @@ export function oauthAuthBinPath(projectRoot) {
  */
 export function syncSharedStoreGuestBins(
   projectRoot,
-  { sharedStoreHostDir = '', oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '', workerBin = '' } = {},
+  {
+    sharedStoreHostDir = '',
+    oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '',
+    workerBin = '',
+    includeSystemBins = true,
+  } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
   if (!storeHost || !fs.existsSync(storeHost)) {
     return { ok: true, dir: '', synced: [], present: [] }
   }
-  const localWorker = projectRoot ? path.join(projectRoot, 'bin', 'kin-worker') : ''
   const resolvedWorker =
     String(workerBin || '').trim() ||
-    (localWorker && fs.existsSync(localWorker) ? localWorker : fs.existsSync(WORKER_BIN) ? WORKER_BIN : '')
+    resolvePackagedBin('kin-worker', {
+      envVars: ['KIN_WORKER_BIN'],
+      projectRoot,
+      includeRepoRoot: false,
+      includeSystemBins,
+      verifyEnvExists: true,
+      fallback: includeSystemBins && fs.existsSync(WORKER_BIN) ? WORKER_BIN : '',
+    })
   const candidates = [
     ['kin-oauth-auth', String(oauthAuthBin || '').trim()],
     ['kin-worker', resolvedWorker],

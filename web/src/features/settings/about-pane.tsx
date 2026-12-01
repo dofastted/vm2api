@@ -185,7 +185,8 @@ export function AboutPane() {
             <Alert>
               <AlertTitle>需要重装槽内 kernel</AlertTitle>
               <AlertDescription>
-                此跨度 changelog 提到 wrap-cli/sync。控制面升完后到内核页重装
+                此跨度 changelog 提到内核同步（兼容
+                API：/api/panel/wrap-cli/sync）。控制面升完后到内核页重装
                 kernel，或给 install.sh 加 --sync-wrap。
               </AlertDescription>
             </Alert>
@@ -295,7 +296,7 @@ function ChangelogBlock({ entry }: { entry: ChangelogEntry }) {
           ) : null}
         </h3>
         {entry.needs_wrap_cli_sync ? (
-          <Badge variant='outline'>wrap-cli/sync</Badge>
+          <Badge variant='outline'>需要同步 kernel</Badge>
         ) : null}
       </div>
       {entry.title ? (
