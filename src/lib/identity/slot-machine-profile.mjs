@@ -9,6 +9,8 @@
  */
 import crypto from 'node:crypto'
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
+import { getDb, isDbOpen } from '../db/database.mjs'
+import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 
 const HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const DEVICE_ID_RE = /^[0-9a-f]{64}$/i
@@ -75,8 +77,96 @@ function toPosixLocale(locale) {
 }
 
 export const SLOT_MACHINE_PROFILE_SCHEMA = 'kin-slot-machine-profile/1'
-export const DEFAULT_MACHINE_PROFILE_PEPPER = 'kin-slot-machine-profile-v1'
+export const MACHINE_PROFILE_PEPPER_SETTINGS_KEY = 'slot_machine_profile_pepper'
 export const OS_FAMILIES = Object.freeze(['darwin', 'win32', 'linux'])
+
+let cachedProcessPepper = null
+
+/**
+ * Resolve the per-installation HMAC pepper for machine-profile derivation.
+ * Priority: explicit `pepper` -> `KIN_MACHINE_PROFILE_PEPPER` env ->
+ * persisted 32-byte random hex in DB `settings` table (`slot_machine_profile_pepper`,
+ * matching `panel-2fa.mjs` challenge signing key) -> per-process random fallback
+ * when no DB is open (isolated unit tests). Never uses a hardcoded source constant.
+ */
+export function resolveMachineProfilePepper({ pepper = null, db = null, settingsRepo = null } = {}) {
+  const explicit = String(pepper ?? '').trim()
+  if (explicit) return explicit
+  const fromEnv = String(process.env.KIN_MACHINE_PROFILE_PEPPER ?? '').trim()
+  if (fromEnv) return fromEnv
+  const repo = settingsRepo || (db ? new SettingsRepo(db) : isDbOpen() ? new SettingsRepo(getDb()) : null)
+  if (repo) {
+    let secret = repo.get(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, null)
+    if (typeof secret !== 'string' || secret.length < 32) {
+      secret = crypto.randomBytes(32).toString('hex')
+      repo.set(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, secret)
+    }
+    return secret
+  }
+  if (!cachedProcessPepper) {
+    cachedProcessPepper = crypto.randomBytes(32).toString('hex')
+  }
+  return cachedProcessPepper
+}
+
+export function resetCachedMachineProfilePepperForTest() {
+  cachedProcessPepper = null
+}
+
+/**
+ * True when `vm` is a pre-existing legacy slot with a persisted fingerprint
+ * (`device_id` / `machine_id` / `hostname`) and neither an active 3-OS
+ * `machine_profile` nor an explicit 3-OS opt-in flag.
+ */
+export function isLegacySlotWithoutMachineProfile(vm) {
+  if (!vm || typeof vm !== 'object') return false
+  if (vm.machine_profile && typeof vm.machine_profile === 'object') return false
+  if (vm.machine_profile_opt_in === true || vm.machine_profile_mode === '3os') return false
+  const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : null
+  if (!fp) return false
+  return Boolean(
+    (typeof fp.device_id === 'string' && fp.device_id.trim()) ||
+      (typeof fp.machine_id === 'string' && fp.machine_id.trim()) ||
+      (typeof fp.hostname === 'string' && fp.hostname.trim()),
+  )
+}
+
+/**
+ * Determine whether a slot may derive/update a 3-OS `machine_profile`.
+ * Pre-existing legacy slots preserve their original `device_id` and Linux
+ * fingerprint unless explicitly opted in (`machine_profile_opt_in: true`,
+ * `machine_profile_mode: '3os'`, or `options.optIn / options.forceReseed`).
+ */
+export function shouldEnable3OsMachineProfile(vm, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {}
+  if (opts.optIn === true || opts.allowLegacyMigration === true || opts.forceReseed === true) {
+    return true
+  }
+  if (!vm || typeof vm !== 'object') return true
+  if (vm.machine_profile && typeof vm.machine_profile === 'object') return true
+  if (vm.machine_profile_opt_in === true || vm.machine_profile_mode === '3os') return true
+  return !isLegacySlotWithoutMachineProfile(vm)
+}
+
+/**
+ * Explicit opt-in gate for one-way OS/Git persona text rewriting (`Platform:`,
+ * `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`, `user.email=`, `# userEmail`).
+ * Default is OFF so user-visible tool/Bash/Git context is never mutated unexpectedly.
+ */
+export function isSlotPersonaRewriteEnabled({ routing = null, vm = null, profile = null } = {}) {
+  const envVal = String(process.env.KIN_SLOT_PERSONA_REWRITE ?? '')
+    .trim()
+    .toLowerCase()
+  if (envVal === '1' || envVal === 'true') return true
+  if (routing?.slot_persona_rewrite === true || routing?.compatibility?.slot_persona_rewrite === true) {
+    return true
+  }
+  const targetProfile = profile || vm?.machine_profile
+  if (vm?.slot_persona_rewrite === true || targetProfile?.persona_rewrite === true) {
+    return true
+  }
+  return false
+}
 
 const APPLE_OUIS = Object.freeze(['00:3e:e1', '3c:22:fb', '8c:85:90', 'a8:51:ab', 'f0:18:98', 'bc:d0:74'])
 const APPLE_SERIAL_CHARS = 'CDFGHJKLMNPQRSTVWXYZ0123456789'
@@ -987,8 +1077,8 @@ export function nativeCcProjectSlug(projectPath) {
   return normalized.length <= 200 ? normalized : `${normalized.slice(0, 200)}-${Math.abs(javaHash(raw)).toString(36)}`
 }
 
-function computeRootKey({ accountUuid, email, reseedNonce = '', fallbackSeed = '', pepper }) {
-  const resolvedPepper = String(pepper || process.env.KIN_MACHINE_PROFILE_PEPPER || DEFAULT_MACHINE_PROFILE_PEPPER)
+function computeRootKey({ accountUuid, email, reseedNonce = '', fallbackSeed = '', pepper, db, settingsRepo }) {
+  const resolvedPepper = resolveMachineProfilePepper({ pepper, db, settingsRepo })
   const cleanUuid = normalizeAccountUuid(accountUuid)
   const cleanEmail = normalizeEmail(email)
   const cleanNonce = String(reseedNonce ?? '').trim()
@@ -1021,6 +1111,8 @@ export function deriveSlotMachineProfile(input = {}) {
     reseedNonce,
     fallbackSeed,
     pepper: input.pepper,
+    db: input.db,
+    settingsRepo: input.settingsRepo,
   })
 
   const osBuf = hmacBuf(rootKey, 'os-family-select-v1')
@@ -1455,6 +1547,12 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
   const hints = accountHints && typeof accountHints === 'object' ? accountHints : {}
   const opts = options && typeof options === 'object' ? options : {}
 
+  // Never lazily migrate/overwrite a pre-existing legacy slot's device_id or Linux
+  // fingerprint unless explicitly opted in (new slot, explicit opt-in, or forceReseed).
+  if (!shouldEnable3OsMachineProfile(targetVm, opts)) {
+    return { profile: null, changed: false, accountChanged: false, legacyPreserved: true }
+  }
+
   const existing = targetVm.machine_profile
   const hintUuid = normalizeAccountUuid(
     hints.accountUuid ?? hints.account_uuid ?? targetVm.account_uuid ?? targetVm.oauth?.account_uuid,
@@ -1463,7 +1561,12 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
   const hasRealAccount = Boolean(hintUuid || hintEmail)
 
   const explicitNonce = opts.reseedNonce ?? opts.reseed_nonce ?? hints.reseedNonce ?? hints.reseed_nonce
-  let nextNonce = explicitNonce !== undefined ? String(explicitNonce).trim() : String(existing?.reseed_nonce ?? '')
+  const vmNonce =
+    typeof targetVm.profile_reseed_nonce === 'string' && targetVm.profile_reseed_nonce.trim()
+      ? targetVm.profile_reseed_nonce.trim()
+      : ''
+  let nextNonce =
+    explicitNonce !== undefined ? String(explicitNonce).trim() : String(existing?.reseed_nonce ?? vmNonce ?? '')
   if (opts.forceReseed && explicitNonce === undefined) {
     const prevNum = Number.parseInt(nextNonce || '0', 10)
     nextNonce = Number.isFinite(prevNum) ? String(prevNum + 1) : `${nextNonce}-r1`
@@ -1476,6 +1579,8 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
     reseedNonce: nextNonce,
     fallbackSeed,
     pepper: opts.pepper,
+    db: opts.db,
+    settingsRepo: opts.settingsRepo,
   })
 
   const complete = isCompleteProfile(existing)
@@ -1526,6 +1631,8 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
     timezoneHint: hints.timezoneHint ?? hints.timezone ?? targetVm.timezone ?? existing?.timezone,
     locale: hints.locale ?? targetVm.locale ?? existing?.locale,
     pepper: opts.pepper,
+    db: opts.db,
+    settingsRepo: opts.settingsRepo,
     now: opts.now,
   })
 

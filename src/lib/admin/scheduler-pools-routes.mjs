@@ -6,7 +6,6 @@
  * Byte-level contract aligned with `web/src/features/pools/api.ts`,
  * `web/src/types/panel-pools.ts`, and PRD v4 (§4.2, §6.3, §7.3 D1-D4).
  */
-import path from 'node:path'
 import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
@@ -18,7 +17,6 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
-import { StickyRepo } from '../db/repos/sticky-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
 import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
@@ -32,12 +30,11 @@ import {
   parseNodeKey,
   resolveVirtualPoolId,
 } from '../scheduler/scheduler-runtime.mjs'
-import { triggerRustKernelSlotReset } from '../transport/rust-kernel-client.mjs'
 import { vmCliHomePath } from '../vm/execution-context.mjs'
 import { effectiveSlotCount } from '../vm/slot-capacity.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { getVm, listVms } from '../vm/vm-registry.mjs'
+import { listVms } from '../vm/vm-registry.mjs'
 import { resolvePoolAccessForKey } from './key-scope.mjs'
 import { panelIdentity } from './panel-acl.mjs'
 import * as panel from './panel-api.mjs'
@@ -982,7 +979,6 @@ export function createSchedulerPoolsHandler({
   geminiSlotPrefs = null,
   geminiOwnersRepo = null,
   schedulerRuntime = null,
-  stickyRouter = null,
   writeSSEHeaders = null,
   json,
   readBody,
@@ -990,7 +986,6 @@ export function createSchedulerPoolsHandler({
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
   const resolveRouting = () => (typeof getRouting === 'function' ? getRouting() || {} : {})
   const resolveRuntime = () => (typeof schedulerRuntime === 'function' ? schedulerRuntime() : schedulerRuntime)
-  const resolveStickyRouter = () => (typeof stickyRouter === 'function' ? stickyRouter() : stickyRouter)
   const cacheScopeOf = (db) => {
     if (db && isDbOpen() && db === getPrimaryDb()) {
       return db.engine === 'postgres' ? 'pg' : db[DB_INSTANCE_ID] || 'sqlite'
@@ -1969,199 +1964,30 @@ export function createSchedulerPoolsHandler({
             error: { message: '删除粘性绑定至少需要一个过滤条件', code: 'sticky_filter_required' },
           })
         }
-        const matchedBindings = []
-        if (rt && typeof rt.querySticky === 'function' && !filter.allowAll) {
-          try {
-            const live = await rt.querySticky(filter)
-            if (Array.isArray(live?.bindings)) matchedBindings.push(...live.bindings)
-          } catch {}
-        }
-        try {
-          const rows = repo.queryStickyBindings({
-            ...filter,
-            includeExpired: true,
-          })
-          if (Array.isArray(rows)) matchedBindings.push(...rows)
-        } catch {}
-
-        const purgeGatewayStickyAndSlotState = async () => {
-          const sessionIds = new Set()
-          const machineIds = new Set()
-          const vmIds = new Set()
-          const claudeVmIds = new Set()
-
-          if (filter.session_id) sessionIds.add(String(filter.session_id).trim())
-          if (filter.machine_id) machineIds.add(String(filter.machine_id).trim())
-          if (
-            filter.node_id &&
-            (!filter.node_type || filter.node_type === 'claude_vm' || filter.node_type === 'codex_vm')
-          ) {
-            vmIds.add(String(filter.node_id).trim())
-            if (!filter.node_type || filter.node_type === 'claude_vm') {
-              claudeVmIds.add(String(filter.node_id).trim())
-            }
-          }
-          if (filter.node_key) {
-            try {
-              const parsed = parseNodeKey(filter.node_key)
-              if (parsed?.node_id && (parsed.node_type === 'claude_vm' || parsed.node_type === 'codex_vm')) {
-                vmIds.add(String(parsed.node_id).trim())
-                if (parsed.node_type === 'claude_vm') claudeVmIds.add(String(parsed.node_id).trim())
-              }
-            } catch {}
-          }
-          for (const binding of matchedBindings) {
-            if (!binding || typeof binding !== 'object') continue
-            if (binding.session_id) sessionIds.add(String(binding.session_id).trim())
-            if (binding.machine_id) machineIds.add(String(binding.machine_id).trim())
-            const nType = binding.node_type || null
-            const nId = binding.node_id || null
-            if (nId && (!nType || nType === 'claude_vm' || nType === 'codex_vm')) {
-              vmIds.add(String(nId).trim())
-              if (!nType || nType === 'claude_vm') claudeVmIds.add(String(nId).trim())
-            }
-          }
-
+        // Only clear the targeted session's in-memory replay/epoch state and
+        // outbound purify ledger; never perform Node stickyRouter state I/O or
+        // trigger global resets / disk wipes from ordinary scheduler sticky deletion.
+        const purgeTargetedSessionState = () => {
           const ledgerPurged = outboundSlotPurifyLedger.purgeByFilter(filter)
-          let routerDeleted = 0
-          const schedObj = typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler
-          const sr = resolveStickyRouter() || schedObj?.stickyRouter || null
-          if (sr) {
-            try {
-              const activeSessions = sr.stats?.({ includeSessions: true })?.sessions || {}
-              if (filter.allowAll) {
-                for (const [, ent] of Object.entries(activeSessions)) {
-                  if (ent?.session_id) sessionIds.add(String(ent.session_id).trim())
-                  if (ent?.vm_id) {
-                    vmIds.add(String(ent.vm_id).trim())
-                    claudeVmIds.add(String(ent.vm_id).trim())
-                  }
-                }
-              } else {
-                for (const [, ent] of Object.entries(activeSessions)) {
-                  if (!ent || typeof ent !== 'object') continue
-                  const hitSession = ent.session_id && sessionIds.has(String(ent.session_id).trim())
-                  const hitDevice = ent.device_id && machineIds.has(String(ent.device_id).trim())
-                  const hitVm =
-                    !filter.session_id && !filter.machine_id && ent.vm_id && vmIds.has(String(ent.vm_id).trim())
-                  if (hitSession || hitDevice || hitVm) {
-                    if (ent.session_id) sessionIds.add(String(ent.session_id).trim())
-                    if (ent.vm_id) {
-                      vmIds.add(String(ent.vm_id).trim())
-                      claudeVmIds.add(String(ent.vm_id).trim())
-                    }
-                  }
-                }
-              }
-              if (typeof sr.deleteByFilter === 'function') {
-                routerDeleted = Number(await sr.deleteByFilter(filter)) || 0
-              } else if (filter.allowAll) {
-                for (const key of Object.keys(activeSessions)) {
-                  sr.unbind?.(key)
-                  routerDeleted += 1
-                }
-              } else {
-                for (const vmId of vmIds) {
-                  if (!filter.session_id && !filter.machine_id) {
-                    sr.unbindByAccount?.({ vmId })
-                  }
-                }
-                for (const sid of sessionIds) {
-                  const ck = sr.canonicalSessionKey?.(sid)
-                  if (ck) sr.unbind?.(ck)
-                }
-                for (const mid of machineIds) {
-                  const dk = sr.canonicalDeviceKey?.(mid)
-                  if (dk) sr.unbind?.(dk)
-                }
-                for (const [key, ent] of Object.entries(activeSessions)) {
-                  if (!ent || typeof ent !== 'object') continue
-                  const hitSession = ent.session_id && sessionIds.has(String(ent.session_id).trim())
-                  const hitDevice = ent.device_id && machineIds.has(String(ent.device_id).trim())
-                  const hitVm =
-                    !filter.session_id && !filter.machine_id && ent.vm_id && vmIds.has(String(ent.vm_id).trim())
-                  if (hitSession || hitDevice || hitVm) {
-                    sr.unbind?.(key)
-                    routerDeleted += 1
-                  }
-                }
-              }
-            } catch {
-              routerDeleted = 0
-            }
-          } else if (db && db.engine !== 'postgres') {
-            try {
-              const removed = new StickyRepo(db).removeByFilter({
-                sessionId: filter.session_id,
-                machineId: filter.machine_id,
-                identityId: filter.identity_id,
-                scopeKind: filter.scope_kind,
-                nodeId:
-                  filter.node_id ||
-                  (filter.node_key && String(filter.node_key).includes(':')
-                    ? String(filter.node_key).slice(String(filter.node_key).indexOf(':') + 1)
-                    : null),
-                allowAll: filter.allowAll,
-              })
-              routerDeleted = Number(removed?.deleted) || 0
-            } catch {
-              routerDeleted = 0
-            }
+          const targetSession = typeof filter.session_id === 'string' ? filter.session_id.trim() : ''
+          if (targetSession) {
+            resetSlotSessionState({ sessionId: targetSession })
           }
-
-          const projectRoot = cfg?.paths?.project || null
-          if (filter.allowAll) {
-            resetSlotSessionState({ all: true })
-          } else {
-            for (const sid of sessionIds) {
-              if (sid) resetSlotSessionState({ sessionId: sid })
-            }
-            if (!filter.session_id) {
-              for (const vmId of vmIds) {
-                if (!vmId) continue
-                const vm = projectRoot ? getVm(projectRoot, vmId) : null
-                resetSlotSessionState({
-                  vmId,
-                  accountId: vm?.claude?.account_uuid || vm?.account_uuid || null,
-                })
-              }
-            }
-          }
-
-          if (projectRoot) {
-            const targetSession = filter.session_id ? String(filter.session_id).trim() : null
-            const resetVmTargets = filter.allowAll
-              ? listVms(projectRoot)
-                  .map((v) => v?.id)
-                  .filter(Boolean)
-              : [...claudeVmIds]
-            for (const vmId of resetVmTargets) {
-              try {
-                const vm = getVm(projectRoot, vmId)
-                if (!vm || isCodexVm(vm)) continue
-                triggerRustKernelSlotReset(vm, path.join(projectRoot, 'vms', vmId), {
-                  sessionId: targetSession,
-                  wipeDisk: !targetSession,
-                })
-              } catch {}
-            }
-          }
-
-          return Math.max(ledgerPurged, routerDeleted)
+          return ledgerPurged
         }
 
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
-            const nodeDeleted = await purgeGatewayStickyAndSlotState()
-            const deleted = Math.max(Number(result?.deleted) || 0, nodeDeleted)
+            const ledgerPurged = purgeTargetedSessionState()
+            const deleted = Math.max(Number(result?.deleted) || 0, ledgerPurged)
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
               deleted,
               rust_deleted: result?.rust_deleted ?? 0,
               db_deleted: result?.db_deleted ?? 0,
-              node_sticky_deleted: nodeDeleted,
+              purify_ledger_purged: ledgerPurged,
               data: { deleted },
             })
           } catch (err) {
@@ -2170,10 +1996,10 @@ export function createSchedulerPoolsHandler({
         }
         try {
           const dbDeleted = repo.deleteStickyBindings(filter)
-          const nodeDeleted = await purgeGatewayStickyAndSlotState()
-          const deleted = Math.max(dbDeleted, nodeDeleted)
+          const ledgerPurged = purgeTargetedSessionState()
+          const deleted = Math.max(dbDeleted, ledgerPurged)
           invalidatePoolsCache(['scheduler_sticky_bindings'])
-          return json(res, 200, { ok: true, deleted, node_sticky_deleted: nodeDeleted, data: { deleted } })
+          return json(res, 200, { ok: true, deleted, purify_ledger_purged: ledgerPurged, data: { deleted } })
         } catch (e) {
           return json(res, httpStatusForPoolError(e), {
             ok: false,

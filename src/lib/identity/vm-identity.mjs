@@ -125,6 +125,7 @@ export function loadVmIdentity(exec = {}) {
     settings: settingsOut,
     metadataUserId: formatMetadataUserId({ deviceId, accountUuid, sessionId }),
     userAgent,
+    ...(mp && Object.keys(mp).length ? { machine_profile: mp } : {}),
     fingerprint: {
       device_id: mp.device_id || fp.device_id || deviceId,
       ...(mp.machine_id || fp.machine_id ? { machine_id: mp.machine_id || fp.machine_id } : {}),

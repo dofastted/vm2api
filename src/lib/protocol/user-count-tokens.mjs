@@ -65,7 +65,11 @@ import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
 import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
-import { ensureVmSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import {
+  ensureVmSlotMachineProfile,
+  isSlotPersonaRewriteEnabled,
+  shouldEnable3OsMachineProfile,
+} from '../identity/slot-machine-profile.mjs'
 import { createCwdMapper } from '../identity/cwd-mapping.mjs'
 import { createGitPersonaRewriter } from '../identity/git-persona.mjs'
 import { mapToolUseIdForAccount, rewriteRequestToolIds } from '../identity/tool-id-mapping.mjs'
@@ -734,6 +738,7 @@ export async function handleUserCountTokens(req, res, deps) {
     const hasSlotAccountProfile = Boolean(
       slotVm &&
         !isCodexVm(slotVm) &&
+        shouldEnable3OsMachineProfile(slotVm) &&
         (slotVm.machine_profile ||
           slotVm.claude?.account_uuid ||
           slotVm.claude?.email ||
@@ -757,13 +762,22 @@ export async function handleUserCountTokens(req, res, deps) {
     const slotVmId = peeked.vmId || slotVm?.id || ''
     const callerSession = extractCallerSession({ inbound, headers: req?.headers }) || ''
     const slotEpoch = slotProfile?.session_id_seed
-      ? getSlotSessionEpoch({ vmId: slotVmId, sessionId: callerSession })
+      ? getSlotSessionEpoch({
+          vmId: slotVmId,
+          sessionId: callerSession,
+          persistedVmEpoch: Number(slotVm?.slot_epoch) || 0,
+        })
       : 0
     let forwardBody = outboundBody
     if (slotProfile && forwardBody && typeof forwardBody === 'object') {
       forwardBody = structuredClone(forwardBody)
-      const cwdMapper = createCwdMapper(slotProfile)
-      const gitRewriter = createGitPersonaRewriter(slotProfile)
+      const personaRewrite = isSlotPersonaRewriteEnabled({
+        routing,
+        vm: slotVm,
+        profile: slotProfile,
+      })
+      const cwdMapper = createCwdMapper(slotProfile, { personaRewrite })
+      const gitRewriter = createGitPersonaRewriter(slotProfile, { personaRewrite })
       cwdMapper.rewriteRequestBody(forwardBody)
       gitRewriter.rewriteRequestBody(forwardBody)
       rewriteRequestToolIds(forwardBody, slotProfile.tool_id_seed)

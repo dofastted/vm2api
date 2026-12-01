@@ -17,7 +17,8 @@ import { capOutboundBody } from '../protocol/outbound-snapshot.mjs'
 import { cacheTtlFromRouting } from '../protocol/cache-ttl.mjs'
 import { ccEntrypointFromRouting, stripSubagentBilling } from '../identity/crs-persona.mjs'
 import { derivePurifiedParentSessionId } from '../identity/identity-rewrite.mjs'
-import { isPromptSpecV1Caps, sanitizePromptSpec } from '../identity/system-prompt-spec.mjs'
+import { cragEnvFromSpec, isPromptSpecV1Caps, sanitizePromptSpec } from '../identity/system-prompt-spec.mjs'
+import { sanitizeCragEnv } from '../protocol/crag-whitelist.mjs'
 import { deriveAccountSlotSessionId } from '../identity/tool-id-mapping.mjs'
 import { getSlotSessionEpoch } from '../protocol/issued-tool-replay.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
@@ -1003,6 +1004,22 @@ function stripClientNonCcHeaders(reqHeaders) {
  * `cragPrint`: explicit hop decision. Null derives it from the VM's own kernel,
  * never from routing.inference.
  */
+function extractSessionIdFromBodyMetadata(body) {
+  const raw = body?.metadata?.user_id
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed?.session_id === 'string' && parsed.session_id.trim()) {
+        return parsed.session_id.trim()
+      }
+    } catch {}
+  }
+  const m = trimmed.match(/_session_([A-Za-z0-9-]+)$/)
+  return m ? m[1] : ''
+}
+
 export function prepareWorkerPayload({
   body,
   reqHeaders,
@@ -1064,7 +1081,11 @@ export function prepareWorkerPayload({
     Number.isInteger(slotEpoch) && slotEpoch >= 0
       ? slotEpoch
       : slotSessionSeed
-        ? getSlotSessionEpoch({ vmId: slotVmId || '', sessionId: String(rawCallerSessionHeader).trim() })
+        ? getSlotSessionEpoch({
+            vmId: slotVmId || '',
+            sessionId: String(rawCallerSessionHeader).trim(),
+            persistedVmEpoch: Number(exec?.vm?.slot_epoch) || 0,
+          })
         : 0
   const rawCallerHeaders =
     print && verifiedOfficial
@@ -1119,17 +1140,29 @@ export function prepareWorkerPayload({
         headers[k] = v
       }
     } else if (slotSessionSeed) {
+      const identitySession = sanitizeCallerHeaderValue(identity?.callerSessionId, 512)
+      const bodySession = sanitizeCallerHeaderValue(
+        extractSessionIdFromBodyMetadata(canonicalBody) || extractSessionIdFromBodyMetadata(body),
+        512,
+      )
       for (const hdrName of ['x-claude-code-session-id', 'x-claude-code-parent-session-id']) {
         const existingVal = headerValueCaseInsensitive(headers, hdrName)
         const cleanVal = sanitizeCallerHeaderValue(existingVal, 512)
-        if (cleanVal) {
-          headers[hdrName] = deriveAccountSlotSessionId({
-            sessionIdSeed: slotSessionSeed,
-            clientSessionId: cleanVal,
-            vmId: slotVmId,
-            slotEpoch: resolvedSlotEpoch,
-          })
+        if (!cleanVal) continue
+        // `identity.callerSessionId` (set from `attemptSessionId` in `handle-protocol.mjs`)
+        // and `metadata.user_id.session_id` are already derived once — never double-derive.
+        if (
+          hdrName === 'x-claude-code-session-id' &&
+          ((identitySession && cleanVal === identitySession) || (bodySession && cleanVal === bodySession))
+        ) {
+          continue
         }
+        headers[hdrName] = deriveAccountSlotSessionId({
+          sessionIdSeed: slotSessionSeed,
+          clientSessionId: cleanVal,
+          vmId: slotVmId,
+          slotEpoch: resolvedSlotEpoch,
+        })
       }
     }
     const thread = pinThreadBetas(
@@ -1194,6 +1227,30 @@ export function finalizeWorkerPayload(args = {}) {
   return sealPreparedPayload(prepared, prepared.gated)
 }
 
+function alignPromptSpecEnvWithMachineProfile(spec, machineProfile) {
+  if (!spec || !machineProfile || typeof machineProfile !== 'object') return spec
+  const env = spec.sections?.environment
+  if (!env || env.enabled !== true) return spec
+  const nextTz = env.timezone
+    ? env.timezone_value || (typeof machineProfile.timezone === 'string' && machineProfile.timezone.trim()) || null
+    : null
+  const nextLoc = env.locale
+    ? env.locale_value || (typeof machineProfile.locale === 'string' && machineProfile.locale.trim()) || null
+    : null
+  if (nextTz === env.timezone_value && nextLoc === env.locale_value) return spec
+  return {
+    ...spec,
+    sections: {
+      ...spec.sections,
+      environment: {
+        ...env,
+        timezone_value: nextTz,
+        locale_value: nextLoc,
+      },
+    },
+  }
+}
+
 export async function workerEnvelope({
   requestContext = null,
   body,
@@ -1253,20 +1310,38 @@ export async function workerEnvelope({
   const finalized = sealPreparedPayload(prepared, gated)
   const print = nativeCragRequest(exec, cragPrint)
   const nativeV3 = print && exec?.workerStatus?.capabilities?.includes('generation_controls_v3')
+  const slotProfile =
+    exec?.vm?.machine_profile && typeof exec.vm.machine_profile === 'object' ? exec.vm.machine_profile : null
+  let finalBody = finalized.body
+  if (print && slotProfile && finalBody && typeof finalBody === 'object') {
+    const rawCragSpec = finalBody.crag_prompt_spec
+    const alignedCragSpec = rawCragSpec ? alignPromptSpecEnvWithMachineProfile(rawCragSpec, slotProfile) : null
+    if (alignedCragSpec && alignedCragSpec !== rawCragSpec) {
+      finalBody = { ...finalBody, crag_prompt_spec: alignedCragSpec }
+    }
+    if (alignedCragSpec?.sections?.environment?.enabled) {
+      const derivedEnv = sanitizeCragEnv(cragEnvFromSpec(alignedCragSpec))
+      if (derivedEnv && !finalBody.crag_env && isHeadlessBridgeCaps(exec?.workerStatus?.capabilities)) {
+        finalBody =
+          finalBody === finalized.body ? { ...finalBody, crag_env: derivedEnv } : { ...finalBody, crag_env: derivedEnv }
+      }
+    }
+  }
   // Top-level `prompt_spec` rides on the worker envelope for cli-node (never inside `envelope.body`).
-  const cleanPromptSpec = !print && promptSpec ? sanitizePromptSpec(promptSpec) : null
+  const cleanPromptSpec =
+    !print && promptSpec ? alignPromptSpecEnvWithMachineProfile(sanitizePromptSpec(promptSpec), slotProfile) : null
   // Resolve execution defaults even when cacheTtl is null for mixed-TTL accounting.
   const defaultCacheTtl = prepared.strictPassthrough
     ? (cacheTtl ?? null)
     : (cacheTtl ??
-      finalized.body?.cache_ttl ??
-      finalized.body?.crag_options?.cache_ttl ??
+      finalBody?.cache_ttl ??
+      finalBody?.crag_options?.cache_ttl ??
       (nativeV3 && routing != null ? cacheTtlFromRouting(routing) : null))
   const envelope = {
     ...(requestContext ? { request_context: requestContext } : {}),
     ...(typeof outgoingCwd === 'string' ? { caller_cwd: outgoingCwd } : {}),
     ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
-    body: finalized.body,
+    body: finalBody,
     ...(finalized.headers ? { headers: finalized.headers } : {}),
     stream: !!stream,
     delivery_mode: deliveryMode || 'realtime',

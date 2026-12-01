@@ -6157,15 +6157,12 @@ export function createPanelHandler(ctx) {
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
           if (mode !== 'keep') {
             try {
-              stickyRouter?.unbindByAccount?.({ accountId: prevAccountId, vmId: id })
-            } catch {}
-            try {
               await resolveSchedulerRuntime()?.deleteSticky?.({
                 node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
                 node_id: id,
               })
             } catch {}
-            resetSlotSessionState({ vmId: id, accountId: prevAccountId })
+            resetSlotSessionState({ vmId: id, accountId: prevAccountId, vmEpoch: vm?.slot_epoch })
           }
           try {
             invalidateLiveCredentialCache()
@@ -6303,6 +6300,7 @@ export function createPanelHandler(ctx) {
               record.codex = {}
               record.claude = {}
               delete record.machine_profile
+              record.slot_epoch = (Number(record.slot_epoch) || 0) + 1
               record.worker_credential = null
               record.refresh_status = null
               record.refresh_error = null
@@ -6313,15 +6311,12 @@ export function createPanelHandler(ctx) {
               return record
             }) || prev
           try {
-            stickyRouter?.unbindByAccount?.({ accountId: prevAccountId, vmId: id })
-          } catch {}
-          try {
             await resolveSchedulerRuntime()?.deleteSticky?.({
               node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
               node_id: id,
             })
           } catch {}
-          resetSlotSessionState({ vmId: id, accountId: prevAccountId })
+          resetSlotSessionState({ vmId: id, accountId: prevAccountId, vmEpoch: vm?.slot_epoch })
           if (!isCodexVm(vm) && !slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
             try {
               writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
@@ -6401,6 +6396,8 @@ export function createPanelHandler(ctx) {
         const slotDir = path.join(cfg.paths.project, 'vms', id)
         const homeDir = path.join(slotDir, 'cli-home')
         if (!isCodexVm(vm) && (vm.claude?.account_uuid || vm.claude?.email || vm.machine_profile)) {
+          vm.slot_epoch = (Number(vm.slot_epoch) || 0) + 1
+          vm.profile_generation = (Number(vm.profile_generation) || 0) + 1
           const ensured = ensureVmSlotMachineProfile(
             vm,
             {
@@ -6411,6 +6408,9 @@ export function createPanelHandler(ctx) {
             },
             { forceReseed: true },
           )
+          if (ensured.profile?.reseed_nonce) {
+            vm.profile_reseed_nonce = ensured.profile.reseed_nonce
+          }
           if (physicalMachineId && vm.fingerprint && typeof vm.fingerprint === 'object') {
             vm.fingerprint.guest_machine_id = physicalMachineId
           }
@@ -6430,7 +6430,11 @@ export function createPanelHandler(ctx) {
               })
             }
           } catch {}
-          resetSlotSessionState({ vmId: id, accountId: vm.claude?.account_uuid || vm.account_uuid || null })
+          resetSlotSessionState({
+            vmId: id,
+            accountId: vm.claude?.account_uuid || vm.account_uuid || null,
+            vmEpoch: vm.slot_epoch,
+          })
         }
         atomicWriteJson(vmPath, vm, { mode: 0o600 })
         if (physicalMachineId) writeGuestMachineIdFile(cfg.paths.project, id, physicalMachineId)
@@ -7283,6 +7287,7 @@ export function createPanelHandler(ctx) {
             inflight: 0,
           },
           claude: {},
+          ...(!codexCreate ? { machine_profile_opt_in: true } : {}),
           fingerprint: applyGeneratedFingerprint({}, generated),
           stats: {},
           created_at: new Date().toISOString(),

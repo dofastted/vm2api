@@ -642,7 +642,7 @@ test('4-module single-slot pipeline rewrites CWD, gitStatus, toolu_*, and sessio
 
   try {
     const routing = {
-      compatibility: { crag_drop_foreign_thinking: 'foreign_only' },
+      compatibility: { crag_drop_foreign_thinking: 'foreign_only', slot_persona_rewrite: true },
       failover: { max_same_account_retries: 0, max_account_switches: 2 },
       sticky: { enabled: true, outbound_session: 'rebuild' },
     }
@@ -1182,6 +1182,7 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
     inference_engine: 'rust',
     dataplane: 'crag',
     crag_kernel_version: 'v2',
+    machine_profile_opt_in: true,
     runtime: {
       kernel_socket: sock1,
       worker_run_dir: run1,
@@ -1199,6 +1200,7 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
     inference_engine: 'rust',
     dataplane: 'crag',
     crag_kernel_version: 'v2',
+    machine_profile_opt_in: true,
     runtime: {
       kernel_socket: sock2,
       worker_run_dir: run2,
@@ -1250,7 +1252,10 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
     },
     async commitLease() {},
     async releaseLease() {},
-    async deleteSticky() {
+    async deleteSticky(filter) {
+      if (filter && typeof sticky.deleteByFilter === 'function') {
+        await sticky.deleteByFilter(filter)
+      }
       return { deleted: 1, rust_deleted: 1, db_deleted: 0 }
     },
   }
@@ -1648,7 +1653,7 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
     new URL(`http://localhost/api/panel/scheduler/sticky?session_id=${OFFICIAL_AGENT_SESSION}`),
   )
   assert.equal(delRes.statusCode, 200)
-  assert.equal(delRes.body.node_sticky_deleted >= 1, true)
+  assert.equal(delRes.body.purify_ledger_purged >= 1, true)
   assert.equal(sticky.resolve(`sess:${OFFICIAL_AGENT_SESSION}`), null)
 
   // Next turn landing on the SAME vm-02 after manual sticky delete must mint a brand-new outbound session!

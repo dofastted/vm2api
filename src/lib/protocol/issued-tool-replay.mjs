@@ -122,21 +122,50 @@ function bumpBoundedEpochMap(map, rawKey) {
   return next
 }
 
-export function getSlotSessionEpoch({ vmId = '', sessionId = '' } = {}) {
+function setBoundedEpochMap(map, rawKey, value) {
+  const key = String(rawKey ?? '').trim()
+  if (!key) return 0
+  const next = Math.max(map.get(key) || 0, value)
+  map.delete(key)
+  map.set(key, next)
+  while (map.size > MAX_EPOCH_ENTRIES) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+  return next
+}
+
+export function getSlotSessionEpoch({ vmId = '', sessionId = '', persistedVmEpoch = 0 } = {}) {
+  const persisted = Number.isInteger(persistedVmEpoch) && persistedVmEpoch > 0 ? persistedVmEpoch : 0
   const vmPart = vmId ? vmSlotEpochs.get(String(vmId).trim()) || 0 : 0
   const sessPart = sessionId ? clientSessionEpochs.get(String(sessionId).trim()) || 0 : 0
-  return globalSlotEpoch + vmPart + sessPart
+  return globalSlotEpoch + Math.max(persisted, vmPart) + sessPart
 }
 
 /**
  * Invalidate cached `issuedTools` replay scopes and advance deterministic
  * `slotEpoch` counters when a slot swaps accounts, recreates, or drops sticky bindings.
+ * When `vmEpoch` is provided (persisted on `vm.json`), syncs the in-memory VM epoch
+ * idempotently so restarts never roll back account-switch isolation epochs.
  */
-export function resetSlotSessionState({ vmId = null, accountId = null, sessionId = null, all = false } = {}) {
+export function resetSlotSessionState({
+  vmId = null,
+  accountId = null,
+  sessionId = null,
+  vmEpoch = null,
+  all = false,
+} = {}) {
   if (all) {
     globalSlotEpoch += 1
   } else {
-    if (vmId) bumpBoundedEpochMap(vmSlotEpochs, vmId)
+    if (vmId) {
+      if (Number.isInteger(vmEpoch) && vmEpoch > 0) {
+        setBoundedEpochMap(vmSlotEpochs, vmId, vmEpoch)
+      } else {
+        bumpBoundedEpochMap(vmSlotEpochs, vmId)
+      }
+    }
     if (sessionId) bumpBoundedEpochMap(clientSessionEpochs, sessionId)
   }
 
@@ -172,7 +201,11 @@ export function resetSlotSessionState({ vmId = null, accountId = null, sessionId
   }
   return {
     clearedScopes,
-    epoch: getSlotSessionEpoch({ vmId: vmId || '', sessionId: sessionId || '' }),
+    epoch: getSlotSessionEpoch({
+      vmId: vmId || '',
+      sessionId: sessionId || '',
+      persistedVmEpoch: Number.isInteger(vmEpoch) && vmEpoch > 0 ? vmEpoch : 0,
+    }),
   }
 }
 

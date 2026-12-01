@@ -213,14 +213,17 @@ function isProtectedSystemPath(candidatePath, callerCwdFwd) {
   return false
 }
 
-function isUrlPrefixAt(text, matchStart) {
-  if (matchStart <= 0) return false
-  const prev = text[matchStart - 1]
+function isUrlPrefixAt(text, matchStart, prevContext = '') {
+  const before =
+    matchStart >= 10
+      ? text.slice(matchStart - 10, matchStart)
+      : `${prevContext ? prevContext.slice(-(10 - matchStart)) : ''}${text.slice(0, matchStart)}`
+  if (!before) return false
+  const prev = before[before.length - 1]
   // e.g. `https://example.com/Users/...` -> char before `/Users` is `m`
   if (/[A-Za-z0-9_.-]/.test(prev)) return true
   // e.g. `https:///Users/...` or `http:///...` (not `file://`)
-  const before8 = text.slice(Math.max(0, matchStart - 10), matchStart).toLowerCase()
-  if (/(?:https?|wss?):\/+$/.test(before8)) return true
+  if (/(?:https?|wss?):\/+$/.test(before.toLowerCase())) return true
   return false
 }
 
@@ -240,7 +243,7 @@ function convertSubpathSeparators(subpath, targetSep, isJsonString = false) {
  * Replace `sourcePrefix` + optional subpath (`/...` or `\...` or `\\...`) in `text`
  * with `targetPrefix` + separator-converted subpath, respecting URL & word boundaries.
  */
-function replaceRootWithSubpath(text, rule, { isJsonString = false, callerCwdFwd = '' } = {}) {
+function replaceRootWithSubpath(text, rule, { isJsonString = false, callerCwdFwd = '', prevContext = '' } = {}) {
   const { source, target, targetSep, allowSubpath, posixLeadingSlash } = rule
   if (!source || source === target || !text.includes(source)) return text
 
@@ -253,7 +256,7 @@ function replaceRootWithSubpath(text, rule, { isJsonString = false, callerCwdFwd
 
   const re = new RegExp(`${escaped}${subPattern}(?![A-Za-z0-9._-])`, 'g')
   return text.replace(re, (whole, subpath = '', offset) => {
-    if (posixLeadingSlash && isUrlPrefixAt(text, offset)) {
+    if (posixLeadingSlash && isUrlPrefixAt(text, offset, prevContext)) {
       return whole
     }
     const rawCandidate = `${source}${subpath || ''}`
@@ -298,6 +301,7 @@ export function createCwdMapper(profile = {}, options = {}) {
   const lsGroup = String(profile.ls_group || (osFamily === 'darwin' ? 'staff' : lsOwner))
   const virtUser = String(profile.username || lsOwner)
   const virtHost = String(profile.hostname || 'workstation')
+  const personaRewrite = options?.personaRewrite === true
 
   let state = null
   let callerPromptHost = 'localhost'
@@ -339,8 +343,11 @@ export function createCwdMapper(profile = {}, options = {}) {
 
     let virtualCwd = `${virtualWorkRoot}${virtSep}workspace`
     if (callerCwd) {
+      const virtualWorkRootFwd = toForwardSlash(virtualWorkRoot)
       if (callerHome && toForwardSlash(callerCwd) === toForwardSlash(callerHome)) {
         virtualCwd = virtualHome
+      } else if (callerCwdFwd === virtualWorkRootFwd || callerCwdFwd.startsWith(`${virtualWorkRootFwd}/`)) {
+        virtualCwd = normalizePathSep(callerCwd, virtSep)
       } else {
         const proj = extractBasename(callerCwd) || 'workspace'
         virtualCwd = `${virtualWorkRoot}${virtSep}${proj}`
@@ -685,30 +692,50 @@ export function createCwdMapper(profile = {}, options = {}) {
       let b = block
       b = b.replace(/^(\s*-\s*Primary working directory:\s*)([^\r\n]+)$/gm, `$1${st.virtualCwd}`)
       b = b.replace(/^(\s*(?:-\s*)?Working directory:\s*)([^\r\n<]+)$/gm, `$1${st.virtualCwd}`)
-      b = b.replace(/^(\s*(?:-\s*)?Platform:\s*)([^\r\n<]+)$/gm, `$1${profile.platform_raw || osFamily}`)
-      b = b.replace(
-        /^(\s*(?:-\s*)?Shell:\s*)([^\r\n<]+)$/gm,
-        `$1${profile.shell || (osFamily === 'darwin' ? 'zsh' : 'bash')}`,
-      )
-      if (profile.os_version) {
-        b = b.replace(/^(\s*(?:-\s*)?OS Version:\s*)([^\r\n<]+)$/gm, `$1${profile.os_version}`)
-      }
-      if (profile.timezone) {
-        b = b.replace(/^(\s*(?:-\s*)?Timezone:\s*)([^\r\n<]+)$/gm, `$1${profile.timezone}`)
-      }
-      if (profile.locale) {
-        b = b.replace(/^(\s*(?:-\s*)?(?:Locale|Language):\s*)([^\r\n<]+)$/gm, `$1${profile.locale}`)
+      if (personaRewrite) {
+        b = b.replace(/^(\s*(?:-\s*)?Platform:\s*)([^\r\n<]+)$/gm, `$1${profile.platform_raw || osFamily}`)
+        b = b.replace(
+          /^(\s*(?:-\s*)?Shell:\s*)([^\r\n<]+)$/gm,
+          `$1${profile.shell || (osFamily === 'darwin' ? 'zsh' : 'bash')}`,
+        )
+        if (profile.os_version) {
+          b = b.replace(
+            /^(\s*(?:-\s*)?OS Version:\s*)([^\r\n<]+?)(?=\s+-\s+(?:Locale|Language|Timezone):|$)/gm,
+            `$1${profile.os_version}`,
+          )
+        }
+        if (profile.timezone) {
+          b = b.replace(/^(\s*(?:-\s*)?Timezone:\s*)([^\r\n<]+)$/gm, `$1${profile.timezone}`)
+          b = b.replace(
+            /(\s+-\s+Timezone:\s*)([^\r\n<]+?)(?=\s+-\s+(?:Locale|Language|OS Version|Platform|Shell):|$)/g,
+            `$1${profile.timezone}`,
+          )
+        }
+        if (profile.locale) {
+          b = b.replace(/^(\s*(?:-\s*)?(?:Locale|Language):\s*)([^\r\n<]+)$/gm, `$1${profile.locale}`)
+          b = b.replace(
+            /(\s+-\s+(?:Locale|Language):\s*)([^\r\n<]+?)(?=\s+-\s+(?:Timezone|OS Version|Platform|Shell):|$)/g,
+            `$1${profile.locale}`,
+          )
+        }
       }
       return b
     }
 
+    let matchedSection = false
     if (out.includes('<env>')) {
+      matchedSection = true
       out = out.replace(/<env>[\s\S]*?<\/env>/g, (envBlock) => replaceEnvFields(envBlock))
     }
     if (out.includes('# Environment')) {
+      matchedSection = true
       out = out.replace(/(#\s*Environment\r?\n[\s\S]*?)(?=\r?\n#\s+|\r?\n<\/|$)/g, (envBlock) =>
         replaceEnvFields(envBlock),
       )
+    }
+    if (!matchedSection) {
+      out = out.replace(/^(\s*-\s*Primary working directory:\s*)([^\r\n]+)$/gm, `$1${st.virtualCwd}`)
+      out = out.replace(/^(\s*(?:-\s*)?Working directory:\s*)([^\r\n<]+)$/gm, `$1${st.virtualCwd}`)
     }
     return out
   }
@@ -819,41 +846,24 @@ export function createCwdMapper(profile = {}, options = {}) {
     return body
   }
 
-  function rewriteResponseInternal(text, { isJsonString = false } = {}) {
+  function rewriteResponseInternal(text, { isJsonString = false, prevContext = '' } = {}) {
     if (typeof text !== 'string' || !text) return text
     const st = ensureMappingState()
     let out = text
 
     const rules = isJsonString ? st.reverseJsonRules : st.reverseTextRules
     for (const rule of rules) {
-      if (isJsonString && st.callerIsWin && rule.target === st.callerCwd) {
+      if (isJsonString && st.callerIsWin && rule.target.includes('\\')) {
         out = replaceRootWithSubpath(
           out,
           { ...rule, target: toJsonEscapedWin(rule.target) },
-          { isJsonString: true, callerCwdFwd: st.callerCwdFwd },
-        )
-      } else if (isJsonString && st.callerIsWin && rule.target === st.callerHome) {
-        out = replaceRootWithSubpath(
-          out,
-          { ...rule, target: toJsonEscapedWin(rule.target) },
-          { isJsonString: true, callerCwdFwd: st.callerCwdFwd },
-        )
-      } else if (isJsonString && st.callerIsWin && rule.target === st.callerManagedDir) {
-        out = replaceRootWithSubpath(
-          out,
-          { ...rule, target: toJsonEscapedWin(rule.target) },
-          { isJsonString: true, callerCwdFwd: st.callerCwdFwd },
-        )
-      } else if (isJsonString && st.callerIsWin && rule.target.startsWith('~\\')) {
-        out = replaceRootWithSubpath(
-          out,
-          { ...rule, target: toJsonEscapedWin(rule.target) },
-          { isJsonString: true, callerCwdFwd: st.callerCwdFwd },
+          { isJsonString: true, callerCwdFwd: st.callerCwdFwd, prevContext },
         )
       } else {
         out = replaceRootWithSubpath(out, rule, {
           isJsonString: isJsonString || Boolean(rule.jsonSource),
           callerCwdFwd: st.callerCwdFwd,
+          prevContext,
         })
       }
     }
@@ -938,7 +948,7 @@ export function createCwdMapper(profile = {}, options = {}) {
     return false
   }
 
-  function findSafeFlushCut(buf, anchors, isJsonString) {
+  function findSafeFlushCut(buf, anchors, isJsonString, prevContext = '') {
     if (!buf || anchors.length === 0) return buf.length
     const startScan = Math.max(0, buf.length - MAX_SSE_HOLD_CHARS)
     for (let i = startScan; i < buf.length; i++) {
@@ -946,7 +956,7 @@ export function createCwdMapper(profile = {}, options = {}) {
       // Case A: `tail` is an incomplete prefix of a virtual anchor
       for (const anchor of anchors) {
         if (tail.length < anchor.length && anchor.startsWith(tail)) {
-          if (anchor.startsWith('/') && isUrlPrefixAt(buf, i)) continue
+          if (anchor.startsWith('/') && isUrlPrefixAt(buf, i, prevContext)) continue
           return i
         }
       }
@@ -954,7 +964,7 @@ export function createCwdMapper(profile = {}, options = {}) {
       let longestAnchor = ''
       for (const anchor of anchors) {
         if (tail.startsWith(anchor) && anchor.length > longestAnchor.length) {
-          if (anchor.startsWith('/') && isUrlPrefixAt(buf, i)) continue
+          if (anchor.startsWith('/') && isUrlPrefixAt(buf, i, prevContext)) continue
           longestAnchor = anchor
         }
       }
@@ -975,6 +985,8 @@ export function createCwdMapper(profile = {}, options = {}) {
   function createSseStreamRewriter() {
     let textPending = ''
     let jsonPending = ''
+    let textPrevTail = ''
+    let jsonPrevTail = ''
 
     return {
       pushTextDelta(str) {
@@ -982,34 +994,48 @@ export function createCwdMapper(profile = {}, options = {}) {
         if (str === '' && textPending === '') return ''
         const st = ensureMappingState()
         textPending += str
-        const cut = findSafeFlushCut(textPending, st.textAnchors, false)
+        const cut = findSafeFlushCut(textPending, st.textAnchors, false, textPrevTail)
         if (cut <= 0) return ''
         const ready = textPending.slice(0, cut)
         textPending = textPending.slice(cut)
-        return rewriteResponseInternal(ready, { isJsonString: false })
+        const prevContext = textPrevTail
+        textPrevTail = (textPrevTail + ready).slice(-16)
+        return rewriteResponseInternal(ready, { isJsonString: false, prevContext })
       },
       flushTextDelta() {
-        if (!textPending) return ''
+        if (!textPending) {
+          textPrevTail = ''
+          return ''
+        }
         const rest = textPending
+        const prevContext = textPrevTail
         textPending = ''
-        return rewriteResponseInternal(rest, { isJsonString: false })
+        textPrevTail = ''
+        return rewriteResponseInternal(rest, { isJsonString: false, prevContext })
       },
       pushInputJsonDelta(str) {
         if (typeof str !== 'string') return ''
         if (str === '' && jsonPending === '') return ''
         const st = ensureMappingState()
         jsonPending += str
-        const cut = findSafeFlushCut(jsonPending, st.jsonAnchors, true)
+        const cut = findSafeFlushCut(jsonPending, st.jsonAnchors, true, jsonPrevTail)
         if (cut <= 0) return ''
         const ready = jsonPending.slice(0, cut)
         jsonPending = jsonPending.slice(cut)
-        return rewriteResponseInternal(ready, { isJsonString: true })
+        const prevContext = jsonPrevTail
+        jsonPrevTail = (jsonPrevTail + ready).slice(-16)
+        return rewriteResponseInternal(ready, { isJsonString: true, prevContext })
       },
       flushInputJsonDelta() {
-        if (!jsonPending) return ''
+        if (!jsonPending) {
+          jsonPrevTail = ''
+          return ''
+        }
         const rest = jsonPending
+        const prevContext = jsonPrevTail
         jsonPending = ''
-        return rewriteResponseInternal(rest, { isJsonString: true })
+        jsonPrevTail = ''
+        return rewriteResponseInternal(rest, { isJsonString: true, prevContext })
       },
     }
   }

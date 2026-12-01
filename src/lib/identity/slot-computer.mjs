@@ -557,11 +557,15 @@ export function syncSlotIdentityTimezoneAndPreset(projectRoot, vm, opts = {}) {
   if (!projectRoot || !vm?.id) {
     return { ok: false, skipped: true, reason: 'vm_required' }
   }
-  const zone = validTimezone(opts.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone)
+  const zone = validTimezone(
+    opts.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone ?? vm?.machine_profile?.timezone,
+  )
   if (!zone || !SAFE_TZ_RE.test(zone) || zone.includes('..')) {
     return { ok: false, skipped: true, reason: 'invalid_timezone' }
   }
-  const locale = String(opts.locale ?? vm?.locale ?? vm?.fingerprint?.locale ?? '').trim() || STANDARD_LOCALE
+  const locale =
+    String(opts.locale ?? vm?.locale ?? vm?.fingerprint?.locale ?? vm?.machine_profile?.locale ?? '').trim() ||
+    STANDARD_LOCALE
   const compDir = fingerprintDir(projectRoot, vm.id)
   const etcDir = slotComputerSystemEtcDir(projectRoot, vm.id)
   const presetDir = path.join(etcDir, 'claude-code', 'managed-settings.d')

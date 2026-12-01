@@ -4,8 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { createCwdMapper } from '../../src/lib/identity/cwd-mapping.mjs'
+import { resolveVmCharacteristicHeaders } from '../../src/lib/identity/crs-headers.mjs'
+import { applyCrsUnofficialPersona, officialSystemEnvFromIdentity } from '../../src/lib/identity/crs-persona.mjs'
 import { createGitPersonaRewriter, feistelHex } from '../../src/lib/identity/git-persona.mjs'
-import { rememberComputer } from '../../src/lib/identity/slot-computer.mjs'
+import { buildOfficialContinuationText } from '../../src/lib/identity/official-cc-system-2.1.241.mjs'
+import { rememberComputer, syncSlotIdentityTimezoneAndPreset } from '../../src/lib/identity/slot-computer.mjs'
+import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
 import {
   DARWIN_HARDWARE_CATALOG,
   DISALLOWED_PERSONA_USERNAMES,
@@ -27,9 +31,11 @@ import {
 } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { loadVmIdentity, persistVmSettings } from '../../src/lib/identity/vm-identity.mjs'
 import { buildKinSeedJson } from '../../src/lib/identity/workstation-profile.mjs'
+import { workerEnvelope } from '../../src/lib/transport/go-worker-client.mjs'
 import { ensureKvmMachineRecord } from '../../src/lib/vm/kvm-machine.mjs'
 import { slotHost } from '../../src/lib/vm/slot-host.mjs'
 import { persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
+import { buildKvmRunArgs } from '../../src/lib/vm/vm-runtime.mjs'
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const HEX64_RE = /^[0-9a-f]{64}$/
@@ -212,7 +218,7 @@ describe('cwd-mapping (8 syntaxes + ls -l + safeguards + SSE chunk boundaries)',
       email: 'win-slot@example.com',
       osFamily: 'win32',
     })
-    const mapper = createCwdMapper(winProfile)
+    const mapper = createCwdMapper(winProfile, { personaRewrite: true })
     const u = winProfile.username
     const realCwd = '/Users/alice.dev/projects/my_app'
     const realSlug = nativeCcProjectSlug(realCwd)
@@ -371,7 +377,7 @@ describe('cwd-mapping (8 syntaxes + ls -l + safeguards + SSE chunk boundaries)',
       osFamily: 'darwin',
     })
     const u = macProfile.username
-    const mapper = createCwdMapper(macProfile)
+    const mapper = createCwdMapper(macProfile, { personaRewrite: true })
 
     const reqBody = {
       system: `<env>\nWorking directory: D:\\repos\\cool-service\nPlatform: win32\nShell: PowerShell\nOS Version: Windows 11 Pro 10.0.26100\n</env>`,
@@ -507,7 +513,7 @@ describe('git-persona (Feistel hex + #gitStatus alignment + commit SHA reversal)
       accountUuid: '88880000-1111-4222-8333-444455556666',
       email: 'real.engineer@corp.com',
     })
-    const git = createGitPersonaRewriter(profile)
+    const git = createGitPersonaRewriter(profile, { personaRewrite: true })
     const fullSha = '3564984d4ace568db2d137c8ff8634f48eeba42e'
     const short1 = 'a1b2c3d'
     const short2 = 'f0e1d2c'
@@ -942,5 +948,554 @@ describe('KVM / Docker physical fingerprint sync invariants (K1/K2/K3/K4/S1/S2)'
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('Task 1 & 2: capitalized Commit: <sha> maps symmetrically while preserving Commit: Author <email> and UUIDs', () => {
+    const profile = deriveSlotMachineProfile({
+      accountUuid: '55555555-6666-4777-8888-999999999999',
+      email: 'git-case@example.com',
+      osFamily: 'darwin',
+    })
+    const rw = createGitPersonaRewriter(profile, { personaRewrite: true })
+    const rawFull = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+    const rawShort = 'a1b2c3d'
+    const uuid = '99999999-1111-4222-8333-444444444444'
+    const body = {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            'Commit: Real Dev <realdev@company.com>',
+            `Commit: ${rawFull}`,
+            `Commit ${rawShort}.`,
+            `commit: ${rawShort})`,
+            `Commit: ${uuid}`,
+          ].join('\n'),
+        },
+      ],
+    }
+    rw.rewriteRequestBody(body)
+    const out = body.messages[0].content
+    const mappedFull = rw.mapCommitSha(rawFull)
+    const mappedShort = rw.mapCommitSha(rawShort)
+    assert.notEqual(mappedFull, rawFull)
+    assert.notEqual(mappedShort, rawShort)
+    assert.ok(out.includes(`Commit: ${profile.git_persona.name} <${profile.git_persona.email}>`))
+    assert.ok(out.includes(`Commit: ${mappedFull}`))
+    assert.ok(out.includes(`Commit ${mappedShort}.`))
+    assert.ok(out.includes(`commit: ${mappedShort})`))
+    assert.ok(out.includes(`Commit: ${uuid}`), 'UUIDs after Commit: must not be treated as commit SHAs')
+    assert.equal(out.includes(rawFull), false)
+
+    // Symmetric reverse-mapping
+    const reversed = rw.rewriteResponseText(`Checked Commit: ${mappedFull} and Commit ${mappedShort}.`)
+    assert.equal(reversed, `Checked Commit: ${rawFull} and Commit ${rawShort}.`)
+  })
+
+  it('Task 2: env-enabled persona, headers, continuation, prompt_spec, workerEnvelope, 10-slot-preset.json, and KVM env never penetrate host traits across 3 OSes', async () => {
+    const prevTz = process.env.TZ
+    const prevShell = process.env.SHELL
+    const prevUser = process.env.USER
+    process.env.TZ = 'Pacific/Kiritimati'
+    process.env.SHELL = '/usr/local/bin/host-fish'
+    process.env.USER = 'host_secret_operator'
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-env-noleak-'))
+    try {
+      for (const osFamily of ['darwin', 'win32', 'linux']) {
+        const mp = deriveSlotMachineProfile({
+          accountUuid: `env-guard-${osFamily}-1`,
+          email: `${osFamily}@example.com`,
+          osFamily,
+          timezoneHint:
+            osFamily === 'darwin' ? 'America/Los_Angeles' : osFamily === 'win32' ? 'America/Chicago' : 'Europe/Berlin',
+        })
+        const vmId = `vm-env-${osFamily}`
+        const homeDir = path.join(root, 'vms', vmId, 'cli-home')
+        fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+        const vm = {
+          id: vmId,
+          kernel: 'crag-debian13',
+          machine_profile: mp,
+          fingerprint: projectProfileToVmFingerprint(mp),
+        }
+        const identity = loadVmIdentity({ vmId, homeDir, vm })
+        assert.equal(identity.machine_profile?.os_family, osFamily)
+
+        // 1. Stainless headers carry bound 3-OS traits (never hardcoded Linux/x64)
+        const headers = resolveVmCharacteristicHeaders(identity, {}, homeDir, 'claude-sonnet-5-5', {
+          officialTraffic: false,
+        })
+        assert.equal(headers['x-stainless-os'], mp.stainless_os)
+        assert.equal(headers['x-stainless-arch'], mp.stainless_arch)
+
+        // 2. official_full with env enabled & NO caller # Environment -> bound 3-OS # Environment + # Memory, zero host/kincli leak
+        const renderedNoEnv = applyCrsUnofficialPersona(
+          {
+            model: 'claude-sonnet-5-5',
+            messages: [{ role: 'user', content: 'hi' }],
+          },
+          {
+            forceConfigured: true,
+            mode: 'official_full',
+            identity,
+            routing: {
+              compatibility: {
+                persona_preset: 'official_full',
+                persona_env_presets: { official_full: true },
+                persona_timezone_presets: { official_full: true },
+                persona_locale_presets: { official_full: true },
+                persona_guidance_presets: { official_full: true },
+              },
+            },
+          },
+        )
+        const extractRenderedText = (doc) => {
+          const parts = []
+          for (const b of Array.isArray(doc?.system) ? doc.system : []) {
+            if (typeof b === 'string') parts.push(b)
+            else if (typeof b?.text === 'string') parts.push(b.text)
+          }
+          for (const m of Array.isArray(doc?.messages) ? doc.messages : []) {
+            if (typeof m?.content === 'string') parts.push(m.content)
+            else if (Array.isArray(m?.content)) {
+              for (const b of m.content) if (typeof b?.text === 'string') parts.push(b.text)
+            }
+          }
+          return parts.join('\n')
+        }
+        const serializedNoEnv = extractRenderedText(renderedNoEnv)
+        assert.ok(serializedNoEnv.includes(`Platform: ${mp.platform_raw}`), `${osFamily}: missing Platform`)
+        assert.ok(serializedNoEnv.includes(`Shell: ${mp.shell}`), `${osFamily}: missing Shell`)
+        assert.ok(serializedNoEnv.includes(`OS Version: ${mp.os_version}`), `${osFamily}: missing OS Version`)
+        assert.ok(serializedNoEnv.includes(`Timezone: ${mp.timezone}`), `${osFamily}: missing Timezone`)
+        assert.ok(serializedNoEnv.includes(`Language: ${mp.locale}`), `${osFamily}: missing Language`)
+        assert.ok(
+          serializedNoEnv.includes(mp.work_root),
+          `${osFamily}: missing virtual work_root in Primary working directory`,
+        )
+        const expectedDefaultCwd = `${mp.work_root}${mp.path_sep}workspace`
+        const expectedMemDir = `${mp.claude_config_dir}${mp.path_sep}projects${mp.path_sep}${nativeCcProjectSlug(expectedDefaultCwd)}${mp.path_sep}memory${mp.path_sep}`
+        assert.ok(serializedNoEnv.includes(expectedMemDir), `${osFamily}: missing 3-OS # Memory dir ${expectedMemDir}`)
+        for (const forbidden of [
+          '/home/kincli',
+          '/run/kin/work',
+          'Pacific/Kiritimati',
+          'host-fish',
+          'host_secret_operator',
+        ]) {
+          assert.equal(serializedNoEnv.includes(forbidden), false, `${osFamily}: leaked ${forbidden}`)
+        }
+        if (osFamily !== 'linux') {
+          assert.equal(/OS Version:\s*Linux\b/.test(serializedNoEnv), false, `${osFamily}: leaked Linux OS Version`)
+        }
+
+        // 3. officialSystemEnvFromIdentity + buildOfficialContinuationText (2.1.241) never leak /home/kincli or conflicting caller OS
+        const envObj = officialSystemEnvFromIdentity(
+          identity,
+          'claude-sonnet-5-5',
+          { platform: 'linux', shell: '/usr/local/bin/host-fish', osVersion: 'Linux 6.12.20-amd64' },
+          { overwrite: true },
+        )
+        assert.equal(envObj.platform, mp.platform_raw)
+        assert.equal(envObj.shell, mp.shell)
+        assert.equal(envObj.osVersion, mp.os_version)
+        const contText = buildOfficialContinuationText(envObj, [], { overwrite: true, vm })
+        assert.equal(contText.includes('/home/kincli'), false)
+        assert.ok(contText.includes(expectedMemDir))
+        assert.ok(contText.includes(`OS Version: ${mp.os_version}`))
+
+        // 4. cwd-mapping standalone Primary working directory + inline OS Version/Timezone/Locale + no work/work double-nest
+        const mapper = createCwdMapper(mp, { personaRewrite: true })
+        const envBody = {
+          messages: [
+            {
+              role: 'user',
+              content: ` - Primary working directory: ${mp.work_root}\n# Environment\n - OS Version: Linux 6.12.20-amd64 - Locale: fr_FR.UTF-8 - Timezone: Pacific/Kiritimati`,
+            },
+          ],
+        }
+        mapper.rewriteRequestBody(envBody)
+        const rewrittenMsg = envBody.messages[0].content
+        assert.equal(
+          rewrittenMsg.includes(`${mp.work_root}${mp.path_sep}work`),
+          false,
+          'must not double-nest work/work',
+        )
+        assert.ok(rewrittenMsg.includes(`OS Version: ${mp.os_version}`))
+        assert.ok(rewrittenMsg.includes(`Locale: ${mp.locale}`))
+        assert.ok(rewrittenMsg.includes(`Timezone: ${mp.timezone}`))
+
+        // 5. resolveSystemPromptSpec & workerEnvelope inherit machine_profile timezone/locale even when vm.timezone/vm.locale are omitted
+        const sparseVm = { id: vmId, machine_profile: mp }
+        const spec = resolveSystemPromptSpec({
+          routing: {
+            compatibility: {
+              persona_preset: 'official_full',
+              persona_env_presets: { official_full: true },
+              persona_timezone_presets: { official_full: true },
+              persona_locale_presets: { official_full: true },
+            },
+          },
+          slot: sparseVm,
+          identity: {},
+        })
+        assert.equal(spec.sections.environment.timezone_value, mp.timezone)
+        assert.equal(spec.sections.environment.locale_value, mp.locale)
+
+        const { envelope: cragEnvRes } = await workerEnvelope({
+          body: {
+            model: 'claude-sonnet-5-5',
+            messages: [{ role: 'user', content: 'hi' }],
+            crag_prompt_spec: {
+              ...spec,
+              sections: {
+                ...spec.sections,
+                environment: { ...spec.sections.environment, timezone_value: null, locale_value: null },
+              },
+            },
+          },
+          reqHeaders: {},
+          exec: {
+            vmId,
+            homeDir,
+            vm: sparseVm,
+            workerStatus: {
+              runtime_variant: 'crag-v2',
+              capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1'],
+            },
+          },
+          identity,
+          routing: {},
+          cliHop: true,
+          cragPrint: true,
+        })
+        assert.equal(cragEnvRes.body.crag_prompt_spec.sections.environment.timezone_value, mp.timezone)
+        assert.equal(cragEnvRes.body.crag_prompt_spec.sections.environment.locale_value, mp.locale)
+        assert.equal(cragEnvRes.body.crag_env.timezone, mp.timezone)
+        assert.equal(cragEnvRes.body.crag_env.locale, mp.locale)
+
+        // 6. 10-slot-preset.json & KVM docker run env inherit machine_profile and never leak host process.env
+        const presetSync = syncSlotIdentityTimezoneAndPreset(root, sparseVm)
+        assert.equal(presetSync.ok, true)
+        const presetJson = JSON.parse(fs.readFileSync(presetSync.presetPath, 'utf8'))
+        assert.equal(presetJson.env.TZ, mp.timezone)
+        assert.equal(presetJson.env.LANG, mp.locale)
+        assert.equal(presetJson.env.LC_ALL, mp.locale)
+        assert.equal('SHELL' in presetJson.env, false)
+        assert.equal('USER' in presetJson.env, false)
+
+        const kvmArgs = buildKvmRunArgs({
+          vm: { ...sparseVm, kernel: 'crag-debian13', fingerprint: vm.fingerprint },
+          name: `kin-${vmId}`,
+          image: 'kin-kvm:test',
+          hostName: mp.hostname,
+          network: 'kin-eg-1',
+          memory: '2g',
+          accel: 'tcg',
+          uid: 10001,
+          gid: 987,
+          home: homeDir,
+          runDir: path.join(root, 'vms', vmId, 'run'),
+          kvmDir: path.join(root, 'vms', vmId, 'kvm'),
+          projectRoot: root,
+        })
+        assert.ok(kvmArgs.includes(`TZ=${mp.timezone}`))
+        assert.ok(kvmArgs.includes(`LANG=${mp.locale}`))
+        assert.equal(
+          kvmArgs.some((a) => String(a).includes('Pacific/Kiritimati') || String(a).includes('host-fish')),
+          false,
+        )
+      }
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ
+      else process.env.TZ = prevTz
+      if (prevShell === undefined) delete process.env.SHELL
+      else process.env.SHELL = prevShell
+      if (prevUser === undefined) delete process.env.USER
+      else process.env.USER = prevUser
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('PR #2472 review regressions & approved architectural invariants (M2/M4/M5/M7/M8/Minor1/Minor2)', () => {
+  it('M2: Windows caller streaming input_json_delta to virtual memory dir produces valid JSON across all 3 virtual OSes', async () => {
+    const { createOutboundSlotSseRewriter } = await import('../../src/lib/protocol/handle-protocol.mjs')
+    const callerCwd = 'C:\\Users\\bob\\proj\\app'
+    const callerHome = 'C:\\Users\\bob'
+    const expectedPath = 'C:\\Users\\bob\\.claude\\projects\\C--Users-bob-proj-app\\memory\\MEMORY.md'
+
+    for (const osFamily of ['darwin', 'win32', 'linux']) {
+      const profile = deriveSlotMachineProfile({
+        accountUuid: `m2-win-mem-${osFamily}`,
+        email: `m2-${osFamily}@example.com`,
+        osFamily,
+        pepper: 'test-pepper-m2',
+      })
+      const cwdMapper = createCwdMapper(profile, { callerCwd, callerHome })
+      const gitRewriter = createGitPersonaRewriter(profile)
+      const snap = cwdMapper.getMappingSnapshot()
+      const virtMemFile = `${snap.virtualMemoryDir}MEMORY.md`
+
+      const rewriter = createOutboundSlotSseRewriter({ profile, cwdMapper, gitRewriter })
+      const outLines = []
+      const feed = (l) => outLines.push(...rewriter.transformLine(l))
+      feed('event: content_block_start')
+      feed(
+        `data: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'toolu_01XBPoBaQ41jJfipVBMFEt62', name: 'Write', input: {} },
+        })}`,
+      )
+      feed('')
+
+      const rawJson = JSON.stringify({ file_path: virtMemFile, content: 'remember this' })
+      for (let i = 0; i < rawJson.length; i += 3) {
+        feed('event: content_block_delta')
+        feed(
+          `data: ${JSON.stringify({
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'input_json_delta', partial_json: rawJson.slice(i, i + 3) },
+          })}`,
+        )
+        feed('')
+      }
+      feed('event: content_block_stop')
+      feed(`data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`)
+      feed('')
+      outLines.push(...rewriter.flush())
+
+      const assembledJson = outLines
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => JSON.parse(l.slice(5).trim()))
+        .filter((ev) => ev.type === 'content_block_delta' && ev.delta?.type === 'input_json_delta')
+        .map((ev) => ev.delta.partial_json)
+        .join('')
+
+      const parsed = JSON.parse(assembledJson)
+      assert.equal(parsed.file_path, expectedPath, `virtual OS ${osFamily} must restore valid Windows memory JSON path`)
+      assert.equal(parsed.content, 'remember this')
+    }
+  })
+
+  it('Minor 2: preserves URL paths when https://example.com and /Users/<virtualHome>/x split across SSE chunks', () => {
+    const macProfile = deriveSlotMachineProfile({
+      accountUuid: 'minor2-url-split-1',
+      email: 'url@example.com',
+      osFamily: 'darwin',
+      pepper: 'test-pepper-minor2',
+    })
+    const mapper = createCwdMapper(macProfile, {
+      callerCwd: '/home/realuser/proj',
+      callerHome: '/home/realuser',
+    })
+    const snap = mapper.getMappingSnapshot()
+    const sse = mapper.createSseStreamRewriter()
+
+    const part1 = sse.pushTextDelta('See https://example.com')
+    const part2 = sse.pushTextDelta(`${snap.virtualHome}/x and ${snap.virtualCwd}/a.js`)
+    const tail = sse.flushTextDelta()
+    const out = part1 + part2 + tail
+
+    assert.equal(
+      out,
+      `See https://example.com${snap.virtualHome}/x and /home/realuser/proj/a.js`,
+      'URL path split across SSE chunks must remain untouched while real virtual CWD is restored',
+    )
+  })
+
+  it('Minor 1: 24-char non-standard fallback tool IDs never collide with toolu_01<22-base62> and round-trip 100%', () => {
+    const seed = '11'.repeat(32)
+    // Exact counterexample from PR #2472 review that previously collided with toolu_01...
+    const counterexample = 'toolu_7bYRu8kffDafjxXUZoyzPPQF'
+    const mapped = mapToolUseIdForAccount(seed, counterexample)
+    assert.doesNotMatch(
+      mapped,
+      /^toolu_01[0-9A-Za-z]{22}$/,
+      'fallback ID must cycle-walk out of standard toolu_01 space',
+    )
+    assert.equal(unmapToolUseIdFromAccount(seed, mapped), counterexample)
+
+    const unmapped = unmapToolUseIdFromAccount(seed, counterexample)
+    assert.doesNotMatch(unmapped, /^toolu_01[0-9A-Za-z]{22}$/)
+    assert.equal(mapToolUseIdForAccount(seed, unmapped), counterexample)
+  })
+
+  it('M4: pre-existing legacy slot with device_id/Linux fingerprint is NEVER lazily overwritten on hot path', () => {
+    const legacyDeviceId = 'a1b2c3d4'.repeat(8)
+    const legacyVm = {
+      id: 'vm-legacy-99',
+      claude: { account_uuid: 'acct-legacy-1', email: 'legacy@example.com' },
+      fingerprint: {
+        username: 'kincli',
+        device_id: legacyDeviceId,
+        hostname: 'wks-legacy-linux',
+        os_family: 'linux',
+      },
+    }
+    const res = ensureVmSlotMachineProfile(legacyVm, {
+      accountUuid: 'acct-legacy-1',
+      email: 'legacy@example.com',
+    })
+    assert.equal(res.profile, null)
+    assert.equal(res.changed, false)
+    assert.equal(res.legacyPreserved, true)
+    assert.equal(legacyVm.machine_profile, undefined)
+    assert.equal(legacyVm.fingerprint.device_id, legacyDeviceId)
+    assert.equal(legacyVm.fingerprint.hostname, 'wks-legacy-linux')
+
+    // Explicit opt-in still enables 3-OS machine_profile
+    const optedIn = ensureVmSlotMachineProfile(
+      legacyVm,
+      { accountUuid: 'acct-legacy-1', email: 'legacy@example.com' },
+      { optIn: true, pepper: 'test-pepper-m4' },
+    )
+    assert.ok(optedIn.profile)
+    assert.equal(optedIn.changed, true)
+    assert.equal(legacyVm.machine_profile.device_id, optedIn.profile.device_id)
+  })
+
+  it('M5: auto-generated pepper persists across DB reopen, differs across fresh installs, and env overrides', async () => {
+    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } = await import(
+      '../../src/lib/identity/slot-machine-profile.mjs'
+    )
+    const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
+    delete process.env.KIN_MACHINE_PROFILE_PEPPER
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-a-'))
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-b-'))
+    try {
+      const dbA1 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
+      const pA1 = resolveMachineProfilePepper({ db: dbA1 })
+      assert.match(pA1, /^[0-9a-f]{64}$/)
+      closeDatabase()
+
+      // Reopen same DB -> identical persisted pepper
+      const dbA2 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
+      const pA2 = resolveMachineProfilePepper({ db: dbA2 })
+      assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
+      closeDatabase()
+
+      // Fresh install DB -> distinct pepper
+      const dbB = openDatabase({ dbPath: path.join(dirB, 'b.sqlite') })
+      const pB = resolveMachineProfilePepper({ db: dbB })
+      assert.match(pB, /^[0-9a-f]{64}$/)
+      assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
+      closeDatabase()
+
+      // Env var wins over DB
+      process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
+      assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
+      resetCachedMachineProfilePepperForTest()
+    } finally {
+      closeDatabase()
+      if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
+      else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
+      fs.rmSync(dirA, { recursive: true, force: true })
+      fs.rmSync(dirB, { recursive: true, force: true })
+    }
+  })
+
+  it('M7: one-way OS/Git persona rewrite is OFF by default and preserves # userEmail sentence format when opted in', () => {
+    const winProfile = deriveSlotMachineProfile({
+      accountUuid: 'm7-persona-gate-1',
+      email: 'm7@example.com',
+      osFamily: 'win32',
+      pepper: 'test-pepper-m7',
+    })
+    const realSha = '3564984d4ace568db2d137c8ff8634f48eeba42e'
+    const baseBody = {
+      messages: [
+        {
+          role: 'system',
+          content: [
+            '# Environment',
+            ' - Primary working directory: /home/bob/proj',
+            ' - Platform: linux',
+            ' - Shell: bash',
+            ' - OS Version: Linux 6.8.0',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: [
+            '<system-reminder>',
+            '# userEmail',
+            "The user's email address is bob@corp.com",
+            '# gitStatus',
+            'Git user: Bob Smith <bob@corp.com>',
+            'Recent commits:',
+            `${realSha} feat: initial`,
+            '</system-reminder>',
+            'Author: Bob Smith <bob@corp.com>',
+            'Co-Authored-By: Alice <alice@corp.com>',
+            'user.email=bob@corp.com',
+          ].join('\n'),
+        },
+      ],
+    }
+
+    // 1. Default OFF: reversible CWD & SHA still mapped, one-way Platform/OS/Author/userEmail preserved verbatim
+    const defaultBody = structuredClone(baseBody)
+    createCwdMapper(winProfile).rewriteRequestBody(defaultBody)
+    createGitPersonaRewriter(winProfile).rewriteRequestBody(defaultBody)
+    assert.ok(defaultBody.messages[0].content.includes(`Primary working directory: ${winProfile.work_root}\\proj`))
+    assert.ok(defaultBody.messages[0].content.includes('Platform: linux'), 'default must NOT rewrite Platform')
+    assert.ok(
+      defaultBody.messages[0].content.includes('OS Version: Linux 6.8.0'),
+      'default must NOT rewrite OS Version',
+    )
+    assert.ok(
+      defaultBody.messages[1].content.includes("The user's email address is bob@corp.com"),
+      'default must NOT rewrite # userEmail',
+    )
+    assert.ok(defaultBody.messages[1].content.includes('Author: Bob Smith <bob@corp.com>'))
+    assert.ok(defaultBody.messages[1].content.includes('Co-Authored-By: Alice <alice@corp.com>'))
+    assert.ok(defaultBody.messages[1].content.includes('user.email=bob@corp.com'))
+    assert.equal(defaultBody.messages[1].content.includes(realSha), false, 'reversible commit SHA mapping stays active')
+
+    // 2. Explicit opt-in: OS/Git persona rewritten AND # userEmail sentence wording preserved
+    const optInBody = structuredClone(baseBody)
+    createCwdMapper(winProfile, { personaRewrite: true }).rewriteRequestBody(optInBody)
+    createGitPersonaRewriter(winProfile, { personaRewrite: true }).rewriteRequestBody(optInBody)
+    assert.ok(optInBody.messages[0].content.includes('Platform: win32'))
+    assert.ok(optInBody.messages[0].content.includes(`OS Version: ${winProfile.os_version}`))
+    assert.ok(
+      optInBody.messages[1].content.includes(`The user's email address is ${winProfile.git_persona.email}`),
+      '# userEmail opt-in rewrite must preserve surrounding sentence wording',
+    )
+    assert.ok(
+      optInBody.messages[1].content.includes(
+        `Author: ${winProfile.git_persona.name} <${winProfile.git_persona.email}>`,
+      ),
+    )
+    assert.ok(optInBody.messages[1].content.includes(`user.email=${winProfile.git_persona.email}`))
+  })
+
+  it('M8: persisted vm.slot_epoch preserves account-switch session isolation across control-plane restarts', async () => {
+    const { getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+    const seed = 'cc'.repeat(32)
+    const clientSid = 'd8e8fca2-dc0f-4896-8c5a-112233445566'
+    const freshVmId = 'vm-m8-restart-check'
+
+    // Simulate process restart (fresh vmId not in in-memory vmSlotEpochs map), with vm.slot_epoch=2 from disk
+    const epochBeforeSwap = getSlotSessionEpoch({ vmId: freshVmId, sessionId: clientSid, persistedVmEpoch: 0 })
+    const epochAfterRestart = getSlotSessionEpoch({ vmId: freshVmId, sessionId: clientSid, persistedVmEpoch: 2 })
+    assert.equal(epochAfterRestart, epochBeforeSwap + 2)
+    const sid0 = deriveAccountSlotSessionId({
+      sessionIdSeed: seed,
+      clientSessionId: clientSid,
+      vmId: freshVmId,
+      slotEpoch: epochBeforeSwap,
+    })
+    const sid2 = deriveAccountSlotSessionId({
+      sessionIdSeed: seed,
+      clientSessionId: clientSid,
+      vmId: freshVmId,
+      slotEpoch: epochAfterRestart,
+    })
+    assert.notEqual(sid2, sid0, 'persisted slot_epoch must prevent session UUID rollback after restart')
   })
 })

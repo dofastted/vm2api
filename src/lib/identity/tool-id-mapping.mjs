@@ -141,16 +141,24 @@ function transformToolUseId(toolIdSeed, rawId, direction) {
   if (left === null || right === null) return rawId
 
   if (!hasOddTail) {
-    const [outL, outR] =
-      direction === 'encrypt'
-        ? feistelModEncrypt(keyBuf, domain, left, right, mod)
-        : feistelModDecrypt(keyBuf, domain, left, right, mod)
-    return `${prefix}${encodeBase(outL, halfLen, TOKEN64_ALPHABET, TOKEN64_RADIX)}${encodeBase(
-      outR,
-      halfLen,
-      TOKEN64_ALPHABET,
-      TOKEN64_RADIX,
-    )}`
+    // Cycle-walk away from the `toolu_01<22-base62>` standard namespace whenever
+    // a 24-char fallback payload lands inside it, preserving a 100% bijection.
+    let curL = left
+    let curR = right
+    let candidate = ''
+    do {
+      ;[curL, curR] =
+        direction === 'encrypt'
+          ? feistelModEncrypt(keyBuf, domain, curL, curR, mod)
+          : feistelModDecrypt(keyBuf, domain, curL, curR, mod)
+      candidate = `${prefix}${encodeBase(curL, halfLen, TOKEN64_ALPHABET, TOKEN64_RADIX)}${encodeBase(
+        curR,
+        halfLen,
+        TOKEN64_ALPHABET,
+        TOKEN64_RADIX,
+      )}`
+    } while (payload.length === 24 && STANDARD_TOOLU_RE.test(candidate))
+    return candidate
   }
 
   const tailVal = TOKEN64_MAP.get(payload[payload.length - 1])

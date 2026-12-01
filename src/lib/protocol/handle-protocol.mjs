@@ -260,7 +260,11 @@ import {
 } from './cache-prefix.mjs'
 import { createIssuedToolReplay, getSlotSessionEpoch } from './issued-tool-replay.mjs'
 import { createIssuedToolStream } from './issued-tool-stream.mjs'
-import { ensureVmSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import {
+  ensureVmSlotMachineProfile,
+  isSlotPersonaRewriteEnabled,
+  shouldEnable3OsMachineProfile,
+} from '../identity/slot-machine-profile.mjs'
 import { createCwdMapper } from '../identity/cwd-mapping.mjs'
 import { createGitPersonaRewriter } from '../identity/git-persona.mjs'
 import {
@@ -416,13 +420,13 @@ function unmapSafeguardResultToolIds(results, toolIdSeed) {
   })
 }
 
-function applySlotForwardPipeline(rawBody, { profile, callerCwd = null } = {}) {
+function applySlotForwardPipeline(rawBody, { profile, callerCwd = null, personaRewrite = false } = {}) {
   if (!profile || !rawBody || typeof rawBody !== 'object') {
     return { body: rawBody, slotRewrite: null, mappedCallerCwd: callerCwd }
   }
   const attemptBody = cloneAttemptJson(rawBody)
-  const cwdMapper = createCwdMapper(profile, callerCwd ? { callerCwd } : {})
-  const gitRewriter = createGitPersonaRewriter(profile)
+  const cwdMapper = createCwdMapper(profile, { ...(callerCwd ? { callerCwd } : {}), personaRewrite })
+  const gitRewriter = createGitPersonaRewriter(profile, { personaRewrite })
   cwdMapper.rewriteRequestBody(attemptBody, { callerCwd })
   gitRewriter.rewriteRequestBody(attemptBody)
   rewriteRequestToolIds(attemptBody, profile.tool_id_seed)
@@ -701,47 +705,6 @@ export function createOutboundSlotSseRewriter(slotRewrite) {
       return out
     },
   }
-}
-
-function stripCrossSlotSignaturesFallback(body) {
-  if (!Array.isArray(body?.messages)) return { body, dropped: 0, thinkingOff: false }
-  const messages = body.messages
-  let loopStart = 0
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const content = Array.isArray(messages[i]?.content) ? messages[i].content : null
-    const pureToolResult = Boolean(content?.length && content.every((b) => b?.type === 'tool_result'))
-    if (messages[i]?.role === 'user' && !pureToolResult) {
-      loopStart = i + 1
-      break
-    }
-  }
-  const lastIdx = messages.length - 1
-  let openLoopLost = false
-  let dropped = 0
-  const mapped = mapThinkingBlocks(body, (block, message) => {
-    const msgIdx = messages.indexOf(message)
-    if (msgIdx === lastIdx && message?.role === 'assistant') return block
-    if (msgIdx >= loopStart) openLoopLost = true
-    dropped += 1
-    return null
-  })
-  if (!dropped) return { body, dropped: 0, thinkingOff: false }
-  let next = mapped.body
-  let thinkingOff = false
-  if (openLoopLost) {
-    next = { ...next }
-    if (next.thinking) {
-      delete next.thinking
-      thinkingOff = true
-    }
-    if (Array.isArray(next.context_management?.edits)) {
-      const edits = next.context_management.edits.filter((edit) => edit?.type !== 'clear_thinking_20251015')
-      next.context_management = { ...next.context_management }
-      if (edits.length) next.context_management.edits = edits
-      else delete next.context_management.edits
-    }
-  }
-  return { body: next, dropped, thinkingOff }
 }
 
 function authenticatedTenant(req) {
@@ -1638,6 +1601,7 @@ export function createHandleProtocol(deps) {
     redactionPrincipal = '',
     redactionSession = '',
     cancelSessionId = '',
+    sessionId = null,
     slotEpoch = null,
     tenantId = '',
     gatewayRequestId = null,
@@ -1646,6 +1610,8 @@ export function createHandleProtocol(deps) {
   }) {
     const assembler = createClaudeMessageAssembler()
     const skipResponseHeaders = createResponseHeadersSseFilter()
+    const attemptIdentity = loadVmIdentity(candidate.exec)
+    if (attemptIdentity && sessionId) attemptIdentity.callerSessionId = sessionId
     const workerResult = await dispatchStreamInference({
       exec: candidate.exec,
       admitCragInference: deps.admitCragInference,
@@ -1658,7 +1624,7 @@ export function createHandleProtocol(deps) {
       reqHeaders,
       timeoutMs,
       idleTimeoutMs,
-      identity: loadVmIdentity(candidate.exec),
+      identity: attemptIdentity,
       signal,
       deliveryMode,
       want1m,
@@ -4204,6 +4170,7 @@ export function createHandleProtocol(deps) {
           const hasSlotAccountProfile = Boolean(
             selected?.vm &&
               !isCodexVm(selected.vm) &&
+              shouldEnable3OsMachineProfile(selected.vm) &&
               (selected.vm.machine_profile ||
                 selected.vm.claude?.account_uuid ||
                 selected.vm.claude?.email ||
@@ -4219,7 +4186,7 @@ export function createHandleProtocol(deps) {
               timezoneHint: selected.vm.timezone || selected.vm.fingerprint?.timezone || undefined,
             })
             slotProfile = ensuredProfile.profile
-            if (ensuredProfile.changed && cfg?.paths?.project && selected.vm?.id) {
+            if (ensuredProfile.changed && ensuredProfile.profile && cfg?.paths?.project && selected.vm?.id) {
               try {
                 patchVmRecord(cfg.paths.project, selected.vm.id, {
                   machine_profile: selected.vm.machine_profile,
@@ -4234,6 +4201,7 @@ export function createHandleProtocol(deps) {
           const slotEpoch = getSlotSessionEpoch({
             vmId: selected.vmId || selected.vm?.id || '',
             sessionId: publicSession || executionSession || '',
+            persistedVmEpoch: Number(selected.vm?.slot_epoch) || 0,
           })
           const attemptReplayScope = publicSession
             ? JSON.stringify([
@@ -4469,24 +4437,11 @@ export function createHandleProtocol(deps) {
               // The CRAG kernel fingerprints the public stream it already sent,
               // including thinking. Rewriting an unrecorded signature into text
               // makes the tool continuation fail with tool_result history mismatch.
-              // Default to 'foreign_only' unless explicitly disabled (false), and
-              // always enforce foreign signature stripping when switching accounts/slots.
-              const rawForeignSetting = routingNow?.compatibility?.crag_drop_foreign_thinking
-              const cragForeignMode = cragForeignThinkingMode(rawForeignSetting)
-              const effectiveCragForeignMode =
-                slotSwitched || stickyPurifiedGen
-                  ? 'all'
-                  : rawForeignSetting === true
-                    ? 'all'
-                    : rawForeignSetting === false
-                      ? !strictPassthrough
-                        ? 'foreign_only'
-                        : 'off'
-                      : cragForeignMode !== 'off'
-                        ? cragForeignMode
-                        : !strictPassthrough
-                          ? 'foreign_only'
-                          : 'off'
+              // Single SQLite pass per CRAG hop: preserve default 'off' on normal
+              // same-slot hops, while always enforcing 'all' foreign signature
+              // stripping when switching accounts/slots or after sticky purification.
+              const cragForeignMode = cragForeignThinkingMode(routingNow?.compatibility?.crag_drop_foreign_thinking)
+              const effectiveCragForeignMode = slotSwitched || stickyPurifiedGen ? 'all' : cragForeignMode
               let cragOwned = { body: source, foreign: 0 }
               let foreignThinking = slotSwitched
               if (effectiveCragForeignMode !== 'off') {
@@ -4658,6 +4613,11 @@ export function createHandleProtocol(deps) {
               const cragSlotForward = applySlotForwardPipeline(hopBody, {
                 profile: slotProfile,
                 callerCwd: callerEnvironment?.cwd,
+                personaRewrite: isSlotPersonaRewriteEnabled({
+                  routing: routingNow,
+                  vm: selected.vm,
+                  profile: slotProfile,
+                }),
               })
               hopBody = cragSlotForward.body
               logBag.official_cc_inference = 'crag-print'
@@ -4804,6 +4764,11 @@ export function createHandleProtocol(deps) {
             const cliSlotForward = applySlotForwardPipeline(hopBody, {
               profile: slotProfile,
               callerCwd: callerEnvironment?.cwd,
+              personaRewrite: isSlotPersonaRewriteEnabled({
+                routing: routingNow,
+                vm: selected.vm,
+                profile: slotProfile,
+              }),
             })
             hopBody = cliSlotForward.body
             if (!requestContext) {
@@ -5000,6 +4965,11 @@ export function createHandleProtocol(deps) {
           const httpSlotForward = applySlotForwardPipeline(hopBody, {
             profile: slotProfile,
             callerCwd: callerEnvironment?.cwd,
+            personaRewrite: isSlotPersonaRewriteEnabled({
+              routing: routingNow,
+              vm: selected.vm,
+              profile: slotProfile,
+            }),
           })
           hopBody = httpSlotForward.body
           logBag.inference_engine = resolveInferenceEngine(selected.vm, routingNow)
@@ -5123,6 +5093,7 @@ export function createHandleProtocol(deps) {
               redactionPrincipal: req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : ''),
               redactionSession: String(req.headers?.['x-claude-code-session-id'] || ''),
               cancelSessionId: resolvedAttemptCancelSessionId,
+              sessionId: attemptMeta?.sessionId || null,
               slotEpoch: attemptMeta?.slotEpoch ?? null,
               tenantId,
               gatewayRequestId: logCtx.request_id,
@@ -5191,6 +5162,20 @@ export function createHandleProtocol(deps) {
             }
             writeChunks(claudeSSELineToResponsesEvents(line, state))
           }
+          const attemptStreamIdentity = loadVmIdentity(candidate.exec)
+          if (attemptStreamIdentity && attemptMeta?.sessionId) {
+            attemptStreamIdentity.callerSessionId = attemptMeta.sessionId
+          }
+          let slotSseFlushed = false
+          const flushSlotSseTail = () => {
+            if (slotSseFlushed || !slotSseRewriter || res.writableEnded || res.destroyed) return
+            slotSseFlushed = true
+            try {
+              for (const flushedLine of slotSseRewriter.flush()) {
+                emitTransformedSseLine(flushedLine)
+              }
+            } catch {}
+          }
           try {
             const streamed = await dispatchStreamInference({
               exec: candidate.exec,
@@ -5221,7 +5206,7 @@ export function createHandleProtocol(deps) {
               reqHeaders: attemptReqHeaders,
               timeoutMs: cfg.limits.upstream_timeout_ms,
               idleTimeoutMs: streamIdleTimeoutMs,
-              identity: loadVmIdentity(candidate.exec),
+              identity: attemptStreamIdentity,
               signal,
               deliveryMode: attemptDelivery,
               want1m,
@@ -5257,11 +5242,7 @@ export function createHandleProtocol(deps) {
                 }
               },
             })
-            if (slotSseRewriter && !res.writableEnded && !res.destroyed) {
-              for (const flushedLine of slotSseRewriter.flush()) {
-                emitTransformedSseLine(flushedLine)
-              }
-            }
+            flushSlotSseTail()
             if (protocol === 'google.gemini' && streamed?.ok && geminiCrossSseLines?.length) {
               const tc = await transcodeWithProtoFront({
                 cfg,
@@ -5279,6 +5260,7 @@ export function createHandleProtocol(deps) {
             if (streamed?.ok) rememberPublic(publicStream?.completedContent(), effectiveStreamReplayScope)
             return streamed
           } finally {
+            flushSlotSseTail()
             if (anthropicKeepalive) anthropicKeepalive.endAttempt()
             else keepalive.stop()
           }

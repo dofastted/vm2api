@@ -730,18 +730,12 @@ test('single-slot machine_profile co-dispatches in credentials.json + kernel.jso
       }),
     )
 
-    const stickyUnbinds = []
     const schedulerDeletes = []
     const resetCalls = []
     const restartCalls = []
     const { commitImportedOauth } = createImportCommit({
       cfg: { paths: { project: root } },
       accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
-      stickyRouter: {
-        unbindByAccount(arg) {
-          stickyUnbinds.push(arg)
-        },
-      },
       schedulerRuntime: {
         async deleteSticky(filter) {
           schedulerDeletes.push(filter)
@@ -804,7 +798,6 @@ test('single-slot machine_profile co-dispatches in credentials.json + kernel.jso
         skipOfficialCc: true,
       })
       assert.equal(r1.ok, true, JSON.stringify(r1.error))
-      assert.equal(stickyUnbinds.length, 0)
       assert.equal(restartCalls.length, 0)
 
       saved1 = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -829,7 +822,11 @@ test('single-slot machine_profile co-dispatches in credentials.json + kernel.jso
         assert.equal('emailAddress' in cj.oauthAccount, false)
       }
 
-      writeKernelConfig(root, saved1, { routing: {}, publish: false })
+      writeKernelConfig(root, saved1, {
+        routing: {},
+        publish: false,
+        capabilities: ['slot_machine_profile_v1'],
+      })
       const kernelCfg1 = JSON.parse(fs.readFileSync(path.join(runDir, 'kernel.json'), 'utf8'))
       assert.equal(kernelCfg1.machine_profile.device_id, saved1.machine_profile.device_id)
       assert.equal(kernelCfg1.telemetry.identity.platform_raw, saved1.machine_profile.os_family)
@@ -881,10 +878,9 @@ test('single-slot machine_profile co-dispatches in credentials.json + kernel.jso
     assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', 'crag-v3-continuations')), false)
     assert.equal(fs.existsSync(path.join(slotDir, 'run', 'telemetry-upload.log')), false)
     assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', 'telemetry')), false)
-    assert.equal(stickyUnbinds.length, 1)
-    assert.equal(stickyUnbinds[0].accountId, 'acct-alpha-1111')
     assert.equal(schedulerDeletes.length, 1)
-    assert.ok(getSlotSessionEpoch({ vmId }) > epochBefore)
+    assert.equal(saved2.slot_epoch, 1, 'account swap must persist incremented slot_epoch on vm.json (M8)')
+    assert.ok(getSlotSessionEpoch({ vmId, persistedVmEpoch: saved2.slot_epoch }) > epochBefore)
     assert.equal(resetCalls.length, 1)
     assert.equal(restartCalls.length, 1)
   } finally {
@@ -936,6 +932,7 @@ test('writeKernelConfig omits dmi_dir when machine_profile is active and uses me
       token: 'tok-dmi-test',
       routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
       publish: false,
+      capabilities: ['slot_machine_profile_v1'],
     })
     const cfg = JSON.parse(fs.readFileSync(res.configPath, 'utf8'))
     assert.equal(cfg.machine_profile.os_family, 'linux')
@@ -973,6 +970,15 @@ test('panel-routes reset-fingerprint preserves physical guest_machine_id and cre
     const homeDir = path.join(slotDir, 'cli-home')
     const fpDir = path.join(slotDir, 'kvm', 'fingerprint')
     fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.kin', 'crag-v2'), { recursive: true })
+    fs.writeFileSync(
+      path.join(homeDir, '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.2',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['slot_machine_profile_v1'],
+      }),
+    )
     fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
     fs.mkdirSync(fpDir, { recursive: true })
     const physicalMid = 'aabbccdd11223344556677889900eeff'
@@ -1076,6 +1082,52 @@ test('panel-routes reset-fingerprint preserves physical guest_machine_id and cre
   } finally {
     if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
     else process.env.KIN_CRS_MOCK = prevMock
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('writeWorkerCredentialFile honors options.vm.machine_profile without on-disk vm.json and obeys explicit precedence', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cred-vm-mp-'))
+  try {
+    const homeDir = path.join(root, 'isolated-slot', 'cli-home')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    const winProfile = deriveSlotMachineProfile({
+      accountUuid: 'acct-edge-vm-mp-1',
+      email: 'edge@example.com',
+      osFamily: 'win32',
+    })
+    const macProfile = deriveSlotMachineProfile({
+      accountUuid: 'acct-edge-vm-mp-1',
+      email: 'edge@example.com',
+      osFamily: 'darwin',
+    })
+    const cred = {
+      access_token: 'sk-ant-oat01-VMMP',
+      refresh_token: 'sk-ant-ort01-VMMP',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      account_uuid: 'acct-edge-vm-mp-1',
+      org_uuid: 'org-edge-vm-mp-1',
+      email: 'edge@example.com',
+    }
+
+    // Without vm.json on disk, options.vm.machine_profile must win over re-derivation
+    writeWorkerCredentialFile(homeDir, cred, { vm: { id: 'vm-no-disk', machine_profile: winProfile } })
+    const writtenFromVm = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'credentials.json'), 'utf8'))
+    assert.equal(writtenFromVm.machineProfile.os_family, 'win32')
+    assert.equal(writtenFromVm.machineProfile.stainless_os, 'Windows')
+    assert.equal(writtenFromVm.machineProfile.device_id, winProfile.device_id)
+
+    // Explicit options.machineProfile still takes precedence over options.vm.machine_profile
+    writeWorkerCredentialFile(homeDir, cred, {
+      machineProfile: macProfile,
+      vm: { id: 'vm-no-disk', machine_profile: winProfile },
+    })
+    const writtenExplicit = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude', 'credentials.json'), 'utf8'))
+    assert.equal(writtenExplicit.machineProfile.os_family, 'darwin')
+    assert.equal(writtenExplicit.machineProfile.stainless_os, 'MacOS')
+    assert.equal(writtenExplicit.machineProfile.device_id, macProfile.device_id)
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
