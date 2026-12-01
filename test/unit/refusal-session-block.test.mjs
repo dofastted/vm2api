@@ -551,6 +551,16 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
               onUpstreamRisk?.(recovered)
               return recovered
             }
+            if (mode === 'api_refusal') {
+              const refused = {
+                ok: false,
+                status: 403,
+                upstreamStatus: 403,
+                body: { error: { message: 'API Error: refusal' } },
+              }
+              onUpstreamRisk?.(refused)
+              return refused
+            }
             const terminal400 = {
               ok: false,
               status: 400,
@@ -626,6 +636,19 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
       assert.equal(resBlocked2.statusCode, 400)
       assert.equal(upstreamRuns, 3)
       assert.equal(devices.get(ban.device_id).hit_count, 2)
+
+      // Immediate error mapping must receive the independently persisted session penalty.
+      mode = 'api_refusal'
+      for (const sessionEnabled of [true, false]) {
+        settings.set(REFUSAL_SESSION_BLOCK_SETTING, sessionEnabled)
+        const sessionId = `session-refusal-${sessionEnabled}`
+        const response = makeMockRes()
+        await handleProtocol(makeReq(sessionId), response, 'anthropic.messages', '/v1/messages')
+        assert.equal(response.statusCode, 400)
+        assert.equal(!!sessions.get(sessionId), sessionEnabled)
+        assert.match(response.body.error.message, sessionEnabled ? /已封锁当前会话/ : /本次请求已拒绝/)
+        assert.doesNotMatch(response.body.error.message, /设备/)
+      }
     } finally {
       fs.rmSync(projectDir, { recursive: true, force: true })
     }
@@ -889,10 +912,103 @@ test('upstreamRiskReason distinguishes flagged_session, api_error_refusal, unabl
   }
 })
 
+test('a parameter error mentioning refusal never becomes a content violation or device strike', async () => {
+  const result = {
+    ok: false,
+    status: 400,
+    body: { error: { type: 'invalid_request_error', message: 'API Error: unsupported stop_reason value: refusal' } },
+  }
+  assert.equal(upstreamRiskReason(result), '')
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const identity = { deviceId: 'parameter-error-device', sessionId: SESSION, principal: 'user:parameter' }
+    const logBag = {}
+    let remembered = 0
+    const now = Date.parse('2026-12-01T10:00:00Z')
+    assert.equal(
+      observeUpstreamRisk({
+        inbound: req('hello'),
+        identity,
+        result,
+        logBag,
+        policy: refusalGuardPolicy(),
+        devices,
+        repo: { remember: () => remembered++ },
+        now,
+      }),
+      '',
+    )
+    assert.equal(remembered, 0)
+    assert.equal(logBag.error_details.risk_bucket, 'protocol')
+    const session = devices.findBan(identity, now)
+    assert.equal(session.subject_kind, 'session')
+    assert.equal(session.expires_at, new Date(now + UPSTREAM_400_SESSION_BLOCK_MS).toISOString())
+    assert.equal(devices.findBan({ ...identity, sessionId: '' }, now), null)
+    assert.equal(devices.findBan(identity, now + UPSTREAM_400_SESSION_BLOCK_MS), null)
+  })
+})
+
+test('API refusal copy reports only persisted penalties for every preset and skipped device punishment', async () => {
+  await withDb(async (db) => {
+    for (const preset of [null, ...SESSION_BLOCK_COPY_PRESETS.map((entry) => entry.id)]) {
+      for (const mode of [
+        'both',
+        'device_off',
+        'no_device',
+        'over_refusal',
+        'both_off',
+        'device_only',
+        'store_failed',
+      ]) {
+        const devices = new RefusalDeviceBlocksRepo(db)
+        devices.clear()
+        const policy = refusalGuardPolicy()
+        policy.device_block_enabled = mode !== 'device_off' && mode !== 'both_off'
+        policy.session_block_enabled = mode !== 'both_off' && mode !== 'device_only'
+        policy.risk_audit.commercial_400_notice_enabled = preset !== null
+        if (preset) policy.risk_audit.commercial_400_preset = preset
+        const identity = {
+          principal: 'user:penalty',
+          sessionId: SESSION,
+          deviceId: mode === 'no_device' ? '' : 'penalty-device',
+        }
+        const logBag = mode === 'over_refusal' ? { _jevPassed: true, _jevPassScores: { usage_policy: 0.99 } } : {}
+        const reason = observeUpstreamRisk({
+          inbound: req('hello'),
+          identity,
+          result: { ok: false, status: 403, body: { error: { message: 'API Error: refusal' } } },
+          logBag,
+          policy,
+          devices: mode === 'store_failed' ? { recordViolation: () => null } : devices,
+        })
+        const error = upstreamRiskClientError(reason, 'req-penalty', policy, logBag._riskPunishment)
+        const sessionBlocked = ['both', 'no_device'].includes(mode)
+        const deviceBlocked = ['both', 'device_only'].includes(mode)
+        assert.equal(!!devices.findBan({ ...identity, deviceId: '' }), sessionBlocked, `${preset}/${mode}: session`)
+        assert.equal(!!devices.findBan({ ...identity, sessionId: '' }), deviceBlocked, `${preset}/${mode}: device`)
+        assert.equal(logBag._riskPunishment.sessionBlocked, sessionBlocked)
+        assert.equal(logBag._riskPunishment.deviceBlocked, deviceBlocked)
+        if (sessionBlocked && deviceBlocked) assert.match(error.body.error.message, /已封禁当前会话和设备/)
+        else if (sessionBlocked) assert.match(error.body.error.message, /已封锁当前会话/)
+        else if (deviceBlocked) assert.match(error.body.error.message, /已封禁当前设备/)
+        else assert.match(error.body.error.message, /本次请求已拒绝/)
+        if (!deviceBlocked) assert.doesNotMatch(error.body.error.message, /设备|device/i)
+        if (!sessionBlocked)
+          assert.doesNotMatch(
+            error.body.error.message,
+            /已封(?:禁|锁).*会话|(?:Both the session and device|The session) (?:have|has) been blocked/i,
+          )
+        assert.equal(error.body.error.details.retryable, false)
+      }
+    }
+  })
+})
+
 test('blocked-session retries return gentle per-reason copy by default and switch to 5 selectable commercial-400 presets when enabled', async () => {
   assert.equal(SESSION_BLOCK_COPY_PRESETS.length, 5)
   for (const preset of SESSION_BLOCK_COPY_PRESETS) {
     assert.ok(preset.id && preset.label && preset.description)
+    assert.doesNotMatch(preset.messages.api_error_refusal, /\{punishment|设备|device/i)
     for (const scenario of SESSION_BLOCK_COPY_SCENARIOS) {
       assert.ok(
         typeof preset.messages[scenario.id] === 'string' && preset.messages[scenario.id].trim().length > 0,
@@ -943,7 +1059,7 @@ test('blocked-session retries return gentle per-reason copy by default and switc
 
     const cases = [
       ['upstream:flagged_session', /Anthropic 标记/, 'flagged_session'],
-      ['upstream:api_error_refusal', /封禁当前会话和设备/, 'api_error_refusal'],
+      ['upstream:api_error_refusal', /封锁当前会话/, 'api_error_refusal'],
       ['upstream:unable_to_respond', /封锁当前会话/, 'unable_to_respond'],
     ]
     for (const [reason, pattern, scenario] of cases) {
@@ -960,8 +1076,14 @@ test('blocked-session retries return gentle per-reason copy by default and switc
       assert.equal(decision.action, 'block')
       assert.equal(decision.error.status, 400)
       assert.match(decision.error.body.error.message, pattern)
-      assert.equal(decision.error.body.error.details.session_block_scenario, scenario)
-      assert.equal(decision.error.body.error.details.copy_preset, undefined)
+      assert.equal(decision.errorDetails.session_block_scenario, scenario)
+      assert.equal(decision.errorDetails.ban_reason, reason)
+      assert.deepEqual(decision.error.body.error.details, {
+        reason: 'session',
+        blocked_by: 'session',
+        retryable: false,
+      })
+      assert.doesNotMatch(decision.error.body.error.message, /设备|device/i)
     }
 
     // Commercial 400 notice ON with `commercial_warn` preset returns the commercial 400 warning copy.
@@ -995,8 +1117,14 @@ test('blocked-session retries return gentle per-reason copy by default and switc
     assert.equal(commercialDecision.error.status, 400)
     assert.match(commercialDecision.error.body.error.message, /我们的自动化检测系统发现您的账号有异常调用行为/)
     assert.match(commercialDecision.error.body.error.message, /仅限 Claude Code 分组/)
-    assert.equal(commercialDecision.error.body.error.details.copy_preset, 'commercial_warn')
-    assert.equal(commercialDecision.error.body.error.details.session_block_scenario, 'third_party_client')
+    assert.deepEqual(commercialDecision.error.body.error.details, {
+      reason: 'session',
+      upstream_400_category: 'third_party_client',
+      expires_at: new Date(start + UPSTREAM_400_SESSION_BLOCK_MS).toISOString(),
+      blocked_by: 'session',
+      retryable: false,
+    })
+    assert.equal(commercialDecision.errorDetails.ban_reason, upstream400ReasonFor('third_party_client'))
     const sanitized = sanitizeErrorDetailsForLog(commercialDecision.errorDetails, { status: 400 })
     assert.equal(sanitized.copy_preset, 'commercial_warn')
     assert.equal(sanitized.session_block_scenario, 'third_party_client')
@@ -1022,13 +1150,18 @@ test('blocked-session retries return gentle per-reason copy by default and switc
       loaded,
     )
     assert.match(bilingualErr.body.error.message, /API Error refusal/)
-    assert.equal(bilingualErr.body.error.details.copy_preset, 'bilingual')
+    assert.equal(bilingualErr.errorDetails.copy_preset, 'bilingual')
+    assert.deepEqual(bilingualErr.body.error.details, { reason: 'session', blocked_by: 'session', retryable: false })
+    assert.doesNotMatch(bilingualErr.body.error.message, /设备|device/i)
 
     // Immediate upstreamRiskClientError also honors commercial_400_notice_enabled.
     const immediateDefault = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-1', defaultPolicy)
     assert.match(immediateDefault.body.error.message, /Unable to Respond/)
     const immediateCommercial = upstreamRiskClientError('upstream:flagged_session', 'req-imm-2', commercialPolicy)
     assert.match(immediateCommercial.body.error.message, /自动化检测系统/)
-    assert.equal(immediateCommercial.body.error.details.copy_preset, 'commercial_warn')
+    assert.equal(immediateCommercial.errorDetails.copy_preset, 'commercial_warn')
+    assert.equal(immediateCommercial.errorDetails.ban_reason, 'upstream:flagged_session')
+    assert.equal(immediateCommercial.errorDetails.session_block_scenario, 'flagged_session')
+    assert.deepEqual(immediateCommercial.body.error.details, { blocked_by: 'upstream', retryable: false })
   })
 })

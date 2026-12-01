@@ -730,6 +730,7 @@ export function observeUpstreamRisk({
     result.body?.message ||
     (typeof result.body === 'string' ? result.body : '')
   const classified = classifyUpstreamError(result, policy?.risk_audit?.upstream_policy_phrases)
+  logBag._riskPunishment = { sessionBlocked: false, deviceBlocked: false }
   const isBadRequest = classified.status === 400 && result.ok !== true
   const reason = classified.bucket === 'policy' ? classified.reason : ''
   if (
@@ -746,7 +747,7 @@ export function observeUpstreamRisk({
     logBag.audit_upstream_400 = true
     logBag.audit_upstream_400_message ||= message
     if (blockSessionOn400) {
-      recordUpstream400SessionBlock({
+      const ban = recordUpstream400SessionBlock({
         inbound,
         body,
         headers,
@@ -759,6 +760,7 @@ export function observeUpstreamRisk({
         classifier,
         now,
       })
+      logBag._riskPunishment.sessionBlocked = !!ban
     }
   }
   if (classified.bucket === 'protocol') {
@@ -829,6 +831,14 @@ export function observeUpstreamRisk({
       { identity: effectiveIdentity, fingerprint, reason, banDevice: true },
       { devices, policy, requestId, now },
     )
+    if (escalated) {
+      logBag._riskPunishment.deviceBlocked = escalated.subject_kind === 'device' || !escalated.subject_kind
+      logBag._riskPunishment.sessionBlocked ||=
+        escalated.subject_kind === 'session' ||
+        (typeof devices?.recordViolation === 'function' &&
+          policy?.session_block_enabled !== false &&
+          !!effectiveIdentity.sessionId)
+    }
     if (isBadRequest && blockSessionOn400 && escalated && logBag?.error_details) {
       const nextDetails = { ...logBag.error_details, upstream_400_action: 'permanent_kept' }
       delete nextDetails.punishment
@@ -838,9 +848,9 @@ export function observeUpstreamRisk({
   return reason
 }
 
-export function upstreamRiskClientError(reason, requestId, policy = null) {
-  if (policy?.risk_audit?.commercial_400_notice_enabled === true) {
-    const resolved = resolveSessionBlockCopy({ reason, policy })
+export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
     return makeRefusalGuardError({
       requestId,
       message: resolved.message,
@@ -854,13 +864,11 @@ export function upstreamRiskClientError(reason, requestId, policy = null) {
   const message =
     reason === 'upstream:flagged_session'
       ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
-      : reason === 'upstream:api_error_refusal'
-        ? '此会话触发违规拒答（API Error Refusal），已封禁当前会话和设备，请停止重试。'
-        : reason === 'upstream:unable_to_respond'
-          ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
-          : reason === 'upstream:configured_policy'
-            ? '上游因内容策略拒绝了此请求，请勿重试。'
-            : '上游因使用政策拒绝了此请求，请勿重试。'
+      : reason === 'upstream:unable_to_respond'
+        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
+        : reason === 'upstream:configured_policy'
+          ? '上游因内容策略拒绝了此请求，请勿重试。'
+          : '上游因使用政策拒绝了此请求，请勿重试。'
   return makeRefusalGuardError({
     requestId,
     message,
@@ -1092,7 +1100,7 @@ export async function evaluateProtocolIntercept({
           error,
           logErrorCode: 'refusal_guard',
           errorMessage: error.body?.error?.message,
-          errorDetails: error.body?.error?.details || null,
+          errorDetails: error.errorDetails || error.body?.error?.details || null,
           intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'session' }),
           sessionId: refused.sessionId,
           banDevice: false,
@@ -1119,7 +1127,7 @@ export async function evaluateProtocolIntercept({
         error,
         logErrorCode: 'refusal_guard',
         errorMessage,
-        errorDetails: error.body?.error?.details || null,
+        errorDetails: error.errorDetails || error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: banned.subject_kind }),
       })
     }

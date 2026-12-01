@@ -127,7 +127,7 @@ export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
  * Five selectable copy presets for blocked-session and commercial-400 notices (SSOT).
  * Commercial 400 notice defaults OFF (`commercial_400_notice_enabled: false`).
  */
-export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
+const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
   Object.freeze({
     id: 'commercial_warn',
     label: '严正风控警告（商用 400）',
@@ -146,7 +146,7 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
         '如果继续，我们会限制或停用账号。',
       api_error_refusal:
         '我们的自动化检测系统发现当前会话触发严重内容违规（API Error Refusal）：\n' +
-        '系统已自动拒绝本次请求，并封禁当前会话与关联设备。\n' +
+        '系统已自动拒绝本次请求，{punishment}。\n' +
         '请立即停止自动重试并按各分组的使用说明规范调用。\n' +
         '如果继续，我们会限制或停用账号。',
       unable_to_respond:
@@ -173,7 +173,7 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
       flagged_session:
         '温馨提示：此会话已被 Anthropic 标记，继续沿用将无法获得正常回复。为避免触发更多异常重试，系统已暂停转发此会话，请您开启新会话继续使用。',
       api_error_refusal:
-        '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），系统已对当前会话和设备采取保护性封禁措施。请暂勿继续重试，调整调用内容后再尝试。',
+        '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。',
       unable_to_respond:
         '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。',
       upstream_400:
@@ -190,7 +190,7 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
       third_party_client:
         '请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。',
       flagged_session: '请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
-      api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），已封禁当前会话和设备，请停止重试。',
+      api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
       unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。',
       upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
       jev_session: '请求已拒绝：此会话已被风控系统封锁{expires_suffix}，请停止重试并开启新会话。',
@@ -206,7 +206,7 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
       flagged_session:
         '[风控通知] 当前会话已被上游服务方（Anthropic）标记为异常会话，平台已自动停止该会话的后续转发。请勿继续复用此会话，新建会话即可恢复正常调用。',
       api_error_refusal:
-        '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），平台已按合规策略封锁该会话及关联设备。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
+        '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
       unable_to_respond:
         '[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
       upstream_400:
@@ -225,7 +225,7 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
       flagged_session:
         '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。 / This session has been flagged by Anthropic. Please stop using this session and start a new one.',
       api_error_refusal:
-        '此会话触发违规拒答，已封禁当前会话和设备，请停止重试。 / This session triggered an API Error refusal. Both the session and device have been blocked; please stop retrying.',
+        '此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying.',
       unable_to_respond:
         '此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session.',
       upstream_400:
@@ -236,7 +236,22 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze([
   }),
 ])
 
-const SESSION_BLOCK_COPY_PRESET_MAP = new Map(SESSION_BLOCK_COPY_PRESETS.map((preset) => [preset.id, preset]))
+// Panel previews receive complete copy; punishment placeholders stay inside the renderer.
+export const SESSION_BLOCK_COPY_PRESETS = Object.freeze(
+  SESSION_BLOCK_COPY_TEMPLATES.map((preset) =>
+    Object.freeze({
+      ...preset,
+      messages: Object.freeze({
+        ...preset.messages,
+        api_error_refusal: renderSessionBlockTemplate(preset.messages.api_error_refusal, {
+          punishment: { sessionBlocked: true },
+        }),
+      }),
+    }),
+  ),
+)
+
+const SESSION_BLOCK_COPY_PRESET_MAP = new Map(SESSION_BLOCK_COPY_TEMPLATES.map((preset) => [preset.id, preset]))
 
 export function normalizeSessionBlockCopyPreset(value) {
   const id = typeof value === 'string' ? value.trim() : ''
@@ -419,7 +434,7 @@ export function isUpstreamRefusal(result = {}, extra = {}) {
 }
 
 const API_ERROR_REFUSAL_RE =
-  /\bapi[\s_-]*error\b[^\n]{0,80}\brefusal\b|\brefusal\b[^\n]{0,80}\bapi[\s_-]*error\b|\bcontent_filter_refusal\b/i
+  /(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)/i
 const UNABLE_TO_RESPOND_RE = /\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b/i
 const API_REFUSAL_ERROR_CODES = new Set(['content_filter_refusal', 'content_filter', 'refusal'])
 
@@ -749,14 +764,23 @@ export function classifyUpstreamError(result, phrases = []) {
   return { bucket: 'other', reason: '', status }
 }
 
-function renderSessionBlockTemplate(template, { u400Label = '', expiresAt = '' } = {}) {
+function renderSessionBlockTemplate(template, { u400Label = '', expiresAt = '', punishment = {} } = {}) {
   const categorySuffix = u400Label ? `（${u400Label}）` : ''
   const expiresSuffix = expiresAt ? `（至 ${expiresAt}）` : ''
   const expiresSuffixEn = expiresAt ? ` until ${expiresAt}` : ''
+  const target = punishment.sessionBlocked
+    ? punishment.deviceBlocked
+      ? ['已封禁当前会话和设备', 'Both the session and device have been blocked']
+      : ['已封锁当前会话', 'The session has been blocked']
+    : punishment.deviceBlocked
+      ? ['已封禁当前设备', 'The device has been blocked']
+      : ['本次请求已拒绝', 'The request has been rejected']
   return String(template || '')
     .replaceAll('{category_suffix}', categorySuffix)
     .replaceAll('{expires_suffix}', expiresSuffix)
     .replaceAll('{expires_suffix_en}', expiresSuffixEn)
+    .replaceAll('{punishment}', target[0])
+    .replaceAll('{punishment_en}', target[1])
 }
 
 export function sessionBlockCopyScenario(reason = '') {
@@ -780,7 +804,12 @@ export function sessionBlockCopyScenario(reason = '') {
  * - Commercial 400 notice ON: returns the selected preset's tailored copy for the
  *   matching scenario.
  */
-export function resolveSessionBlockCopy({ reason = '', expiresAt = '', policy = null } = {}) {
+export function resolveSessionBlockCopy({
+  reason = '',
+  expiresAt = '',
+  policy = null,
+  punishment = { sessionBlocked: true },
+} = {}) {
   const ban = String(reason || '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -793,10 +822,10 @@ export function resolveSessionBlockCopy({ reason = '', expiresAt = '', policy = 
   if (commercialEnabled) {
     const presetId =
       normalizeSessionBlockCopyPreset(policy?.risk_audit?.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET
-    const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_PRESETS[0]
+    const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_TEMPLATES[0]
     const template = preset.messages[scenario] || preset.messages.jev_session
     return {
-      message: renderSessionBlockTemplate(template, { u400Label, expiresAt }),
+      message: renderSessionBlockTemplate(template, { u400Label, expiresAt, punishment }),
       scenario,
       presetId: preset.id,
       u400Category,
@@ -813,7 +842,9 @@ export function resolveSessionBlockCopy({ reason = '', expiresAt = '', policy = 
   }
   if (ban === 'upstream:api_error_refusal') {
     return {
-      message: '此会话触发违规拒答（API Error Refusal），已封禁当前会话和设备，请停止重试。',
+      message: renderSessionBlockTemplate('此会话触发违规拒答（API Error Refusal），{punishment}，请停止重试。', {
+        punishment,
+      }),
       scenario,
       presetId: '',
       u400Category,

@@ -1698,7 +1698,7 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   const resRefusal = await call({ text: 'blocked content prompt' })
   assert.equal(resRefusal.status, 429)
   assert.equal(remembered.length, 1, '429 content_rejected must persist refusal fingerprint via observeUpstreamRisk')
-  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:usage_policy')
+  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:api_error_refusal')
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 

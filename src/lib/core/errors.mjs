@@ -356,12 +356,19 @@ export function makeRefusalGuardError({
 } = {}) {
   const kind = Object.hasOwn(REFUSAL_GUARD_MESSAGES, blockedBy) ? blockedBy : 'upstream'
   const safeDetails = { ...details, blocked_by: kind, retryable: false }
+  const internalDetails = {}
+  const internalKeys = ['copy_preset', 'session_block_scenario']
+  if (internalKeys.some((key) => Object.hasOwn(details, key))) internalKeys.push('ban_reason')
+  for (const key of internalKeys) {
+    if (Object.hasOwn(safeDetails, key)) internalDetails[key] = safeDetails[key]
+    delete safeDetails[key]
+  }
   delete safeDetails.source_request_id
   const sourceId = typeof sourceRequestId === 'string' ? sourceRequestId.trim() : ''
   if (kind === 'device' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sourceId)) {
     safeDetails.source_request_id = sourceId
   }
-  return makeError({
+  const error = makeError({
     // Claude Code treats 403 as login failure; use a non-retryable policy contract instead.
     type: ErrorType.POLICY,
     code: ErrorCode.REFUSAL_GUARD,
@@ -370,6 +377,7 @@ export function makeRefusalGuardError({
     request_id: requestId,
     details: safeDetails,
   })
+  return { ...error, errorDetails: { ...safeDetails, ...internalDetails } }
 }
 
 /**
