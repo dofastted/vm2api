@@ -261,6 +261,7 @@ LICENSE_ERROR_CODES = frozenset(
         "license_binding_mismatch",
         "license_payload_key_mismatch",
         "license_unconfigured",
+        "license_format_superseded",
         "gemini_subscription_sync_pending",
     }
 )
@@ -358,6 +359,8 @@ def classify_craggemini_license_cli_error(stdout, stderr, *, sync_pending=False)
         return 403, "license_not_yet_valid"
     if "unconfigured" in text:
         return 403, "license_unconfigured"
+    if "superseded" in text:
+        return 403, "license_format_superseded"
     if (
         "registration code is required" in text
         or "permit or registration code is required" in text
