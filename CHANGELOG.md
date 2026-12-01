@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.008 — 2026-12-01 · 面板 VM 列表：首列可拖拽调宽并完整显示，Gemini 行显示邮箱 / 出口地区 / 遥测，行详情加原生电脑画像
+
+- **VM 列表首列去掉 16 字符硬截断并支持调宽；Gemini 行重做首列与第 5 列；行展开详情新增“原生电脑画像与遥测”（#2393，作者 dofastted，另一个会话施工、我验收）**：
+  - **改动**（读自合并后的 `web/src/features/vm/` 四个文件；纯前端）：
+    - `vm-list-table.tsx`：表头与行改用共享 `grid` + 行级 `subgrid`，首列默认轨道 `minmax(240px,max-content)`，不再按 16 字符截断。首列表头右侧新增调宽手柄（`role="separator"`，可聚焦）：指针拖拽（200–960px）、方向键左右 ±16px、双击或 `Home` 恢复自动宽度；自定义宽度存 `localStorage` 键 `kin.vm.first-col-width`，工具栏出现“还原首列宽度”，并与勾选列开关时的 `sticky` 左偏移保持对齐。
+    - Gemini 行首列：常显完整谷歌邮箱（与 `vm.name` 相同时去重）、精简档位标、出口地区短标（含实测 / 兜底 / 指定来源提示）、代理标与 Clearcut 遥测三态微标（`effective_telemetry_enabled` 为 `undefined` 时不显示，不伪装成“关”），去掉 `CRAGAnti` 与 `宿主机 · 无凭证 · local`；第 5 列在纯 Gemini 列表里由 `Fable 不适用` 换成 `模型 · 遥测`，混合列表保留 Fable / 模型。
+    - `vm-row-detail.tsx`：Gemini 行展开后新增“原生电脑画像与遥测”区块（平台与指纹版本、主机名、MAC、`installation_id` 与设备指纹短码、出口 IP 与地理信息、遥测生效状态与覆写模式、账号身份核对，OAuth client id 脱敏、不输出 token）。
+    - `gemini-slot.ts`：邮箱补充兜底 `computer_profile.account.principal_email`。
+  - **没有改**：后端接口、数据库、调度器、`CHANGELOG`。
+  - **验证**（我在合入最新 `dev` 的树上自己跑；本机 `pnpm` 不可用，直接调 `web/node_modules/.bin`）：`web test:ci` 9 个文件 100/100；22 个引用 VM 表格模块的前端测试文件 255/255；`tsc -b` 无错误；`vite build` 退出码 0；`prettier --check` 通过；`eslint` 0 错误、7 个既有风格的 `react-refresh/only-export-components` 警告。我独立做了 6 处手破，5 处被拦下（宽度上下限钳制、`Home` 恢复、方向键、遥测 `undefined` 不当成“关”）。
+  - **已知边界**：
+    - **`localStorage` 键名没有被测试钉住**：把 `kin.vm.first-col-width` 改成别的字符串，28 个用例仍全绿（测试引用的是导出常量）。这个键是已保存宽度的兼容契约，以后改名要同步迁移。
+    - Gemini 首列显示的是**未脱敏的完整谷歌邮箱**（仅管理面板；PR 明确这样设计），是否合适由你们决定。
+    - 没有在真实浏览器里手工联调：拖拽手感、`zoom`、暗色与窄屏下的 subgrid 对齐都没有人工看过，也没有截图；没有 `ph24`。
+    - 外部 PR #2391（同样改 `vm-list-table.tsx` 的列宽拖拽，`base=main`）尚未合入，与本改动有重叠，需要作者基于 `dev` 重新对齐。
+- 部署说明：仅前端（`web/`）变更，随控制面镜像一起发布；零后端、数据库迁移、依赖变更、`deploy/payload.json` 变更与密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.007 — 2026-12-01 · Gemini 原生 Responses 流：空的结束帧用已转发的正文补齐，客户端不再把回复清成空串
 
 - **`response.content_part.done` / `response.output_item.done` 带空文本时，用网关已转发的文字补齐（#2400，Refs #2392；作者 dofastted，我实现；署名 @25373025863）**：
