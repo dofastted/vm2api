@@ -107,9 +107,116 @@ export const FIRST_COL_MAX_WIDTH = 960
 export const FIRST_COL_STEP = 16
 export const FIRST_COL_DEFAULT_MIN = 240
 
-/** 除首列与勾选列外所有列最小宽度之和（34 + 250 + 190 + 104×3 + 48+46+40+40+80+60+62+64+56）。 */
-const NON_FIRST_COL_BASE_MIN = 1282
+/** 除首列与勾选列外所有列最小宽度之和（34 + 250 + 190 + 104×3 + 尾部九列默认和）。 */
 const SELECTION_COL_WIDTH = 34
+
+/**
+ * 尾部数据列（除首列/勾选列/三根弹性列外的固定窄列）的调宽契约：
+ * `DATA_COL_KEYS` 是「轨道顺序 ↔ 存储键」的唯一映射，宽度按 sort 键（非轨道
+ * 下标）存储，勾选形态在模板头部多插的 34px 不影响数据列键位；与首列的
+ * `kin.vm.first-col-width` 互不读写对方存储。
+ */
+export const DATA_COL_WIDTHS_STORAGE_KEY = 'kin.vm.col-widths'
+export const DATA_COL_MIN_WIDTH = 28
+export const DATA_COL_MAX_WIDTH = 960
+export const DATA_COL_STEP = 8
+/** 顺序即轨道顺序：今日请求数/执行位在途/排队/请求中/7天窗口花费/Token/$每请求/总费用/操作。 */
+export const DATA_COL_KEYS: readonly string[] = [
+  'today',
+  'seats',
+  'queue',
+  'inflight',
+  'spend',
+  'tokens',
+  'perReq',
+  'total',
+  '__ops__',
+]
+/** 与 DATA_COL_KEYS 逐位对应的默认轨道宽；今日请求数/执行位在途放宽到装得下五字表头。 */
+export const DATA_COL_DEFAULTS: readonly string[] = [
+  '76px',
+  '80px',
+  '40px',
+  '40px',
+  '80px',
+  '60px',
+  '62px',
+  '64px',
+  '56px',
+]
+
+export function clampDataColWidth(width: number): number {
+  if (!Number.isFinite(width)) {
+    return Number(/^(\d+)px$/.exec(DATA_COL_DEFAULTS[0])?.[1] ?? 76)
+  }
+  return Math.min(
+    DATA_COL_MAX_WIDTH,
+    Math.max(DATA_COL_MIN_WIDTH, Math.round(width))
+  )
+}
+
+export function readDataColWidths(
+  storage: Pick<Storage, 'getItem'> | undefined = typeof localStorage !==
+  'undefined'
+    ? localStorage
+    : undefined
+): Record<string, number> {
+  if (!storage) return {}
+  try {
+    const raw = storage.getItem(DATA_COL_WIDTHS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const out: Record<string, number> = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      const num = Number(value)
+      if (DATA_COL_KEYS.includes(key) && Number.isFinite(num) && num > 0) {
+        out[key] = clampDataColWidth(num)
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function writeDataColWidths(
+  widths: Record<string, number>,
+  storage:
+    | Pick<Storage, 'setItem' | 'removeItem'>
+    | undefined = typeof localStorage !== 'undefined' ? localStorage : undefined
+): void {
+  if (!storage) return
+  try {
+    const hasAny = Object.keys(widths).length > 0
+    if (hasAny) {
+      storage.setItem(
+        DATA_COL_WIDTHS_STORAGE_KEY,
+        JSON.stringify(widths, DATA_COL_KEYS as string[])
+      )
+    } else {
+      storage.removeItem(DATA_COL_WIDTHS_STORAGE_KEY)
+    }
+  } catch {
+    /* 隐私模式下写不进去，仅在当前会话内生效 */
+  }
+}
+
+export function nextDataColWidthForKey(
+  key: string,
+  currentWidth: number | null,
+  fallbackWidth: number
+): { handled: boolean; next: number | null } {
+  if (key === 'Home') return { handled: true, next: null }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const base = currentWidth ?? fallbackWidth
+    const delta = key === 'ArrowRight' ? DATA_COL_STEP : -DATA_COL_STEP
+    return { handled: true, next: clampDataColWidth(base + delta) }
+  }
+  return { handled: false, next: currentWidth }
+}
 
 export function clampFirstColWidth(width: number): number {
   if (!Number.isFinite(width)) return FIRST_COL_DEFAULT_MIN
@@ -181,26 +288,46 @@ export function nextFirstColWidthForKey(
  */
 export function buildVmTableGridTemplate(
   selection: boolean,
-  firstColWidth: number | null
+  firstColWidth: number | null,
+  colWidths: Readonly<Record<string, number>> = {}
 ): string {
   const firstTrack =
     firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
   const prefix = selection ? '34px 34px' : '34px'
-  return `${prefix} ${firstTrack} minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 48px 46px 40px 40px 80px 60px 62px 64px 56px`
+  const tail = DATA_COL_KEYS.map((key, i) => {
+    const w = colWidths[key]
+    return w != null ? `${clampDataColWidth(w)}px` : DATA_COL_DEFAULTS[i]
+  })
+  return `${prefix} ${firstTrack} minmax(250px,1.3fr) minmax(190px,0.95fr) ${tail.join(' ')}`
 }
 
 export function buildVmTableMinWidth(
   selection: boolean,
-  firstColWidth: number | null
+  firstColWidth: number | null,
+  colWidths: Readonly<Record<string, number>> = {}
 ): number {
   const firstMin =
     firstColWidth == null
       ? FIRST_COL_DEFAULT_MIN
       : clampFirstColWidth(firstColWidth)
+  const tailMin = DATA_COL_KEYS.reduce(
+    (sum, key, i) =>
+      sum +
+      (colWidths[key] != null
+        ? clampDataColWidth(colWidths[key])
+        : Number(/^(\d+)px$/.exec(DATA_COL_DEFAULTS[i])?.[1] ?? 0)),
+    0
+  )
   return (
-    NON_FIRST_COL_BASE_MIN + (selection ? SELECTION_COL_WIDTH : 0) + firstMin
+    34 +
+    (selection ? SELECTION_COL_WIDTH : 0) +
+    firstMin +
+    250 +
+    190 +
+    104 * 3 +
+    tailMin
   )
 }
 
@@ -1334,6 +1461,26 @@ function useFirstColWidth() {
   return [width, setWidth] as const
 }
 
+/** 尾部数据列宽：按 sort 键存取；清空后 removeItem，与首列存储互不干扰。 */
+function useDataColWidths() {
+  const [widths, setWidthsState] = useState<Record<string, number>>(() =>
+    readDataColWidths()
+  )
+  const setWidth = useCallback(
+    (key: string, next: number | null) => {
+      setWidthsState((prev) => {
+        const out = { ...prev }
+        if (next == null) delete out[key]
+        else out[key] = clampDataColWidth(next)
+        writeDataColWidths(out)
+        return out
+      })
+    },
+    []
+  )
+  return [widths, setWidth] as const
+}
+
 export function VmTable({
   vms,
   accounts,
@@ -1353,6 +1500,7 @@ export function VmTable({
   const [grouped, setGrouped] = useFlag('kin.vm.list-group', false)
   const [pinSec, setPinSec] = useFlag('kin.vm.list-pin-sec', false)
   const [firstColWidth, setFirstColWidth] = useFirstColWidth()
+  const [dataColWidths, setDataColWidth] = useDataColWidths()
   const [resizing, setResizing] = useState(false)
   const firstColHeaderRef = useRef<HTMLDivElement | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
@@ -1471,6 +1619,63 @@ export function VmTable({
     setFirstColWidth(result.next)
   }
 
+  /** 尾部数据列的拖拽/键盘调宽：与首列共用一套 dragCleanup 生命周期。 */
+  const onDataColResizePointerDown = (
+    key: string,
+    e: ReactPointerEvent<HTMLDivElement>
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    dragCleanupRef.current?.()
+    const startX = e.clientX
+    const headerCell = (e.currentTarget as HTMLElement).closest(
+      '[role="columnheader"]'
+    ) as HTMLElement | null
+    const rawWidth = headerCell?.getBoundingClientRect().width ?? 0
+    const startWidth =
+      dataColWidths[key] ??
+      (rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH)
+    const scale = zoom / 100 || 1
+    setResizing(true)
+    e.currentTarget.setPointerCapture?.(e.pointerId)
+    const onMove = (ev: PointerEvent) => {
+      setDataColWidth(
+        key,
+        clampDataColWidth(startWidth + (ev.clientX - startX) / scale)
+      )
+    }
+    const finish = () => {
+      setResizing(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      dragCleanupRef.current = null
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+    dragCleanupRef.current = finish
+  }
+
+  const onDataColResizeKeyDown = (
+    key: string,
+    e: KeyboardEvent<HTMLDivElement>
+  ) => {
+    const headerCell = (e.currentTarget as HTMLElement).closest(
+      '[role="columnheader"]'
+    ) as HTMLElement | null
+    const rawWidth = headerCell?.getBoundingClientRect().width ?? 0
+    const result = nextDataColWidthForKey(
+      e.key,
+      dataColWidths[key] ?? null,
+      rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH
+    )
+    if (!result.handled) return
+    e.preventDefault()
+    e.stopPropagation()
+    setDataColWidth(key, result.next)
+  }
+
   const setOpen = (id: string, open: boolean) =>
     setExpanded((prev) => {
       if (prev.has(id) === open) return prev
@@ -1520,9 +1725,14 @@ export function VmTable({
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   const gridTemplate = buildVmTableGridTemplate(
     Boolean(selection),
-    firstColWidth
+    firstColWidth,
+    dataColWidths
   )
-  const tableMinWidth = buildVmTableMinWidth(Boolean(selection), firstColWidth)
+  const tableMinWidth = buildVmTableMinWidth(
+    Boolean(selection),
+    firstColWidth,
+    dataColWidths
+  )
   const allRowIds = rows.map((r) => r.vm.id)
   const selectedRowCount = selection
     ? allRowIds.filter((id) => selection.selectedIds.has(id)).length
@@ -1670,7 +1880,7 @@ export function VmTable({
                       : undefined
                   }
                   className={cn(
-                    'flex min-w-0 items-center px-2 whitespace-nowrap',
+                    'relative flex min-w-0 items-center px-2 whitespace-nowrap',
                     c.num && 'justify-end',
                     active && 'font-semibold text-foreground'
                   )}
@@ -1694,6 +1904,45 @@ export function VmTable({
                   ) : (
                     headerLabel
                   )}
+                  {c.sort && DATA_COL_KEYS.includes(c.sort) ? (
+                    <div
+                      role='separator'
+                      aria-orientation='vertical'
+                      aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
+                      aria-valuemin={DATA_COL_MIN_WIDTH}
+                      aria-valuemax={DATA_COL_MAX_WIDTH}
+                      aria-valuenow={
+                        dataColWidths[c.sort] ?? undefined
+                      }
+                      tabIndex={0}
+                      data-col-resizer={c.sort}
+                      title='拖拽调整列宽；双击或按 Home 恢复默认'
+                      onPointerDown={(e) =>
+                        onDataColResizePointerDown(c.sort!, e)
+                      }
+                      onDoubleClick={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setDataColWidth(c.sort!, null)
+                      }}
+                      onKeyDown={(e) => onDataColResizeKeyDown(c.sort!, e)}
+                      className={cn(
+                        'group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+                      )}
+                    >
+                      <span
+                        aria-hidden
+                        className={cn(
+                          'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
+                          resizing
+                            ? 'h-full bg-primary'
+                            : dataColWidths[c.sort] != null
+                              ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                              : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
+                        )}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               )
             })}

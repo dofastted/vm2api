@@ -11,14 +11,23 @@ import { geminiSlot } from './gemini-slot'
 import {
   buildVmTableGridTemplate,
   buildVmTableMinWidth,
+  clampDataColWidth,
   clampFirstColWidth,
+  DATA_COL_DEFAULTS,
+  DATA_COL_KEYS,
+  DATA_COL_MAX_WIDTH,
+  DATA_COL_MIN_WIDTH,
+  DATA_COL_WIDTHS_STORAGE_KEY,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
   FIRST_COL_STORAGE_KEY,
   formatGeminiGeoChip,
+  nextDataColWidthForKey,
   nextFirstColWidthForKey,
+  readDataColWidths,
   readFirstColWidth,
   VmTable,
+  writeDataColWidths,
   writeFirstColWidth,
 } from './vm-list-table'
 import { canReclaimVm } from './vm-owner'
@@ -1014,8 +1023,9 @@ describe('VM table first-column resize and Gemini presentation', () => {
 
     expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
     expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
-    expect(buildVmTableMinWidth(false, 360)).toBe(1642)
-    expect(buildVmTableMinWidth(true, 360)).toBe(1676)
+    // 尾部默认宽（今日请求数 76/执行位在途 80）放宽后基数 +62。
+    expect(buildVmTableMinWidth(false, 360)).toBe(1704)
+    expect(buildVmTableMinWidth(true, 360)).toBe(1738)
 
     // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
     const prevStorage = globalThis.localStorage
@@ -1037,7 +1047,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       )
       expect(customHtml).toContain('data-first-col-mode="custom"')
       expect(customHtml).toContain('grid-template-columns:34px 34px 360px')
-      expect(customHtml).toContain('min-width:1676px')
+      expect(customHtml).toContain('min-width:1738px')
       expect(customHtml).toContain('left-[68px]')
       expect(customHtml).toContain('还原首列宽度')
     } finally {
@@ -1329,5 +1339,125 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(legacyHtml).toContain('遥测未上报')
     expect(legacyHtml).toContain('跟随全局')
     expect(legacyHtml).not.toContain('遥测关')
+  })
+})
+
+describe('VM table tail data-column resize', () => {
+  const renderTable = (node: ReactNode) =>
+    renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        {node}
+      </QueryClientProvider>
+    )
+
+  it('keeps the storage-key contract: widths live under kin.vm.col-widths, keyed by sort keys, and never touch the first-col key', () => {
+    const store = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    }
+
+    // 键名契约：写入必须落在 DATA_COL_WIDTHS_STORAGE_KEY，且不碰首列键。
+    writeDataColWidths({ today: 96, seats: 120 }, fakeStorage)
+    expect(store.get(DATA_COL_WIDTHS_STORAGE_KEY)).toBe(
+      JSON.stringify({ today: 96, seats: 120 }, ['today', 'seats'])
+    )
+    expect(store.has(FIRST_COL_STORAGE_KEY)).toBe(false)
+
+    // 读回：过滤未知键与非正数，越界值收进钳制区间。
+    store.set(
+      DATA_COL_WIDTHS_STORAGE_KEY,
+      JSON.stringify({ today: 96, bogus: 300, seats: -1, total: 5000 })
+    )
+    expect(readDataColWidths(fakeStorage)).toEqual({
+      today: 96,
+      total: DATA_COL_MAX_WIDTH,
+    })
+    expect(clampDataColWidth(3)).toBe(DATA_COL_MIN_WIDTH)
+    expect(clampDataColWidth(5000)).toBe(DATA_COL_MAX_WIDTH)
+    expect(clampDataColWidth(96.4)).toBe(96)
+
+    // 清空后 removeItem。
+    writeDataColWidths({}, fakeStorage)
+    expect(store.has(DATA_COL_WIDTHS_STORAGE_KEY)).toBe(false)
+    expect(readDataColWidths(fakeStorage)).toEqual({})
+  })
+
+  it('applies per-column overrides to the tail tracks and keeps selection alignment independent of the first column', () => {
+    // 默认模板：尾部按 DATA_COL_DEFAULTS 展开。
+    expect(buildVmTableGridTemplate(false, null)).toBe(
+      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) ${DATA_COL_DEFAULTS.join(' ')}`
+    )
+    // 覆盖 today/seats 两列，其余保持默认。
+    expect(
+      buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
+    ).toBe(
+      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) 96px 120px 40px 40px 80px 60px 62px 64px 56px`
+    )
+    // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
+    expect(
+      buildVmTableGridTemplate(true, 360, { today: 96 })
+    ).toBe(
+      `34px 34px 360px minmax(250px,1.3fr) minmax(190px,0.95fr) 96px 80px 40px 40px 80px 60px 62px 64px 56px`
+    )
+    // 最小宽度随覆盖同步增长。
+    expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(
+      buildVmTableMinWidth(false, null) + (96 - 76) + (120 - 80)
+    )
+    // 键序与默认轨道一一对应（位置唯一映射表的契约）。
+    expect(DATA_COL_KEYS).toHaveLength(DATA_COL_DEFAULTS.length)
+  })
+
+  it('renders a separator grip per tail data column and honors persisted widths', () => {
+    const store = new Map<string, string>([
+      [DATA_COL_WIDTHS_STORAGE_KEY, JSON.stringify({ today: 96 })],
+    ])
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    })
+    try {
+      const html = renderTable(
+        <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
+      )
+      // 八个数据列各有一个把手（不含操作列与首列的 first 把手）。
+      const grips =
+        html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
+      expect(grips).toHaveLength(8)
+      expect(html).toContain('data-col-resizer="today"')
+      expect(html).toContain('aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"')
+      // 持久化宽度渲染为固定轨道。
+      expect(html).toContain('grid-template-columns:34px minmax(240px,max-content)')
+      expect(html).toMatch(/96px 80px 40px/)
+      // 键盘步进与 Home 重置。
+      expect(nextDataColWidthForKey('ArrowRight', 96, 76)).toEqual({
+        handled: true,
+        next: 104,
+      })
+      expect(nextDataColWidthForKey('ArrowLeft', null, 76)).toEqual({
+        handled: true,
+        next: 68,
+      })
+      expect(nextDataColWidthForKey('Home', 96, 76)).toEqual({
+        handled: true,
+        next: null,
+      })
+      expect(nextDataColWidthForKey('Enter', 96, 76)).toEqual({
+        handled: false,
+        next: 96,
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
