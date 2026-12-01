@@ -201,7 +201,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
       new URL('./pool-pane.tsx', import.meta.url),
       'utf8'
     )
-    // Keys nobody reads since the M3 Rust-scheduler cutover.
+    // Keys nobody reads since the M3 Rust-scheduler cutover & Batch B2 retirement.
     for (const dead of [
       'seat_grace_ms',
       'seat_budget_reserve_pct',

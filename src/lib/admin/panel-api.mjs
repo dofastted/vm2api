@@ -68,7 +68,7 @@ import { listQuotaFromHeaders, isOfficialWindowLimited } from '../pool/quota-win
 import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
-import { unitCircuit } from '../pool/unit-circuit.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
@@ -319,7 +319,14 @@ export function publicPhysicalFeatures(vm) {
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolScheduler = null, id } = {}) {
+export function clearVmCooldown({
+  cfg,
+  accountQuota,
+  stickyRouter: _stickyRouter = null,
+  poolScheduler = null,
+  schedulerRuntime = null,
+  id,
+} = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -359,10 +366,16 @@ export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolSc
       }
       if (changed) accountQuota.repo.save(row)
     } catch {}
-    try {
-      stickyRouter?.unbindByAccount?.({ accountId: key, vmId: vm.id })
-    } catch {}
   }
+  try {
+    const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+    const accountId = acc?.account_id || vm.claude?.account_uuid || vm.account_uuid || vm.id
+    if (typeof poolScheduler?.releaseAccountSessions === 'function') {
+      poolScheduler.releaseAccountSessions({ accountId, vmId: vm.id })
+    } else if (typeof rt?.deleteSticky === 'function') {
+      void rt.deleteSticky({ node_key: formatNodeKey('claude_vm', vm.id) }).catch(() => {})
+    }
+  } catch {}
   const vmPath = path.join(cfg.paths.project, 'vms', `${vm.id}.json`)
   try {
     clearRecoverableVmCooldown(vmPath)
@@ -393,19 +406,41 @@ export function clearVmCooldown({ cfg, accountQuota, stickyRouter = null, poolSc
   })
 }
 
-/** Same key as PoolScheduler: full vm record (listVms summaries drop `claude`), slot identity first. */
-function circuitViewFor(vm, projectRoot) {
+/** Derive Claude circuit state strictly from Rust nodePenalties (UnitCircuit is retired). */
+function circuitViewFor(vm, projectRoot, { nodePenalty = null, now = Date.now() } = {}) {
   try {
     const full = (projectRoot && vm?.id && getVm(projectRoot, vm.id)) || vm
     const accountId = accountIdOf(full, projectRoot || null)
-    return accountId ? { account_id: accountId, ...unitCircuit.view(accountId) } : null
+    if (!accountId) return null
+    const until = Number(nodePenalty?.until) || 0
+    if (until > now) {
+      return {
+        account_id: accountId,
+        state: 'open',
+        failures: Math.max(1, Number(nodePenalty.ladder_step) || 1),
+        threshold: 1,
+        open_until: until,
+        open_ms: Math.max(0, until - now),
+        reason: nodePenalty.reason || 'node_cooldown',
+        source: 'rust_scheduler',
+      }
+    }
+    return {
+      account_id: accountId,
+      state: 'closed',
+      failures: 0,
+      threshold: 0,
+      open_until: null,
+      open_ms: 0,
+      source: 'rust_scheduler',
+    }
   } catch {
     return null
   }
 }
 
-/** POST /vms/:id/circuit/reset — operator closes a tripped Claude unit circuit. */
-export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
+/** POST /vms/:id/circuit/reset — operator clears a Claude node penalty in Rust scheduler. */
+export function resetVmCircuit({ cfg, poolScheduler = null, schedulerRuntime = null, id } = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -418,11 +453,20 @@ export function resetVmCircuit({ cfg, poolScheduler = null, id } = {}) {
     )
   }
   const accountId = accountIdOf(vm, cfg.paths.project)
-  if (accountId) unitCircuit.reset(accountId)
+  let unrested = false
+  if (typeof poolScheduler?.unrestVmNode === 'function') {
+    unrested = Boolean(poolScheduler.unrestVmNode(vm.id))
+  } else {
+    const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+    if (rt && typeof rt.unrestNode === 'function') {
+      void rt.unrestNode(formatNodeKey('claude_vm', vm.id)).catch(() => {})
+      unrested = true
+    }
+  }
   try {
     poolScheduler?.notifyCapacity?.(accountId)
   } catch {}
-  return ok({ id: vm.id, circuit: circuitViewFor(vm, cfg.paths.project) })
+  return ok({ id: vm.id, unrested, circuit: circuitViewFor(vm, cfg.paths.project, { nodePenalty: null }) })
 }
 
 /** A stored 100% / rejected window would re-park the slot on the next schedule. */
@@ -771,17 +815,26 @@ async function readWindowStatsAsync(requestLog, opts = {}) {
   }
 }
 
-async function readStickyStatsAsync(stickyRouter, { includeSessions = false, bypass = false } = {}) {
-  if (!stickyRouter) return null
-  if (typeof stickyRouter.statsAsync === 'function') {
+export async function readStickyStatsAsync({
+  schedulerRuntime = null,
+  poolScheduler = null,
+  routingConfig = null,
+  includeSessions = false,
+} = {}) {
+  const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+  if (typeof rt?.stickyStats === 'function') {
     try {
-      return await stickyRouter.statsAsync({ includeSessions, bypass })
+      return await rt.stickyStats({ includeSessions, routingConfig })
     } catch {}
   }
-  try {
-    return stickyRouter.stats?.({ includeSessions }) || null
-  } catch {
-    return null
+  return {
+    enabled: routingConfig?.sticky?.enabled !== false,
+    mode: routingConfig?.sticky?.mode || 'conversation',
+    source: 'rust_scheduler',
+    active_sessions: 0,
+    active_machines: 0,
+    total_hits: 0,
+    sessions: {},
   }
 }
 
@@ -809,11 +862,12 @@ async function prefetchCodexObservabilityAsync(vms = [], { fresh = false } = {})
 export async function buildDashboard({
   cfg,
   accountQuota,
-  stickyRouter,
+  stickyRouter: _stickyRouter = null,
   routingConfig,
   stats,
   requestLog = null,
   poolScheduler = null,
+  schedulerRuntime = null,
   proxyPool = null,
   clusterNodes = [],
   supplierTagStore = null,
@@ -831,7 +885,12 @@ export async function buildDashboard({
   // Launch independent async I/O in parallel so panel reads never serialize or block the event loop.
   const dbTotalsPromise = readDashboardTotalsAsync(requestLog, { bypass })
   const opsWindowPromise = readWindowStatsAsync(requestLog, { since: opsSince, bypass })
-  const stickyStatsPromise = readStickyStatsAsync(stickyRouter, { includeSessions: false, bypass })
+  const stickyStatsPromise = readStickyStatsAsync({
+    schedulerRuntime,
+    poolScheduler,
+    routingConfig,
+    includeSessions: false,
+  })
   const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
     typeof accountQuota?.snapshotAsync === 'function'
@@ -1831,8 +1890,19 @@ function presentInference(inference) {
   return out
 }
 
-export function buildRouting({ routingConfig, stickyRouter }) {
+export async function buildRouting({
+  routingConfig,
+  stickyRouter: _stickyRouter = null,
+  schedulerRuntime = null,
+  poolScheduler = null,
+} = {}) {
   const tiers = normalizeTiers(routingConfig?.tiers, routingConfig?.quota, routingConfig?.concurrency)
+  const sessions = await readStickyStatsAsync({
+    schedulerRuntime,
+    poolScheduler,
+    routingConfig,
+    includeSessions: true,
+  })
   return ok({
     sticky: routingConfig?.sticky || {},
     quota: routingConfig?.quota || {},
@@ -1860,7 +1930,7 @@ export function buildRouting({ routingConfig, stickyRouter }) {
     },
     redaction: normalizeRedaction(routingConfig?.redaction),
     redaction_runtime: redactionStatus(),
-    sessions: stickyRouter.stats(),
+    sessions,
   })
 }
 
@@ -2354,7 +2424,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     (nodePenalty ? `node_cooldown:${nodePenalty.reason}` : null) ||
     availability.reason ||
     null
-  const circuit = isCodex ? null : circuitViewFor(v, extras.projectRoot)
+  const circuit = isCodex ? null : circuitViewFor(v, extras.projectRoot, { nodePenalty })
   const limits = isCodex
     ? null
     : familyLimitsOf(v, {

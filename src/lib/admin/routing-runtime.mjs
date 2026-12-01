@@ -762,7 +762,7 @@ export function createRoutingRuntime(ctx) {
     // Pool and failover settings hot-reload into the live scheduler and runner.
     // Rebuilding them would drop the seat book and queues while their requests
     // still run (the panel sends `failover` with every routing save).
-    if (body.pool || body.gemini) configureUnitCircuit(routingConfig)
+    if (body.gemini) configureUnitCircuit(routingConfig)
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
@@ -920,12 +920,8 @@ export function createRoutingRuntime(ctx) {
   }
 
   function configureUnitCircuit(routingConfig) {
-    unitCircuit.configure({
-      failureThreshold: routingConfig.pool?.circuit_failure_threshold,
-      openMs: routingConfig.pool?.circuit_open_ms,
-    })
-    // Gemini environments share the singleton under `gemini:<id>` but follow
-    // gemini.pool.circuit_*, the same values the host hands the CRAGGemini kernel.
+    // Gemini environments share `gemini:<id>` in memory until Batch B3, following
+    // gemini.pool.circuit_* (the same values passed to CRAGGemini kernel).
     const geminiPool = normalizeGeminiRouting(routingConfig.gemini).pool
     unitCircuit.configureScope(GEMINI_UNIT_PREFIX, {
       failureThreshold: geminiPool.circuit_failure_threshold,

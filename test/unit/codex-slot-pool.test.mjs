@@ -152,17 +152,6 @@ test('429 and usage_limit_reached fail over; committed hops do not', () => {
   )
 })
 
-test('a held GPT slot records hold state until expiry for Rust telemetry', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-10-18T00:00:00.000Z')
-  rt.holdOpenAIAccount('vm-failed', { until: now + 60_000, reason: 'oauth_401', now })
-  assert.equal(rt.openAIAccountHold('vm-failed', now)?.reason, 'oauth_401')
-  assert.equal(rt.openAIAccountHold('vm-failed', now)?.until, now + 60_000)
-  assert.equal(rt.openAIAccountHold('vm-failed', now + 60_001), null)
-  rt.resetOpenAIAccountRuntime()
-})
-
 test('spent 5h window evaluates to restriction, not 调度关', () => {
   const now = Date.parse('2026-09-17T00:00:00.000Z')
   const ev = evaluateCodexQuotaSchedule(
@@ -232,127 +221,12 @@ test('Codex schedule level resolves manual override and 7d reset tier without le
   assert.equal(pickCodexSlots([low, high], { now }).ids[0], 'vm-high-a')
 })
 
-test('panel max_concurrency on the listVms summary is enforced by runtime slot cap (#150)', async () => {
-  const { tryAcquireOpenAISlot, resetOpenAIAccountRuntime } = await import(
-    '../../src/lib/pool/openai-account-runtime.mjs'
-  )
-  resetOpenAIAccountRuntime()
-  tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 4 }), null)
-  resetOpenAIAccountRuntime()
-})
-
-test('panel max_rpm caps starts per minute on a GPT slot', async () => {
-  const { tryAcquireOpenAISlot, resetOpenAIAccountRuntime } = await import(
-    '../../src/lib/pool/openai-account-runtime.mjs'
-  )
-  resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-09-27T00:00:00.000Z')
-  for (let i = 0; i < 2; i++) tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now }).release()
-  assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now: now + 1000 }), null)
-  const reopened = tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now: now + 61_000 })
-  assert.ok(reopened)
-  reopened.release()
-  resetOpenAIAccountRuntime()
-})
-
 test('panel allowed_models keeps a GPT slot out of other models', () => {
   const restricted = gpt('vm-a', { allowed_models: ['gpt-5.5'] })
   const unrestricted = gpt('vm-b')
   assert.equal(codexSlotAllowsModel(restricted, 'gpt-5.4'), false)
   assert.equal(codexSlotAllowsModel(restricted, 'gpt-5.5'), true)
   assert.equal(codexSlotAllowsModel(unrestricted, 'gpt-5.4'), true)
-})
-
-test('GPT wait queue wakes FIFO on release and caps at 100 waiters', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  assert.equal(rt.OPENAI_MAX_WAITERS, 100)
-  const deadline = Date.now() + 5000
-  const order = []
-  const first = rt.waitForOpenAICapacity({ deadline }).then((r) => order.push(['a', r.woken]))
-  const second = rt.waitForOpenAICapacity({ deadline }).then((r) => order.push(['b', r.woken]))
-  const lease = rt.tryAcquireOpenAISlot('vm-a')
-  lease.release()
-  await first
-  assert.deepEqual(order, [['a', true]])
-  lease.release()
-  rt.tryAcquireOpenAISlot('vm-a').release()
-  await second
-  assert.deepEqual(order, [
-    ['a', true],
-    ['b', true],
-  ])
-  const parked = Array.from({ length: 100 }, () => rt.waitForOpenAICapacity({ deadline }))
-  assert.equal(rt.openAIWaiterCount(), 100)
-  await assert.rejects(rt.waitForOpenAICapacity({ deadline }), { code: 'pool_wait_queue_full' })
-  const ac = new AbortController()
-  rt.resetOpenAIAccountRuntime()
-  await Promise.all(parked)
-  const aborted = rt.waitForOpenAICapacity({ deadline, signal: ac.signal })
-  ac.abort()
-  assert.deepEqual(await aborted, { woken: false, aborted: true })
-  assert.equal(rt.openAIWaiterCount(), 0)
-})
-
-test('GPT wait queue wakes the oldest waiter for the freed account', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const deadline = Date.now() + 5000
-  const order = []
-  const onlyB = rt.waitForOpenAICapacity({ deadline, accounts: ['vm-b'] }).then((r) => order.push(['b', r.accountId]))
-  const onlyA = rt.waitForOpenAICapacity({ deadline, accounts: ['vm-a'] }).then((r) => order.push(['a', r.accountId]))
-  rt.tryAcquireOpenAISlot('vm-a').release()
-  await onlyA
-  assert.deepEqual(order, [['a', 'vm-a']])
-  assert.equal(rt.openAIWaiterCount(), 1)
-  // No waiter takes vm-c: the release wakes nobody.
-  rt.tryAcquireOpenAISlot('vm-c').release()
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(rt.openAIWaiterCount(), 1)
-  // An unscoped wake (routing change) still reaches the oldest waiter.
-  rt.wakeOpenAIWaiter()
-  await onlyB
-  assert.deepEqual(order, [
-    ['a', 'vm-a'],
-    ['b', null],
-  ])
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('GPT wait queue re-parks a woken waiter at the head past the cap', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const deadline = Date.now() + 5000
-  const parked = Array.from({ length: rt.OPENAI_MAX_WAITERS }, (_, i) =>
-    rt.waitForOpenAICapacity({ deadline }).then((r) => ({ i, ...r })),
-  )
-  await assert.rejects(rt.waitForOpenAICapacity({ deadline }), { code: 'pool_wait_queue_full' })
-  const again = rt
-    .waitForOpenAICapacity({ deadline, accounts: ['vm-a'], front: true })
-    .then((r) => ({ i: 'again', ...r }))
-  assert.equal(rt.openAIWaiterCount(), rt.OPENAI_MAX_WAITERS + 1)
-  rt.tryAcquireOpenAISlot('vm-a').release()
-  assert.deepEqual(await again, { i: 'again', woken: true, accountId: 'vm-a' })
-  rt.resetOpenAIAccountRuntime()
-  await Promise.all(parked)
-})
-
-test('RPM-only capacity miss blocks until the 60s window reopens', async () => {
-  const { tryAcquireOpenAISlot, resetOpenAIAccountRuntime } = await import(
-    '../../src/lib/pool/openai-account-runtime.mjs'
-  )
-  resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-09-27T00:00:00.000Z')
-  tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now }).release()
-  assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now: now + 1000 }), null)
-  const reopened = tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now: now + 60_000 })
-  assert.ok(reopened)
-  reopened.release()
-  resetOpenAIAccountRuntime()
 })
 
 test('a slot inside its rest window is neither ready nor parked', () => {

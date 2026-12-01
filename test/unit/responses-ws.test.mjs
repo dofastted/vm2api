@@ -10,7 +10,6 @@ import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
@@ -304,8 +303,6 @@ async function listenWithHandleProtocol(
   })
   return listen({ routing, requireAuth, handleProtocol })
 }
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 test('a terminal SSE event without a final newline reaches the WebSocket client', async () => {
   const live = await listen({

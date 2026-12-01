@@ -9,7 +9,6 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
-import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 
 function fixture(t, { concurrency = 2, workerHealth } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduler-fastpath-'))
@@ -72,7 +71,6 @@ function fixture(t, { concurrency = 2, workerHealth } = {}) {
       }),
     config: { worker_health_ttl_ms: 5000, default_session_slots: 20, fallback_wait_timeout_ms: 1000 },
   })
-  pool.unitCircuit = new UnitCircuit({ repo: runtime })
   t.after(async () => {
     pool.stopMaintenance()
     await pool.maintenanceFlight

@@ -3,23 +3,20 @@ import assert from 'node:assert/strict'
 import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 import { normalizePoolRouting } from '../../src/lib/pool/pool-scheduler.mjs'
 
-test('stored circuit settings are the ones the breaker runs with', () => {
+test('normalizePoolRouting strips retired Claude pool.circuit_* settings and UnitCircuit defaults stay bounded', () => {
   const cases = [
-    [{}, 3, 30000],
-    [{ circuit_failure_threshold: 0, circuit_open_ms: 0 }, 3, 30000],
-    [{ circuit_failure_threshold: 'junk', circuit_open_ms: null }, 3, 30000],
-    [{ circuit_failure_threshold: 5, circuit_open_ms: 60000 }, 5, 60000],
-    [{ circuit_failure_threshold: 100, circuit_open_ms: 500 }, 20, 1000],
+    {},
+    { circuit_failure_threshold: 0, circuit_open_ms: 0 },
+    { circuit_failure_threshold: 5, circuit_open_ms: 60000 },
   ]
-  for (const [stored, threshold, openMs] of cases) {
+  for (const stored of cases) {
     const pool = normalizePoolRouting(stored)
-    const circuit = new UnitCircuit()
-    circuit.configure({ failureThreshold: pool.circuit_failure_threshold, openMs: pool.circuit_open_ms })
-    assert.equal(pool.circuit_failure_threshold, threshold)
-    assert.equal(pool.circuit_open_ms, openMs)
-    assert.equal(circuit.failureThreshold, threshold)
-    assert.equal(circuit.openMs, openMs)
+    assert.equal('circuit_failure_threshold' in pool, false)
+    assert.equal('circuit_open_ms' in pool, false)
   }
+  const circuit = new UnitCircuit()
+  assert.equal(circuit.failureThreshold, 3)
+  assert.equal(circuit.openMs, 30000)
 })
 
 test('half-open admits one probe and holds the rest', () => {
