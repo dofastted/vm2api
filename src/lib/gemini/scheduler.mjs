@@ -74,7 +74,8 @@ const DEFAULT_CONCURRENCY = 20
 const POLL_MS = 250
 const TURN_MS = 300_000
 const STREAM_TURN_MS = 300_000
-const THINKING_COMMIT_GRACE_MS = 15_000
+const THINKING_COMMIT_GRACE_MS = 250
+const MAX_THINKING_COMMIT_GRACE_MS = 60_000
 const STREAM_SILENCE_GRACE_MS = 15_000
 const TOOL_CONTINUATION_TTL_MS = 10 * 60_000
 const TOOL_CONTINUATION_MAX = 2048
@@ -129,6 +130,20 @@ function nextRecoveryConversationId(baseScopedId, avoidSet = null, startEpoch = 
 function normalizeConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
   if (Number.isSafeInteger(value) && value >= 1 && value <= MAX_CONCURRENCY) return value
   return Number.isSafeInteger(fallback) && fallback >= 1 && fallback <= MAX_CONCURRENCY ? fallback : DEFAULT_CONCURRENCY
+}
+
+function resolveThinkingCommitGraceMs(explicitValue) {
+  if (typeof explicitValue === 'number' && Number.isFinite(explicitValue)) {
+    return explicitValue < 0 ? -1 : Math.min(MAX_THINKING_COMMIT_GRACE_MS, Math.round(explicitValue))
+  }
+  const envRaw = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+    const parsed = Number(envRaw.trim())
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(MAX_THINKING_COMMIT_GRACE_MS, Math.round(parsed))
+    }
+  }
+  return THINKING_COMMIT_GRACE_MS
 }
 
 const FAILURES = {
@@ -1264,7 +1279,7 @@ async function consumePassthroughStreamResponse(
     signal,
     startedAt = null,
     now = () => Date.now(),
-    thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
+    thinkingCommitGraceMs = undefined,
     streamPoolPolicy,
     streamSilenceGraceMs,
   },
@@ -1305,7 +1320,10 @@ async function consumePassthroughStreamResponse(
   let wireAbnormalFinish = null
   let sawChunk = false
   let committed = false
-  let firstThinkingAt = 0
+  const effectiveThinkingCommitGraceMs = resolveThinkingCommitGraceMs(thinkingCommitGraceMs)
+  let firstThinkingAt = null
+  let thinkingFlushTimer = null
+  let streamClosed = false
   let streamError = null
   let sawVisibleText = false
   let sawImage = false
@@ -1433,19 +1451,45 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const clearThinkingFlushTimer = () => {
+    if (thinkingFlushTimer !== null) {
+      clearTimeout(thinkingFlushTimer)
+      thinkingFlushTimer = null
+    }
+  }
+
   const flushCommit = () => {
+    clearThinkingFlushTimer()
     if (!wantStream) return
     if (!committed) {
       committed = true
-      for (const f of pendingFrames) onRawSseFrame?.(f)
-      pendingFrames.length = 0
+      const frames = pendingFrames.splice(0, pendingFrames.length)
+      for (const f of frames) onRawSseFrame?.(f)
       onCommit?.()
     }
+  }
+
+  const armThinkingFlushTimer = (delayMs) => {
+    if (thinkingFlushTimer !== null || streamClosed || committed || streamError || sawFinish || signal?.aborted) return
+    // Keep ref-ed (never .unref()) so Node 22 never drops an active thinking flush wait;
+    // deterministically cleared on commit, error, terminal frame, abort, and stream exit.
+    thinkingFlushTimer = setTimeout(() => {
+      thinkingFlushTimer = null
+      if (streamClosed || committed || streamError || sawFinish || signal?.aborted) return
+      try {
+        flushCommit()
+      } catch (err) {
+        try {
+          response.destroy(err)
+        } catch {}
+      }
+    }, delayMs)
   }
 
   const pushDownstreamFrame = (frameText, { isTerminal = false, substantive = false, isThinking = false } = {}) => {
     if (!wantStream || !frameText) return
     if (isTerminal) {
+      clearThinkingFlushTimer()
       terminalFrames.push(frameText)
       return
     }
@@ -1458,11 +1502,14 @@ async function consumePassthroughStreamResponse(
       flushCommit()
       return
     }
-    if (isThinking) {
+    if (isThinking && effectiveThinkingCommitGraceMs >= 0) {
       const ts = now()
-      if (!firstThinkingAt) firstThinkingAt = ts
-      if (thinkingCommitGraceMs >= 0 && ts - firstThinkingAt >= thinkingCommitGraceMs) {
+      if (firstThinkingAt === null) firstThinkingAt = ts
+      const elapsed = Math.max(0, ts - firstThinkingAt)
+      if (elapsed >= effectiveThinkingCommitGraceMs) {
         flushCommit()
+      } else {
+        armThinkingFlushTimer(effectiveThinkingCommitGraceMs - elapsed)
       }
     }
   }
@@ -2663,8 +2710,13 @@ async function consumePassthroughStreamResponse(
     })
   }
 
-  const splitter = createSseFrameSplitter(handleFrame)
+  const splitter = createSseFrameSplitter((rawFrame) => {
+    handleFrame(rawFrame)
+    if (streamError || sawFinish) clearThinkingFlushTimer()
+  })
   const onAbort = () => {
+    streamClosed = true
+    clearThinkingFlushTimer()
     try {
       response.destroy()
     } catch {}
@@ -2697,6 +2749,8 @@ async function consumePassthroughStreamResponse(
       throw err
     }
   } finally {
+    streamClosed = true
+    clearThinkingFlushTimer()
     silenceWatchdog.clear()
     signal?.removeEventListener('abort', onAbort)
   }
@@ -3402,6 +3456,7 @@ export function createGeminiScheduler({
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
   streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
+  thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
   directClient = undefined,
   initialEnvironments = null,
@@ -4083,7 +4138,7 @@ export function createGeminiScheduler({
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
-      thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
+      thinkingCommitGraceMs = defaultThinkingCommitGraceMs,
       onEvent = null,
     }) {
       const rt = resolveSchedulerRuntime(callSchedulerRuntime)
