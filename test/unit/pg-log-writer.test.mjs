@@ -667,7 +667,7 @@ test('PgLogWriter falls back row-by-row on batch SQL failure to isolate poison r
   await writer.close()
 })
 
-test('PgLogWriter handles maxPending soft-limit overflow via urgent batched flush bounded by concurrency without dropping logs', async () => {
+test('PgLogWriter enforces hard maxPending bound under burst and sustained PG stall while shedding debug first', async () => {
   const persisted = []
   const pool = createTransactionalMockPool(async (sql, params) => {
     if (sql.startsWith('INSERT INTO usage_logs')) {
@@ -687,6 +687,7 @@ test('PgLogWriter handles maxPending soft-limit overflow via urgent batched flus
     maxPending: 3,
     concurrency: 2,
     flushIntervalMs: 5000,
+    onError: () => {},
   })
   assert.equal(writer.enqueue, undefined, 'dead enqueue() method must be removed')
   assert.equal(writer.enqueueDebug, undefined, 'dead enqueueDebug() method must be removed')
@@ -696,10 +697,11 @@ test('PgLogWriter handles maxPending soft-limit overflow via urgent batched flus
       writer.enqueueUsageLog({ id: `id_${i}`, request_id: `req_${i}`, ts: '2026-11-28T10:00:00.000Z' }),
       true,
     )
+    assert.ok(writer.pending() <= 3, `queued pending (${writer.pending()}) must stay <= maxPending (3)`)
   }
 
-  // Soft-limit backpressure counts overflow events without spawning unbounded direct DB connections
-  assert.equal(writer.stats().overflowDirect, 3)
+  // Idle channels synchronously absorbed the 4th-item pressure event without dropping rows
+  assert.equal(writer.stats().overflowDirect, 1)
 
   const st = await writer.close()
   assert.ok(
@@ -719,6 +721,96 @@ test('PgLogWriter handles maxPending soft-limit overflow via urgent batched flus
   assert.equal(writer.stats().dropped, 1)
   // Repeat close is idempotent
   await writer.close()
+
+  // Sustained PG stall: connection checkout blocks while producer keeps submitting 500 rows.
+  // Pending queue must remain strictly <= maxPending, concurrency <= 2, debug rows shed first,
+  // and queued rows must drain cleanly once PG recovers.
+  let releaseConnect = null
+  const stallGate = new Promise((resolve) => {
+    releaseConnect = resolve
+  })
+  let stalled = true
+  let activeConnects = 0
+  let maxActiveConnects = 0
+  const stalledPersisted = []
+  const stalledPool = {
+    async connect() {
+      activeConnects += 1
+      if (activeConnects > maxActiveConnects) maxActiveConnects = activeConnects
+      if (stalled) await stallGate
+      return {
+        async query(sql, params = []) {
+          if (sql.startsWith('INSERT INTO usage_logs')) {
+            for (const reqId of params[1] || []) stalledPersisted.push(reqId)
+            return { rows: [], rowCount: (params[1] || []).length }
+          }
+          return { rows: [], rowCount: 0 }
+        },
+        release() {
+          activeConnects -= 1
+        },
+      }
+    },
+    async query() {
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const stallErrors = []
+  const stalledWriter = createPgLogWriter(stalledPool, {
+    batchSize: 2,
+    maxPending: 3,
+    concurrency: 2,
+    flushIntervalMs: 5000,
+    onError: (err, ctx) => stallErrors.push({ err, ctx }),
+  })
+
+  // Seed one debug row so we can verify usage_logs evicts debug before rejecting high-priority rows
+  stalledWriter.enqueueUsageLog(
+    { id: 'seed_u', request_id: 'seed_u', ts: '2026-11-28T10:00:00.000Z' },
+    { request_id: 'seed_u', body: 'low-priority debug' },
+  )
+  let accepted = 1
+  let rejected = 0
+  for (let i = 1; i <= 500; i += 1) {
+    const ok = stalledWriter.enqueueUsageLog({
+      id: `stall_${i}`,
+      request_id: `stall_req_${i}`,
+      ts: '2026-11-28T10:00:00.000Z',
+    })
+    if (ok) accepted += 1
+    else rejected += 1
+    assert.ok(
+      stalledWriter.pending() <= 3,
+      `under sustained PG stall, pending (${stalledWriter.pending()}) must stay <= maxPending (3)`,
+    )
+  }
+
+  const midStats = stalledWriter.stats()
+  assert.ok(midStats.queued <= 3, 'pending queue must remain bounded under sustained PG stall')
+  assert.ok(midStats.activeChannels <= 2, 'active channels must stay <= concurrency')
+  assert.ok(maxActiveConnects <= 2, 'checked-out PG clients must stay <= concurrency')
+  assert.ok(rejected > 490, 'excess writes beyond hard bound must be rejected instead of growing unboundedly')
+  assert.ok(midStats.dropped >= rejected, 'dropped counter must account for shed/rejected rows')
+  assert.ok(midStats.overflowDirect >= rejected, 'overflowDirect must count backpressure events')
+  assert.equal(midStats.queues.debugRecords, 0, 'debug queue must be shed first under backpressure')
+  assert.equal(
+    stallErrors.filter((e) => e.ctx?.phase === 'overflow_drop').length,
+    1,
+    'overflow drop warning must be throttled to avoid log storms',
+  )
+
+  stalled = false
+  releaseConnect()
+  const drained = await stalledWriter.flush()
+  assert.equal(drained.queued, 0)
+  assert.equal(drained.activeChannels, 0)
+  assert.equal(stalledPersisted.length, accepted)
+
+  // Recovery after stall: new writes succeed normally
+  assert.equal(stalledWriter.enqueueUsageLog({ id: 'after_recover', request_id: 'req_after_recover' }), true)
+  await stalledWriter.close()
+  assert.ok(stalledPersisted.includes('req_after_recover'))
 })
 
 test('PgLogWriter uses 1 client + 1 transaction per channel and isolates debug failure via SAVEPOINT', async () => {
@@ -947,7 +1039,7 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
         savedPrunedThrough = JSON.parse(params[1])
         return { rows: [], rowCount: 1 }
       }
-      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WHERE ts < $1')) {
+      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WHERE ts < $1 LIMIT')) {
         const n = debugAgeCounts[debugAgeIdx] ?? 0
         debugAgeIdx += 1
         return { rows: [], rowCount: n }
@@ -955,11 +1047,13 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
       if (sql.includes('SUM(OCTET_LENGTH(record_json)) OVER')) {
         debugSizeScanCalls += 1
         assert.equal(params[0], 3000)
-        return { rows: [{ cutoff_ts: '2026-11-27T08:00:00.000Z' }] }
+        assert.match(sql, /cutoff_request_id/)
+        return { rows: [{ cutoff_ts: '2026-11-27T08:00:00.000Z', cutoff_request_id: 'req_cutoff_a' }] }
       }
-      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WHERE ts <= $1')) {
+      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('ts = $1 AND request_id <= $2')) {
         assert.equal(params[0], '2026-11-27T08:00:00.000Z')
-        assert.equal(params[1], 5000)
+        assert.equal(params[1], 'req_cutoff_a')
+        assert.equal(params[2], 5000)
         const n = debugSizeBatchCounts[debugSizeDelIdx] ?? 0
         debugSizeDelIdx += 1
         return { rows: [], rowCount: n }
@@ -1029,6 +1123,53 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   const monoRes = await runRetentionCleanupAsync(monoPool, { retainDays: 7, now, advisoryLock: false })
   assert.equal(monoRes.usage_logs, 1)
   assert.equal(updatedSettings, false)
+
+  // 4. Composite (ts, request_id) cutoff model test: 3 same-timestamp rows (a/b/c, 100B each, budget 200B)
+  // must delete only `a` and keep `b`/`c` (prevents regressing to ts-only `WHERE ts <= $1`).
+  const sameTsRows = [
+    { request_id: 'a', ts: '2026-11-28T10:00:00.000Z', bytes: 100 },
+    { request_id: 'b', ts: '2026-11-28T10:00:00.000Z', bytes: 100 },
+    { request_id: 'c', ts: '2026-11-28T10:00:00.000Z', bytes: 100 },
+  ]
+  const sameTsPool = createMockPool((sql, params = []) => {
+    if (sql.includes('SUM(OCTET_LENGTH(record_json)) OVER')) {
+      assert.match(sql, /SELECT ts AS cutoff_ts, request_id AS cutoff_request_id/)
+      const sorted = [...sameTsRows].sort((x, y) =>
+        x.ts !== y.ts ? (x.ts < y.ts ? 1 : -1) : x.request_id < y.request_id ? 1 : -1,
+      )
+      let cum = 0
+      const over = []
+      for (const r of sorted) {
+        cum += r.bytes
+        if (cum > params[0]) over.push(r)
+      }
+      return {
+        rows: over.length ? [{ cutoff_ts: over[0].ts, cutoff_request_id: over[0].request_id }] : [],
+      }
+    }
+    if (sql.includes('DELETE FROM request_log_debug') && sql.includes('ts = $1 AND request_id <= $2')) {
+      const [cTs, cId, lim] = params
+      let removed = 0
+      for (let i = sameTsRows.length - 1; i >= 0 && removed < lim; i -= 1) {
+        const r = sameTsRows[i]
+        if (r.ts < cTs || (r.ts === cTs && r.request_id <= cId)) {
+          sameTsRows.splice(i, 1)
+          removed += 1
+        }
+      }
+      return { rows: [], rowCount: removed }
+    }
+    return { rows: [], rowCount: 0 }
+  })
+  const sameTsClean = await runRetentionCleanupAsync(sameTsPool, {
+    retainDays: 7,
+    debugRetainDays: 3,
+    maxBytes: 200,
+    now,
+    advisoryLock: false,
+  })
+  assert.equal(sameTsClean.debug_by_size, 1)
+  assert.deepEqual(sameTsRows.map((r) => r.request_id).sort(), ['b', 'c'])
 })
 
 test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and runRetentionCleanupAsync', {
@@ -1178,6 +1319,34 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
     assert.equal(clean.request_attempts, 1)
     const remainingAttempts = (await pool.query('SELECT request_id FROM request_attempts')).rows
     assert.deepEqual(remainingAttempts, [{ request_id: 'req_new_1' }])
+
+    // Verify maxBytes window trim on real PG18 preserves same-timestamp rows within budget
+    // (`a`/`b`/`c` share identical `ts`, 100 bytes each, budget 200 bytes -> deletes only `a` + older rows)
+    const sameTs = '2026-11-28T11:30:00.000Z'
+    const pad100 = (tag) => JSON.stringify({ tag, pad: 'x'.repeat(100 - JSON.stringify({ tag, pad: '' }).length) })
+    for (const id of ['same_ts_a', 'same_ts_b', 'same_ts_c']) {
+      const payload = pad100(id)
+      assert.equal(Buffer.byteLength(payload), 100)
+      await pool.query('INSERT INTO request_log_debug (request_id, ts, record_json) VALUES ($1, $2, $3)', [
+        id,
+        sameTs,
+        payload,
+      ])
+    }
+    const trimClean = await runRetentionCleanupAsync(pool, {
+      retainDays: 7,
+      debugRetainDays: 3,
+      maxBytes: 200,
+      batchSize: 1,
+      now: Date.parse('2026-11-28T12:00:00.000Z'),
+    })
+    assert.equal(trimClean.debug_by_size, 2, 'must delete same_ts_a and older req_new_1 without over-deleting b/c')
+    const remainingDebug = (await pool.query('SELECT request_id FROM request_log_debug ORDER BY request_id')).rows
+    assert.deepEqual(
+      remainingDebug,
+      [{ request_id: 'same_ts_b' }, { request_id: 'same_ts_c' }],
+      'same-timestamp rows within maxBytes budget must be preserved by composite (ts, request_id) cutoff',
+    )
 
     const arch = (await pool.query('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'))
       .rows

@@ -1142,11 +1142,12 @@ test('cleanup removes rows older than retainDays', () => {
   assert.equal(store.getDebug('rid-old'), null)
 })
 
-test('jsonl mirror writes legacy format asynchronously and creates directory once', async () => {
+test('jsonl mirror writes legacy format asynchronously, creates directory once, drains on close, and bounds queue', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   const store = new RequestLogStore({ dataDir: dir, mode: 'normal', jsonlMirror: true })
   let mkdirCalls = 0
   const origMkdir = fs.promises.mkdir
+  const origAppend = fs.promises.appendFile
   fs.promises.mkdir = async (...args) => {
     mkdirCalls += 1
     return origMkdir.apply(fs.promises, args)
@@ -1154,7 +1155,7 @@ test('jsonl mirror writes legacy format asynchronously and creates directory onc
   try {
     logOne(store, { model: 'mm' })
     logOne(store, { model: 'mm-2' })
-    await store._jsonlWriteChain
+    await store.flushJsonl()
     const day = new Date().toISOString().slice(0, 10)
     const file = path.join(dir, 'request-logs', `${day}.jsonl`)
     assert.ok(fs.existsSync(file))
@@ -1163,8 +1164,55 @@ test('jsonl mirror writes legacy format asynchronously and creates directory onc
     assert.equal(JSON.parse(lines[0]).model, 'mm')
     assert.equal(JSON.parse(lines[1]).model, 'mm-2')
     assert.equal(mkdirCalls, 1, 'jsonl mirror must create directory only once')
+
+    // Shutdown teardown drain + bounded queue under slow filesystem:
+    // Simulate a stalled appendFile when SIGTERM teardown calls store.close().
+    let releaseFirstAppend = null
+    const appendGate = new Promise((resolve) => {
+      releaseFirstAppend = resolve
+    })
+    let appendCount = 0
+    const boundedStore = new RequestLogStore({
+      dataDir: dir,
+      mode: 'normal',
+      jsonlMirror: true,
+      jsonlMaxPending: 3,
+    })
+    fs.promises.appendFile = async (...args) => {
+      appendCount += 1
+      if (appendCount === 1) await appendGate
+      return origAppend.apply(fs.promises, args)
+    }
+    try {
+      // First write enters in-flight append; next 3 fill queue; remaining 5 must be dropped (bounded)
+      for (let i = 1; i <= 9; i += 1) {
+        logOne(boundedStore, { model: `slow-${i}` })
+      }
+      assert.ok(
+        boundedStore._jsonlQueue.length <= 3,
+        `JSONL queue (${boundedStore._jsonlQueue.length}) must stay <= jsonlMaxPending (3)`,
+      )
+      assert.ok(boundedStore._jsonlDropped > 0, 'excess JSONL lines beyond maxPending must be dropped')
+
+      let closeFinished = false
+      const closePromise = boundedStore.close().then(() => {
+        closeFinished = true
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(closeFinished, false, 'store.close() must wait for pending JSONL writes before exit')
+
+      releaseFirstAppend()
+      await closePromise
+      assert.equal(closeFinished, true)
+      assert.equal(boundedStore._jsonlQueue.length, 0)
+      const allLines = fs.readFileSync(file, 'utf8').trim().split('\n')
+      assert.ok(allLines.length > 2, 'drained JSONL records must be written to disk before close resolves')
+    } finally {
+      boundedStore.db.close()
+    }
   } finally {
     fs.promises.mkdir = origMkdir
+    fs.promises.appendFile = origAppend
     store.db.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -1951,4 +1999,36 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
   assert.equal(cleanRes.request_attempts, 1)
   assert.equal(attempts.list('req-old-att').length, 0)
   assert.equal(attempts.list('req-fresh-att').length, 1)
+
+  // Cross-instance / post-flush continuation merge fallback: when parent row is already
+  // persisted in DB (not in local PgLogWriter queue), mergeToolContinuationInQueue returns
+  // false and RequestLogStore falls back to pgWriter.flush() + DB mergeToolContinuation.
+  const parentRow = logOne(store, { model: 'gemini-2.5-pro', status: 200 })
+  const baseDur = Number(store.repo.getByRequestId?.(parentRow.request_id)?.duration_ms ?? parentRow.duration_ms ?? 0)
+  let flushCalls = 0
+  const fakeWriter = {
+    stats: () => ({ closed: false, activeChannels: 0 }),
+    pending: () => 1,
+    mergeToolContinuationInQueue: () => false,
+    async flush() {
+      flushCalls += 1
+      return { queued: 0 }
+    },
+  }
+  store._pgLogWriter = fakeWriter
+  const contCtx = store.start(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: {},
+      socket: { remoteAddress: '127.0.0.1' },
+    },
+    { protocol: 'google.gemini', pathName: '/v1beta/models/gemini-2.5-pro:generateContent' },
+  )
+  contCtx.t0 = Date.now() - 75
+  store.finish(contCtx, { merge_into_request_id: parentRow.request_id })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(flushCalls, 1, 'parent missing from local queue must trigger flush barrier before DB merge')
+  const merged = store.db.prepare('SELECT duration_ms FROM usage_logs WHERE request_id = ?').get(parentRow.request_id)
+  assert.ok(Number(merged.duration_ms) >= baseDur + 50, 'DB fallback merge must add continuation duration')
 })

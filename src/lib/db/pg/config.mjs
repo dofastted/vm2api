@@ -228,5 +228,6 @@ export function resolveCacheConfig(env = process.env) {
     billingTtlMs: parseIntClamped(env.VM2API_BILLING_CACHE_TTL_MS, 300_000, 5_000, 3_600_000),
     dashboardTtlMs: parseIntClamped(env.VM2API_DASHBOARD_CACHE_TTL_MS, 15_000, 1_000, 300_000),
     schedulerTtlMs: parseIntClamped(env.VM2API_SCHEDULER_CACHE_TTL_MS, 10_000, 1_000, 120_000),
+    liveListCacheTtlMs: parseIntClamped(env.VM2API_LIVE_LIST_CACHE_TTL_MS, 1_000, 0, 10_000),
   }
 }

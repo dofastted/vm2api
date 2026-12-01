@@ -648,7 +648,8 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
   assert.equal(mockRedis.store.has('vm2api:live:sess:active'), false, 'must not write dead live:sess:active ZSET')
   assert.equal((await live.getActiveSessionCounts(['sess_clean'])).get('sess_clean'), 1)
 
-  // L6: finishRequest strips large non-list jev_state/advisor_usage/image_usage while keeping list columns
+  // L6: finishRequest preserves bounded jev_state for recent detail views while capping 64KB blobs
+  // and omitting non-view advisor_usage/image_usage payloads.
   await live.finishRequest('req_jev', {
     status: 200,
     duration_ms: 420,
@@ -658,15 +659,29 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
     advisor_usage: '[{"model":"haiku"}]',
     image_usage: '{"input_tokens":10}',
   })
+  await live.finishRequest('req_jev_short', {
+    status: 429,
+    duration_ms: 15,
+    model: 'claude-sonnet-4-6',
+    jev_state: '[user message 1]\nshort jev state',
+  })
   await live.flushPending()
   const storedRecentRaw = mockRedis.store.get('vm2api:live:recent:req:req_jev')?.value
   assert.ok(storedRecentRaw)
   const storedRecent = JSON.parse(storedRecentRaw)
   assert.equal(storedRecent.status, 200)
   assert.equal(storedRecent.model, 'claude-sonnet-4-6')
-  assert.equal(storedRecent.jev_state, undefined, 'jev_state must be stripped from recent bridge payload')
+  assert.ok(
+    typeof storedRecent.jev_state === 'string' &&
+      storedRecent.jev_state.endsWith('…[truncated]') &&
+      storedRecent.jev_state.length <= 4_120,
+    'oversized 64KB jev_state must be kept bounded instead of dropped or stored uncompressed at 64KB',
+  )
   assert.equal(storedRecent.advisor_usage, undefined)
   assert.equal(storedRecent.image_usage, undefined)
+
+  const shortRecent = JSON.parse(mockRedis.store.get('vm2api:live:recent:req:req_jev_short')?.value)
+  assert.equal(shortRecent.jev_state, '[user message 1]\nshort jev state', 'normal jev_state must stay intact')
 
   // L9: concurrent calls single-flight into 1 Redis read, repeated calls within 1s reuse cached result,
   // and ZREMRANGEBYSCORE is throttled to readPruneIntervalMs (5s) even after 1s cache expiry.
@@ -677,29 +692,55 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
     live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 100 }),
     live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 100 }),
   ])
-  assert.equal(r1.length, 1)
-  assert.equal(r2.length, 1)
-  assert.equal(r3.length, 1)
+  assert.equal(r1.length, 2)
+  assert.equal(r2.length, 2)
+  assert.equal(r3.length, 2)
   assert.equal(mockRedis.pipelineExecCount, pipeBefore + 1, 'concurrent listLiveAndRecent must single-flight')
   assert.equal(mockRedis.zremrangebyscoreCount, zremBefore + 2, 'first read prunes inflight + recent once')
 
   // Within 1s cache TTL: 0 additional Redis pipelines
   const r4 = await live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 500 })
-  assert.equal(r4.length, 1)
+  assert.equal(r4.length, 2)
   assert.equal(mockRedis.pipelineExecCount, pipeBefore + 1, 'call within 1s must hit short list cache')
 
   // After 1s TTL (t0 + 1500) but before 5s readPruneIntervalMs: fetches Redis but skips ZREMRANGEBYSCORE
   const r5 = await live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 1500 })
-  assert.equal(r5.length, 1)
+  assert.equal(r5.length, 2)
   assert.equal(mockRedis.pipelineExecCount, pipeBefore + 2)
   assert.equal(mockRedis.zremrangebyscoreCount, zremBefore + 2, 'ZREMRANGEBYSCORE must be throttled within 5s')
 
-  // L2: _pruneLocalInflight breaks immediately upon first non-expired item (O(expired), not O(N))
+  // Deployment knob (VM2API_LIVE_LIST_CACHE_TTL_MS=0): cross-instance instance B sees instance A's
+  // finish immediately with 0ms cache staleness while keeping single-flight protection.
+  const { resolveCacheConfig } = await import('../../src/lib/db/pg/config.mjs')
+  assert.equal(resolveCacheConfig({ VM2API_LIVE_LIST_CACHE_TTL_MS: '0' }).liveListCacheTtlMs, 0)
+  assert.equal(resolveCacheConfig({}).liveListCacheTtlMs, 1_000)
+  const liveB = new LiveLogCache(client, {
+    reqTtlMs: 300_000,
+    recentTtlMs: 15_000,
+    listCacheTtlMs: 0,
+    readPruneIntervalMs: 5_000,
+  })
+  await live.startRequest('req_cross_inst', { started_at: t0 + 2_000, model: 'claude-sonnet-4-6' })
+  await live.flushPending()
+  const beforeFinishB = await liveB.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 2_100 })
+  assert.equal(beforeFinishB.find((x) => x.request_id === 'req_cross_inst')?.in_flight, true)
+  await live.finishRequest('req_cross_inst', { status: 200, completed_at: t0 + 2_150 })
+  await live.flushPending()
+  const afterFinishB = await liveB.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 2_200 })
+  assert.equal(
+    afterFinishB.find((x) => x.request_id === 'req_cross_inst')?.in_flight,
+    false,
+    'listCacheTtlMs=0 must reflect cross-instance completion immediately without 1s lag',
+  )
+  liveB.clearLocal()
+
+  // L2: _pruneLocalInflight breaks immediately upon first non-expired item when monotonic (O(expired)),
+  // AND falls back to full scan when out-of-order started_at or wall-clock step-back occurs.
   live.clearLocal()
   const base = Date.now()
   await live.startRequest('exp_1', { started_at: base - 10_000, session_id: 's_exp' })
   await live.startRequest('live_1', { started_at: base - 1_000, session_id: 's_live' })
-  // Inject a sentinel entry after `live_1` with an artificially old timestamp to prove early break stops at `live_1`
+  // Inject a sentinel entry after `live_1` directly into the Map to prove monotonic fast-path stops at `live_1`
   live._localInflight.set('sentinel_after_live', { request_id: 'sentinel_after_live', started_at: base - 50_000 })
   live._pruneLocalInflight(5_000, base)
   assert.equal(live._localInflight.has('exp_1'), false, 'expired head entry must be pruned')
@@ -707,10 +748,22 @@ test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, 
   assert.equal(
     live._localInflight.has('sentinel_after_live'),
     true,
-    '_pruneLocalInflight must break on first started >= cutoff instead of scanning full Map',
+    '_pruneLocalInflight must break on first started >= cutoff when insertions are monotonic',
   )
   assert.equal(live._localSessionConc.has('s_exp'), false)
   assert.equal(live._localSessionConc.get('s_live'), 1)
+
+  // Out-of-order started_at / wall-clock step-back via startRequest: fresh first, then stale (now - 600s)
+  live.clearLocal()
+  const nowStep = Date.now()
+  await live.startRequest('fresh_first', { started_at: nowStep, session_id: 's_fresh' })
+  await live.startRequest('stale_second', { started_at: nowStep - 600_000, session_id: 's_stale' })
+  assert.equal(live._localInflight.size, 1, 'out-of-order expired entry must be pruned, not stranded behind fresh')
+  assert.equal(live._localInflight.has('fresh_first'), true)
+  assert.equal(live._localInflight.has('stale_second'), false)
+  assert.equal(live._localSessionConc.has('s_stale'), false, 'expired out-of-order session concurrency must be freed')
+  assert.equal(live._localSessionConc.get('s_fresh'), 1)
+  assert.equal(live._inflightOrderDirty, false, 'dirty flag must clear once remaining entries are monotonic again')
 
   live.clearLocal()
   await client.close()

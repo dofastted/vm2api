@@ -886,6 +886,32 @@ test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and av
   })
   await assert.rejects(failingRuntime.persistRoutingPatch({ sticky: { enabled: true } }))
   assert.deepEqual(routingConfig, snapshotBefore, 'failed disk persist must not half-mutate ctx.routingConfig')
+
+  // Production `setRoutingConfig` replacement branch (matches server.mjs:485) + queue recovery:
+  // when queued patch #1 rejects, queued patch #2 must still run and atomically replace liveRef.
+  const prodFile = path.join(root, 'routing-prod.json')
+  let liveRef = { sticky: { enabled: true }, logging: { mode: 'normal', retain_days: 7 } }
+  fs.writeFileSync(prodFile, JSON.stringify(liveRef))
+  const initialRef = liveRef
+  const prodRuntime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: prodFile,
+    getRoutingConfig: () => liveRef,
+    setRoutingConfig: (next) => {
+      liveRef = next
+    },
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const badPatch = prodRuntime.persistRoutingPatch({ logging: { mode: 'invalid_mode' } })
+  const goodPatch = prodRuntime.persistRoutingPatch({ sticky: { enabled: false } })
+  await assert.rejects(badPatch, /logging\.mode/)
+  await goodPatch
+  assert.notEqual(liveRef, initialRef, 'setRoutingConfig branch must replace liveRef with new snapshot')
+  assert.equal(liveRef.sticky.enabled, false, 'patch #2 must succeed after patch #1 rejects')
+  assert.equal(liveRef.logging.mode, 'normal', 'rejected patch #1 must not leak into subsequent patch')
+  assert.equal(JSON.parse(fs.readFileSync(prodFile, 'utf8')).sticky.enabled, false)
 })
 
 test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine is postgres', async (t) => {

@@ -55,7 +55,7 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
   const scheduler = new SchedulerCache(client, { ttlMs: cfg.schedulerTtlMs, pgPool })
   const dashboard = new DashboardCache(client, { ttlMs: cfg.dashboardTtlMs })
   const entity = new EntityCache(client)
-  const liveLogs = new LiveLogCache(client)
+  const liveLogs = new LiveLogCache(client, { listCacheTtlMs: cfg.liveListCacheTtlMs })
 
   // Keep local domain caches & snapshots coherent when another instance broadcasts invalidation
   client.onInvalidate((payload) => {

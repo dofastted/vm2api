@@ -2132,6 +2132,11 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
     }
     try {
+      await requestLog?.close?.()
+    } catch (e) {
+      console.warn('[shutdown] request-log close failed', e?.message || e)
+    }
+    try {
       await closeCacheRuntime()
     } catch (e) {
       console.warn('[shutdown] cache runtime close failed', e?.message || e)

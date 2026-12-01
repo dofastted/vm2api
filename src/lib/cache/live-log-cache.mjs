@@ -38,9 +38,11 @@ const DEFAULT_HIGH_CONCURRENCY_THRESHOLD = 1_000
 const DEFAULT_HIGH_CONCURRENCY_SAMPLE_RATE = 10
 const MAX_FINISHED_GUARD = 32_768
 const MAX_LIST_CACHE_ENTRIES = 32
+const MAX_RECENT_JEV_STATE_CHARS = 4_096
 
-// List-view column whitelist for recent bridge payloads (explicitly omits large
-// non-list blobs such as `jev_state`, `advisor_usage`, and `image_usage`).
+// List-view column whitelist for recent bridge payloads (omits non-view blobs
+// such as `advisor_usage` and `image_usage`; `jev_state` is kept bounded below
+// so recent detail views never lose JEV context before PG flush completes).
 const RECENT_ENTRY_WHITELIST = [
   'id',
   'created_at',
@@ -242,6 +244,12 @@ function formatRecentEntry(raw) {
   for (const key of RECENT_ENTRY_WHITELIST) {
     if (raw[key] !== undefined) out[key] = raw[key]
   }
+  if (typeof raw.jev_state === 'string' && raw.jev_state.length > 0) {
+    out.jev_state =
+      raw.jev_state.length > MAX_RECENT_JEV_STATE_CHARS
+        ? `${raw.jev_state.slice(0, MAX_RECENT_JEV_STATE_CHARS)}…[truncated]`
+        : raw.jev_state
+  }
   return out
 }
 
@@ -293,6 +301,8 @@ export class LiveLogCache {
 
     /** In-flight requests started by this process (also serves as bounded local fallback). */
     this._localInflight = new Map() // requestId -> normalized entry
+    this._lastInflightStartedAt = -Infinity
+    this._inflightOrderDirty = false
     /** Completed recent requests for fallback when Redis is unavailable. */
     this._localRecent = new Map() // requestId -> { entry, completedAt }
     /** Local session concurrency counts for fallback. */
@@ -361,13 +371,33 @@ export class LiveLogCache {
 
   _pruneLocalInflight(maxAgeMs = this.reqTtlMs, now = Date.now()) {
     const cutoff = now - maxAgeMs
-    // Map insertion order follows `started_at` (startRequest deletes+sets at tail,
-    // updatePhase mutates in place), so break on the first non-expired entry: O(expired).
-    for (const [id, entry] of this._localInflight) {
-      const started = Number(entry.started_at) || 0
-      if (started >= cutoff) break
-      this._localInflight.delete(id)
-      if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
+    if (!this._inflightOrderDirty) {
+      // Map insertion order follows monotonic `started_at`, so break on the first
+      // non-expired entry: O(expired).
+      for (const [id, entry] of this._localInflight) {
+        const started = Number(entry.started_at) || 0
+        if (started >= cutoff) break
+        this._localInflight.delete(id)
+        if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
+      }
+    } else {
+      // Out-of-order `started_at` or wall-clock step-back detected: scan full Map
+      // so expired entries behind fresher ones are never stranded, and reset the
+      // dirty flag once remaining entries are monotonic again.
+      let prevStarted = -Infinity
+      let stillDirty = false
+      for (const [id, entry] of this._localInflight) {
+        const started = Number(entry.started_at) || 0
+        if (started < cutoff) {
+          this._localInflight.delete(id)
+          if (entry._sessionKey) this._decrLocalSessionConc(entry._sessionKey)
+          continue
+        }
+        if (started < prevStarted) stillDirty = true
+        else prevStarted = started
+      }
+      this._inflightOrderDirty = stillDirty
+      this._lastInflightStartedAt = prevStarted
     }
     while (this._localInflight.size > this.maxLocalInflight) {
       const oldest = this._localInflight.keys().next().value
@@ -375,6 +405,10 @@ export class LiveLogCache {
       const evicted = this._localInflight.get(oldest)
       this._localInflight.delete(oldest)
       if (evicted?._sessionKey) this._decrLocalSessionConc(evicted._sessionKey)
+    }
+    if (this._localInflight.size === 0) {
+      this._inflightOrderDirty = false
+      this._lastInflightStartedAt = -Infinity
     }
   }
 
@@ -639,6 +673,11 @@ export class LiveLogCache {
 
     // Track locally (used for coalescing + Fail-Open fallback)
     const existedLocally = this._localInflight.has(id)
+    if (startedAt < this._lastInflightStartedAt) {
+      this._inflightOrderDirty = true
+    } else {
+      this._lastInflightStartedAt = startedAt
+    }
     this._localInflight.delete(id)
     this._localInflight.set(id, stored)
     if (sessionKey && !existedLocally) {
@@ -1117,6 +1156,8 @@ export class LiveLogCache {
     this._clearFlushTimer()
     this._pendingOps.clear()
     this._localInflight.clear()
+    this._lastInflightStartedAt = -Infinity
+    this._inflightOrderDirty = false
     this._localRecent.clear()
     this._localSessionConc.clear()
     this._finishedGuard.clear()

@@ -55,6 +55,8 @@ export const LOGGING_MAX_MB_MAX = 102400
 const DEFAULT_RETAIN_DAYS = 7
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
 const DEFAULT_MAX_MB = 2048
+const DEFAULT_JSONL_MAX_PENDING = 10_000
+const JSONL_BATCH_LINES = 256
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000
 const PG_TOTAL_ROWS_CACHE_TTL_MS = 30_000
 const SQLITE_TOTAL_ROWS_CACHE_TTL_MS = 5_000
@@ -658,6 +660,7 @@ export class RequestLogStore {
     debugRetainDays = Number(process.env.KIN_REQUEST_LOG_DEBUG_RETAIN_DAYS || DEFAULT_DEBUG_RETAIN_DAYS),
     maxMb = Number(process.env.KIN_REQUEST_LOG_MAX_MB || DEFAULT_MAX_MB),
     jsonlMirror = process.env.KIN_REQUEST_LOG_JSONL === '1',
+    jsonlMaxPending = DEFAULT_JSONL_MAX_PENDING,
     cache = null,
     pgLogWriter = null,
     pgPool = null,
@@ -690,7 +693,14 @@ export class RequestLogStore {
     this._cleanupTimer = null
     this._cleanupInFlight = null
     this._jsonlDirReady = false
-    this._jsonlWriteChain = Promise.resolve()
+    this._jsonlMaxPending = Math.max(1, Math.trunc(Number(jsonlMaxPending) || DEFAULT_JSONL_MAX_PENDING))
+    this._jsonlQueue = []
+    this._jsonlDrainPromise = null
+    this._jsonlDropped = 0
+  }
+
+  get _jsonlWriteChain() {
+    return this._jsonlDrainPromise || Promise.resolve()
   }
 
   _getCache() {
@@ -1431,28 +1441,67 @@ export class RequestLogStore {
     return summary
   }
 
-  /** Optional legacy JSONL mirror for external log collectors (async, creates directory once). */
+  /** Optional legacy JSONL mirror for external log collectors (bounded async queue, creates directory once). */
   _appendJsonl(summary) {
     let line
     try {
       line = JSON.stringify(summary) + '\n'
     } catch {
-      return
+      return Promise.resolve()
+    }
+    if (this._jsonlQueue.length >= this._jsonlMaxPending) {
+      this._jsonlDropped += 1
+      return this._ensureJsonlDrain()
     }
     const file = path.join(this.root, `${dayKey()}.jsonl`)
-    const task = this._jsonlWriteChain.then(async () => {
+    this._jsonlQueue.push({ file, line })
+    return this._ensureJsonlDrain()
+  }
+
+  _ensureJsonlDrain() {
+    if (this._jsonlDrainPromise) return this._jsonlDrainPromise
+    if (this._jsonlQueue.length === 0) return Promise.resolve()
+    const task = this._drainJsonlQueue().finally(() => {
+      if (this._jsonlDrainPromise === task) this._jsonlDrainPromise = null
+      if (this._jsonlQueue.length > 0) this._ensureJsonlDrain()
+    })
+    this._jsonlDrainPromise = task
+    return task
+  }
+
+  async _drainJsonlQueue() {
+    while (this._jsonlQueue.length > 0) {
+      const targetFile = this._jsonlQueue[0].file
+      let take = 1
+      while (take < JSONL_BATCH_LINES && take < this._jsonlQueue.length && this._jsonlQueue[take].file === targetFile) {
+        take += 1
+      }
+      const batch = this._jsonlQueue.splice(0, take)
+      const payload = batch.length === 1 ? batch[0].line : batch.map((item) => item.line).join('')
       try {
         if (!this._jsonlDirReady) {
           await fs.promises.mkdir(this.root, { recursive: true })
           this._jsonlDirReady = true
         }
-        await fs.promises.appendFile(file, line, { mode: 0o600 })
+        await fs.promises.appendFile(targetFile, payload, { mode: 0o600 })
       } catch {
         this._jsonlDirReady = false
       }
-    })
-    this._jsonlWriteChain = task
-    return task
+    }
+  }
+
+  /** Wait for all queued asynchronous JSONL mirror writes to flush to disk. */
+  async flushJsonl() {
+    while (this._jsonlDrainPromise || this._jsonlQueue.length > 0) {
+      await this._ensureJsonlDrain()
+    }
+    return { pending: this._jsonlQueue.length, dropped: this._jsonlDropped }
+  }
+
+  /** Graceful shutdown helper: stop retention scheduler and drain pending JSONL mirror writes. */
+  async close() {
+    this.stopCleanupScheduler()
+    await this.flushJsonl()
   }
 
   _mutedExclude(opts = {}) {

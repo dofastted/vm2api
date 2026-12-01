@@ -523,7 +523,7 @@ test('listBatchAsync enforces strict tenant isolation, filter matching, and page
     phase: 'routing',
     attempt_count: 2,
   })
-  // Add a recent completed error for u1 (not in DB yet)
+  // Add a recent completed error for u1 (not in DB yet, including jev_state read by detail view)
   await cache.liveLogs.finishRequest('req-recent-err-u1', {
     id: 'log_recent_err',
     request_id: 'req-recent-err-u1',
@@ -538,6 +538,7 @@ test('listBatchAsync enforces strict tenant isolation, filter matching, and page
     path: '/v1/messages',
     status: 504,
     error_code: 'upstream_timeout',
+    jev_state: '[user message 1]\nrecent jev context',
     duration_ms: 1200,
     attempt_count: 2,
   })
@@ -551,6 +552,11 @@ test('listBatchAsync enforces strict tenant isolation, filter matching, and page
     ['req-recent-err-u1', 'req-live-u1', 'req-db-2', 'req-db-1'],
   )
   assert.ok(u1Page.logs.every((r) => r.userId === 'u1'))
+  assert.equal(
+    u1Page.logs[0].jevState,
+    '[user message 1]\nrecent jev context',
+    'unflushed recent row must preserve jevState for UsageLogsView detail inspection',
+  )
 
   // Defense-in-depth: even if a buggy/mock liveLogs returned cross-tenant entries, view still strips them.
   const leakyCache = {

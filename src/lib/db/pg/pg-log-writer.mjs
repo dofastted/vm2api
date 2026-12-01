@@ -13,7 +13,9 @@
  *   (controlled by `VM2API_LOG_SYNC_COMMIT=on|off`, default `off`, auto-compatible with
  *   mock `pool.query`-only test pools)
  * - Automatic per-row fallback on batch SQL failure (poison-row isolation)
- * - Non-dropping soft-limit overflow backpressure (urgent flush bounded strictly to `concurrency`)
+ * - Hard-bounded overflow backpressure (synchronously dispatches idle channels up to
+ *   `concurrency`, sheds low-value debug rows first, and drops excess rows once full so
+ *   queued memory stays strictly <= `maxPending`)
  * - Graceful shutdown drain barrier (`flush()` / `close()`) awaiting all active channels
  * - Async `ctid`-batched retention cleanup (`runRetentionCleanupAsync`) preserving
  *   exact `account_lifetime_usage_archive`, `usage_logs_pruned_through`, `request_log_debug`
@@ -648,6 +650,7 @@ export class PgLogWriter {
     this._activeChannels = new Set()
     this._closing = false
     this._closed = false
+    this._lastOverflowWarnAt = 0
 
     this._stats = {
       enqueued: 0,
@@ -768,20 +771,51 @@ export class PgLogWriter {
     return true
   }
 
+  _warnOverflowDrop(table) {
+    const now = Date.now()
+    if (now - this._lastOverflowWarnAt < 5_000) return
+    this._lastOverflowWarnAt = now
+    this._reportError(new Error(`PgLogWriter queue full (maxPending=${this.maxPending}), dropping ${table} row`), {
+      table,
+      phase: 'overflow_drop',
+      queued: this.pending(),
+      maxPending: this.maxPending,
+    })
+  }
+
   _enqueueItem(table, item) {
     if (this._closed) {
       this._stats.dropped += 1
       return false
     }
-    this._stats.enqueued += 1
 
-    // Soft-limit backpressure: never silently drop logs and never spawn unbounded
-    // direct DB connections under PG slowness; count overflow and wake batched channels.
+    // Hard-bounded backpressure: when buffered items hit `maxPending`, synchronously
+    // dispatch idle writer channels first so normal bursts drain without dropping.
+    // If all channels are busy (PG stalled) and the buffer remains full, shed low-value
+    // debug rows first and reject overflow rows so queued memory stays <= maxPending.
     const overflowing = this.pending() >= this.maxPending
     if (overflowing) {
+      this._dispatchFlushChannels()
       this._stats.overflowDirect += 1
+      if (this.pending() >= this.maxPending) {
+        if (table === 'request_log_debug') {
+          this._stats.dropped += 1
+          this._warnOverflowDrop(table)
+          return false
+        }
+        if (this._debugQueue.length > 0) {
+          this._debugQueue.shift()
+          this._stats.dropped += 1
+          this._warnOverflowDrop('request_log_debug')
+        } else {
+          this._stats.dropped += 1
+          this._warnOverflowDrop(table)
+          return false
+        }
+      }
     }
 
+    this._stats.enqueued += 1
     if (table === 'usage_logs') this._usageQueue.push(item)
     else if (table === 'request_attempts') this._attemptQueue.push(item)
     else this._debugQueue.push(item)
@@ -1471,20 +1505,29 @@ WHERE ctid IN (
 `
 
 const DEBUG_SIZE_CUTOFF_SQL = `
-SELECT MAX(ts) AS cutoff_ts
+SELECT ts AS cutoff_ts, request_id AS cutoff_request_id
 FROM (
   SELECT
     ts,
-    SUM(OCTET_LENGTH(record_json)) OVER (ORDER BY ts DESC, request_id DESC) AS cum_bytes
+    request_id,
+    SUM(OCTET_LENGTH(record_json)) OVER (
+      ORDER BY ts DESC, request_id DESC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cum_bytes
   FROM request_log_debug
 ) ranked
 WHERE cum_bytes > $1
+ORDER BY ts DESC, request_id DESC
+LIMIT 1
 `
 
-const CTID_DELETE_DEBUG_UP_TO_TS_SQL = `
+const CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL = `
 DELETE FROM request_log_debug
 WHERE ctid IN (
-  SELECT ctid FROM request_log_debug WHERE ts <= $1 LIMIT $2
+  SELECT ctid
+  FROM request_log_debug
+  WHERE ts < $1 OR (ts = $1 AND request_id <= $2)
+  LIMIT $3
 )
 `
 
@@ -1588,10 +1631,12 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
     let debugBySize = 0
     if (cfg.maxBytes > 0) {
       const cutoffRes = await runner.query(DEBUG_SIZE_CUTOFF_SQL, [cfg.maxBytes])
-      const cutoffTs = cutoffRes.rows?.[0]?.cutoff_ts ?? null
-      if (cutoffTs != null && cutoffTs !== '') {
+      const cutoffRow = cutoffRes.rows?.[0] || null
+      const cutoffTs = cutoffRow?.cutoff_ts ?? null
+      const cutoffReqId = cutoffRow?.cutoff_request_id ?? null
+      if (cutoffTs != null && cutoffTs !== '' && cutoffReqId != null && cutoffReqId !== '') {
         for (let i = 0; i < cfg.maxBatches; i += 1) {
-          const delRes = await runner.query(CTID_DELETE_DEBUG_UP_TO_TS_SQL, [cutoffTs, cfg.batchSize])
+          const delRes = await runner.query(CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL, [cutoffTs, cutoffReqId, cfg.batchSize])
           const n = Number(delRes.rowCount ?? 0)
           if (n <= 0) break
           debugBySize += n
