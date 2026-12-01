@@ -558,7 +558,7 @@ test('persistRoutingPatch stores captcha solver secrets privately and preserves 
       client_key: 'fixture-secret',
     })
     assert.equal(fs.statSync(routingFile).mode & 0o777, 0o600)
-    const view = buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+    const view = await buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
     assert.deepEqual(view.data.oauth.captcha_solver, {
       base_url: 'https://solver.example/api',
       client_key: '',
@@ -567,6 +567,11 @@ test('persistRoutingPatch stores captcha solver secrets privately and preserves 
     assert.equal(JSON.stringify(view).includes('fixture-secret'), false)
 
     await runtime.persistRoutingPatch({ sticky: { session_ttl_seconds: 120 } })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: 'fixture-secret',
+    })
     await runtime.persistRoutingPatch({
       oauth: {
         captcha_solver: {
