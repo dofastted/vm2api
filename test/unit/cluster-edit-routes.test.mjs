@@ -116,3 +116,27 @@ test('node edit and probe cannot bypass panel admin permissions', async () => {
     }
   }
 })
+
+test('malformed container encoding returns 400 and malformed upgrade URL is ignored safely', async () => {
+  const routes = createClusterRoutes({
+    manager: {
+      docker: () => assert.fail('invalid container id reached docker'),
+      consumeShellTicket: () => false,
+    },
+    readBody,
+    json(res, status, body) {
+      res.status = status
+      res.body = body
+    },
+    ok: (data) => ({ ok: true, data }),
+  })
+  const res = {}
+  await routes.handle(
+    { method: 'DELETE' },
+    res,
+    new URL('/api/panel/cluster/nodes/node-a/docker/containers/%E0%A4%A', 'http://localhost'),
+  )
+  assert.equal(res.status, 400)
+  assert.equal(res.body.error.code, 'invalid_container')
+  assert.equal(routes.handleUpgrade({ url: 'http://[' }, { destroy() {} }, Buffer.alloc(0)), false)
+})

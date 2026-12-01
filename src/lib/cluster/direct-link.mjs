@@ -121,6 +121,7 @@ export function dialGate({
       else rejectConn(err)
     }
     const timer = setTimeout(() => fail(gateError('gate_unreachable', 'gate timeout')), timeoutMs)
+    timer.unref?.()
     const onData = (chunk) => {
       buf = Buffer.concat([buf, chunk])
       const nl = buf.indexOf(10)
