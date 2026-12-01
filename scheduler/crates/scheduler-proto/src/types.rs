@@ -127,6 +127,7 @@ pub enum SystemPromptMode {
     #[default]
     Passthrough,
     InheritGlobal,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]

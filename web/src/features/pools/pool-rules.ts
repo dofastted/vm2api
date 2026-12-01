@@ -870,9 +870,11 @@ export function formatExplainSummary(
 
   let promptLabel = '原样透传（无注入）'
   if (resp.prompt_policy?.mode) {
+    const mode = resp.prompt_policy.mode
     const m =
-      SYSTEM_PROMPT_MODE_LABELS[resp.prompt_policy.mode] ||
-      resp.prompt_policy.mode
+      mode === 'custom'
+        ? '自定义模板（全局）'
+        : SYSTEM_PROMPT_MODE_LABELS[mode] || mode
     promptLabel =
       resp.prompt_policy.applies === false
         ? `${m}（当前节点非 Anthropic，恒透传）`
