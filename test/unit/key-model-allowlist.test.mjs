@@ -212,7 +212,7 @@ function harness({ body, routing = {}, rules = [] } = {}) {
       release() {},
     },
     apiScheduler: {
-      pick(model) {
+      matchEndpoints(model) {
         seen.picks.push(model)
         return { ok: false, code: 'model_not_found', message: 'stop here' }
       },

@@ -1,3 +1,4 @@
+import { vmMatchesOwnerScope } from '../../src/lib/admin/resource-owner.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-hours.mjs'
 import { codexSlotAllowsModel } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { openAIAccountHold } from '../../src/lib/pool/openai-account-runtime.mjs'
@@ -316,6 +317,14 @@ export function createMockSchedulerRuntime({
       }
       const scoped = modelMatched.filter((v) => {
         const key = `codex_vm:${v.id}`
+        if (params.ownerScope && !vmMatchesOwnerScope(v, params.ownerScope)) return false
+        if (
+          params.poolAccess?.legacy === false &&
+          Array.isArray(params.poolAccess.allowedVmIds) &&
+          !params.poolAccess.allowedVmIds.includes(v.id)
+        ) {
+          return false
+        }
         if (allowedSet && !allowedSet.has(key) && !allowedSet.has(v.id)) return false
         if (excluded.has(key) || excluded.has(v.id)) return false
         if (unschedulableNodes.has(key)) return false

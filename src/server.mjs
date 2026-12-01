@@ -1507,6 +1507,10 @@ const { handleAgentSessions } = createHandleAgentSessions({
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   getRoutingConfig: () => routingConfig,
   getPoolScheduler: () => poolScheduler,
+  getSchedulerRuntime: () => schedulerRuntime,
+  get schedulerRuntime() {
+    return schedulerRuntime
+  },
   get groupsRepo() {
     return groupsRepo
   },
@@ -2498,6 +2502,10 @@ const server = http.createServer(async (req, res) => {
         accountQuota,
         projectRoot: cfg.paths.project,
         getPoolScheduler: () => poolScheduler,
+        getSchedulerRuntime: () => schedulerRuntime,
+        get schedulerRuntime() {
+          return schedulerRuntime
+        },
       })
     }
     if (req.method === 'GET' && KEY_SELF_PATHS.has(p)) {

@@ -61,7 +61,7 @@ import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini
 import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
 import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
-import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
+import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
@@ -522,19 +522,6 @@ function normalizeEndpointProtocol(ep) {
   if (proto === 'gemini') return 'google'
   if (proto === 'anthropic' || proto === 'openai' || proto === 'google') return proto
   return proto || 'anthropic'
-}
-
-function endpointHasReadyKey(ep, now = Date.now()) {
-  const entries = Array.isArray(ep?.api_key_entries) ? ep.api_key_entries : null
-  if (!entries) return true
-  if (entries.length === 0) return Boolean(ep?.api_key)
-  return entries.some((k) => {
-    if (!k || k.disabled) return false
-    if (ep.disable_cooling) return true
-    if (!k.cooldown_until) return true
-    const until = Date.parse(k.cooldown_until)
-    return !Number.isFinite(until) || until <= now
-  })
 }
 
 function endpointServesModelLocal(ep, model) {
@@ -2426,23 +2413,8 @@ export class SchedulerRuntime {
 
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
-      const node_id = String(ep?.id || '').trim()
-      if (!node_id) continue
-      const node_key = formatNodeKey('api_endpoint', node_id)
-      const disabled = Boolean(ep?.disabled)
-      const hasKey = endpointHasReadyKey(ep, now)
-      const schedulable = !disabled && hasKey
-      const unschedReason = disabled ? 'disabled' : !hasKey ? 'no_ready_api_key' : null
-      updates.push({
-        node_key,
-        schedulable,
-        unschedulable_reason: unschedReason,
-        active_hours_ok: true,
-        host_memory_pressure: false,
-        proxy_ready: true,
-        crag_license_ok: true,
-        external_in_flight: 0,
-      })
+      const upd = buildApiEndpointTelemetryUpdate(ep, now)
+      if (upd) updates.push(upd)
     }
 
     return updates

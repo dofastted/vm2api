@@ -340,6 +340,7 @@ function applyApiKeyCooldown({ store, scheduler, picked, retryAfter = 30 } = {})
   if (typeof scheduler?.reload === 'function' && typeof store?.listRaw === 'function') {
     scheduler.reload(store.listRaw())
   }
+  scheduler?.notifyEndpointHealth?.(picked.endpoint.id)
 }
 
 function mappedOpenAIResponsesFailure(resultBase, event, committed, extras = {}) {
@@ -385,14 +386,16 @@ export async function runApiInference({
   redactionSession = '',
 } = {}) {
   const requestedModel = convertedBody?.model || inbound?.model || ''
-  const picked = selected || scheduler.pick(requestedModel)
-  if (!picked.ok) {
+  const picked = selected
+  if (!picked || !picked.ok) {
+    const code = picked?.code || 'scheduler_unavailable'
+    const message = picked?.message || 'Rust scheduler selection is required for API inference'
     return {
       ok: false,
-      status: picked.code === 'model_not_found' ? 404 : 503,
+      status: code === 'model_not_found' ? 404 : 503,
       via: 'api-kernel',
-      body: { type: 'error', error: { type: 'api_error', code: picked.code, message: picked.message } },
-      terminalState: 'exhausted',
+      body: { type: 'error', error: { type: 'api_error', code, message } },
+      terminalState: picked?.code ? 'exhausted' : 'scheduler_unavailable',
     }
   }
 
