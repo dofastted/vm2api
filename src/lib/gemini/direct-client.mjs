@@ -849,6 +849,21 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
 }
 
 /**
+ * CRAGGemini reports the `prompt_part_too_long` byte bounds as top-level `limit` / `actual`
+ * (raw envelope) or inside a nested `error` object. Only a safe-integer pair is trusted.
+ */
+function promptPartBounds(payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const nested = obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error) ? obj.error : {}
+  for (const src of [obj, nested]) {
+    if (Number.isSafeInteger(src.limit) && Number.isSafeInteger(src.actual)) {
+      return { limit: src.limit, actual: src.actual }
+    }
+  }
+  return null
+}
+
+/**
  * Map a CRAGGemini kernel JSON error response identically to
  * `scripts/gemini_host_native.py::_map_worker_error`.
  */
@@ -874,6 +889,10 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
+    if (code === 'prompt_part_too_long') {
+      const bounds = promptPartBounds(obj)
+      if (bounds) err.details = { reason: 'prompt_part_too_long', ...bounds }
+    }
     return err
   }
   const markNonRetryableRequestError = (err) => {

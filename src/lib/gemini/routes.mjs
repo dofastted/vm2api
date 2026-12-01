@@ -5294,6 +5294,39 @@ export function createGeminiPublicHandler({
         if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
         return
       }
+      if (
+        protocol === 'openai-responses' &&
+        wantStream &&
+        mapped.status === 400 &&
+        mapped.body.error.code === 'gemini_invalid_request' &&
+        mapped.details?.reason === 'prompt_part_too_long' &&
+        Number.isSafeInteger(mapped.details.limit) &&
+        Number.isSafeInteger(mapped.details.actual) &&
+        mapped.details.actual > mapped.details.limit
+      ) {
+        // Codex compacts history on response.failed, but treats HTTP 400 as a terminal invalid request.
+        ownLogStatusOverride = 200
+        beginSse(res)
+        const failed = {
+          type: 'response.failed',
+          response: {
+            id: `resp_${crypto.randomBytes(12).toString('hex')}`,
+            object: 'response',
+            status: 'failed',
+            model: parsed.model,
+            output: [],
+            error: {
+              code: 'context_length_exceeded',
+              message: mapped.body.error.message,
+              limit: mapped.details.limit,
+              actual: mapped.details.actual,
+            },
+          },
+        }
+        res.end(`event: response.failed\ndata: ${JSON.stringify(failed)}\n\n`)
+        if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
+        return
+      }
       if (Number.isFinite(Number(mapped.retryAfter)) && Number(mapped.retryAfter) > 0) {
         res.setHeader?.('Retry-After', String(Math.max(1, Math.ceil(Number(mapped.retryAfter)))))
       }

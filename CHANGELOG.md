@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.5.013 — 2026-12-01 · CRAG V4 `zero` 人设把第三方 system 搬到首条 user 消息；Codex 可选跳过同会话串行；流式 Responses 历史超限可被客户端压缩恢复；VM 列表列布局
+
+这一版含 4 个合并（#2439、#2440、#2442、#2417，按“不要积压 PR”的要求合成一版发出；#2417 由另一个会话在本版发版 PR 合入之后、`dev → main` 合并之前合入，所以本小节是补记）。没有真实流量、没有 `ph24`、没有真实 Codex 客户端的验证，逐条写在“已知边界”里。
+
+- **CRAG V4 上 `zero`（0注入）人设：第三方 system 搬到首条 user 消息（#2439，接管 #2433；作者 panjinhe，外部贡献者；我补了测试与文档）**：
+  - **问题**（作者的生产观察，我没有复现）：11-29 至 12-01 共 74 次上游 400（"Third-party apps now draw from your extra usage"），客户端均伪装 `claude-cli` UA（Hermes Agent、OpenCode、pi）；`zero` 人设此前把调用方 `system` 原样转发，出站 system 与入站逐字节相同。
+  - **改动**（读自 `src/lib/protocol/handle-protocol.mjs` 的 `zeroForeignRelocate`）：在“headless bridge + `zero` 人设 + 无自定义模板 + 非 official / strict passthrough + 搬迁闸门通过（官方流量只搬迁外来块、遵守全局开关）”的交集里，复用其它预设已有的搬迁，把 `system` 搬到 `messages[0]` 开头、`system` 清空；`crag_persona_preset=zero`、`crag_prompt_version` 不变。搬迁不成功时回落到旧输出。
+  - **行为变化**：`zero` 此前对第三方流量“原样保留调用方 `system[]`、不向 `messages[0]` 迁移”（`docs/PROTOCOL.md` 的 `zero` 行写着这一点，已改成写明新规则）；系统块的 `citations` 搬迁后不再转发。自定义 zero 模板、旧 TUI worker、官方流量、池显式 `zero_inject` / `override` / `passthrough` 不搬迁。
+  - **验证**：容器内 `test:ci` 247/247；相关 47 个文件 988 个用例，986 通过，唯一失败的 `scoped-intercept-session` 在基线上本来就失败；`crag-opt2a-upgrade-bridge` 17/17、`crag-v4-protocol-invariants` 7/7。我对 9 个条件做了手破：作者的用例拦下 3 处，我补的“自定义 zero 模板不搬迁”“旧 TUI worker 不搬迁”拦下 2 处；这两个场景我先在 `origin/dev` 与 PR 上各跑一遍，输出逐字节相同才固化成断言；另补了“逐轮追加后搬迁出的 `messages[0]` 字节不变”的用例。
+  - **已知边界**：`!strictPassthrough`、`!officialPassthrough`、`cragPersona === 'zero'` 三个条件去掉后测试仍全绿，我读代码判断是与既有守卫重复的冗余条件，没有构造证明等价；池显式 `zero_inject` / `override` / `passthrough` 的“不搬迁”没有用例（夹具里没有池）；真实 CRAG 4.0.5 zero 槽与真实第三方客户端没有运行；搬迁后第三方 agent 行为（system 变成 user 内容）与真实内核对大用户消息的限制没有评估。
+- **Codex：可选跳过同会话串行门禁 `routing.codex.skip_session_gate`（#2440，修 #2379 的请求；报告者 Gooda-git）**：
+  - **问题**（读 issue 与源码，前提属实）：`handleCodexProtocol` 调 `acquireNode` 时从不传 `skipSessionGate`，同一 `(origin_pool_id, openai, session_id)` 的并发请求在 Rust `SessionGate` 里单会话 FIFO 串行，无状态子代理并发时后发请求排队，可能 429 `session_queue_timeout`。
+  - **改动**：新增 `routing.codex.skip_session_gate`（布尔，**默认 `false`，默认行为不变**；`PUT /api/panel/routing` 非布尔值被拒绝，归一化只认严格的 `true`）。开关为 `true` 且请求既没有 `body.previous_response_id`、也没有 `inboundSession.previous_response_id` 时，才传 `skipSessionGate: true`；带 `previous_response_id` 的请求仍串行。Rust 侧核对：`skip_session_gate` 只决定是否获取 `SessionGate`（`engine.rs:480`）和 dry-run 的 peek（`:676`），会话粘性靠 `is_ephemeral_probe`，不受影响。只改 `handleCodexProtocol`；`handleCodexSearch`、`handleCodexImages` 不变；没有面板界面。
+  - **验证**：容器内 `test:ci` 247/247；相关 18 个文件 242 个用例，容器内唯一失败的 `routing-runtime-load` 本机重跑通过；新增用例经 `handleCodexProtocol` 入口断言传给调度器的参数（默认、关、开、两种 `previous_response_id` 来源、非布尔值、Chat / Completions 兼容入口），我做了 6 处手破各被拦下。Codex 写出主体后被用量上限打断，验证由我完成。
+  - **已知边界**：没有真实 Codex 客户端与真实同会话并发，`SessionGate` 放行行为本身没有端到端运行，只断言了传给调度器的参数；开关打开后同会话并发请求落到同一槽位时的上游顺序与缓存复用没有验证（报告者在自己环境里的实测我没有复现）。
+- **流式 `/v1/responses` 历史字节超限时返回 `response.failed`，客户端可压缩恢复（#2442，修 #2436；报告者 @25373025863）**：
+  - **问题**（读源码与 openai/codex 主干，没有用真实 Gemini 账号和真实 Codex 复现）：历史字节超限（`prompt_part_too_long`，190,000 UTF-8 字节）在建流前走 HTTP 400 JSON；Codex 只有收到 `response.failed` + `error.code = context_length_exceeded` 才会映射为 `ContextWindowExceeded` 并删最旧历史重试，HTTP 400 只变成 `InvalidRequest`。
+  - **改动**：仅在“`/v1/responses` + 流式 + 尚未写出输出 + HTTP 400 `gemini_invalid_request` + `details.reason = prompt_part_too_long` + `limit` / `actual` 为安全整数且 `actual > limit`”同时成立时，返回 HTTP 200 SSE，只含一个 `response.failed`（`error.code = "context_length_exceeded"`、`output: []`、整数 `limit` / `actual`，不带 `response.completed` / `[DONE]`）；日志仍记失败、原错误码保留、不生成用量、不计费。另修一处映射缺口：CRAGGemini 把边界放在信封顶层 `limit` / `actual`，`mapCragWorkerError` 此前只保留 `workerCode`，现在在 `prompt_part_too_long` 且是安全整数对时挂 `details`，`buildMappedInferFailure` 带到抛出的错误上（否则这条返回对 CRAGGemini 来源的超限永远不触发）。
+  - **没有改**：190,000 字节上限本身、静默截断、伪造 `response.completed`；非流式 Responses、Chat、Anthropic、Gemini 原生、401/429、其它 400、已写出输出的错误路径不变；不把其它协议的错误码统一改成 `context_length_exceeded`；CRAGGemini（闭源）冷恢复把超长历史拼成一个 ACP prompt 的问题不在这里（0.6.2 已把超过 190,000B 的冷历史溢出到 `systemPrompt.append`，默认钉选自 v1.5.012，我只读了该 PR 说明）。
+  - **验证**：容器内 `test:ci` 247/247；相关 113 个文件 2179 个用例，仅 3 个基线本来就失败的文件失败；用 CRAGGemini 真实 `error_json` 形状的信封，经真实 `mapCragWorkerError`、真实 scheduler（host `infer` 与原生直连两条路径）、真实公共入口，断言得到唯一的 `response.failed`；`routes.mjs` 判定的 8 个条件与映射的 5 处我各手破，全部被拦下（其中 2 处补了单规则用例后才被拦下）。
+  - **已知边界**：没有真实 Codex 压缩重试、没有真实 CRAGGemini 冷恢复；其它 Agent 框架对 `response.failed` 的处理没有逐个核对；Python host 的 `_map_worker_error` 没有改动也没有补用例；真实超过 190,000B 的请求体没有端到端发送。
+- **VM 列表：隐藏的次要信息不再挤截槽位名，常显时账号 / 出口单独成列，列宽按内容（#2417，作者 Niutopia，外部贡献者）**：
+  - **问题**（读 PR；我没有在线上环境复现）：1.5.008 之后，「次要信息常显」关着时槽位格里用 `opacity-0` 隐藏的邮箱 / 运行方式 / 出口仍占宽度，把首列拖成固定宽度后名字被挤截；常显开着时槽位格一行塞七八样东西、上下行对不齐；固定宽的数字列放不下表头，健康 `100% 996/996`、“24h 无请求”被截断。
+  - **改动**（读自合并后的 `web/src/features/vm/vm-list-table.tsx`，只改这个文件和它的测试）：常显关时不再渲染透明占位，邮箱 · 运行方式 · 凭证 · 机器放进槽位名的悬停提示，非 Gemini 行的出口芯片以不占布局宽度的悬浮层（`data-unpinned-exit-overlay`）保留、仍可点击触发 `/exit-probe`；常显开时「账号」「出口」各占一列；除槽位外各列改为 `minmax(最小宽, auto)`，表格 `width: max-content`；没有这项的额度窗口显示淡色“—”；`buildVmTableGridTemplate` / `buildVmTableMinWidth` 保留 #2391 的第 3 参 `colWidths`，`accountCol` 为第 4 参，`kin.vm.first-col-width`、`kin.vm.col-widths`、`kin.vm.list-pin-sec` 三个存储键互不干扰。
+  - **验证**：该 PR 合入时 PR 上没有验收评论，我在合并后的 `dev` 头 `5670a8e19` 上补验：`web test:ci` 9 个文件 99/99；`src/features/vm` 51 个文件里 50 个通过，唯一失败的 `vm-stats-error.test.tsx` 我把 #2417 的两个文件还原到合入前再跑，同样失败，是基线问题；`tsc -b` 无错误；两个文件 `eslint` 0 error（13 条既有的 `react-refresh` warning）、`prettier --check` 通过。作者在 PR 里写的是 vitest 213 个文件 1404 例仅 1 例失败（同一个基线用例）。此前对旧版的评审意见（出口芯片被移除、出口列只断言表头、签名与 #2391 冲突）作者已按条处理，新版本我没有再让 Codex 评审。
+  - **已知边界**：没有在真实浏览器里验证拖拽、横向滚动与缩放布局，没有跑 `vite build`，我没有做手破。
+- 部署说明：控制面（Node）、前端（`web/`）与文档变更，随镜像发布；零数据库迁移、零 Rust / Go 改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。**默认行为变化只有一处**：CRAG V4 headless bridge 上 `zero` 人设的第三方请求会搬迁 system（见 #2439）；`skip_session_gate` 默认关闭。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.012 — 2026-12-01 · 本地工具排空在格式化协议上被正确识别；工具历史缓存可配置；Gemini 附件 / 错误脱敏；拒答与出口清理守卫收紧；CRAG 自动更新不再降级
 
 这一版含 10 个合并（按“不要积压 PR”的要求合成一版发出），都已在各自 PR 的验收评论里写明验证范围；没有真实流量、没有 `ph24`、没有真实浏览器的验证，逐条写在“已知边界”里。
