@@ -1298,8 +1298,8 @@ test('a 401 parks the GPT slot so the next request skips it', async () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-// OpenAI 吊销文案（token_revoked / invalidated oauth token / invalid_grant，含 401/403）必须落盘摘池。
-test('token_revoked and invalid_grant on 401/403 are grant death and unschedulable park on disk', () => {
+// 仅明确的吊销文案（含 401/403）落盘摘池。
+test('explicit revocation on 401/403 is grant death and unschedulable park on disk', () => {
   const revokedResult = {
     ok: false,
     status: 401,
@@ -1313,10 +1313,9 @@ test('token_revoked and invalid_grant on 401/403 are grant death and unschedulab
       },
     },
   }
-  // 判定：isCodexGrantDead 命中（含 403 与 invalid_grant）
+  // 判定：isCodexGrantDead 命中明确的吊销文案。
   assert.equal(isCodexGrantDead(revokedResult), true)
   assert.equal(isCodexGrantDead({ ok: false, status: 403, body: { error: { code: 'token_revoked' } } }), true)
-  assert.equal(isCodexGrantDead({ ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }), true)
   // 裸 401 / 403 不是 grant death（§2.9）
   assert.equal(isCodexGrantDead({ ok: false, status: 401, body: { error: { code: 'other' } } }), false)
   assert.equal(isCodexGrantDead({ ok: false, status: 403, body: { error: { code: 'unauthorized' } } }), false)
@@ -1348,6 +1347,20 @@ test('token_revoked and invalid_grant on 401/403 are grant death and unschedulab
   const vm3 = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
   assert.equal(vm3.codex.refresh_error, undefined)
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('invalid_grant 401 is NOT grant death (rotation race false positive)', () => {
+  const result = { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+  assert.equal(isCodexGrantDead(result), false)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-grant-race-'))
+  try {
+    writeGptVm(root, 'vm-race')
+    parkCodexGrantDeadIfHit(root, 'vm-race', { status: 401, text: JSON.stringify(result.body) })
+    assert.equal(getVm(root, 'vm-race').unschedulable, undefined)
+    assert.equal(getVm(root, 'vm-race').schedulable, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // 已有其他 unschedulable 诊断（organization_disabled）不被 grant-death park 覆盖。
@@ -1420,7 +1433,7 @@ test('parkCodexGrantDeadIfHit parses upstream 401/403 body and parks on revoke w
   assert.equal(vm.unschedulable?.reason, 'oauth_revoked')
   assert.equal(vm.schedulable, false)
 
-  // 401 invalid_grant 命中：同样落盘
+  // 401 invalid_grant 没有吊销证据：保留调度。
   const vm2Id = 'vm-parkif-ig'
   const vm2File = path.join(root, 'vms', `${vm2Id}.json`)
   fs.writeFileSync(vm2File, JSON.stringify({ id: vm2Id, status: 'running', schedulable: true, codex: {} }))
@@ -1429,7 +1442,8 @@ test('parkCodexGrantDeadIfHit parses upstream 401/403 body and parks on revoke w
     text: JSON.stringify({ error: { code: 'invalid_grant' } }),
   })
   const vm2 = JSON.parse(fs.readFileSync(vm2File, 'utf8'))
-  assert.equal(vm2.unschedulable?.reason, 'oauth_revoked')
+  assert.equal(vm2.unschedulable, undefined)
+  assert.equal(vm2.schedulable, true)
 
   // 403 organization_disabled 命中：落盘 organization_disabled 并上报 telemetry
   const vm3Id = 'vm-parkif-org'
@@ -2270,13 +2284,13 @@ test('codex rebuild stand-in seed updates ledger to succeeding slot after mid-re
   assert.equal(sticky.resolve(stickyKey)?.sessionId, envelopes[1].session.session_id)
 })
 
-test('main codex inference parks 403 token_revoked, 401 invalid_grant, and organization_disabled with telemetry, and rewrites 503->429 unless diagnostic', async () => {
+test('main codex inference parks explicit revocation and organization_disabled with telemetry, and rewrites 503->429 unless diagnostic', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-main-err-'))
   const telemetry = []
   try {
     for (const [vmId, status, errorBody, expectedReason] of [
       ['vm-403', 403, { code: 'token_revoked', message: 'Token has been revoked' }, 'oauth_revoked'],
-      ['vm-ig', 401, { code: 'invalid_grant', message: 'invalid_grant' }, 'oauth_revoked'],
+      ['vm-ig', 401, { code: 'invalid_grant', message: 'Token has been revoked' }, 'oauth_revoked'],
       ['vm-org', 403, { code: 'account_deactivated', message: 'account_deactivated' }, 'organization_disabled'],
     ]) {
       writeGptVm(root, vmId)

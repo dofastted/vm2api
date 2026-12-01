@@ -63,7 +63,14 @@ export function isGrantRevokedText(text) {
   return GRANT_REVOKED_RE.test(String(text || ''))
 }
 
-const VALID_STATE_EFFECTS = new Set(['none', 'cooldown_key', 'cooldown_account', 'circuit', 'unschedulable'])
+const VALID_STATE_EFFECTS = new Set([
+  'none',
+  'cooldown_key',
+  'cooldown_model',
+  'cooldown_account',
+  'circuit',
+  'unschedulable',
+])
 const UNSCHEDULABLE_DECISION_REASONS = new Set([
   'oauth_revoked',
   'oauth_invalid_grant',
@@ -88,6 +95,7 @@ export function decisionStateEffect(policy = {}) {
     return 'cooldown_key'
   }
   if (policy.action === 'continue-and-cooldown' || policy.cooldownUntil != null) {
+    if (policy.scope === 'model') return 'cooldown_model'
     return 'cooldown_account'
   }
   return 'none'

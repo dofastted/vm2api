@@ -63,6 +63,24 @@ function makeMockGeminiRuntime() {
   }
 }
 
+test('Gemini quota decisions preserve model cooldown and distinguish account-wide quota', () => {
+  const now = 1_700_000_000_000
+  for (const [message, scope, stateEffect] of [
+    ['model quota exhausted', 'model', 'cooldown_model'],
+    ['subscription quota exhausted', 'account', 'cooldown_account'],
+  ]) {
+    const policy = classifyGeminiFailure(
+      { code: 'gemini_quota_exhausted', upstreamStatus: 429, message, retryAfterMs: 90_000 },
+      { now, model: 'gemini-4-neon' },
+    )
+    assert.equal(policy.scope, scope)
+    assert.equal(policy.decision.scope, scope)
+    assert.equal(policy.decision.stateEffect, stateEffect)
+    assert.equal(policy.decision.cooldownUntilMs, now + 90_000)
+    assert.equal(policy.decision.action, 'next_unit')
+  }
+})
+
 function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
   return {
     statusCode,

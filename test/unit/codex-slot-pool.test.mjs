@@ -534,7 +534,7 @@ test('classifyCodexFailure unifies grant revocation, org disablement, proxy 403,
 
   for (const res of [
     { ok: false, status: 403, body: { error: { code: 'token_revoked', message: 'Token has been revoked' } } },
-    { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } },
+    { ok: false, status: 401, body: { error: { code: 'invalid_grant', message: 'Token has been revoked' } } },
     { ok: false, status: 403, body: { error: { code: 'oauth_revoked' } } },
   ]) {
     const cls = classifyCodexFailure(res, { now })
@@ -573,6 +573,12 @@ test('classifyCodexFailure unifies grant revocation, org disablement, proxy 403,
   assert.equal(bare401.organizationDisabled, false)
   assert.equal(bare401.failoverable, true)
   assert.notEqual(bare401.decision.stateEffect, 'unschedulable')
+
+  const race401 = classifyCodexFailure({ ok: false, status: 401, body: { error: { code: 'invalid_grant' } } })
+  assert.equal(race401.grantDead, false)
+  assert.equal(race401.tokenExpired, true)
+  assert.equal(race401.decision.action, 'retry_same')
+  assert.equal(race401.decision.stateEffect, 'none')
 
   // Transient 503 never sets unschedulable
   const transient503 = classifyCodexFailure(

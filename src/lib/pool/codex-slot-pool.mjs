@@ -22,7 +22,7 @@ import { activeHoursOf, evaluateActiveHours } from './active-hours.mjs'
 import { effectiveOpenAIPolicy, evaluateOpenAIQuotaGate, normalizeOpenAIQuotaPolicy } from './openai-quota-policy.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
-import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
+import { attachFailureDecision } from './unit-decision.mjs'
 import { isOrganizationDisabledText, isProxyEdge403Text } from './upstream-error-policy.mjs'
 
 // `stopped` is leftover Claude docker lifecycle. Codex kernel is independent.
@@ -170,7 +170,9 @@ export function codexMaxSessions(vm, policy = null) {
 
 const CODEX_REFUSAL_RE = /content_policy|usage_policy|refusal|guard/i
 const CODEX_NON_FAILOVER_REQUEST_RE = /invalid_request|tool_arguments_mismatch|upstream_protocol_error/i
-const CODEX_TOKEN_EXPIRED_RE = /token is expired|authentication token is expired|expired access token/i
+const CODEX_TOKEN_EXPIRED_RE = /token is expired|authentication token is expired|expired access token|invalid_grant/i
+// A rotation race can report invalid_grant; only explicit revocation proves grant death.
+const CODEX_GRANT_REVOKED_RE = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 const CODEX_PROXY_FAILURE_RE =
   /proxy|socks|dial|dns|tls|connect|splice_rst|reset by peer|econnrefused|ehostunreach|enetunreach/i
 
@@ -252,7 +254,7 @@ export function classifyCodexFailure(
     })
   }
 
-  if (result.grantDead === true || ((status === 401 || status === 403) && isGrantRevokedText(hay))) {
+  if (result.grantDead === true || ((status === 401 || status === 403) && CODEX_GRANT_REVOKED_RE.test(hay))) {
     return attachFailureDecision({
       ...base,
       scope: 'credential',

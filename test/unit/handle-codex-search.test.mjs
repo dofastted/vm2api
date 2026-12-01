@@ -226,7 +226,7 @@ test('search adopts a token the kernel refreshed meanwhile instead of rotating a
         file,
         JSON.stringify({ accounts: [{ access_token: 'at-k', refresh_token: 'rt-k', chatgpt_account_id: 'vm-gpt-a' }] }),
       )
-      return upstream(401, { error: {} })
+      return upstream(401, { error: { code: 'invalid_grant' } })
     }
     return upstream(200, { output: 'ok' })
   }
@@ -314,7 +314,7 @@ test('the alpha/search route authenticates, logs and reaches the Codex search ho
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('search parks 403 token_revoked / 401 invalid_grant, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
+test('search parks explicit 401/403 revocation, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
   const root = tempRoot('errors')
   writeGptVm(root, 'vm-gpt-1')
   writeGptVm(root, 'vm-gpt-2')
@@ -322,7 +322,7 @@ test('search parks 403 token_revoked / 401 invalid_grant, handles org disable, a
   writeGptVm(root, 'vm-gpt-4')
   const responses = [
     upstream(403, { error: { code: 'token_revoked', message: 'Token has been revoked' } }),
-    upstream(401, { error: { code: 'invalid_grant' } }),
+    upstream(401, { error: { code: 'invalid_grant', message: 'Token has been revoked' } }),
     upstream(403, { error: { code: 'account_deactivated' } }),
     upstream(200, { output: 'recovered' }),
   ]

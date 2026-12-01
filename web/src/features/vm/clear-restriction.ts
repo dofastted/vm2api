@@ -7,6 +7,7 @@ import {
   vmCooldownTitle,
 } from '@/lib/vm-status'
 import { geminiResource } from '@/features/import/gemini-operations'
+import { firstRecoverFailure, type RecoverReport } from './vm-recovery-types'
 
 /**
  * 「清冷却」一个按钮收口：清运行时冷却；熔断未关闭时一并重置熔断。
@@ -21,6 +22,13 @@ export async function clearVmRestriction(vm: Vm): Promise<void> {
     return
   }
   const id = encodeURIComponent(vm.id)
+  if (vm.restriction_reason === 'kernel_faulted') {
+    const report = await api<RecoverReport>(`/api/panel/vms/${id}/recover`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    if (!report.ok) throw new Error(firstRecoverFailure(report).message)
+  }
   await api(`/api/panel/vms/${id}/cooldown/clear`, {
     method: 'POST',
     body: JSON.stringify({}),

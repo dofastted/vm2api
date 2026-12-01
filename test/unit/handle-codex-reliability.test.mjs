@@ -605,6 +605,32 @@ test('Codex 401 revoked does not rotate or retry', async (t) => {
   assert.equal(refreshCalls, 0)
 })
 
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
+})
+
 test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
   let hops = 0
   const fx = fixture(t, {

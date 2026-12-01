@@ -3120,7 +3120,7 @@ export function createHandleProtocol(deps) {
 
       const isRetryableApiFailure = (r) => {
         if (!r || r.ok || res.headersSent || clientAbort.signal.aborted) return false
-        const st = Number(r.upstreamStatus ?? r.status) || 0
+        const st = Number(r.status ?? r.upstreamStatus) || 0
         if (st === 0 || st === 401 || st === 408 || st === 429 || st === 529) return true
         if (st === 403) return !isApiContentPolicyFailure(r)
         return st >= 500 && st < 600
@@ -3313,7 +3313,7 @@ export function createHandleProtocol(deps) {
             break
           }
 
-          const failStatus = Number(result?.upstreamStatus ?? result?.status) || 0
+          const failStatus = Number(result?.status ?? result?.upstreamStatus) || 0
           const failCode = String(result?.upstreamError?.code || result?.body?.error?.code || 'upstream_error')
           const failMsg = String(result?.upstreamError?.message || result?.body?.error?.message || '').slice(0, 300)
           const failureReport = {

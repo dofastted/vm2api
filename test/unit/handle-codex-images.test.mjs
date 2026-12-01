@@ -452,14 +452,14 @@ test('generations supports gpt-image-2.6-flare and gpt-image-2.6-sunburst', asyn
   }
 })
 
-test('images parks 403 token_revoked / 401 invalid_grant, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
+test('images parks explicit 401/403 revocation, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
   writeGptVm('vm-1')
   writeGptVm('vm-2')
   writeGptVm('vm-3')
   writeGptVm('vm-4')
   const responses = [
     upstream(403, { error: { code: 'token_revoked', message: 'Token has been revoked' } }),
-    upstream(401, { error: { code: 'invalid_grant' } }),
+    upstream(401, { error: { code: 'invalid_grant', message: 'Token has been revoked' } }),
     upstream(403, { error: { code: 'workspace_deactivated' } }),
     upstream(200, { created: 1, data: [] }),
   ]

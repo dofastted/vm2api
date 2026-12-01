@@ -2,13 +2,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { restrictionTitle } from './clear-restriction'
+import { api } from '@/lib/api'
+import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-model'
 import { VmTable } from './vm-list-table'
 import { VmRack } from './vm-rack'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({
@@ -41,6 +43,60 @@ function wrap(node: React.ReactNode) {
 }
 
 describe('VM batch UI components', () => {
+  it('recovers kernel faults before clearing cooldown and circuit, without rebooting ordinary cooldowns', async () => {
+    const request = vi.mocked(api)
+    request.mockReset()
+    request.mockResolvedValue({ ok: true })
+    await clearVmRestriction({
+      id: 'vm/fault',
+      restriction_reason: 'kernel_faulted',
+      circuit: {
+        state: 'open',
+        failures: 3,
+        threshold: 3,
+        open_until: Date.now() + 60_000,
+        open_ms: 60_000,
+      },
+    })
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/panel/vms/vm%2Ffault/recover',
+      '/api/panel/vms/vm%2Ffault/cooldown/clear',
+      '/api/panel/vms/vm%2Ffault/circuit/reset',
+    ])
+    expect(
+      request.mock.calls.every(([, init]) => init?.method === 'POST')
+    ).toBe(true)
+    request.mockClear()
+    await clearVmRestriction({
+      id: 'vm-cool',
+      cooldown_until: Date.now() + 60_000,
+    })
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/panel/vms/vm-cool/cooldown/clear',
+    ])
+    request.mockClear()
+    request.mockRejectedValueOnce(new Error('recover failed'))
+    await expect(
+      clearVmRestriction({
+        id: 'vm-fail',
+        restriction_reason: 'kernel_faulted',
+      })
+    ).rejects.toThrow('recover failed')
+    expect(request).toHaveBeenCalledTimes(1)
+    request.mockClear()
+    request.mockResolvedValueOnce({
+      ok: false,
+      steps: [{ ok: false, message: 'watchdog reset failed' }],
+    })
+    await expect(
+      clearVmRestriction({
+        id: 'vm-fail',
+        restriction_reason: 'kernel_faulted',
+      })
+    ).rejects.toThrow('watchdog reset failed')
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it('renders admin vs non-admin batch bar actions and counts', () => {
     const adminHtml = wrap(
       <VmBatchBar

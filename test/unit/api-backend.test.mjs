@@ -86,6 +86,157 @@ test('only a managed key explicitly marked api uses the Anthropic address path',
   assert.equal(resolveInferenceBackend({ headers: { 'x-kin-backend': 'api' } }), 'oauth')
 })
 
+test('API HTTP 200 with terminal SSE 429 switches endpoint and reports the terminal status', async (t) => {
+  let upstreamHits = 0
+  t.mock.method(http, 'request', (_options, onResponse) => {
+    const req = new EventEmitter()
+    req.write = () => {}
+    req.end = () => {
+      upstreamHits++
+      const failure = upstreamHits % 2 === 1
+      const frames = failure
+        ? 'data: {"type":"response.created","response":{"id":"resp_first","output":[]}}\n\n' +
+          `data: ${JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'rate_limit_error',
+              code: 'rate_limit_exceeded',
+              status: 429,
+              message: 'quota exhausted',
+            },
+          })}\n\n`
+        : 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"recovered"}\n\n' +
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: 'resp_second',
+              status: 'completed',
+              model: 'gpt-5.4',
+              output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'recovered' }] }],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          })}\n\n`
+      const response = Readable.from([frames])
+      response.statusCode = 200
+      response.headers = { 'content-type': 'text/event-stream' }
+      onResponse(response)
+      req.emit('close')
+    }
+    return req
+  })
+  for (const stream of [false, true]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-terminal429-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, '{}')
+    const selection = (id) => ({
+      ok: true,
+      endpoint: { id, kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+      key: { id: `key-${id}`, api_key: 'fixture' },
+      upstream_model: 'gpt-5.4',
+      nodeKey: `api_endpoint:${id}`,
+      leaseId: `lease-${id}`,
+    })
+    const switches = []
+    const released = []
+    const commits = []
+    const cooldowns = []
+    const res = fakeResponse()
+    let wire = ''
+    res.write = (chunk) => {
+      wire += chunk
+    }
+    const handler = createHandleProtocol({
+      json: (_res, status, body) => {
+        res.status = status
+        res.body = body
+      },
+      writeSSEHeaders: () => {
+        res.headersSent = true
+      },
+      readBody: async () => ({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 32,
+        stream,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+        paths: { data: root },
+      },
+      requestLog: { start: () => ({ request_id: `terminal429-${stream}` }), finish() {} },
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      schedulerRuntime: createMockSchedulerRuntime(),
+      apiScheduler: {
+        pick: () => selection('first'),
+        async acquire() {
+          return selection('first')
+        },
+        async switchEndpoint(args) {
+          assert.equal(res.headersSent, false, 'metadata and error must stay uncommitted')
+          switches.push(args)
+          return selection('second')
+        },
+        async commitLease(id) {
+          commits.push(id)
+        },
+        async releaseLease(id, payload) {
+          released.push({ id, payload })
+        },
+      },
+      apiEndpointStore: {
+        setKeyCooldown(id) {
+          cooldowns.push(id)
+        },
+      },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { compatibility: { persona_preset: 'zero' }, failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    await handler.handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { authorization: 'Bearer sk-fixture', 'user-agent': 'test-client', 'x-kin-delivery': 'verified' },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { category: 'api' },
+        once() {},
+        off() {},
+      },
+      res,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(upstreamHits, stream ? 4 : 2)
+    assert.equal(switches.length, 1)
+    assert.equal(switches[0].failure.http_status, 429)
+    assert.equal(switches[0].failure.error_class, 'rate_limit429')
+    assert.equal(switches[0].failure.error_signature, 'rate_limit_exceeded')
+    assert.equal(switches[0].releaseLeaseId, 'lease-first')
+    assert.deepEqual(switches[0].nextAttempt.excludeNodes, ['api_endpoint:first'])
+    assert.deepEqual(cooldowns, ['key-first'])
+    assert.deepEqual(commits, ['lease-second'])
+    assert.equal(released.length, 1)
+    assert.equal(released[0].id, 'lease-second')
+    assert.equal(released[0].payload.outcome, 'ok')
+    assert.equal(released[0].payload.http_status, 200)
+    if (stream) {
+      assert.match(wire, /recovered/)
+      assert.doesNotMatch(wire, /quota exhausted/)
+    } else {
+      assert.equal(res.status, 200)
+      assert.equal(res.body.content[0].text, 'recovered')
+    }
+  }
+})
+
 test('Gemini API declared tool responses expose no rawName in JSON or SSE', async (t) => {
   let calls = 0
   t.mock.method(http, 'request', (options, onResponse) => {
