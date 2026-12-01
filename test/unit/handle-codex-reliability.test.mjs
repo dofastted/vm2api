@@ -204,9 +204,11 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     end() {},
   }
   let leaseSeq = 0
+  const acquired = []
   const slotIds = ['gpt-a', 'gpt-b']
   const mockSchedulerRuntime = {
     async acquireNode(params) {
+      acquired.push(params)
       const excluded = new Set(params.excludeNodes || [])
       const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
       if (!picked) {
@@ -260,7 +262,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 for (const [name, body, headers, streamed] of [

@@ -93,6 +93,7 @@
   },
   "codex": {
     "enabled": true,
+    "skip_session_gate": false,
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
