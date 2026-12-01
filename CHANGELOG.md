@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.5.006 — 2026-12-01 · 默认钉选 CRAGGemini 0.6.1；会话准入 / Key 并发失败在错误日志里归为平台侧
+
+这一版包含两个合并：#2396 在我动手验收之前已由另一个会话合入 `dev`（所以这一版是 2 合 1，没能拆成一个功能一个 release），我是合入后做的独立核对。
+
+- **默认钉选 CRAGGemini `0.6.1`（`payload-2026.12.01-gemini-0.6.1`）（#2396，作者 dofastted，另一个会话合入；我合入后核对）**：
+  - **改动**（读自合并后的 `deploy/payload.json`）：`geminiDefaultLinuxAmd64` 从 `payload-2026.12.01-gemini-0.6.0` 换成 `payload-2026.12.01-gemini-0.6.1` 的 5 个资产，零密钥轮换（`crag-license-public.pem` 的 sha256 仍是 `f6e3ef3a…930a`）。PR 描述称 0.6.1 带上了内核仓 `#32` 的 ACP 首字延迟与并发优化；我没有核对内核源码，这是 PR 的说法。只改 `deploy/payload.json` 一个文件的 7 行。
+  - **验证**（我在合入后的 `dev` 上做）：用 GitHub API 取该 release（prerelease、非草稿）的 5 个资产，大小与 `digest` 同 `deploy/payload.json` 逐项对账，5/5 相等；真实摘要检查 `fetch-default-gemini.py` 输出 `Verified Gemini payload 0.6.1`；手破：把 `craggemini` 的 sha256 首字节改一位，同一检查报 `SHA-256 does not match the pin` 并以退出码 1 失败，还原后通过。Node 22 容器 + 真实 `kin-scheduler`：`npm run test:ci` 13 个文件 239/239。
+  - **已知边界**：
+    - **运行环境证据（每种一行）**：`ph24`（Arch Linux，bwrap 沙箱，生产）——没有 0.6.1 运行证据；其它 Debian / Ubuntu 宿主——只有 PR 里在 Linux 上对 `--license-capabilities` 与载荷验签的记录（`wrap_profiles` 为 `[1, 2]`），我没有重复；ARM64、Docker 槽、KVM、custom-os 客机——没有证据。授权服对 `x-crag-wrap: 2` 的处理同 1.5.005，未核对。
+    - 合入时 PR 自带的验收评论发在 head `822b0dd0…`；我在合入后的树上复跑了它列出的测试：`gemini-crag-subscription` + `install-payload` + `panel-kernels` 共 41/41，`fetch-default-gemini-pins.py` 与 `gemini-host-license-align.py` 通过。这些测试都不保护钉选摘要，摘要证据只有上面的对账与真实摘要检查。
+    - 回退办法：把 `geminiDefaultLinuxAmd64` 钉回 `payload-2026.12.01-gemini-0.6.0`（旧 release 资产没有被覆写）并重新发版。
+- **会话准入失败与 Key 并发 / 额度闸门拒绝，在错误日志里不再被当成上游故障（#2388 / #2397，作者 Niutopia，我接管并并入测试）**：
+  - **问题**（读 PR 与源码）：`session_busy` 等本地会话准入失败没有显式分类，消息里带 `timeout`，被显示成“超时 / 上游”；`handleProtocol` 的 OAuth 与 API 后端在 managed key 的 acquire 阶段命中并发上限时，响应里有 `api_key_concurrency_limit`，请求摘要的 `error_code` / `error_message` 却是空的，只剩 HTTP 429，被显示成“限流 / 上游”。
+  - **改动**：`error-class.mjs` 显式映射 `session_busy`、`session_in_flight`、`session_queue_full`、`session_queue_timeout`、`session_node_busy` 为 `other`（平台侧）；`respondKeyGateError` 在发送响应之前把归一化后的错误码与消息写进 `logBag`，OAuth、API、Codex 三条路径统一传入日志对象，Key 并发限制沿现有规则归为 `quota / platform`。不改 HTTP 响应、重试头、并发上限、会话排队、调度、计费，真实的上游超时和限流分类不变。
+  - **接管**：作者新增了独立测试文件 `key-gate-log.test.mjs`（+250 行）；`code-standards.md` 要求并入同模块已有测试文件，所以我保留作者提交，另加一个提交把它原样并入 `error-class.test.mjs`，测试文件总数保持 556。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`：`error-class.test.mjs` 27/27；`npm run test:ci` 13 个文件 239/239；12 个相关测试文件 284 个用例，2 个失败在 `scheduler-m0-migrations`（`dev` 基线同样失败，与本改动无关）。换回合并前源码后新用例 14 红 + 2 红；我独立做的手破（5 个会话错误码映射各自移除、`error_code` / `error_message` 不写、三条路径各自不传 `logBag`）全部被拦下。
+  - **已知边界**：不回填历史缺失的错误码；没有前端面板的截图核对；上游与调度器是桩，没有线上 Key 并发超限的真实请求。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `geminiDefaultLinuxAmd64` 一块）；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.005 — 2026-12-01 · 默认钉选 CRAGGemini 0.6.0（授权 v2 兼容桥），并协商 `x-crag-wrap: 2`
 
 - **`deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 从 `payload-2026.11.30-gemini-0.5.11` 换成 `payload-2026.12.01-gemini-0.6.0`；vm2api 接受 v2 授权许可，并在本地二进制声明支持时才向授权服发 `x-crag-wrap: 2`（#2385，作者 dofastted，另一个会话施工、我验收）**：
