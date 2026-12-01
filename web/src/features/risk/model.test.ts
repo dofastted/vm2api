@@ -1,6 +1,12 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
-import { evidenceOf, riskSearch, stageViaFilter } from './model'
+import {
+  PASS_REASONS,
+  evidenceOf,
+  jevKeyStatusTone,
+  riskSearch,
+  stageViaFilter,
+} from './model'
 import { formatBanReasonLabel } from './upstream-400'
 
 describe('risk audit navigation', () => {
@@ -11,7 +17,7 @@ describe('risk audit navigation', () => {
     }
   )
 
-  it('keeps explicit Jev, copy, and preflight deep links', () => {
+  it('keeps explicit JEV, copy, and preflight deep links', () => {
     expect(riskSearch({ view: 'jev', rule: 'refusal' })).toEqual({
       view: 'jev',
     })
@@ -60,5 +66,19 @@ describe('risk audit navigation', () => {
     expect(formatBanReasonLabel('upstream_400:third_party_client')).toContain(
       '第三方客户端计费拒绝'
     )
+  })
+
+  it('covers classifier, trusted, and jev-downgrade pass reasons and unified key status tones', () => {
+    expect(PASS_REASONS).toHaveProperty('classifier')
+    expect(PASS_REASONS).toHaveProperty('trusted')
+    expect(PASS_REASONS).toHaveProperty('jev-downgrade')
+
+    expect(jevKeyStatusTone('cooling', { seconds_left: 15 })).toMatchObject({
+      key: 'warn',
+      cls: 'warn',
+      text: expect.stringContaining('15'),
+    })
+    expect(jevKeyStatusTone('normal').key).toBe('ok')
+    expect(jevKeyStatusTone('nonexistent').key).toBe('caution')
   })
 })

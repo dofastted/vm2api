@@ -104,7 +104,7 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('recovery_exhausted=false')
   })
 
-  it('renders risk audit card with disguised 429, gate_miss, JEV scores, and device/session', () => {
+  it('renders risk audit card with disguised 429, gate_miss, JEV scores (including distill), and deduplicates raw errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <SummaryTab
@@ -115,11 +115,13 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
             errorCode: 'policy_blocked',
             inboundDeviceId: 'dev-audit-01',
             clientSessionId: 'sess-audit-01',
+            jevState: 'user: sample context',
             errorDetails: {
               gate_miss: true,
               risk_bucket: 'policy_suspect',
               jev_score_usage_policy: 0.91,
               jev_score_abuse: 0.12,
+              jev_score_distill: 0.35,
             },
           })}
           scrollToRedirect={false}
@@ -132,11 +134,17 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('前置放行后上游拒答（漏放）')
     expect(html).toContain('使用政策: 0.91')
     expect(html).toContain('破限与攻击: 0.12')
+    expect(html).toContain('思维链提取与蒸馏: 0.35')
+    expect(html).not.toContain('低于 0.50 拦截')
+    expect(html).not.toContain('POST 给模型的')
+    expect(html).not.toContain('jev_score_usage_policy=')
+    expect(html).not.toContain('risk_bucket=policy_suspect')
+    expect(html).not.toContain('gate_miss=true')
     expect(html).toContain('dev-audit-01')
     expect(html).toContain('sess-audit-01')
   })
 
-  it('renders upstream 400 classification category and action badges in risk audit card', () => {
+  it('renders upstream 400 classification category and action badges in risk audit card while keeping non-risk errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <SummaryTab
@@ -159,5 +167,8 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     )
     expect(html).toContain('400 分类：工具调用历史配对损坏')
     expect(html).toContain('已封锁会话 10 分钟')
+    expect(html).toContain('punishment=session_10m_400')
+    expect(html).not.toContain('upstream_400_category=tool_pair_broken')
+    expect(html).not.toContain('upstream_400_action=session_10m')
   })
 })

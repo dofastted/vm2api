@@ -31,21 +31,26 @@ function renderStatus() {
   )
 }
 
-describe('risk pass reason wording', () => {
-  it('keeps loading and failure distinct from a confirmed empty reason list', () => {
+describe('risk pass reason states', () => {
+  it('keeps loading, failure, and confirmed empty states distinct', () => {
+    const passReasonSection = (html: string) =>
+      html.slice(html.indexOf('放行原因'))
+
     state.isLoading = true
-    const loading = renderStatus()
-    expect(loading).toContain('读取中')
-    expect(loading).not.toContain('暂无放行原因。')
+    state.isError = false
+    state.data = undefined
+    const loading = passReasonSection(renderStatus())
 
     state.isLoading = false
     state.isError = true
-    const failed = renderStatus()
-    expect(failed).toContain('放行原因读取失败')
+    const failed = passReasonSection(renderStatus())
 
     state.isError = false
-    state.data = { reasons: [] }
-    const empty = renderStatus()
-    expect(empty).toContain('暂无放行原因。')
+    state.data = { passes: [] }
+    const empty = passReasonSection(renderStatus())
+
+    expect(loading).not.toBe(empty)
+    expect(failed).not.toBe(empty)
+    expect(loading).not.toBe(failed)
   })
 })

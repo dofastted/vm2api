@@ -209,7 +209,7 @@ export function RiskPolicyForm({
             <>
               <Group
                 title='分级封禁'
-                hint='按违规次数非递减配置；最后一级为永久。JEV 命中同步封禁当前会话，临时冷却期返回 429 负载。'
+                hint='按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 10 分钟；非永久拦截返回 429 伪装负载，永久封禁返回 400。'
                 action={
                   <Button
                     type='button'
@@ -393,7 +393,7 @@ export function RiskPolicyForm({
                 <ToggleList>
                   <ToggleItem
                     label='拦截改写或绕过'
-                    desc='命中后返回 400 并计入封禁。关闭后这类请求继续走后续关卡。'
+                    desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
                   >
                     <Switch
                       checked={draft.block_system_prompt_rewrite !== false}
