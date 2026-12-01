@@ -2612,15 +2612,22 @@ test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforce
   })
   assert.deepEqual(anthCanon.body.messages[0].content, [{ type: 'text', text: mdText }])
 
-  // 2. Decoded text MUST still be enforced by Antigravity 190,000-byte single-turn text gate (no bypass)
+  // 2. Decoded text obeys effective prompt_overflow_policy:
+  //    - default `truncate` delegates >190,000B to CRAGGemini layered truncation while enforcing the 4 MiB OOM cap
+  //    - explicit `reject` still enforces the 190,000-byte single-turn text gate (no bypass)
   const overTurnLimitB64 = Buffer.from('a'.repeat(MAX_ANTIGRAVITY_TURN_TEXT_BYTES + 1), 'utf8').toString('base64')
   const overTurnBody = {
     model: 'gemini-4-hydrogen',
     contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: overTurnLimitB64 } }] }],
   }
   const overTurnIr = parseInboundToGemini('gemini', overTurnBody)
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', overTurnBody, { ir: overTurnIr }))
   assert.throws(
-    () => validateAntigravityTargetAdmission('gemini', overTurnBody, { ir: overTurnIr }),
+    () =>
+      validateAntigravityTargetAdmission('gemini', overTurnBody, {
+        ir: overTurnIr,
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
   )
 
@@ -2698,4 +2705,110 @@ test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforce
     validateAntigravityTargetAdmission('gemini', imgBody, { ir: imgIr })
     assert.deepEqual(imgIr.messages[0].parts, [{ kind: 'image', mediaType: mimeType, data: pngB64 }])
   }
+})
+
+test('ACP 190K truncation alignment, K2 FIFO unconsumedByName + scoped continuationBinding, and K4 SSE RPC details/rawPayload', async () => {
+  const { mapCragWorkerError } = await import('../../src/lib/gemini/direct-client.mjs')
+
+  // 1. Default `truncate` allows >190KB (for CRAGGemini layered truncation) but still enforces 4 MiB OOM cap
+  const body200k = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'x'.repeat(200_000) }] }],
+  }
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', body200k))
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('gemini', body200k, {
+        targetProtocolCapabilities: { prompt_overflow_policy: 'reject', max_acp_prompt_text_bytes: 190_000 },
+      }),
+    (err) =>
+      err?.status === 400 && err?.details?.reason === 'prompt_part_too_long' && err?.details?.policy === 'reject',
+  )
+  const bodyOver4MiB = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'y'.repeat(4 * 1024 * 1024 + 1) }] }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('gemini', bodyOver4MiB),
+    (err) =>
+      err?.status === 400 && err?.details?.reason === 'prompt_part_too_long' && err?.details?.policy === 'truncate',
+  )
+
+  // 2. K2: Gemini parallel same-name tool_results with mismatched synthetic IDs rewrite FIFO to actual call IDs
+  const fifoBody = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read two files' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'fc_real_1', name: 'read_file', args: { path: 'a.txt' } } },
+          { functionCall: { id: 'fc_real_2', name: 'read_file', args: { path: 'b.txt' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: 'wrong_synthetic_1', name: 'read_file', response: { content: 'A' } } },
+          { functionResponse: { id: 'wrong_synthetic_2', name: 'read_file', response: { content: 'B' } } },
+        ],
+      },
+    ],
+  }
+  const fifoIr = parseInboundToGemini('gemini', fifoBody)
+  validateAntigravityTargetAdmission('gemini', fifoBody, { ir: fifoIr })
+  const toolResults = fifoIr.messages[2].parts.filter((p) => p.kind === 'tool_result')
+  assert.deepEqual(
+    toolResults.map((p) => p.callId),
+    ['fc_real_1', 'fc_real_2'],
+  )
+
+  // 3. K2: continuationBinding orphan exemption is scoped to continuationBinding.accountId === targetAccountId
+  const orphanToolResultBody = {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_suspended_1', content: 'done' }] }],
+  }
+  const binding = { accountId: 'env-a', conversationId: 'conv_1', sessionId: 'sess_1' }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', orphanToolResultBody, {
+      continuationBinding: binding,
+      targetAccountId: 'env-a',
+    }),
+  )
+  assert.throws(
+    () =>
+      validateAntigravityTargetAdmission('anthropic', orphanToolResultBody, {
+        continuationBinding: binding,
+        targetAccountId: 'env-b',
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
+  )
+
+  // 4. K4: parseGeminiSseFrame preserves rawPayload and parses Google RPC array details[].metadata.{retryable,failoverable}
+  const rpcCancelledFrame = `data: ${JSON.stringify({
+    error: {
+      code: 499,
+      status: 'CANCELLED',
+      message: 'Turn cancelled by client',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'cancelled',
+          metadata: { retryable: 'false', failoverable: 'false' },
+        },
+      ],
+    },
+  })}\n\n`
+  const parsedSse = parseGeminiSseFrame(rpcCancelledFrame)
+  assert.equal(parsedSse.kind, 'error')
+  assert.equal(parsedSse.reason, 'cancelled')
+  assert.equal(parsedSse.retryable, false)
+  assert.equal(parsedSse.failoverable, false)
+  assert.ok(parsedSse.rawPayload && typeof parsedSse.rawPayload === 'object')
+  const mappedCancelled = mapCragWorkerError(parsedSse.status, parsedSse.rawPayload)
+  assert.equal(mappedCancelled.status, 499)
+  assert.equal(mappedCancelled.code, 'gemini_inference_cancelled')
+  assert.equal(mappedCancelled.retryable, false)
+  assert.equal(mappedCancelled.failoverable, false)
 })

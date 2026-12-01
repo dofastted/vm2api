@@ -63,6 +63,51 @@ def add_slot_counts(total, value):
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MIN_AGY_VERSION = "1.5.20"
+_SEMVER_PARTS = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?$")
+_ACP_STATUS_PASSTHROUGH_KEYS = (
+    "kernel_version",
+    "agy_version",
+    "min_agy_version",
+    "agy_version_compatible",
+    "acp_spec_sha256",
+    "max_acp_prompt_text_bytes",
+    "prompt_overflow_policy",
+    "extra_allowed_body_keys",
+)
+
+
+def _load_min_agy_version():
+    spec_path = ROOT / "src/config/agy-acp-spec.json"
+    try:
+        data = json.loads(spec_path.read_text(encoding="utf-8"))
+        val = data.get("min_agy_version") if isinstance(data, dict) else None
+        if isinstance(val, str) and _SEMVER_PARTS.fullmatch(val.strip()):
+            return val.strip()
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_MIN_AGY_VERSION
+
+
+MIN_AGY_VERSION = _load_min_agy_version()
+
+
+def parse_semver_tuple(raw):
+    if not isinstance(raw, str):
+        return None
+    m = _SEMVER_PARTS.fullmatch(raw.strip())
+    if not m:
+        return None
+    major, minor, patch, pre = m.groups()
+    return (int(major), int(minor), int(patch), pre is None, pre or "")
+
+
+def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
+    cur = parse_semver_tuple(version)
+    req = parse_semver_tuple(min_version)
+    if cur is None or req is None:
+        return None
+    return cur >= req
 MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
@@ -9943,6 +9988,31 @@ class Host:
         protocol_capabilities = (
             dict(raw_proto_caps) if isinstance(raw_proto_caps, dict) else {}
         )
+        if isinstance(health, dict):
+            for key in _ACP_STATUS_PASSTHROUGH_KEYS:
+                if key not in protocol_capabilities and health.get(key) is not None:
+                    protocol_capabilities[key] = health[key]
+        if "agy_version" not in protocol_capabilities:
+            detected_agy = self.installed_agy_version()
+            if detected_agy:
+                protocol_capabilities["agy_version"] = detected_agy
+        min_ver = protocol_capabilities.get("min_agy_version")
+        if not isinstance(min_ver, str) or not parse_semver_tuple(min_ver):
+            min_ver = MIN_AGY_VERSION
+            protocol_capabilities["min_agy_version"] = min_ver
+        if "agy_version_compatible" not in protocol_capabilities and protocol_capabilities.get("agy_version"):
+            compat = agy_version_meets_min(protocol_capabilities["agy_version"], min_ver)
+            if compat is not None:
+                protocol_capabilities["agy_version_compatible"] = compat
+        if protocol_capabilities.get("agy_version_compatible") is False:
+            warn_key = (protocol_capabilities.get("agy_version"), min_ver)
+            if getattr(self, "_agy_min_ver_warned_key", None) != warn_key:
+                self._agy_min_ver_warned_key = warn_key
+                print(
+                    f"WARNING: Gemini agy CLI {warn_key[0]} is below minimum supported version {warn_key[1]}; "
+                    "upgrade via fetch-default-gemini.py --agy-only or maintenance update",
+                    file=sys.stderr,
+                )
         return {
             "direct": True,
             "kind": "shard" if is_shard else "session",
@@ -11560,6 +11630,7 @@ class ControlHandler(BaseHTTPRequestHandler):
         retryable=None,
         failoverable=None,
         upstream_status=None,
+        validation_url=None,
     ):
         if self._headers_sent:
             return
@@ -11580,6 +11651,8 @@ class ControlHandler(BaseHTTPRequestHandler):
             payload["failoverable"] = failoverable
         if type(upstream_status) is int and 400 <= upstream_status <= 599:
             payload["upstream_status"] = upstream_status
+        if isinstance(validation_url, str) and validation_url.strip():
+            payload["validation_url"] = validation_url.strip()
         retry_after_sec = None
         if type(retry_after_ms) is int and retry_after_ms > 0:
             payload["retry_after_ms"] = retry_after_ms

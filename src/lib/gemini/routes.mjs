@@ -894,6 +894,7 @@ function environmentView(
     globalConfig = null,
     restriction = null,
     circuit = null,
+    liveUnschedulable = null,
     supplierTag = undefined,
   } = {},
 ) {
@@ -970,6 +971,14 @@ function environmentView(
         },
       }
     : null
+  const effectiveUnschedulable =
+    slotPref?.unschedulable ||
+    (liveUnschedulable
+      ? {
+          reason: liveUnschedulable.reason || 'permanent_unschedulable',
+          permanent: true,
+        }
+      : null)
   return {
     id: value.id,
     proxy_id: value.proxy_id,
@@ -979,21 +988,21 @@ function environmentView(
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
     auth_method: value.auth_method === 'api_key' ? 'api_key' : 'oauth',
-    schedulable: slotPref ? slotPref.schedulable !== false : true,
+    schedulable: (slotPref ? slotPref.schedulable !== false : true) && !liveUnschedulable,
     schedule_level: Number.isSafeInteger(slotPref?.schedule_level) ? slotPref.schedule_level : 5,
     schedule_level_mode: slotPref?.schedule_level_mode === 'manual' ? 'manual' : 'auto',
     telemetry_enabled: telemetryOverride,
     effective_telemetry_enabled: effectiveTelemetry,
     ...(sanitizedComputerProfile ? { computer_profile: sanitizedComputerProfile } : {}),
-    ...(slotPref?.unschedulable
+    ...(effectiveUnschedulable
       ? {
-          unschedulable: slotPref.unschedulable,
-          unschedulable_reason: slotPref.unschedulable_reason ?? slotPref.unschedulable.reason ?? null,
-          ...(slotPref.unschedulable_detail || slotPref.unschedulable.detail
-            ? { unschedulable_detail: slotPref.unschedulable_detail ?? slotPref.unschedulable.detail }
+          unschedulable: effectiveUnschedulable,
+          unschedulable_reason: slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? null,
+          ...(slotPref?.unschedulable_detail || effectiveUnschedulable.detail
+            ? { unschedulable_detail: slotPref?.unschedulable_detail ?? effectiveUnschedulable.detail }
             : {}),
-          ...(slotPref.unschedulable_at || slotPref.unschedulable.at
-            ? { unschedulable_at: slotPref.unschedulable_at ?? slotPref.unschedulable.at }
+          ...(slotPref?.unschedulable_at || effectiveUnschedulable.at
+            ? { unschedulable_at: slotPref?.unschedulable_at ?? effectiveUnschedulable.at }
             : {}),
         }
       : {}),
@@ -2021,6 +2030,7 @@ export function createGeminiPanelHandler({
       globalConfig: slotPrefs.getConfig(),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
+      liveUnschedulable: runtimeState.liveUnschedulable || null,
       ...(supplierTag !== undefined ? { supplierTag } : {}),
       ...opts,
     })

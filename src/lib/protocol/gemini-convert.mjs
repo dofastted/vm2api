@@ -14,6 +14,12 @@
  */
 import crypto from 'node:crypto'
 import {
+  AGY_ACP_ALLOWED_INLINE_IMAGE_MIMES,
+  DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
+  DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES,
+  resolveEffectiveAgyAcpPolicy,
+} from '../gemini/agy-acp-spec.mjs'
+import {
   avoidAgyBridgeParamCollisions,
   clientDeclaredAgyBridgeParam,
   decodeInlinePlainTextBase64,
@@ -3546,9 +3552,10 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
   return { ...ir, ...capabilities }
 }
 
-export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = 190_000
+export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
+export const MAX_ANTIGRAVITY_OOM_TEXT_BYTES = DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES
 
-const ANTIGRAVITY_ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'])
+const ANTIGRAVITY_ALLOWED_IMAGE_MIMES = new Set([...AGY_ACP_ALLOWED_INLINE_IMAGE_MIMES, 'image/jpg'])
 
 const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
 
@@ -3584,13 +3591,47 @@ function assertValidAntigravityMedia(media) {
 /**
  * Fail-closed pre-dispatch admission guard for CRAGGemini (`target === 'antigravity'`).
  * Enforces V2 limits across both native wire passthrough and IR fallback paths before any worker hop:
- * - Single-turn merged user text <= 190,000 UTF-8 bytes (`prompt_part_too_long`)
- * - Orphan `tool_result` without preceding `tool_call` or active `continuationBinding` (`unmatched_tool_result`)
+ * - Single-turn merged user text guard: in default `truncate` policy delegates >190KB to CRAGGemini layered
+ *   truncation and enforces only the 4 MiB OOM cap; in explicit `reject` policy enforces `maxAcpPromptTextBytes`
+ * - Orphan `tool_result` without preceding `tool_call` or account-matching `continuationBinding` (`unmatched_tool_result`),
+ *   with FIFO `unconsumedByName` callId rewrite for Gemini/legacy name-only tool responses
  * - Allowlisted inline images only (no PDF, audio, video, BMP/SVG, external URLs, `fileData`, or invalid base64)
  * - No unsupported server-hosted tools (`urlContext`, `web_fetch_*`, `codeExecution`, `googleMaps`, `fileSearch`)
  */
-export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = null, continuationBinding = null } = {}) {
-  const parsed = ir || parseInboundToGemini(protocol, rawBody)
+export function validateAntigravityTargetAdmission(
+  protocol,
+  rawBody,
+  {
+    ir = null,
+    routeModel = null,
+    continuationBinding = null,
+    targetAccountId = null,
+    acpPolicy = null,
+    routingOverrides = null,
+    targetProtocolCapabilities = null,
+  } = {},
+) {
+  const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const effectivePolicy =
+    acpPolicy ||
+    resolveEffectiveAgyAcpPolicy({
+      routingOverrides,
+      targetProtocolCapabilities,
+    })
+  const overflowPolicy = effectivePolicy?.promptOverflowPolicy === 'reject' ? 'reject' : 'truncate'
+  const oomCeiling =
+    Number.isInteger(effectivePolicy?.maxSystemPromptAppendBytes) && effectivePolicy.maxSystemPromptAppendBytes > 0
+      ? effectivePolicy.maxSystemPromptAppendBytes
+      : MAX_ANTIGRAVITY_OOM_TEXT_BYTES
+  const turnTextLimit =
+    overflowPolicy === 'reject'
+      ? Math.min(
+          oomCeiling,
+          Number.isInteger(effectivePolicy?.maxAcpPromptTextBytes) && effectivePolicy.maxAcpPromptTextBytes > 0
+            ? effectivePolicy.maxAcpPromptTextBytes
+            : MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
+        )
+      : oomCeiling
 
   if (Array.isArray(parsed.googleTools) && parsed.googleTools.length > 0) {
     const firstKey = Object.keys(parsed.googleTools[0] || {})[0] || 'server_tool'
@@ -3605,6 +3646,12 @@ export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = nul
 
   const seenCallIds = new Set()
   const seenCallNames = new Set()
+  const unconsumedByName = new Map()
+  const lastCallIdByName = new Map()
+  const hasMatchingContinuation = Boolean(
+    continuationBinding &&
+      (!targetAccountId || !continuationBinding.accountId || continuationBinding.accountId === targetAccountId),
+  )
   let mergedUserTextPieces = []
 
   const flushUserTurnByteCheck = () => {
@@ -3612,13 +3659,13 @@ export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = nul
     const joined = mergedUserTextPieces.join('\n')
     mergedUserTextPieces = []
     const actual = Buffer.byteLength(joined, 'utf8')
-    if (actual > MAX_ANTIGRAVITY_TURN_TEXT_BYTES) {
+    if (actual > turnTextLimit) {
       const err = makeProtocolError(
         400,
         'gemini_invalid_request',
-        `Single-turn user text exceeds ${MAX_ANTIGRAVITY_TURN_TEXT_BYTES} UTF-8 bytes (${actual} bytes).`,
+        `Single-turn user text exceeds ${turnTextLimit} UTF-8 bytes (${actual} bytes).`,
       )
-      err.details = { reason: 'prompt_part_too_long', limit: MAX_ANTIGRAVITY_TURN_TEXT_BYTES, actual }
+      err.details = { reason: 'prompt_part_too_long', limit: turnTextLimit, actual, policy: overflowPolicy }
       throw err
     }
   }
@@ -3630,7 +3677,18 @@ export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = nul
       for (const part of msg.parts || []) {
         if (part?.kind === 'tool_call') {
           if (part.id) seenCallIds.add(part.id)
-          if (part.name) seenCallNames.add(part.name)
+          if (part.name) {
+            seenCallNames.add(part.name)
+            if (part.id) {
+              lastCallIdByName.set(part.name, part.id)
+              let queue = unconsumedByName.get(part.name)
+              if (!queue) {
+                queue = []
+                unconsumedByName.set(part.name, queue)
+              }
+              queue.push(part.id)
+            }
+          }
         }
       }
       continue
@@ -3643,10 +3701,25 @@ export function validateAntigravityTargetAdmission(protocol, rawBody, { ir = nul
         assertValidAntigravityMedia(part)
       } else if (part.kind === 'tool_result') {
         const matchedById = Boolean(part.callId && seenCallIds.has(part.callId))
+        if (matchedById && part.name) {
+          const queue = unconsumedByName.get(part.name)
+          if (queue?.length) {
+            const idx = queue.indexOf(part.callId)
+            if (idx >= 0) queue.splice(idx, 1)
+          }
+        }
         const matchedByName =
+          !matchedById &&
           Boolean(part.name && seenCallNames.has(part.name)) &&
           (protocol === 'gemini' || parsed.legacyFunctions === true)
-        if (!matchedById && !matchedByName && !continuationBinding) {
+        if (matchedByName) {
+          const queue = unconsumedByName.get(part.name)
+          const resolvedId = queue?.length ? queue.shift() : lastCallIdByName.get(part.name) || ''
+          if (resolvedId) {
+            part.callId = resolvedId
+          }
+        }
+        if (!matchedById && !matchedByName && !hasMatchingContinuation) {
           const err = makeProtocolError(
             400,
             'gemini_invalid_request',
@@ -4342,37 +4415,74 @@ function stopToAnthropicReason(stop) {
 
 function geminiErrorInfoReason(error) {
   const details = Array.isArray(error?.details) ? error.details : []
-  const info = details.find(
-    (item) =>
-      item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' && typeof item.reason === 'string' && item.reason,
-  )
+  const info =
+    details.find(
+      (item) =>
+        item?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' &&
+        typeof item.reason === 'string' &&
+        item.reason,
+    ) || details.find((item) => item && typeof item === 'object' && typeof item.reason === 'string' && item.reason)
   return info ? { reason: info.reason } : {}
+}
+
+function parseOptionalBoolFlag(val) {
+  if (typeof val === 'boolean') return val
+  if (typeof val === 'string') {
+    const lower = val.trim().toLowerCase()
+    if (lower === 'true') return true
+    if (lower === 'false') return false
+  }
+  return undefined
 }
 
 function geminiErrorControlFields(outer, inner = null) {
   const out = {}
-  const details = isPlainObject(inner?.details) ? inner.details : isPlainObject(outer?.details) ? outer.details : null
+  const detailsObj = isPlainObject(inner?.details)
+    ? inner.details
+    : isPlainObject(outer?.details)
+      ? outer.details
+      : null
+  const detailsArr = Array.isArray(inner?.details) ? inner.details : Array.isArray(outer?.details) ? outer.details : []
+  let arrRetryable
+  let arrFailoverable
+  let arrWorkerCode
+  for (const item of detailsArr) {
+    if (!isPlainObject(item)) continue
+    if (arrRetryable === undefined) {
+      arrRetryable = parseOptionalBoolFlag(item.retryable) ?? parseOptionalBoolFlag(item.metadata?.retryable)
+    }
+    if (arrFailoverable === undefined) {
+      arrFailoverable = parseOptionalBoolFlag(item.failoverable) ?? parseOptionalBoolFlag(item.metadata?.failoverable)
+    }
+    if (!arrWorkerCode) {
+      const wc =
+        (typeof item.worker_code === 'string' && item.worker_code.trim()) ||
+        (typeof item.metadata?.worker_code === 'string' && item.metadata.worker_code.trim())
+      if (wc) arrWorkerCode = wc
+    }
+  }
   const retryable =
     typeof outer?.retryable === 'boolean'
       ? outer.retryable
       : typeof inner?.retryable === 'boolean'
         ? inner.retryable
-        : typeof details?.retryable === 'boolean'
-          ? details.retryable
-          : undefined
+        : typeof detailsObj?.retryable === 'boolean'
+          ? detailsObj.retryable
+          : arrRetryable
   if (typeof retryable === 'boolean') out.retryable = retryable
   const failoverable =
     typeof outer?.failoverable === 'boolean'
       ? outer.failoverable
       : typeof inner?.failoverable === 'boolean'
         ? inner.failoverable
-        : typeof details?.failoverable === 'boolean'
-          ? details.failoverable
-          : undefined
+        : typeof detailsObj?.failoverable === 'boolean'
+          ? detailsObj.failoverable
+          : arrFailoverable
   if (typeof failoverable === 'boolean') out.failoverable = failoverable
   const workerCode =
     (typeof outer?.worker_code === 'string' && outer.worker_code.trim()) ||
-    (typeof inner?.worker_code === 'string' && inner.worker_code.trim())
+    (typeof inner?.worker_code === 'string' && inner.worker_code.trim()) ||
+    arrWorkerCode
   if (workerCode) out.worker_code = workerCode
   const upstreamStatus = Number.isInteger(outer?.upstream_status)
     ? outer.upstream_status
@@ -4433,6 +4543,7 @@ export function parseGeminiSseFrame(frame) {
           (typeof parsed?.code === 'string' && parsed.code) ||
           'gemini_inference_failed',
         message: parsed?.error?.message || parsed?.message || 'Gemini stream error',
+        rawPayload: parsed,
         ...geminiErrorInfoReason(parsed?.error || parsed),
         ...geminiErrorControlFields(parsed, parsed?.error),
       }
@@ -4460,6 +4571,7 @@ export function parseGeminiSseFrame(frame) {
         (typeof payload.code === 'string' && payload.code) ||
         'gemini_inference_failed',
       message: payload.error.message || 'Gemini returned an error frame',
+      rawPayload: payload,
       ...geminiErrorInfoReason(payload.error),
       ...geminiErrorControlFields(payload, payload.error),
     }
@@ -4475,6 +4587,7 @@ export function parseGeminiSseFrame(frame) {
         response.error.status ||
         'gemini_inference_failed',
       message: response.error.message || 'Gemini returned an error frame',
+      rawPayload: response,
       ...geminiErrorInfoReason(response.error),
       ...geminiErrorControlFields(response, response.error),
     }

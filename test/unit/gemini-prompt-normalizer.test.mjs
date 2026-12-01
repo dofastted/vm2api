@@ -602,3 +602,133 @@ test('normalizes expanded upstream-429 trigger phrases (Hermes, omp, OpenCode, p
     'fenced code blocks inside user turns must stay untouched',
   )
 })
+
+test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and Gemini functionResponse control-char hygiene', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { AGY_ACP_SPEC, AGY_ACP_SPEC_SHA256, MIN_AGY_VERSION, agyVersionMeetsMin, loadAgyAcpSpecFromFile } =
+    await import('../../src/lib/gemini/agy-acp-spec.mjs')
+  const { canonicalizeInboundForAntigravity, isInlinePlainTextMime, sanitizeJsonControlCharsDeep } = await import(
+    '../../src/lib/gemini/prompt-normalizer.mjs'
+  )
+
+  // 1. Bundled SSOT contract & semver gate
+  assert.equal(AGY_ACP_SPEC.schema_version, 1)
+  assert.equal(MIN_AGY_VERSION, '1.5.20')
+  assert.equal(AGY_ACP_SPEC.limits.prompt_overflow_policy, 'truncate')
+  assert.match(AGY_ACP_SPEC_SHA256, /^[a-f0-9]{64}$/)
+  assert.equal(agyVersionMeetsMin('1.5.20'), true)
+  assert.equal(agyVersionMeetsMin('1.5.21'), true)
+  assert.equal(agyVersionMeetsMin('1.5.9'), false)
+  assert.equal(agyVersionMeetsMin('1.5.20-rc.1'), false)
+
+  // 2. Runtime spec override via loadAgyAcpSpecFromFile / KIN_AGY_ACP_SPEC_PATH
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-agy-spec-'))
+  try {
+    const customPath = path.join(tmpDir, 'custom-acp-spec.json')
+    const customSpec = structuredClone(AGY_ACP_SPEC)
+    customSpec.top_level_fields.extra_allowed_body_keys = ['x_custom_acp_flag']
+    fs.writeFileSync(customPath, `${JSON.stringify(customSpec, null, 2)}\n`, 'utf8')
+    const loaded = loadAgyAcpSpecFromFile(customPath)
+    assert.deepEqual(loaded.spec.top_level_fields.extra_allowed_body_keys, ['x_custom_acp_flag'])
+    assert.notEqual(loaded.sha256, AGY_ACP_SPEC_SHA256)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+
+  // 3. Expanded text MIMEs (22 application/* + application/*+{json,xml,yaml}) vs forbidden binary/SVG
+  for (const okMime of [
+    'text/plain; charset=utf-8',
+    'application/json',
+    'application/problem+json',
+    'application/vnd.api+json',
+    'application/atom+xml',
+    'application/vnd.custom+yaml',
+    'application/toml',
+    'application/typescript',
+    'application/sql',
+    'application/x-sh',
+  ]) {
+    assert.equal(isInlinePlainTextMime(okMime), true, `expected decodable text MIME: ${okMime}`)
+  }
+  for (const blockedMime of ['image/svg+xml', 'application/pdf', 'video/mp4', 'image/png']) {
+    assert.equal(isInlinePlainTextMime(blockedMime), false, `expected non-text MIME: ${blockedMime}`)
+  }
+  assert.equal(
+    isInlinePlainTextMime('application/x-custom-log', {
+      extraDecodableTextMimes: new Set(['application/x-custom-log']),
+    }),
+    true,
+  )
+
+  // 4. Dynamic extra_allowed_body_keys via acpOverrides & targetProtocolCapabilities
+  const withCustomField = {
+    model: 'gemini-4-neon',
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    custom_vendor_opt: { enabled: true },
+    unregistered_noise: 123,
+  }
+  const strippedDefault = canonicalizeInboundForAntigravity('gemini', withCustomField, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.equal(Object.hasOwn(strippedDefault.body, 'custom_vendor_opt'), false)
+  assert.ok(strippedDefault.report.unknown_top_fields_observed.includes('custom_vendor_opt'))
+
+  const allowedOverride = canonicalizeInboundForAntigravity('gemini', withCustomField, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+    acpOverrides: { extra_allowed_body_keys: ['custom_vendor_opt'] },
+  })
+  assert.deepEqual(allowedOverride.body.custom_vendor_opt, { enabled: true })
+  assert.equal(Object.hasOwn(allowedOverride.body, 'unregistered_noise'), false)
+
+  const allowedFromWorker = canonicalizeInboundForAntigravity('gemini', withCustomField, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+    targetProtocolCapabilities: { extra_allowed_body_keys: ['custom_vendor_opt'] },
+  })
+  assert.deepEqual(allowedFromWorker.body.custom_vendor_opt, { enabled: true })
+
+  // 5. Gemini functionResponse.{response,parts} ANSI & C0 control-char stripping (idempotent, copy-on-write)
+  const dirtyFrBody = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'run check' }] },
+      { role: 'model', parts: [{ functionCall: { id: 'fc_1', name: 'bash', args: { cmd: 'ls' } } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc_1',
+              name: 'bash',
+              response: {
+                stdout: '\x1b[32mOK\x1b[0m\x00line1\n\tline2\x07',
+                nested: [{ msg: 'warn\x08\x1f!' }],
+              },
+              parts: [{ text: 'detail\x1b[31mRED\x1b[0m\x0bend' }],
+            },
+          },
+        ],
+      },
+    ],
+  }
+  const cleaned1 = canonicalizeInboundForAntigravity('gemini', dirtyFrBody, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  const cleaned2 = canonicalizeInboundForAntigravity('gemini', cleaned1.body, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.deepEqual(cleaned2.body, cleaned1.body, 'functionResponse control-char cleanup must be idempotent')
+  const cleanFr = cleaned1.body.contents[2].parts[0].functionResponse
+  assert.equal(cleanFr.response.stdout, 'OKline1\n\tline2')
+  assert.equal(cleanFr.response.nested[0].msg, 'warn!')
+  assert.equal(cleanFr.parts[0].text, 'detailREDend')
+  assert.ok(cleaned1.report.rules_applied.includes('transport_control_chars'))
+  assert.equal(dirtyFrBody.contents[2].parts[0].functionResponse.response.stdout.includes('\x00'), true)
+  assert.deepEqual(sanitizeJsonControlCharsDeep({ a: 'x\x00y' }), { a: 'xy' })
+})
