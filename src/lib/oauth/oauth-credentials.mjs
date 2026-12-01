@@ -993,7 +993,36 @@ export function clearVmTempPark(vm, { clearGeneration = false } = {}) {
   return vm
 }
 
-function clearClaudeAuthCooldown(vm) {
+function findPreservedQuotaPark(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return null
+  const topUntil = parseTempParkUntilMs(vm.temp_unschedulable_until)
+  const claudeUntil = parseTempParkUntilMs(vm.claude?.temp_unschedulable_until)
+  const topReason = String(vm.temp_unschedulable_reason || '').trim() || null
+  const claudeReason = String(vm.claude?.temp_unschedulable_reason || '').trim() || null
+
+  const topIsQuota = isQuotaParkReason(topReason) && (topUntil > now || topUntil === 0)
+  const claudeIsQuota = isQuotaParkReason(claudeReason) && (claudeUntil > now || claudeUntil === 0)
+  if (topIsQuota && claudeIsQuota) {
+    return topUntil >= claudeUntil
+      ? { until: topUntil || null, reason: topReason }
+      : { until: claudeUntil || null, reason: claudeReason }
+  }
+  if (topIsQuota) return { until: topUntil || null, reason: topReason }
+  if (claudeIsQuota) return { until: claudeUntil || null, reason: claudeReason }
+  return null
+}
+
+function clearClaudeAuthCooldown(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  const preservedQuota = findPreservedQuotaPark(vm, { now })
+  if (preservedQuota) {
+    setVmTempPark(vm, { until: preservedQuota.until, reason: preservedQuota.reason, now })
+    if (vm.claude && typeof vm.claude === 'object') {
+      vm.claude = { ...vm.claude }
+      delete vm.claude.oauth_401_generation
+    }
+    return vm
+  }
   return clearVmTempPark(vm, { clearGeneration: true })
 }
 
@@ -1068,7 +1097,11 @@ export function clearVmAuthCooldown(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   const park = readVmTempPark(vm)
-  if (isQuotaParkReason(park.reason)) return vm
+  const hasSkewedAuthPark =
+    (vm.claude?.temp_unschedulable_reason && !isQuotaParkReason(vm.claude.temp_unschedulable_reason)) ||
+    (vm.temp_unschedulable_reason && !isQuotaParkReason(vm.temp_unschedulable_reason)) ||
+    Boolean(vm.claude?.oauth_401_generation)
+  if (isQuotaParkReason(park.reason) && !hasSkewedAuthPark) return vm
   const had =
     park.until ||
     park.reason ||

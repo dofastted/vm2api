@@ -306,7 +306,7 @@ export function createRoutingRuntime(ctx) {
     const applied = { concurrency: 0, rpm: 0, sessions: 0, skipped: 0 }
     for (const listed of listVms(ctx.cfg.paths.project, getRouting())) {
       if (!listed.codex_kernel && listed.platform !== 'openai' && listed.family !== 'codex') continue
-      const stored = getVm(ctx.cfg.paths.project, listed.id)
+      const stored = getVm(ctx.cfg.paths.project, listed.id, { mergeRuntime: false })
       if (!stored) continue
       const current = stored.policy || {}
       const patch = {}
@@ -850,7 +850,7 @@ export function createRoutingRuntime(ctx) {
     const quota = normalizeOpenAIQuotaPolicy(doc.codex?.quota)
     for (const summary of listVms(ctx.cfg.paths.project)) {
       if (!isCodexVm(summary)) continue
-      const stored = getVm(ctx.cfg.paths.project, summary.id)
+      const stored = getVm(ctx.cfg.paths.project, summary.id, { mergeRuntime: false })
       if (!stored) continue
       const policy = stored.policy || {}
       const nextPolicy = { ...policy }

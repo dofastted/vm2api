@@ -486,3 +486,80 @@ test('atomicWriteJson hook passes object to syncVmFile without re-reading disk a
   assert.equal(warns.length, 1, 'repeated failures for same file within throttle window emit 1 warn')
   assert.match(warns[0], /\[vm-db-sync\] sync failed for does-not-exist\.json/)
 })
+
+test('PG mode removeVmFromDb re-queues failed DELETE and succeeds once PG recovers (m4)', async (t) => {
+  const pgRows = new Map([
+    ['vm-del-retry', { id: 'vm-del-retry' }],
+    ['vm-del-recreate', { id: 'vm-del-recreate' }],
+  ])
+  let failDeletes = true
+  const deleteAttempts = []
+  const mockPgPool = {
+    async query(sql, params) {
+      const text = String(sql)
+      if (/INSERT INTO vms\b/i.test(text)) {
+        const ids = params[0] || []
+        for (let i = 0; i < ids.length; i += 1) {
+          pgRows.set(ids[i], { id: ids[i], vm_json: params[15][i] })
+        }
+        return { rows: [], rowCount: ids.length }
+      }
+      if (/DELETE FROM vms WHERE id = \$1/i.test(text)) {
+        const id = params[0]
+        deleteAttempts.push(id)
+        if (failDeletes) {
+          throw new Error('pg connection reset')
+        }
+        pgRows.delete(id)
+        return { rows: [], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const warns = []
+  t.mock.method(console, 'warn', (msg) => warns.push(String(msg)))
+  setVmDbSyncPgPool(mockPgPool)
+
+  // Attempt 1 fails -> failure counted, row still in PG, delete re-queued in _pgPendingDeletes
+  const beforeFails = getVmDbSyncFailureCount()
+  assert.equal(removeVmFromDb('vm-del-retry'), true)
+  const r1 = await flushVmDbSyncAsync()
+  assert.equal(r1.deleted, 0)
+  assert.equal(pgRows.has('vm-del-retry'), true)
+  assert.ok(getVmDbSyncFailureCount() >= beforeFails + 1)
+
+  // Duplicate removeVmFromDb while queued deduplicates; still fails while PG is down -> stays queued
+  const failsBeforeDup = getVmDbSyncFailureCount()
+  assert.equal(removeVmFromDb('vm-del-retry'), true)
+  const r2 = await flushVmDbSyncAsync()
+  assert.equal(r2.deleted, 0)
+  assert.equal(pgRows.has('vm-del-retry'), true)
+  assert.ok(getVmDbSyncFailureCount() >= failsBeforeDup + 1)
+  assert.equal(warns.length, 1, 'throttled warn for repeated pg-delete failures on same id')
+
+  // PG recovers -> next flush retries the re-queued DELETE once and removes the row
+  failDeletes = false
+  const attemptsBeforeRecovery = deleteAttempts.length
+  const r3 = await flushVmDbSyncAsync()
+  assert.equal(r3.deleted, 1)
+  assert.equal(deleteAttempts.length, attemptsBeforeRecovery + 1, 'deduplicated pending delete runs once on recovery')
+  assert.equal(pgRows.has('vm-del-retry'), false, 'retried DELETE must remove row once PG recovers')
+  const attemptsAfterRecovery = deleteAttempts.length
+  const r4 = await flushVmDbSyncAsync()
+  assert.equal(r4.deleted, 0)
+  assert.equal(deleteAttempts.length, attemptsAfterRecovery, 'completed DELETE must not repeat')
+
+  // Recreating a slot while a failed DELETE is queued cancels the stale DELETE so the new row survives
+  failDeletes = true
+  assert.equal(removeVmFromDb('vm-del-recreate'), true)
+  await flushVmDbSyncAsync()
+  assert.equal(pgRows.has('vm-del-recreate'), true)
+  failDeletes = false
+  seedVmFile('vm-del-recreate', { name: 'reborn' })
+  syncVmFile(path.join(project, 'vms', 'vm-del-recreate.json'))
+  const r5 = await flushVmDbSyncAsync()
+  assert.equal(r5.upserted, 1)
+  assert.equal(r5.deleted, 0)
+  assert.equal(pgRows.has('vm-del-recreate'), true, 'recreated VM must survive stale failed DELETE')
+})

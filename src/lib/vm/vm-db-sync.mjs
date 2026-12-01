@@ -32,6 +32,8 @@ import { migrateScheduleFields, reclaimAssignedVms, repairSlotSmbios, repairVmPr
 const ACTIVE_VM_KEY = 'active_vm'
 const WATCH_DEBOUNCE_MS = 500
 const PG_UPSERT_BATCH_CHUNK = 100
+const PG_DELETE_RETRY_BASE_MS = 1_000
+const PG_DELETE_RETRY_MAX_MS = 30_000
 const DB_SYNC_WARN_THROTTLE_MS = 30_000
 const DB_SYNC_WARN_CACHE_MAX = 1024
 
@@ -44,7 +46,11 @@ let _watchFullScan = false
 let _lastActiveVmId = null
 let _pgPendingActive = undefined
 let _pgFlushScheduled = false
+let _pgFlushSeq = 0
+let _pgScheduledSeq = 0
 let _pgFlushChain = Promise.resolve()
+let _pgDeleteRetryTimer = null
+let _pgDeleteRetryAttempts = 0
 let _mirrorFailureCount = 0
 
 const _lastSyncedMtime = new Map() // filePath -> Math.floor(mtimeMs)
@@ -93,6 +99,10 @@ function resolvePgPool() {
 /** Optional test/runtime seam to bind or clear an explicit async pgPool. */
 export function setVmDbSyncPgPool(pgPool = null) {
   _explicitPgPool = pgPool || null
+  if (!_explicitPgPool) {
+    clearPgDeleteRetryTimer()
+    _pgDeleteRetryAttempts = 0
+  }
 }
 
 async function upsertVmsPgAsync(pgPool, entries) {
@@ -191,32 +201,62 @@ async function upsertActiveVmPgAsync(pgPool, activeVmId) {
   )
 }
 
+function clearPgDeleteRetryTimer() {
+  if (_pgDeleteRetryTimer) {
+    clearTimeout(_pgDeleteRetryTimer)
+    _pgDeleteRetryTimer = null
+  }
+}
+
+function schedulePgDeleteRetry() {
+  if (_pgPendingDeletes.size === 0 || _pgDeleteRetryTimer) return
+  const delay = Math.min(PG_DELETE_RETRY_BASE_MS * 2 ** Math.min(_pgDeleteRetryAttempts, 5), PG_DELETE_RETRY_MAX_MS)
+  _pgDeleteRetryAttempts += 1
+  _pgDeleteRetryTimer = setTimeout(() => {
+    _pgDeleteRetryTimer = null
+    if (_pgPendingDeletes.size === 0) return
+    void flushVmDbSyncAsync().catch((err) => {
+      recordVmDbSyncFailure('pg-delete-retry', 'flush', err)
+    })
+  }, delay)
+  if (typeof _pgDeleteRetryTimer.unref === 'function') _pgDeleteRetryTimer.unref()
+}
+
 function schedulePgFlush() {
+  _pgScheduledSeq = _pgFlushSeq
   if (_pgFlushScheduled) return
   _pgFlushScheduled = true
   queueMicrotask(() => {
     _pgFlushScheduled = false
+    if (_pgFlushSeq > _pgScheduledSeq) return
     void flushVmDbSyncAsync().catch((err) => {
       recordVmDbSyncFailure('pg-flush', 'flush', err)
     })
   })
 }
 
-/** Drain all pending async PostgreSQL VM mirror upserts (no-op in SQLite mode). */
+/** Drain all pending async PostgreSQL VM mirror upserts and deletes (no-op in SQLite mode). */
 export function flushVmDbSyncAsync() {
+  _pgFlushSeq += 1
   const run = async () => {
     const pgPool = resolvePgPool()
     if (!pgPool) {
       _pgPendingVms.clear()
+      _pgPendingDeletes.clear()
       _pgPendingActive = undefined
-      return { upserted: 0, activeUpdated: false }
+      clearPgDeleteRetryTimer()
+      _pgDeleteRetryAttempts = 0
+      return { upserted: 0, deleted: 0, activeUpdated: false }
     }
     let upserted = 0
+    let deleted = 0
     let activeUpdated = false
     for (let round = 0; round < 8; round += 1) {
-      if (_pgPendingVms.size === 0 && _pgPendingActive === undefined) break
+      if (_pgPendingVms.size === 0 && _pgPendingDeletes.size === 0 && _pgPendingActive === undefined) break
       const vmEntries = [..._pgPendingVms.entries()]
       _pgPendingVms.clear()
+      const deleteIds = [..._pgPendingDeletes]
+      _pgPendingDeletes.clear()
       const pendingActive = _pgPendingActive
       _pgPendingActive = undefined
       const mutated = []
@@ -234,20 +274,44 @@ export function flushVmDbSyncAsync() {
           activeUpdated = true
           mutated.push('settings')
         }
-        if (mutated.length > 0) {
-          notifyDbTablesMutated(mutated)
-        }
       } catch (err) {
+        for (const id of deleteIds) {
+          if (!_pgPendingVms.has(id)) _pgPendingDeletes.add(id)
+        }
         for (const [id, item] of vmEntries) {
           if (!_pgPendingVms.has(id) && !_pgPendingDeletes.has(id)) _pgPendingVms.set(id, item)
         }
         if (pendingActive !== undefined && _pgPendingActive === undefined) {
           _pgPendingActive = pendingActive
         }
+        if (_pgPendingDeletes.size > 0) schedulePgDeleteRetry()
         throw err
       }
+      let deleteFailed = false
+      for (const id of deleteIds) {
+        try {
+          await pgPool.query('DELETE FROM vms WHERE id = $1', [id])
+          deleted += 1
+          if (!mutated.includes('vms')) mutated.push('vms')
+        } catch (err) {
+          recordVmDbSyncFailure(id, 'pg-delete', err)
+          if (!_pgPendingVms.has(id)) _pgPendingDeletes.add(id)
+          deleteFailed = true
+        }
+      }
+      if (mutated.length > 0) {
+        notifyDbTablesMutated(mutated)
+      }
+      if (deleteFailed) {
+        if (_pgPendingDeletes.size > 0) schedulePgDeleteRetry()
+        break
+      }
+      if (_pgPendingDeletes.size === 0) {
+        clearPgDeleteRetryTimer()
+        _pgDeleteRetryAttempts = 0
+      }
     }
-    return { upserted, activeUpdated }
+    return { upserted, deleted, activeUpdated }
   }
   const next = _pgFlushChain.then(run, run)
   _pgFlushChain = next.catch(() => {})
@@ -323,17 +387,7 @@ export function removeVmFromDb(id) {
   let removed = false
   if (pgPool) {
     _pgPendingDeletes.add(key)
-    const del = _pgFlushChain.then(async () => {
-      try {
-        await pgPool.query('DELETE FROM vms WHERE id = $1', [key])
-        notifyDbTablesMutated(['vms'])
-      } catch (err) {
-        recordVmDbSyncFailure(key, 'pg-delete', err)
-      } finally {
-        _pgPendingDeletes.delete(key)
-      }
-    })
-    _pgFlushChain = del.catch(() => {})
+    schedulePgFlush()
     removed = true
   } else {
     removed = r.remove(id)
@@ -671,6 +725,8 @@ export function stopVmWatch() {
     clearTimeout(_watchTimer)
     _watchTimer = null
   }
+  clearPgDeleteRetryTimer()
+  _pgDeleteRetryAttempts = 0
   _watchDirtyFiles.clear()
   _watchFullScan = false
   if (_watcher) {
@@ -683,6 +739,8 @@ export function stopVmWatch() {
 
 /** Test helper: inspect/clear in-process mtime cache. */
 export function resetVmDbSyncState() {
+  clearPgDeleteRetryTimer()
+  _pgDeleteRetryAttempts = 0
   _lastSyncedMtime.clear()
   _watchDirtyFiles.clear()
   _watchFullScan = false
@@ -691,6 +749,8 @@ export function resetVmDbSyncState() {
   _pgPendingDeletes.clear()
   _pgPendingActive = undefined
   _pgFlushScheduled = false
+  _pgFlushSeq = 0
+  _pgScheduledSeq = 0
   _mirrorFailureCount = 0
   _lastWarnAtByKey.clear()
 }
