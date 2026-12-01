@@ -238,6 +238,17 @@ fn build_prompt_policy(
             client_system_policy: None,
             source,
         },
+        SystemPromptMode::Custom => ResolvedPromptPolicy {
+            mode: SystemPromptMode::Custom,
+            preset: Some(if preset.is_empty() {
+                compact_str::CompactString::const_new("custom")
+            } else {
+                preset.clone()
+            }),
+            text: None,
+            client_system_policy: None,
+            source,
+        },
         SystemPromptMode::Override => ResolvedPromptPolicy {
             mode,
             preset: None,

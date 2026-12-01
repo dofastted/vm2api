@@ -28,7 +28,6 @@ import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { PoolScheduler, normalizePoolRouting, validateQuotaRoutingPatch } from '../pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../pool/failover-runner.mjs'
-import { unitCircuit } from '../pool/unit-circuit.mjs'
 import { RateLimitService } from '../pool/rate-limit-service.mjs'
 import { AccountRuntimeRepo } from '../db/repos/account-runtime-repo.mjs'
 import { RequestAttemptsRepo } from '../db/repos/request-attempts-repo.mjs'
@@ -63,7 +62,6 @@ import {
 } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
-import { wakeOpenAIWaiter } from '../pool/openai-account-runtime.mjs'
 import { normalizeVmConfig } from '../vm/machine-spec.mjs'
 import { normalizeCragZombieGuardConfig } from '../vm/crag-zombie-guard.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
@@ -342,9 +340,6 @@ export function createRoutingRuntime(ctx) {
       syncCodexQuotaSchedule(ctx.cfg.paths.project, getVm(ctx.cfg.paths.project, listed.id) || stored, {
         policy: next,
       })
-    }
-    for (let i = 0; i < Math.max(1, applied.concurrency + applied.rpm + applied.sessions); i += 1) {
-      wakeOpenAIWaiter()
     }
     return applied
   }
@@ -764,7 +759,6 @@ export function createRoutingRuntime(ctx) {
     // Pool and failover settings hot-reload into the live scheduler and runner.
     // Rebuilding them would drop the seat book and queues while their requests
     // still run (the panel sends `failover` with every routing save).
-    if (body.pool || body.gemini) configureUnitCircuit(routingConfig)
     if (body.failover) ctx.failoverRunner?.reloadConfig?.(routingConfig.failover || {})
     const kernelReload = await reloadNeeded
     let geminiSync = null
@@ -921,13 +915,6 @@ export function createRoutingRuntime(ctx) {
     return String(tier || '').toLowerCase()
   }
 
-  function configureUnitCircuit(routingConfig) {
-    unitCircuit.configure({
-      failureThreshold: routingConfig.pool?.circuit_failure_threshold,
-      openMs: routingConfig.pool?.circuit_open_ms,
-    })
-  }
-
   function initPoolRuntime() {
     getPool()?.stopMaintenance()
     const routingConfig = getRouting()
@@ -950,7 +937,6 @@ export function createRoutingRuntime(ctx) {
     })
     setPool(poolScheduler)
     poolScheduler.startMaintenance()
-    configureUnitCircuit(routingConfig)
     ctx.accountQuota.onQuotaCooldownCleared = () => {
       try {
         poolScheduler.notifyCapacity()

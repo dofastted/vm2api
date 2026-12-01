@@ -3304,3 +3304,239 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     assert_eq!(r5.selected_node.node_key, "claude_vm:vm2");
     release_ok(&eng, &r5.lease_id);
 }
+
+#[tokio::test]
+async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_prompt_fallback_to_official()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            global_prompt_policy: GlobalPromptPolicy {
+                mode: SystemPromptMode::Custom,
+                preset: CompactString::const_new("custom"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_inherit"),
+                    provider_scope: ProviderScope::Mixed,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    queue_wait_ms: 0,
+                    members: vec![
+                        member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1),
+                        member_cfg("codex_vm:o1", NodeType::CodexVm, "o1", 2),
+                        member_cfg("gemini_env:g1", NodeType::GeminiEnv, "g1", 3),
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_anth"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_official")),
+                    allow_cross_prompt_fallback: false,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_official"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::Official,
+                    members: vec![member_cfg("claude_vm:v2", NodeType::ClaudeVm, "v2", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_cross_allowed"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_official")),
+                    allow_cross_prompt_fallback: true,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_peer"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_custom_target")),
+                    allow_cross_prompt_fallback: false,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_target"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    members: vec![member_cfg("claude_vm:v2", NodeType::ClaudeVm, "v2", 1)],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:v1",
+                    NodeType::ClaudeVm,
+                    "v1",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:v2",
+                    NodeType::ClaudeVm,
+                    "v2",
+                    Provider::Anthropic,
+                    5,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "codex_vm:o1",
+                    NodeType::CodexVm,
+                    "o1",
+                    Provider::Openai,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "gemini_env:g1",
+                    NodeType::GeminiEnv,
+                    "g1",
+                    Provider::Google,
+                    8,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    let r_anth = eng
+        .acquire(base_req(
+            "r_custom_anth",
+            "p_custom_inherit",
+            "claude-sonnet-4-6",
+            ModelFamily::Claude,
+            "s_custom_1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_anth.prompt_policy.mode, SystemPromptMode::Custom);
+    assert_eq!(r_anth.prompt_policy.preset.as_deref(), Some("custom"));
+    assert_eq!(r_anth.prompt_policy.source, PromptPolicySource::Global);
+
+    let r_openai = eng
+        .acquire(base_req(
+            "r_custom_oai",
+            "p_custom_inherit",
+            "gpt-5",
+            ModelFamily::Openai,
+            "s_custom_2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_openai.prompt_policy.mode, SystemPromptMode::Passthrough);
+    assert_eq!(
+        r_openai.prompt_policy.source,
+        PromptPolicySource::ProviderExempt
+    );
+
+    let r_gem = eng
+        .acquire(base_req(
+            "r_custom_gem",
+            "p_custom_inherit",
+            "gemini-2.5-pro",
+            ModelFamily::Gemini,
+            "s_custom_3",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_gem.prompt_policy.mode, SystemPromptMode::Passthrough);
+    assert_eq!(
+        r_gem.prompt_policy.source,
+        PromptPolicySource::ProviderExempt
+    );
+
+    release_ok(&eng, &r_anth.lease_id);
+    release_ok(&eng, &r_openai.lease_id);
+    release_ok(&eng, &r_gem.lease_id);
+
+    // Put v1 unschedulable so p_custom_inherit tries fallback -> must NOT cross to Official.
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:v1"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+
+    let mut req_blocked = base_req(
+        "r_custom_fb_block",
+        "p_custom_anth",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb1",
+        None,
+    );
+    req_blocked.api_key_scope.default_pool_id = Some(CompactString::const_new("p_custom_anth"));
+    req_blocked.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_anth"),
+        CompactString::const_new("p_official"),
+    ];
+    let fb_err = eng.acquire(req_blocked).await.unwrap_err();
+    assert_eq!(fb_err.code(), ErrorCode::PoolExhausted);
+
+    let mut req_cross_ok = base_req(
+        "r_custom_fb_allow",
+        "p_custom_cross_allowed",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb2",
+        None,
+    );
+    req_cross_ok.api_key_scope.default_pool_id =
+        Some(CompactString::const_new("p_custom_cross_allowed"));
+    req_cross_ok.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_cross_allowed"),
+        CompactString::const_new("p_official"),
+    ];
+    let fb_ok = eng.acquire(req_cross_ok).await.unwrap();
+    assert_eq!(fb_ok.resolved_pool_id, "p_official");
+    assert_eq!(fb_ok.prompt_policy.mode, SystemPromptMode::Official);
+    release_ok(&eng, &fb_ok.lease_id);
+
+    let mut req_peer_ok = base_req(
+        "r_custom_peer_ok",
+        "p_custom_peer",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb3",
+        None,
+    );
+    req_peer_ok.api_key_scope.default_pool_id = Some(CompactString::const_new("p_custom_peer"));
+    req_peer_ok.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_peer"),
+        CompactString::const_new("p_custom_target"),
+    ];
+    let peer_ok = eng.acquire(req_peer_ok).await.unwrap();
+    assert_eq!(peer_ok.resolved_pool_id, "p_custom_target");
+    assert_eq!(peer_ok.prompt_policy.mode, SystemPromptMode::Custom);
+    assert_eq!(peer_ok.prompt_policy.source, PromptPolicySource::Global);
+    release_ok(&eng, &peer_ok.lease_id);
+}

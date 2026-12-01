@@ -254,7 +254,7 @@ export type SchedulerExplainResponse = {
     notes?: Array<{ why: string; node_key?: string }>
   } | null
   prompt_policy?: {
-    mode?: SystemPromptMode
+    mode?: SystemPromptMode | 'custom'
     preset?: SystemPromptPreset | string
     applies?: boolean
     reason?: string | null

@@ -4569,7 +4569,9 @@ export function createGeminiPublicHandler({
         requestId: activeLogCtx?.request_id || '',
         poolJevProfile:
           poolAccess.effectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
-        zeroInject: false,
+        zeroInject:
+          resolveCragGeminiPromptPolicy(typeof getRoutingConfig === 'function' ? getRoutingConfig() : {}).preset ===
+          'zero',
         channel: 'gemini',
         enforceHardAndJev: true,
         backend: 'oauth',

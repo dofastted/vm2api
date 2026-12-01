@@ -1460,18 +1460,54 @@ test('resolveGlobalPromptPolicy maps persona_preset, crag_persona_preset, and pe
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'zero' } }), {
     mode: 'zero_inject',
-    preset: 'official_full',
+    preset: 'zero',
     text: '',
     client_system_policy: 'prepend_pool',
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'zero' } }), {
     mode: 'zero_inject',
-    preset: 'official_full',
+    preset: 'zero',
     text: '',
     client_system_policy: 'prepend_pool',
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { crag_persona_preset: 'zero' } }), {
     mode: 'zero_inject',
+    preset: 'zero',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(
+    resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'official', persona_inject: 'none' } }),
+    {
+      mode: 'official',
+      preset: 'official',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    },
+  )
+  assert.deepEqual(
+    resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'official_full', persona_inject: 'zero' } }),
+    {
+      mode: 'official',
+      preset: 'official_full',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    },
+  )
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'custom' } }), {
+    mode: 'custom',
+    preset: 'custom',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'rewrite' } }), {
+    mode: 'custom',
+    preset: 'custom',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'official_full' } }), {
+    mode: 'official',
     preset: 'official_full',
     text: '',
     client_system_policy: 'prepend_pool',
@@ -1791,5 +1827,63 @@ test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with 
     .filter((r) => typeof r === 'number')
   assert.ok(ranks.length >= 1 && ranks.includes(1))
 
+  await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime: global persona_preset=custom propagates through Rust snapshot and acquireNode without folding to official', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-custom-')
+  const fx = makeFixtureState(tmp)
+
+  const defaultAnth = fx.repo.insert({
+    id: 'pool_anth_custom_inh',
+    name: 'Anthropic Custom Inherit',
+    slug: 'anth-custom-inherit',
+    provider_scope: 'anthropic',
+  })
+  fx.repo.setMembers(defaultAnth.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({
+      compatibility: { persona_preset: 'custom', persona_inject: 'none' },
+      pool: {},
+    }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'custom.sock'),
+      tokenPath: path.join(tmp, 'custom.token'),
+      capFile: path.join(tmp, 'custom.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const snap = runtime.lastSnapshot
+  assert.equal(snap.global_prompt_policy.mode, 'custom')
+  assert.equal(snap.global_prompt_policy.preset, 'custom')
+
+  const acq = await runtime.acquireNode({
+    originPoolId: defaultAnth.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440092',
+  })
+  assert.equal(acq.resolved_pool_id, defaultAnth.id)
+  assert.equal(acq.prompt_policy.mode, 'custom')
+  assert.equal(acq.prompt_policy.preset, 'custom')
+  assert.equal(acq.prompt_policy.source, 'global')
   await runtime.releaseLease(acq.lease_id, 'ok')
 })

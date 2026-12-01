@@ -201,17 +201,20 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
       new URL('./pool-pane.tsx', import.meta.url),
       'utf8'
     )
-    // Keys nobody reads since the M3 Rust-scheduler cutover.
+    // Keys nobody reads since the M3 Rust-scheduler cutover & Batch B2 retirement.
     for (const dead of [
       'seat_grace_ms',
       'seat_budget_reserve_pct',
       'sticky_wait_timeout_ms',
       'kernel_lease_queue_grace_ms',
       'heartbeat_stale_ms',
+      'circuit_failure_threshold',
+      'circuit_open_ms',
     ]) {
       expect(source).not.toContain(dead)
     }
     expect(source).not.toContain('旧席位宽限')
+    expect(source).not.toContain('故障保护')
     expect(source).not.toContain("href='/console/#/vm'")
     expect(source).not.toContain("href='/console/#/settings/sticky'")
     expect(source).toContain("to='/vm'")

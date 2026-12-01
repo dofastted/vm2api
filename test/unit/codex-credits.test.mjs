@@ -26,11 +26,9 @@ import {
   pickCodexSlots,
 } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { evaluateOpenAIQuotaGate } from '../../src/lib/pool/openai-quota-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   resetStaleCodexCreditsRefreshState()
 })
 

@@ -23,17 +23,17 @@ test('Codex SessionGate config defaults off, normalizes files and rejects non-bo
     routingConfigPath: file,
     routingConfig,
   })
-  const present = (config) =>
-    buildRouting({ routingConfig: config, stickyRouter: { stats: () => ({}) } }).data.codex.skip_session_gate
+  const present = async (config) =>
+    (await buildRouting({ routingConfig: config, stickyRouter: { stats: () => ({}) } })).data.codex.skip_session_gate
   const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url)))
   assert.equal(DEFAULT_CODEX_ROUTING.skip_session_gate, false)
   assert.equal(shipped.codex.skip_session_gate, false)
-  assert.equal(present({}), false)
+  assert.equal(await present({}), false)
   for (const value of [undefined, false, true, null, 'true', 'false', 0, 1, {}, []]) {
     fs.writeFileSync(file, JSON.stringify({ codex: { quota: {}, skip_session_gate: value } }))
     const loaded = runtime.loadRoutingConfig()
     assert.equal(loaded.codex.skip_session_gate, value === true)
-    assert.equal(present({ codex: { skip_session_gate: value } }), value === true)
+    assert.equal(await present({ codex: { skip_session_gate: value } }), value === true)
     if (value === undefined || typeof value === 'boolean') continue
     const before = fs.readFileSync(file, 'utf8')
     await assert.rejects(runtime.persistRoutingPatch({ codex: { skip_session_gate: value } }), {

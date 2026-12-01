@@ -1272,16 +1272,15 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
     },
   }
 
-  let stickyAsyncPurges = 0
-  let stickySyncPurges = 0
+  let stickyRepoCalls = 0
   const mockSticky = {
     purgeExpiredAsync: async () => {
-      stickyAsyncPurges += 1
+      stickyRepoCalls += 1
       return 0
     },
     repo: {
       purgeExpired: () => {
-        stickySyncPurges += 1
+        stickyRepoCalls += 1
       },
     },
   }
@@ -1333,11 +1332,10 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
   assert.equal(syncRepoCalls, 0, 'PG flushHealthWrites must not call sync runtimeRepo.writeHeartbeat')
   assert.equal(pgQueries.filter((q) => /INSERT INTO account_runtime[\s\S]*UNNEST/i.test(q.sql)).length, 1)
 
-  // 3. maintain() runs async PG clearExpired + stickyRouter.purgeExpiredAsync (0 sync calls)
+  // 3. maintain() runs async PG clearExpired without touching legacy StickyRouter
   await scheduler.maintain()
   assert.equal(syncRepoCalls, 0, 'PG maintain() must not call sync runtimeRepo.clearExpired')
-  assert.equal(stickyAsyncPurges, 1)
-  assert.equal(stickySyncPurges, 0)
+  assert.equal(stickyRepoCalls, 0, 'PG maintain() must not purge legacy StickyRouter')
   assert.ok(pgQueries.some((q) => /UPDATE accounts[\s\S]*temp_unschedulable_until/i.test(q.sql)))
 
   // 4. markSuccess() offloads runtime write to async pgPool (0 sync runtimeRepo.get/upsert)

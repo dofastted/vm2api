@@ -34,7 +34,6 @@ import { HISTORY_WINDOW_MS, rollWindowHistory } from './window-history.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from './quota-tiers.mjs'
 import { resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { isFableCreditsRequiredMessage, isOrganizationDisabledUsageResult } from './upstream-error-policy.mjs'
-import { SessionLimitRegistry } from './session-limit.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy } from './vm-quota-override.mjs'
 import {
   FABLE_PROBE_MODEL,
@@ -182,7 +181,6 @@ export class AccountQuota {
     this.staleSettled = new Map()
     this.observedUtil = new Map()
     this.reservationBand = new Map() // accountId → Map<reservation, boolean> (in-band at acquire)
-    this.sessions = config?.sessions instanceof SessionLimitRegistry ? config.sessions : new SessionLimitRegistry()
     // vm_id → normalized `vm.policy.quota`; vm.json is the source of truth, this is the hot-path copy.
     this.vmQuota = new Map()
     this._resetGenCache = new Map() // accountId -> { gens, at }
@@ -3714,11 +3712,6 @@ export function applyOfficialWindow(incoming = {}) {
     status: statusFromProbeWindow(raw, incoming.status) || 'allowed',
     ...(incoming.stale ? { stale: true, stale_reason: incoming.stale_reason || null } : {}),
   }
-}
-
-/** @deprecated official /usage is authoritative; kept for older tests. */
-export function applyProbeWindow(existing = {}, incoming = {}) {
-  return applyOfficialWindow(incoming) || existing || { utilization: 0, reset: null, status: 'active' }
 }
 
 function epochToIso(v) {

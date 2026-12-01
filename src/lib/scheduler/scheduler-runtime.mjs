@@ -58,9 +58,10 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
 import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
-import { OFFICIAL_303_PRESET, normalizePersonaPreset } from '../identity/persona-template.mjs'
+import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
+import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
-import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
+import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
@@ -68,8 +69,6 @@ import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { fableRequiresMaxEnabled, modelMatchesAllowlist, slotAllowsModel } from '../pool/slot-model-gate.mjs'
 import { isConcurrencyPinned } from '../pool/tier-limits.mjs'
-import { normalizeCragPersonaPreset } from '../protocol/crag-print-prompt.mjs'
-import { resolveGlobalZeroInject } from '../protocol/pool-prompt-policy.mjs'
 import { peekRustHealth } from '../transport/kernel-router.mjs'
 import {
   DEFAULT_DRAIN_INTERVAL_MS,
@@ -442,63 +441,67 @@ function findAccountForVm(vm, lookup) {
   return lookup.byVmId.get(String(vm.id)) || null
 }
 
-function normalizeGlobalOfficialPreset(rawValue) {
-  const raw = String(rawValue ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw) return null
-  if (raw === OFFICIAL_303_PRESET || raw === 'official-303' || raw === '303') return 'official_full'
-  const normalized = normalizePersonaPreset(raw)
-  if (normalized === 'official') return 'official'
-  return 'official_full'
+const GLOBAL_PASSTHROUGH_MODES = new Set(['none', 'off', 'passthrough'])
+
+function globalPromptPolicyFromPreset(preset) {
+  if (preset === 'zero') {
+    return {
+      mode: 'zero_inject',
+      preset: 'zero',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  if (preset === 'custom') {
+    return {
+      mode: 'custom',
+      preset: 'custom',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    }
+  }
+  return {
+    mode: 'official',
+    preset: preset === 'official' ? 'official' : 'official_full',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  }
 }
 
 export function resolveGlobalPromptPolicy(routingConfig = {}) {
-  const compat = routingConfig?.compatibility || {}
+  const compat = canonicalPersonaCompat(routingConfig?.compatibility || {}) || {}
   const rawPersonaPreset = String(compat.persona_preset ?? '')
     .trim()
     .toLowerCase()
   const rawCragPreset = String(compat.crag_persona_preset ?? '')
     .trim()
     .toLowerCase()
-  const inject = String(compat.persona_inject || '')
+  const inject = String(compat.persona_inject ?? '')
     .trim()
     .toLowerCase()
 
-  if (resolveGlobalZeroInject(routingConfig)) {
-    return {
-      mode: 'zero_inject',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  if (
-    inject === 'none' ||
-    inject === 'off' ||
-    inject === 'passthrough' ||
-    rawPersonaPreset === 'none' ||
-    rawPersonaPreset === 'off' ||
-    rawPersonaPreset === 'passthrough'
-  ) {
-    return {
-      mode: 'passthrough',
-      preset: 'official_full',
-      text: '',
-      client_system_policy: 'prepend_pool',
-    }
-  }
-  const preset =
-    normalizeGlobalOfficialPreset(rawPersonaPreset) ??
-    normalizeGlobalOfficialPreset(inject) ??
-    (rawCragPreset ? normalizeGlobalOfficialPreset(rawCragPreset) : null) ??
-    'official_full'
-  return {
-    mode: 'official',
-    preset,
+  const passthroughPolicy = () => ({
+    mode: 'passthrough',
+    preset: '',
     text: '',
     client_system_policy: 'prepend_pool',
+  })
+
+  if (rawPersonaPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawPersonaPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawPersonaPreset, 'official_full'))
   }
+  if (inject) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(inject)) return passthroughPolicy()
+    const direct = normalizeUnifiedPreset(inject, null)
+    const preset = direct ?? normalizeUnifiedPreset(personaPresetFromLegacyMode(inject), 'official_full')
+    return globalPromptPolicyFromPreset(preset)
+  }
+  if (rawCragPreset) {
+    if (GLOBAL_PASSTHROUGH_MODES.has(rawCragPreset)) return passthroughPolicy()
+    return globalPromptPolicyFromPreset(normalizeUnifiedPreset(rawCragPreset, 'official_full'))
+  }
+  return globalPromptPolicyFromPreset('official_full')
 }
 
 function normalizeEndpointProvider(ep) {
@@ -519,19 +522,6 @@ function normalizeEndpointProtocol(ep) {
   if (proto === 'gemini') return 'google'
   if (proto === 'anthropic' || proto === 'openai' || proto === 'google') return proto
   return proto || 'anthropic'
-}
-
-function endpointHasReadyKey(ep, now = Date.now()) {
-  const entries = Array.isArray(ep?.api_key_entries) ? ep.api_key_entries : null
-  if (!entries) return true
-  if (entries.length === 0) return Boolean(ep?.api_key)
-  return entries.some((k) => {
-    if (!k || k.disabled) return false
-    if (ep.disable_cooling) return true
-    if (!k.cooldown_until) return true
-    const until = Date.parse(k.cooldown_until)
-    return !Number.isFinite(until) || until <= now
-  })
 }
 
 function endpointServesModelLocal(ep, model) {
@@ -1161,6 +1151,7 @@ export class SchedulerRuntime {
   #activePenaltiesCache = null
   #activePenaltiesInflight = null
   #activePenaltiesObserved = false
+  #liveStickyBindings = new Map()
   #started = false
   #apiEndpointsCache = null
   #geminiOwnerMapCache = null
@@ -1395,6 +1386,50 @@ export class SchedulerRuntime {
       }
     }
     return null
+  }
+
+  #stickyMapKey(binding) {
+    return `${binding?.scope_kind || ''}\0${binding?.pool_id || ''}\0${binding?.model_family || ''}\0${binding?.identity_id || ''}`
+  }
+
+  #applyStickyCacheBatch(batch) {
+    for (const s of batch?.sticky_upserts || []) {
+      const nodeKey = s.node_key || formatNodeKey(s.node_type, s.node_id)
+      this.#liveStickyBindings.set(this.#stickyMapKey(s), {
+        ...s,
+        node_key: nodeKey,
+      })
+    }
+    for (const d of batch?.sticky_deletes || []) {
+      this.#liveStickyBindings.delete(this.#stickyMapKey(d))
+    }
+  }
+
+  #pruneStickyCache(filter = {}) {
+    if (filter.allowAll || filter.all) {
+      this.#liveStickyBindings.clear()
+      return
+    }
+    const nodeKey =
+      filter.node_key || (filter.node_type && filter.node_id ? formatNodeKey(filter.node_type, filter.node_id) : null)
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      if (filter.pool_id && b.pool_id !== String(filter.pool_id)) continue
+      if (filter.scope_kind && b.scope_kind !== String(filter.scope_kind)) continue
+      if (filter.model_family && b.model_family !== String(filter.model_family)) continue
+      if (filter.identity_id && String(b.identity_id || '') !== String(filter.identity_id)) continue
+      if (
+        filter.machine_id &&
+        !(
+          b.machine_id === String(filter.machine_id) ||
+          (b.scope_kind === 'machine' && b.identity_id === String(filter.machine_id))
+        )
+      ) {
+        continue
+      }
+      if (filter.session_id && !(b.scope_kind === 'session' && b.identity_id === String(filter.session_id))) continue
+      if (nodeKey && (b.node_key || formatNodeKey(b.node_type, b.node_id)) !== String(nodeKey)) continue
+      this.#liveStickyBindings.delete(k)
+    }
   }
 
   get client() {
@@ -2577,23 +2612,8 @@ export class SchedulerRuntime {
 
     const endpoints = this.#loadApiEndpoints()
     for (const ep of endpoints) {
-      const node_id = String(ep?.id || '').trim()
-      if (!node_id) continue
-      const node_key = formatNodeKey('api_endpoint', node_id)
-      const disabled = Boolean(ep?.disabled)
-      const hasKey = endpointHasReadyKey(ep, now)
-      const schedulable = !disabled && hasKey
-      const unschedReason = disabled ? 'disabled' : !hasKey ? 'no_ready_api_key' : null
-      updates.push({
-        node_key,
-        schedulable,
-        unschedulable_reason: unschedReason,
-        active_hours_ok: true,
-        host_memory_pressure: false,
-        proxy_ready: true,
-        crag_license_ok: true,
-        external_in_flight: 0,
-      })
+      const upd = buildApiEndpointTelemetryUpdate(ep, now)
+      if (upd) updates.push(upd)
     }
 
     return updates
@@ -2790,6 +2810,10 @@ export class SchedulerRuntime {
       snapshot: schedSnap,
       riskAuditPolicy,
     })
+    this.#liveStickyBindings.clear()
+    for (const b of active_sticky_bindings) {
+      this.#liveStickyBindings.set(this.#stickyMapKey(b), b)
+    }
     const initial_telemetry = this.buildTelemetryBatch({ now, snapshot: schedSnap })
     return {
       controller_epoch: controllerEpoch,
@@ -2803,6 +2827,7 @@ export class SchedulerRuntime {
   }
 
   async #persistDrainBatch(batch) {
+    this.#applyStickyCacheBatch(batch)
     if (this.isStandby) return
     const touchedPenalties =
       (Array.isArray(batch?.penalty_upserts) && batch.penalty_upserts.length > 0) ||
@@ -3885,6 +3910,83 @@ export class SchedulerRuntime {
     return { ok: true, bindings, total: bindings.length }
   }
 
+  hasLiveStickyForNode(nodeKey, now = Date.now()) {
+    const want = String(nodeKey || '').trim()
+    if (!want) return false
+    for (const [k, b] of this.#liveStickyBindings.entries()) {
+      const expiresAt = Number(b?.expires_at_ms || 0)
+      if (expiresAt <= now) {
+        this.#liveStickyBindings.delete(k)
+        continue
+      }
+      const key = b.node_key || formatNodeKey(b.node_type, b.node_id)
+      if (key === want) return true
+    }
+    return false
+  }
+
+  async stickyStats({ includeSessions = false, routingConfig = null, limit = 1000 } = {}) {
+    const now = Date.now()
+    const queryLimit = includeSessions ? Number(limit) || 1000 : Math.max(Number(limit) || 1000, 10_000)
+    let bindings
+    try {
+      const res = await this.querySticky({ limit: queryLimit })
+      bindings = Array.isArray(res?.bindings) ? res.bindings : []
+      if (bindings.length < queryLimit) {
+        this.#liveStickyBindings.clear()
+        for (const b of bindings) {
+          if (Number(b?.expires_at_ms || 0) > now) {
+            this.#liveStickyBindings.set(this.#stickyMapKey(b), {
+              ...b,
+              node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            })
+          }
+        }
+      }
+    } catch {
+      bindings = [...this.#liveStickyBindings.values()]
+    }
+    const sessions = {}
+    let activeSessions = 0
+    let activeMachines = 0
+    let totalHits = 0
+    for (const b of bindings) {
+      if (Number(b?.expires_at_ms || 0) <= now) continue
+      totalHits += Number(b.hits) || 0
+      if (b.scope_kind === 'machine') {
+        activeMachines += 1
+        continue
+      }
+      if (b.scope_kind === 'session') {
+        activeSessions += 1
+        if (includeSessions) {
+          const key = `${b.model_family || 'default'}:${b.identity_id}`
+          sessions[key] = {
+            vm_id: b.node_id,
+            node_key: b.node_key || formatNodeKey(b.node_type, b.node_id),
+            pool_id: b.pool_id,
+            model_family: b.model_family,
+            bound_at: b.bound_at_ms,
+            last_seen: b.last_seen_ms,
+            expires_at: b.expires_at_ms,
+            hits: b.hits,
+            generation: b.generation,
+            stood_in: Boolean(b.stood_in),
+          }
+        }
+      }
+    }
+    return {
+      enabled: routingConfig?.sticky?.enabled !== false,
+      mode: routingConfig?.sticky?.mode || 'conversation',
+      source: 'rust_scheduler',
+      active_sessions: activeSessions,
+      active_machines: activeMachines,
+      total_hits: totalHits,
+      sessions,
+    }
+  }
+
   async deleteSticky(filter = {}, opts = {}) {
     const rustFilter = {}
     if (filter.pool_id) rustFilter.pool_id = String(filter.pool_id)
@@ -3943,6 +4045,8 @@ export class SchedulerRuntime {
         }
       }
     }
+
+    this.#pruneStickyCache(filter)
 
     return {
       ok: true,

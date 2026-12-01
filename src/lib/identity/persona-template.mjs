@@ -73,7 +73,7 @@ export const PERSONA_TEMPLATE_VARS = Object.freeze([
   Object.freeze(['billing_semi', '同 billing，但保证以分号结尾，供同一行继续拼接']),
   Object.freeze(['identity', "官方身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
   Object.freeze(['identity_cli', "交互 CLI 身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
-  Object.freeze(['identity_compact', '0注入短身份句 You are Anthropic Claude Agent SDK.']),
+  Object.freeze(['identity_compact', '历史短身份句（可选）You are Anthropic Claude Agent SDK.']),
   Object.freeze(['reporting', '官方 # Reporting outcomes 整段。cli-node 只在计费和身份都在时把它切成独立段']),
   Object.freeze([
     'dynamic_boundary',
@@ -334,23 +334,43 @@ export const DEFAULT_OVERLAY_TEMPLATES = Object.freeze({
   custom: Object.freeze([]),
 })
 
-export function normalizePersonaPreset(value) {
+/**
+ * Parse a persona preset string onto the canonical 4-preset vocabulary.
+ * Supports global/unified (`allowCustom: true`) and slot-level (`allowCustom: false`) semantics.
+ */
+export function parsePersonaPreset(value, { fallback = DEFAULT_PERSONA_PRESET, allowCustom = true } = {}) {
   const raw = String(value ?? '')
     .trim()
     .toLowerCase()
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') return fallback
+  if (
+    raw === 'official_full' ||
+    raw === 'full' ||
+    raw === 'agent_official' ||
+    raw === OFFICIAL_303_PRESET ||
+    raw === '303' ||
+    raw === 'official-303'
+  ) {
+    return 'official_full'
+  }
   if (
     raw === 'official' ||
     raw === 'official_prompt' ||
     raw === 'prompt' ||
     raw === 'agent_prompt' ||
     raw === 'cc_prompt'
-  )
+  ) {
     return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return DEFAULT_PERSONA_PRESET
+  }
+  if (raw === 'zero' || raw === 'zero_inject' || raw === '0' || raw === '0inject' || raw === '0-inject') {
+    return 'zero'
+  }
+  if (allowCustom && (raw === 'custom' || raw === 'diy' || raw === 'manual')) return 'custom'
+  return fallback
+}
+
+export function normalizePersonaPreset(value) {
+  return parsePersonaPreset(value, { fallback: DEFAULT_PERSONA_PRESET, allowCustom: true })
 }
 
 /**
@@ -388,7 +408,10 @@ export function normalizeOverlayPreset(value) {
   return DEFAULT_OVERLAY_PRESET
 }
 
-/** Legacy persona_inject → persona_preset. rewrite / overwrite / append / none land on custom. */
+/**
+ * Legacy persona_inject → persona_preset. rewrite / overwrite / append / none land on custom.
+ * Note: legacy `persona_inject='0'` means boolean-off (`none` -> `'custom'`), unlike preset `'0'` -> `'zero'`.
+ */
 export function personaPresetFromLegacyMode(mode) {
   const raw = String(mode ?? '')
     .trim()

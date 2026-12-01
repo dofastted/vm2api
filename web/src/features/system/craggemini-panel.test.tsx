@@ -51,7 +51,7 @@ describe('Google system prompt panel', () => {
         onChange={() => {}}
       />
     )
-    expect(html).toContain('0 注入直通模式')
+    expect(html).toContain('0注入直通模式')
     expect(html).not.toContain('加载 JSON 原始内容')
     expect(html).not.toContain('隐藏 JSON 原始内容')
     expect(html).not.toContain('data-testid="raw-json-toggle"')

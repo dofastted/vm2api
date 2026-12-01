@@ -61,13 +61,11 @@ test('default Gemini circuit_failure_threshold is 0 and saving gemini.pool.circu
   })
   const saved = { ...unitCircuit }
   const env = 'gemini:env-config'
-  const vm = 'vm-config'
   t.after(() => {
     unitCircuit.failureThreshold = saved.failureThreshold
     unitCircuit.openMs = saved.openMs
     unitCircuit.clearScope('gemini:')
     unitCircuit.reset(env)
-    unitCircuit.reset(vm)
     fs.rmSync(root, { recursive: true, force: true })
   })
   const t0 = Date.now()
@@ -83,9 +81,10 @@ test('default Gemini circuit_failure_threshold is 0 and saving gemini.pool.circu
   unitCircuit.recordFailure(env, t0)
   assert.equal(unitCircuit.inspect(env, t0).ok, true)
 
-  // Claude pool.circuit_failure_threshold still applies to JS unitCircuit.
-  await runtime.persistRoutingPatch({ pool: { circuit_failure_threshold: 1 } })
-  unitCircuit.recordFailure(vm, t0)
-  assert.equal(unitCircuit.inspect(vm, t0).ok, false)
-  assert.equal(unitCircuit.view(vm, t0).threshold, 1)
+  // Retired Claude pool.circuit_* fields are stripped on save and never reconfigure JS unitCircuit.
+  const patchRes = await runtime.persistRoutingPatch({ pool: { circuit_failure_threshold: 1 } })
+  assert.equal('circuit_failure_threshold' in (patchRes.routing?.pool || {}), false)
+  assert.equal(unitCircuit.view(env, t0).threshold, 3)
+  unitCircuit.recordFailure(env, t0)
+  assert.equal(unitCircuit.inspect(env, t0).ok, true)
 })

@@ -375,3 +375,18 @@ fn acquire_request_session_affinity_first_defaults_true() {
     .unwrap();
     assert!(req.session_affinity_first);
 }
+
+#[test]
+fn system_prompt_mode_custom_roundtrips_with_global_policy() {
+    assert_eq!(
+        serde_json::to_string(&SystemPromptMode::Custom).unwrap(),
+        r#""custom""#
+    );
+    let mode: SystemPromptMode = serde_json::from_str(r#""custom""#).unwrap();
+    assert_eq!(mode, SystemPromptMode::Custom);
+
+    let g: GlobalPromptPolicy =
+        serde_json::from_str(r#"{"mode":"custom","preset":"custom"}"#).unwrap();
+    assert_eq!(g.mode, SystemPromptMode::Custom);
+    assert_eq!(g.preset, "custom");
+}
