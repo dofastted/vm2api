@@ -237,7 +237,10 @@ export function DistillSettings({
         </FoldStack>
       </Group>
 
-      <Group title='返回给客户端'>
+      <Group
+        title='返回给客户端'
+        hint='默认返回 400（可按需调整状态码与错误体），命中后不转发上游。'
+      >
         <div className='grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)]'>
           <div className='space-y-1.5'>
             <Label htmlFor='distill-status'>HTTP 状态</Label>

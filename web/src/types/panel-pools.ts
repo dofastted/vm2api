@@ -224,11 +224,6 @@ export type SchedulerExplainResponse = {
   resolved_pool_name?: string | null
   fallback_chain?: string[]
   jev_profile?: JevProfile | string | null
-  jev_decision?: {
-    action?: 'allow' | 'block' | 'downgrade' | string
-    reason?: string | null
-    downgrade_pool_id?: string | null
-  } | null
   session_gate?: {
     key?: string | null
     held?: boolean
