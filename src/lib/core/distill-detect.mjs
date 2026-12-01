@@ -9,7 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
-import { ErrorType, ErrorCode, makeError } from './errors.mjs'
+import { ErrorType, ErrorCode, POLICY_BLOCK_STATUS, makeDistillBlockError } from './errors.mjs'
 
 const HIGH_EFFORT = new Set(['high', 'xhigh', 'max'])
 
@@ -32,8 +32,8 @@ function blankDistillRules() {
     skip_official: true,
     skip_zero: true,
     error: {
-      status: 403,
-      type: ErrorType.PERMISSION,
+      status: POLICY_BLOCK_STATUS,
+      type: ErrorType.POLICY,
       code: ErrorCode.DISTILL_BLOCKED,
       message: '',
     },
@@ -272,10 +272,10 @@ function asStringList(v, fallback) {
   return v.map((x) => String(x || '').trim()).filter(Boolean)
 }
 
-function clampStatus(n, fallback = 403) {
+function clampStatus(n, fallback = POLICY_BLOCK_STATUS) {
   const s = Number(n)
   const fb = Number(fallback)
-  const safe = Number.isFinite(fb) && fb >= 400 && fb <= 599 ? Math.floor(fb) : 403
+  const safe = Number.isFinite(fb) && fb >= 400 && fb <= 599 ? Math.floor(fb) : POLICY_BLOCK_STATUS
   return !Number.isFinite(s) || s < 400 || s > 599 ? safe : Math.floor(s)
 }
 
@@ -310,7 +310,7 @@ export function normalizeDistillRules(raw, options = {}) {
     skip_zero: src.skip_zero == null ? base.skip_zero : src.skip_zero !== false,
     error: {
       status: clampStatus(err.status == null ? base.error.status : err.status, base.error.status),
-      type: String(err.type || base.error.type || ErrorType.PERMISSION),
+      type: String(err.type || base.error.type || ErrorType.POLICY),
       code: String(err.code || base.error.code || ErrorCode.DISTILL_BLOCKED),
       message: message.slice(0, 200),
     },
@@ -457,12 +457,12 @@ export function saveDistillRules(file, patch) {
 
 export function distillBlockError(rules, requestId) {
   const r = normalizeDistillRules(rules)
-  return makeError({
+  return makeDistillBlockError({
+    requestId,
     type: r.error.type,
     code: r.error.code,
     message: r.error.message,
     status: r.error.status,
-    request_id: requestId,
   })
 }
 

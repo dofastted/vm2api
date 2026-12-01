@@ -12,20 +12,6 @@ export function keywordFromBlockMessage(message) {
   return (parts[parts.length - 1] || rest).slice(0, 40)
 }
 
-/** Group block rows by the word that fired, highest count first. */
-export function collapseBlockKeywords(rows) {
-  const counts = new Map()
-  for (const row of rows || []) {
-    const keyword = keywordFromBlockMessage(row?.message)
-    if (!keyword) continue
-    counts.set(keyword, (counts.get(keyword) || 0) + Number(row.count || 0))
-  }
-  return [...counts.entries()]
-    .map(([keyword, count]) => ({ keyword, count }))
-    .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword))
-    .slice(0, 20)
-}
-
 const BLOCK_LABEL = {
   'hard-regex': '硬正则',
   jev: 'Jev 模型',

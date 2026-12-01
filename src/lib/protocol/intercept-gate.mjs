@@ -5,7 +5,7 @@ import { redactSecrets } from '../core/security.mjs'
 import {
   ErrorType,
   isThirdPartyClientMessage,
-  makeError,
+  makePolicyBlockError,
   makePolicyOverloadError,
   makeRefusalGuardError,
 } from '../core/errors.mjs'
@@ -990,14 +990,7 @@ function block(fields) {
 }
 
 function hardPolicyError(requestId, code, message, details = {}) {
-  return makeError({
-    type: ErrorType.POLICY,
-    code,
-    message,
-    status: 400,
-    request_id: requestId,
-    details: { ...details, retryable: false },
-  })
+  return makePolicyBlockError({ requestId, code, message, details })
 }
 
 export const JEV_PROFILES = Object.freeze(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
@@ -1279,10 +1272,9 @@ export async function evaluateProtocolIntercept({
         })
       }
       if (hard) {
-        const error = policyBlockError(requestId)
+        const error = policyBlockError(requestId, { details: { reason: `hard_regex:${hard.category}` } })
         const label =
           hard.keyword && hard.keyword !== hard.category ? `${hard.category}: ${hard.keyword}` : hard.category
-        error.body.error.details = { reason: `hard_regex:${hard.category}`, retryable: false }
         return reject({
           kind: 'hard_regex',
           via: 'hard-regex',

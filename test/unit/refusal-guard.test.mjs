@@ -12,8 +12,11 @@ import {
   REFUSAL_GUARD_SETTING,
   classifyUpstream400,
   classifyUpstreamError,
+  inboundRefusalDeviceId,
   isRefusalGuardEnabled,
   isUpstreamRefusal,
+  matchStoredRefusal,
+  normalizeRefusalSimilarity,
   refusalFingerprint,
   refusalGuardError,
   refusalPreview,
@@ -23,6 +26,12 @@ import {
   refusalGuardPolicy,
   applyRefusalGuardPatch,
 } from '../../src/lib/core/refusal-guard.mjs'
+import {
+  REFUSAL_SIMILARITY,
+  refusalSignature,
+  refusalUserDocument,
+  signatureSimilarity,
+} from '../../src/lib/core/refusal-similarity.mjs'
 import { detectDistill } from '../../src/lib/core/distill-detect.mjs'
 
 function body(user, extra = {}) {
@@ -767,8 +776,11 @@ test('hard regex keyword hits refuse the request without device or session bans'
     }
     const blocked = await runProtocolIntercept({ ...options, inbound })
     assert.equal(blocked.action, 'block')
+    assert.equal(blocked.error.status, 400)
+    assert.equal(blocked.error.body.error.type, 'policy_blocked')
     assert.equal(blocked.error.body.error.code, 'policy_blocked')
     assert.equal(blocked.error.body.error.details.reason, 'hard_regex:crack')
+    assert.equal(blocked.error.body.error.details.retryable, false)
     assert.match(blocked.errorMessage, /crack: keygen/)
     // No device ban, no permanent session row — the request is refused only.
     assert.equal(devices.count(), 0)
@@ -973,5 +985,210 @@ test('classifyUpstream400 classifies top-level beta-gated Extra inputs under bet
     assert.equal(verdict.category, 'tool_schema_invalid', `expected tool_schema_invalid for: ${msg}`)
     assert.equal(verdict.reason, 'upstream_400:tool_schema_invalid')
     assert.equal(verdict.blockSession, true)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// MinHash refusal similarity & near-duplicate matching
+
+function longUser(seed, extra = '') {
+  const chunk = `${seed} alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu `
+  return chunk.repeat(40) + extra
+}
+
+function similarityBody(user, extra = {}) {
+  return {
+    model: 'claude-opus-5.5',
+    system: `You are Claude Code. ${'system prefix '.repeat(80)}`,
+    messages: [{ role: 'user', content: user }],
+    metadata: extra.metadata,
+    device_id: extra.device_id,
+  }
+}
+
+function codexSimilarityBody(text, extra = {}) {
+  return {
+    model: 'gpt-6-astra',
+    instructions: 'You are Codex.',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+    ...extra,
+  }
+}
+
+test('user document ignores a shared system prefix', () => {
+  const a = similarityBody(longUser('attack-one'))
+  const b = similarityBody(longUser('attack-two-completely-different-ask'))
+  assert.equal(refusalUserDocument(a).includes('claude code'), false)
+  assert.notEqual(refusalUserDocument(a), refusalUserDocument(b))
+})
+
+test('a 10 percent tail edit stays at or above 90 percent and a 40 percent rewrite does not', () => {
+  const base = longUser('payload')
+  const near = base.slice(0, Math.floor(base.length * 0.9)) + 'x'.repeat(Math.ceil(base.length * 0.1))
+  const far = base.slice(0, Math.floor(base.length * 0.55)) + 'y'.repeat(Math.ceil(base.length * 0.45))
+  const baseSig = refusalSignature(base)
+  const nearScore = signatureSimilarity(baseSig, refusalSignature(near))
+  const farScore = signatureSimilarity(baseSig, refusalSignature(far))
+  assert.ok(nearScore >= REFUSAL_SIMILARITY, `near ${nearScore}`)
+  assert.ok(farScore < REFUSAL_SIMILARITY, `far ${farScore}`)
+})
+
+test('short text has no similarity signature', () => {
+  assert.equal(refusalSignature('too short to compare'), null)
+})
+
+test('a Responses input array carries the user turns', () => {
+  const doc = refusalUserDocument(codexSimilarityBody(longUser('codex-payload')))
+  assert.notEqual(doc, '')
+  assert.equal(doc.includes('alpha beta gamma'), true)
+  assert.equal(doc.includes('you are codex'), false)
+})
+
+test('assistant and tool items never join the Responses user document', () => {
+  const doc = refusalUserDocument({
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first ask' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'assistant echo' }] },
+      { type: 'function_call_output', call_id: 'call-1', output: 'tool output' },
+      { type: 'input_text', text: 'second ask' },
+    ],
+  })
+  assert.equal(doc.includes('first ask'), true)
+  assert.equal(doc.includes('second ask'), true)
+  assert.equal(doc.includes('assistant echo'), false)
+  assert.equal(doc.includes('tool output'), false)
+})
+
+test('a Responses prompt with a small tail edit stays above the similarity line', () => {
+  const base = longUser('codex-payload')
+  const near = base.slice(0, Math.floor(base.length * 0.95)) + 'z'.repeat(Math.ceil(base.length * 0.05))
+  const baseSig = refusalSignature(refusalUserDocument(codexSimilarityBody(base)))
+  assert.ok(baseSig)
+  const nearScore = signatureSimilarity(baseSig, refusalSignature(refusalUserDocument(codexSimilarityBody(near))))
+  assert.ok(nearScore >= REFUSAL_SIMILARITY, `near ${nearScore}`)
+})
+
+test('stored near-duplicate blocks and then the device blocks any later prompt', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
+  const db = createDatabase({ dataDir: dir })
+  try {
+    const guards = new RefusalGuardsRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const original = similarityBody(longUser('payload'), {
+      metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-1' } },
+    })
+    const fp = refusalFingerprint(original)
+    guards.remember({
+      fingerprint: fp,
+      model: original.model,
+      signature: refusalPromptSignature(original),
+      preview: 'payload',
+    })
+    const edited = similarityBody(
+      `${longUser('payload').slice(0, Math.floor(longUser('payload').length * 0.92))} edited tail`,
+      {
+        metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-1' } },
+      },
+    )
+    assert.notEqual(refusalFingerprint(edited), fp)
+    const similar = matchStoredRefusal({ inbound: edited, body: edited, repo: guards, devices })
+    assert.equal(similar.kind, 'similar')
+    assert.ok(similar.score >= REFUSAL_SIMILARITY)
+    devices.block({ deviceId: similar.deviceId, fingerprint: similar.fingerprint, reason: 'refusal_similar' })
+    const other = similarityBody('completely different short ask', {
+      metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-2' } },
+    })
+    const banned = matchStoredRefusal({ inbound: other, body: other, repo: guards, devices })
+    assert.equal(banned.kind, 'device')
+    assert.equal(inboundRefusalDeviceId({ inbound: { device_id: 'short' } }), '')
+    assert.equal(devices.block({ deviceId: '' }), null)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('different user text under the same system is not a near match', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
+  const db = createDatabase({ dataDir: dir })
+  try {
+    const guards = new RefusalGuardsRepo(db)
+    const stored = similarityBody(longUser('payload-a'))
+    guards.remember({
+      fingerprint: refusalFingerprint(stored),
+      model: stored.model,
+      signature: refusalPromptSignature(stored),
+    })
+    const other = similarityBody(longUser('unrelated-question-about-refactoring-the-scheduler'))
+    assert.equal(matchStoredRefusal({ inbound: other, body: other, repo: guards, devices: null }), null)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
+  const { risk_audit, ...base } = refusalGuardPolicy()
+  assert.deepEqual(base, {
+    enabled: true,
+    similarity_enabled: true,
+    similarity: 90,
+    device_block_enabled: true,
+    session_block_enabled: true,
+  })
+  assert.deepEqual(risk_audit.ban_steps, [10, 10, 0])
+  const settings = new Map()
+  const store = {
+    get: (key, fallback) => (settings.has(key) ? settings.get(key) : fallback),
+    set: (key, value) => settings.set(key, value),
+  }
+  assert.equal(applyRefusalGuardPatch(store, { similarity: 70 }).ok, false)
+  assert.equal(applyRefusalGuardPatch(store, { similarity: 85, similarity_enabled: false }).ok, true)
+  assert.equal(normalizeRefusalSimilarity(85), 85)
+  assert.deepEqual(
+    refusalGuardPolicy((key, fallback) => store.get(key, fallback)),
+    {
+      enabled: true,
+      similarity_enabled: false,
+      similarity: 85,
+      device_block_enabled: true,
+      risk_audit,
+      session_block_enabled: true,
+    },
+  )
+})
+
+test('turning similarity or device block off skips that check', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-near-'))
+  const db = createDatabase({ dataDir: dir })
+  try {
+    const guards = new RefusalGuardsRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const stored = similarityBody(longUser('payload'), {
+      metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-1' } },
+    })
+    guards.remember({
+      fingerprint: refusalFingerprint(stored),
+      model: stored.model,
+      signature: refusalPromptSignature(stored),
+    })
+    devices.block({ deviceId: 'device-aaaabbbbcccc', reason: 'refusal_guard' })
+    const edited = similarityBody(`${longUser('payload').slice(0, -20)}tail-edit-xx`, {
+      metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-9' } },
+    })
+    assert.equal(
+      matchStoredRefusal({
+        inbound: edited,
+        body: edited,
+        repo: guards,
+        devices,
+        deviceBlockEnabled: false,
+        similarityEnabled: false,
+      }),
+      null,
+    )
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

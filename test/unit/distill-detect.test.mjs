@@ -597,15 +597,32 @@ test('Claude Code billing header in system is not distill', () => {
   assert.equal(hit.action, 'pass')
 })
 
-test('distillBlockError uses panel-editable message and 403', () => {
-  const err = distillBlockError(
-    { error: { message: '不允许蒸馏', status: 403, code: ErrorCode.DISTILL_BLOCKED } },
+test('distillBlockError defaults to non-retryable 400 policy_blocked and respects explicit overrides', () => {
+  const blank = normalizeDistillRules({}, { fill: false })
+  assert.equal(blank.error.status, 400)
+  assert.equal(blank.error.type, 'policy_blocked')
+  assert.equal(blank.error.code, 'distill_blocked')
+  const blankErr = distillBlockError(blank, 'req-blank')
+  assert.equal(blankErr.status, 400)
+  assert.equal(blankErr.body.error.type, 'policy_blocked')
+  assert.equal(blankErr.body.error.details.retryable, false)
+
+  const def = distillBlockError(undefined, 'req-0')
+  assert.equal(def.status, 400)
+  assert.equal(def.body.error.message, '不允许蒸馏')
+  assert.equal(def.body.error.code, 'distill_blocked')
+  assert.equal(def.body.error.type, 'policy_blocked')
+  assert.equal(def.body.error.details.retryable, false)
+
+  const custom = distillBlockError(
+    { error: { message: '自定义蒸馏拦截', status: 403, type: 'permission_error', code: ErrorCode.DISTILL_BLOCKED } },
     'req-1',
   )
-  assert.equal(err.status, 403)
-  assert.equal(err.body.error.message, '不允许蒸馏')
-  assert.equal(err.body.error.code, 'distill_blocked')
-  assert.equal(err.body.error.type, 'permission_error')
+  assert.equal(custom.status, 403)
+  assert.equal(custom.body.error.message, '自定义蒸馏拦截')
+  assert.equal(custom.body.error.code, 'distill_blocked')
+  assert.equal(custom.body.error.type, 'permission_error')
+  assert.equal(custom.body.error.details.retryable, false)
 })
 
 test('validateDistillPatch rejects bad status', () => {

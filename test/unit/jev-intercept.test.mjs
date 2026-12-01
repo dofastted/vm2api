@@ -40,12 +40,7 @@ import {
   sliceJevState,
   validateJevPatch,
 } from '../../src/lib/protocol/jev-intercept.mjs'
-import {
-  collapseBlockKeywords,
-  foldInterceptRows,
-  gateVerdict,
-  keywordFromBlockMessage,
-} from '../../src/lib/protocol/intercept-stats.mjs'
+import { foldInterceptRows, gateVerdict, keywordFromBlockMessage } from '../../src/lib/protocol/intercept-stats.mjs'
 import {
   JEV_BAN_CONFIDENCE_FLOOR,
   evaluateProtocolIntercept,
@@ -253,20 +248,9 @@ test('an empty rule list falls back to the builtins instead of clearing the laye
   assert.equal(saved.rules, null)
 })
 
-test('keyword counts group the matched word', () => {
+test('keywordFromBlockMessage extracts the matched word', () => {
   assert.equal(keywordFromBlockMessage('请求被协议拦截: crack: keygen'), 'keygen')
   assert.equal(keywordFromBlockMessage('请求被协议拦截: crack'), 'crack')
-  assert.deepEqual(
-    collapseBlockKeywords([
-      { message: '请求被协议拦截: crack: keygen', count: 2 },
-      { message: '请求被协议拦截: crack: keygen', count: 1 },
-      { message: '请求被协议拦截: jailbreak', count: 4 },
-    ]),
-    [
-      { keyword: 'jailbreak', count: 4 },
-      { keyword: 'keygen', count: 3 },
-    ],
-  )
 })
 
 test('entry stats name the rule and whether jev or regex released it', () => {
@@ -585,7 +569,10 @@ test('hard regex blocks with the refusal guard off and does not cache or ban', a
     repo: { remember: (row) => remembered.push(row), get: () => null },
     devices: { block: (row) => banned.push(row), get: () => null },
   })
+  assert.equal(decision.error.status, 400)
+  assert.equal(decision.error.body.error.type, 'policy_blocked')
   assert.equal(decision.error.body.error.code, 'policy_blocked')
+  assert.equal(decision.error.body.error.details.retryable, false)
   assert.equal(remembered.length, 0)
   assert.equal(banned.length, 0)
 })

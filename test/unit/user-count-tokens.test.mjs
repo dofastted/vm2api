@@ -184,8 +184,10 @@ test('distill count_tokens returns distill_blocked and never peeks or hops', asy
   )
   assert.equal(peeked, false)
   assert.equal(hopped, false)
-  assert.equal(cap.calls[0].status, 403)
+  assert.equal(cap.calls[0].status, 400)
   assert.equal(cap.calls[0].body.error.code, 'distill_blocked')
+  assert.equal(cap.calls[0].body.error.type, 'policy_blocked')
+  assert.equal(cap.calls[0].body.error.details.retryable, false)
 })
 
 test('refusal-cache count_tokens returns a non-retryable 400 and never peeks or hops', async () => {

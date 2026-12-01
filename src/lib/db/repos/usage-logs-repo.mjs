@@ -34,7 +34,7 @@ import {
   TOTAL_TOKENS_SQL,
   totalTokens,
 } from './usage-log-preds.mjs'
-import { collapseBlockKeywords, foldInterceptRows } from '../../protocol/intercept-stats.mjs'
+import { foldInterceptRows } from '../../protocol/intercept-stats.mjs'
 
 // Key self-service rows name the model the client sent; mapping targets stay internal.
 const CLIENT_MODEL_SQL = "COALESCE(NULLIF(model, ''), NULLIF(requested_model, ''), NULLIF(upstream_model, ''))"
@@ -1295,19 +1295,6 @@ export class UsageLogsRepo {
          WHERE created_at >= ?`,
       )
       .get(since)
-    const keywords = this.db
-      .prepare(
-        `SELECT error_message AS message, COUNT(*) AS count
-         FROM usage_logs
-         WHERE created_at >= ?
-           AND ${block}
-           AND error_message IS NOT NULL
-           AND error_message != ''
-         GROUP BY error_message
-         ORDER BY count DESC
-         LIMIT 50`,
-      )
-      .all(since)
     const grouped = this.db
       .prepare(
         `SELECT intercept, via, error_message AS message,
@@ -1330,7 +1317,6 @@ export class UsageLogsRepo {
       blocked: Number(row?.blocked || 0),
       passed: Number(row?.passed || 0),
       upstreamRefusals: Number(row?.upstream_refusals || 0),
-      keywords: collapseBlockKeywords(keywords),
       blocks: folded.blocks,
       passes: folded.passes,
       routes: folded.routes,

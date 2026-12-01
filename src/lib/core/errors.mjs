@@ -342,6 +342,50 @@ export function makePolicyOverloadError({ requestId, retryAfterSec = 600 } = {})
   }
 }
 
+/** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
+export const POLICY_BLOCK_STATUS = 400
+export const POLICY_BLOCK_MESSAGE = '请求被协议拦截'
+
+export function makePolicyBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.POLICY_BLOCKED,
+  message = POLICY_BLOCK_MESSAGE,
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const numStatus = Number(status)
+  const safeStatus =
+    Number.isFinite(numStatus) && numStatus >= 400 && numStatus <= 599 ? Math.floor(numStatus) : POLICY_BLOCK_STATUS
+  return makeError({
+    type: type || ErrorType.POLICY,
+    code: code || ErrorCode.POLICY_BLOCKED,
+    message: message || POLICY_BLOCK_MESSAGE,
+    status: safeStatus,
+    request_id: requestId,
+    details: { retryable: false, ...(details && typeof details === 'object' ? details : {}) },
+  })
+}
+
+export function makeDistillBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.DISTILL_BLOCKED,
+  message = '',
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const safeCode = code || ErrorCode.DISTILL_BLOCKED
+  return makePolicyBlockError({
+    requestId,
+    type: type || ErrorType.POLICY,
+    code: safeCode,
+    message: message || safeCode,
+    status,
+    details,
+  })
+}
+
 /** Policy refusals are request rejections, not login failures or transient service failures. */
 export function makeRefusalGuardError({
   requestId,
@@ -369,7 +413,7 @@ export function makeRefusalGuardError({
     type: ErrorType.POLICY,
     code: ErrorCode.REFUSAL_GUARD,
     message: message || REFUSAL_GUARD_MESSAGES[kind],
-    status: 400,
+    status: POLICY_BLOCK_STATUS,
     request_id: requestId,
     details: safeDetails,
   })

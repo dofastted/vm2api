@@ -10,7 +10,7 @@
  * skips the rest of that host for this call only.
  * A line may be `https://host[/v1/systemone] <key>`, or a bare URL for a keyless host.
  */
-import { ErrorCode, ErrorType, makeError } from '../core/errors.mjs'
+import { POLICY_BLOCK_MESSAGE, makePolicyBlockError } from '../core/errors.mjs'
 import { historyPrefixIntact, refusalUserDocument, refusalUserDocumentCache } from '../core/refusal-similarity.mjs'
 import { isNegatedExtraction, normalizeText } from '../core/distill-detect.mjs'
 import { hasAccessPresence } from '../oauth/oauth-credentials.mjs'
@@ -33,7 +33,7 @@ import {
 
 export const JEV_SETTING = 'jev_intercept'
 export const JEV_CATEGORIES = Object.freeze(['nsfw', 'distill', 'crack', 'jailbreak'])
-export const POLICY_BLOCK_MESSAGE = '请求被协议拦截'
+export { POLICY_BLOCK_MESSAGE }
 export const POLICY_NOUL = 0.5
 /** One category this close under the line is model noise, not a block. */
 export const POLICY_NOUL_BAND = 0.08
@@ -1168,14 +1168,8 @@ export function applyJevPatch(settings, body = {}) {
   return { ok: true, config: publicJevConfig(next) }
 }
 
-export function policyBlockError(requestId) {
-  return makeError({
-    type: ErrorType.PERMISSION,
-    code: ErrorCode.POLICY_BLOCKED,
-    message: POLICY_BLOCK_MESSAGE,
-    status: 403,
-    request_id: requestId,
-  })
+export function policyBlockError(requestId, opts = {}) {
+  return makePolicyBlockError({ requestId, ...opts })
 }
 
 function compileRule(category, source) {
