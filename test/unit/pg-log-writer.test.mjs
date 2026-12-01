@@ -227,9 +227,17 @@ test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/
   const mockPool = { connect: async () => client }
 
   const first = await applyPgMigrations(mockPool)
-  assert.ok(first.includes(mig011))
-  assert.ok(first.includes(mig012))
-  assert.equal(first.at(-1), mig014)
+  // The runner applies every migration file in order; do not pin a single migration as the last one.
+  const migrationFiles = fs
+    .readdirSync(PG_MIGRATIONS_DIR)
+    .filter((name) => name.endsWith('.sql'))
+    .sort()
+  assert.equal(first.at(-1), migrationFiles.at(-1))
+  assert.ok(
+    first.includes(mig011) &&
+      first.indexOf(mig012) > first.indexOf(mig011) &&
+      first.indexOf(mig014) > first.indexOf(mig012),
+  )
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_reqlog_cost_ts')))
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_request_attempt_request')))
   assert.ok(executedSql.some((s) => s.includes('idx_alloc_account_id_desc')))
