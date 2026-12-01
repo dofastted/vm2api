@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.005 — 2026-12-01 · 默认钉选 CRAGGemini 0.6.0（授权 v2 兼容桥），并协商 `x-crag-wrap: 2`
+
+- **`deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 从 `payload-2026.11.30-gemini-0.5.11` 换成 `payload-2026.12.01-gemini-0.6.0`；vm2api 接受 v2 授权许可，并在本地二进制声明支持时才向授权服发 `x-crag-wrap: 2`（#2385，作者 dofastted，另一个会话施工、我验收）**：
+  - **背景**（读 PR 与源码）：CRAGGemini 0.6.0 对齐 CRAG 5.0.0 的授权加固（授权字段 AAD 绑定、旧 v1 过渡桥、零密钥轮换）。上游内核 PR 为 `dofastted/antigravity-cli-proxy#31`；`crag-license-public.pem` 的 sha256 仍是 `f6e3ef3a…930a`，没有轮换。
+  - **改动**（读自合并后的代码）：`deploy/payload.json` 钉选 `payload-2026.12.01-gemini-0.6.0` 的 5 个资产；`verifyCragGeminiSlotPermit` 接受 `permit.version` 为 1 或 2，其它值仍拒绝；新增 `probeCragGeminiCapabilities`（执行 `craggemini --license-capabilities`，5 秒超时，失败、超时、输出不是 JSON 对象都回落为 `null`）与 `supportsCragGeminiWrapV2`（要求 `product === 'craggemini'` 且 `wrap_profiles` 含 `2`）；`bindEnvironment`（含 `reissue` 重试）只在探测通过时给 `POST /v1/host-subscriptions/bind` 加 `x-crag-wrap: 2`，旧 `0.5.x` 二进制不发，行为不变；新增错误码 `license_format_superseded`，对齐订阅可自愈集合、直连错误码集合、面板 403 文案、`gemini-host.py` 的 `superseded` stderr 分类与 `gemini_host_native.py`。
+  - **没有改**：`scheduler.mjs`、Rust / 前端、`deploy/payload.json` 里非 Gemini 的条目、Claude 一侧的 `crag-license.mjs`（它仍只认 version 1，和这次无关）。
+  - **验证**：钉选值与 `payload-2026.12.01-gemini-0.6.0`（prerelease）的 5 个资产大小与 `digest` 我用 GitHub API 逐项对账，5/5 相等；真实摘要检查 `fetch-default-gemini.py` 在合并后的树上输出 `Verified Gemini payload 0.6.0`。Node 22 容器 + 真实 `kin-scheduler`：`npm run test:ci` 13 个文件 239/239，`gemini-crag-subscription` 17/17，45 个相关测试文件整批 623 个用例，15 个失败全部落在缺 `python3` 的 8 个文件（本机重跑通过）；17 个 Gemini Python 测试文件 17/17，`test_native_cli.py` 7/7。我独立做了 8 处手破，6 处被拦下。
+  - **已知边界**：
+    - 手破里有 **2 处没有被任何测试拦下**：`direct-client.mjs` 里的 `'license_format_superseded'` 集合项，和 `routes.mjs` 的 `license_format_superseded: [403, …]` 映射。去掉后测试仍全绿，影响的是直连路径与面板 403 文案的一致性。
+    - **运行环境证据（每种一行）**：`ph24`（Arch Linux，bwrap 沙箱，生产）——没有 0.6.0 运行证据；其它 Debian / Ubuntu 宿主——只在 WSL Debian 上实测过 `--license-capabilities` 与载荷验证，没有跑完整席位绑定；ARM64——未验证；Docker 槽 / KVM / custom-os 客机——没有证据。
+    - **授权服兼容未核对**：0.6.0 二进制会向授权服发 `x-crag-wrap: 2`。生产的 `crag-auth` 是否已处理这个头（以及不认时是忽略还是拒绝）我没有核对；PR 自己写明“服务端授权服升级与生产滚动发布独立解耦”。授权服不认这个头而拒绝时，新装与重新绑定会失败，回退办法是把 `geminiDefaultLinuxAmd64` 钉回 `payload-2026.11.30-gemini-0.5.11` 并重新发版（旧 release 资产没有被覆写）。
+    - 默认钉选一翻，新装和默认升级都会拉 0.6.0；这是维护者的决定，不是遗漏。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `geminiDefaultLinuxAmd64` 一块）；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.004 — 2026-12-01 · Codex：`stood_in` 溢出的会话补建粘性账本，并给存量主槽绑定续期
 
 - **Codex `stood_in` 溢出路径：没有有效主槽绑定时补建 `sticky_sessions`，已有主槽绑定时限频续期（#2377，作者 Gooda-git，外部贡献者；我验收）**：

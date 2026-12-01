@@ -581,6 +581,7 @@ LICENSE_ERROR_CODES = frozenset(
         "license_binding_mismatch",
         "license_payload_key_mismatch",
         "license_unconfigured",
+        "license_format_superseded",
         "gemini_subscription_sync_pending",
     }
 )
