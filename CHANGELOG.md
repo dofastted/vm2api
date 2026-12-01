@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.002 — 2026-12-01 · API 渠道：客户端读到终态事件就断开时，不再报错丢请求日志行
+
+- **API 渠道（`runApiInference`）流式请求：客户端或中继在读到终态事件时断开，处理函数不再抛 `aborted`，`usage_logs` 保留这条已完成请求的一行（#2381，Refs #2370；作者 dofastted，我实现——Codex 的沙箱不能监听本地 socket，复现不了）**：
+  - **问题**（用真实 HTTP 服务、真实 socket 的用例复现；报告者现场我没有复现）：Claude Messages 与 OpenAI Responses 两种上游的流，客户端读到终态事件（`message_stop` / `response.completed`）就断开时，上游响应随之被销毁，读流抛出的 `aborted` / `ECONNRESET` 一路冒出 `handleProtocol`（修复前用例里 `thrown` 为 `['aborted']`）；另一方面日志行只在响应的 `finish` 事件上落盘，响应已 close 而没有 `finish` 时，这条已完成、已计费的请求在 `usage_logs` 里没有行。
+  - **改动**（读自合并后的代码）：(1) `src/lib/pool/api-protocol.mjs` 新增 `readLinesUntilAbort`：只有 `signal.aborted` 且错误是 `AbortError` / `ECONNRESET` / `ABORT_ERR` / `ERR_STREAM_PREMATURE_CLOSE` 时才吞掉读流错误，Claude 与 Responses 两个读流点都改用它，其余读错误照旧抛出；(2) `src/lib/protocol/handle-protocol.mjs`：`onResponseFinishOnce` 返回它的一次性包装函数并登记为 `logCtx._persistLogOnGone`，`handleProtocol` 的 `finally` 里，处理函数正常返回且 `res.destroyed || res.closed` 时调用它落盘；包装函数只触发一次，正常 `finish` 与这里不会重复写行。
+  - **没有改**：计费金额与 `bill` 判定、状态码 / 错误码、重试与冷却判定、`FailoverRunner`（Claude 池那条路径在 1.5.001 已修）。终态前真正断开的流（`ok:true`、`terminalState:'incomplete'`）仍记 `incomplete`、保持原有计费口径，只保证它不被重试、不丢行、不被记成 `verified`。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`，`api-channel-routing` 45/45（新增 6 个用例，Claude Messages 与 OpenAI Responses 各 3 个：读完整个响应、读到终态事件就断开、终态前被切断；断言 `usage_logs` 恰好一行，终态后断开为 `200 / verified` 且 token 与上游一致，上游只被请求 1 次）；`npm run test:ci` 13 个文件 239/239；74 个关联测试文件整批 1488 个用例、1474 通过，4 个失败文件都与本改动无关（`pg-log-writer` 与 `scoped-intercept-session` 在 `origin/dev` 基线同样失败；`gemini-host` 在容器里缺 `python3`、本机通过；`bench-20k` 换成 HEAD 版源码后同样失败）。用 HEAD 版源码跑新用例，6 个里 4 个变红；手破“去掉落盘调用”与“不再吞 abort 读错误”各让 4 个变红。
+  - **已知边界**：
+    - **`res.destroyed` 先于 `close` 事件的竞态没有被用例拦下**：把条件 `res.destroyed || res.closed` 改成只看 `res.closed`，测试仍全绿，我保留了 `destroyed`，但没有确定性用例覆盖它。
+    - 真实计费库的扣款次数与金额没有核对（这次不改计费）；上游是真实 unix-socket SSE 桩，不是真实 Claude / OpenAI 中继；没有 `ph24`。
+    - Responses 经 `handleCodexProtocol` 委派的 Codex 槽位路径与这里不是同一入口，没有覆盖。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.001 — 2026-12-01 · Claude 池：上游已确认完整终态后，客户端晚到的断开不再把请求改记成取消
 
 - **`FailoverRunner` 拿到结果后，只在“结果没有确认完整终态”时才因 abort 记 499（#2374，Refs #2369；作者 dofastted，Codex 施工、我复核并退回过一次）**：
