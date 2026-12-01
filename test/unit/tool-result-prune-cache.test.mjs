@@ -849,3 +849,41 @@ test('default cache budget is 32 MiB and supports 16/32/64/128 MiB tiers with li
   assert.ok(cache.entries.has(`${scope('s1')}:${original.model}`))
   locked.rollback()
 })
+
+for (const outcome of ['commit', 'rollback', 'unverified']) {
+  test(`shrinking with all sessions locked enforces the budget after ${outcome}`, () => {
+    const mib = 1024 * 1024
+    const cache = createCache({ maxBytes: 64 * mib, maxTextBytes: 2 * mib })
+    const original = body([text('large', 1_050_000)])
+    const scopes = Array.from({ length: 20 }, (_, i) => scope(`locked-${i}`))
+    for (const scope of scopes) seed(cache, original, { scope })
+    const transactions = scopes.map((scope) => prepare(cache, original, { scope }))
+    assert.equal(cache.stats().pending, 20)
+
+    cache.setMaxBytes(16 * mib)
+    assert.equal(cache.stats().entries, 20, 'shrinking must preserve locked baselines')
+    assert.ok(cache.stats().bytes > cache.maxBytes)
+
+    for (const [index, tx] of transactions.entries()) {
+      if (outcome === 'rollback') tx.rollback()
+      else tx.commit(outcome === 'commit' ? VERIFIED : { verified: false })
+      assert.equal(cache.stats().pending, 19 - index)
+      if (cache.stats().bytes > cache.maxBytes) {
+        assert.ok(
+          [...cache.entries.keys()].every((key) => cache.locks.has(key)),
+          'over-budget entries must all still be locked',
+        )
+      }
+    }
+    const settled = cache.stats()
+    assert.equal(settled.pending, 0)
+    assert.ok(settled.bytes > 0)
+    assert.ok(settled.bytes <= 16 * mib, `settled cache exceeds budget: ${settled.bytes}`)
+    cache.setMaxBytes(16 * mib)
+    for (const tx of transactions) {
+      tx.commit(VERIFIED)
+      tx.rollback()
+    }
+    assert.deepEqual(cache.stats(), settled, 'settlement must remain idempotent')
+  })
+}

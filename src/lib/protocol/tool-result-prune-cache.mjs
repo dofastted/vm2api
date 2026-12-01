@@ -262,6 +262,10 @@ export class ToolResultPruneCache {
   setMaxBytes(maxBytes) {
     if (!Number.isFinite(maxBytes) || maxBytes <= 0 || maxBytes === this.maxBytes) return
     this.maxBytes = maxBytes
+    this.evictOverBudget()
+  }
+
+  evictOverBudget() {
     while (this.bytes + this.pendingBytes > this.maxBytes) {
       const victim = [...this.entries.keys()].find((entryKey) => !this.locks.has(entryKey))
       if (!victim) break
@@ -333,23 +337,27 @@ export class ToolResultPruneCache {
       ...prepared,
       commit: ({ verified, inputTokens, outputTokens = 0, attemptCount = 1 } = {}) => {
         if (!release()) return
-        if (
-          !verified ||
-          attemptCount !== 1 ||
-          !Number.isFinite(inputTokens) ||
-          inputTokens <= 0 ||
-          !Number.isFinite(outputTokens) ||
-          outputTokens < 0
-        )
-          return
-        this.remove(key)
-        // Empty snapshots invalidate older originals after genuine editing/compaction.
-        if (!candidate.records.length) return
-        this.entries.set(key, { ...candidate, at: this.clock(), inputTokens, outputTokens })
-        this.bytes += candidate.bytes
+        try {
+          if (
+            !verified ||
+            attemptCount !== 1 ||
+            !Number.isFinite(inputTokens) ||
+            inputTokens <= 0 ||
+            !Number.isFinite(outputTokens) ||
+            outputTokens < 0
+          )
+            return
+          this.remove(key)
+          // Empty snapshots invalidate older originals after genuine editing/compaction.
+          if (!candidate.records.length) return
+          this.entries.set(key, { ...candidate, at: this.clock(), inputTokens, outputTokens })
+          this.bytes += candidate.bytes
+        } finally {
+          this.evictOverBudget()
+        }
       },
       rollback: () => {
-        release()
+        if (release()) this.evictOverBudget()
       },
     }
   }
