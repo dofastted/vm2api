@@ -13,6 +13,7 @@ import {
   buildPoolPayload,
   createDefaultPoolDraft,
   defaultSystemPromptModeForProvider,
+  formatExcludedReason,
   formatExplainSummary,
   formatTtlLabel,
   isPromptLockedProvider,
@@ -490,6 +491,13 @@ describe('Explain result formatting', () => {
     expect(summary.excludedCount).toBe(2)
     expect(summary.excludedItems[0].reasonLabel).toBe('冷却中')
     expect(summary.excludedItems[1].reasonLabel).toContain('95%')
+    expect(formatExcludedReason('new_session_blocked')).toContain(
+      '暂停接新会话'
+    )
+    expect(formatExcludedReason('new_sessions_blocked')).toContain(
+      '暂停接新会话'
+    )
+    expect(formatExcludedReason('daily_session_limit')).toBe('今日新会话上限')
 
     const customSummary = formatExplainSummary({
       prompt_policy: { mode: 'custom', applies: true },

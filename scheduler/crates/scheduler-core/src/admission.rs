@@ -253,6 +253,8 @@ pub fn filter_members_for<'a>(
                 continue;
             }
             let continuing = continuing_node == Some(&node.node_key);
+            let continuing_known_session =
+                continuing || req.continuing_node_keys.contains(&node.node_key);
             if st.host_memory_pressure && !continuing {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -262,7 +264,7 @@ pub fn filter_members_for<'a>(
                 });
                 continue;
             }
-            if st.new_sessions_blocked && !continuing {
+            if st.new_sessions_blocked && !continuing_known_session {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
                     node: node.node_key.clone(),

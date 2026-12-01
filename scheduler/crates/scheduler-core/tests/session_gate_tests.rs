@@ -111,6 +111,7 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         model_gated_node_keys: vec![],
         skip_session_gate: false,
         session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 

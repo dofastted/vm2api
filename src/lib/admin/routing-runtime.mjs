@@ -26,6 +26,7 @@ import { maxRequestBytes, streamIdleTimeoutMs } from '../core/config.mjs'
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
+import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
 import { PoolScheduler, normalizePoolRouting, validateQuotaRoutingPatch } from '../pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../pool/failover-runner.mjs'
 import { RateLimitService } from '../pool/rate-limit-service.mjs'
@@ -88,6 +89,8 @@ export function createRoutingRuntime(ctx) {
   const getWarmup = () => ctx.warmupMonitor
   const getCragZombieGuard = () => ctx.cragZombieGuard
   const getNotify = () => ctx.notifyMonitor
+  const getDailySessionGate = () =>
+    typeof ctx.getDailySessionGate === 'function' ? ctx.getDailySessionGate() : ctx.dailySessionGate
   const setRuntimeRepo = (next) => {
     if (typeof ctx.setRuntimeRepo === 'function') ctx.setRuntimeRepo(next)
     else ctx.runtimeRepo = next
@@ -618,6 +621,7 @@ export function createRoutingRuntime(ctx) {
     const prevCragZombieGuard = draft.crag_zombie_guard
     const prevNotify = draft.notify
     const prevTiers = draft.tiers
+    const prevDailySessionGate = draft.quota?.daily_session_gate
     const prevIdleMs = streamIdleTimeoutMs(currentRouting)
     const prevRequestBytes = maxRequestBytes(currentRouting)
     const prevUploadInterval = telemetryUploadInterval(currentRouting)
@@ -625,7 +629,16 @@ export function createRoutingRuntime(ctx) {
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
     if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
-    if (body.quota) draft.quota = { ...(draft.quota || {}), ...body.quota }
+    if (body.quota) {
+      const nextDailyGate = Object.prototype.hasOwnProperty.call(body.quota, 'daily_session_gate')
+        ? mergeDailySessionGate(prevDailySessionGate, body.quota.daily_session_gate)
+        : normalizeDailySessionGate(prevDailySessionGate)
+      draft.quota = {
+        ...(draft.quota || {}),
+        ...body.quota,
+        daily_session_gate: nextDailyGate,
+      }
+    }
     if (body.concurrency) draft.concurrency = { ...(draft.concurrency || {}), ...body.concurrency }
     if (body.pool) {
       draft.pool = normalizePoolRouting({ ...(draft.pool || {}), ...body.pool })
@@ -761,6 +774,7 @@ export function createRoutingRuntime(ctx) {
     }
     ctx.stickyRouter.reloadConfig(routingConfig)
     ctx.accountQuota.reloadConfig(routingConfig)
+    getDailySessionGate()?.reloadConfig?.(routingConfig)
     getPool()?.reloadConfig?.(poolSchedulerConfig())
     const sessionSlotsApplied =
       body.inference && Object.hasOwn(body.inference, 'session_slots')
@@ -865,6 +879,10 @@ export function createRoutingRuntime(ctx) {
       doc.gemini = normalizeGeminiRouting(doc.gemini)
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
+      doc.quota = {
+        ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
+        daily_session_gate: normalizeDailySessionGate(doc.quota?.daily_session_gate),
+      }
       if (!hasOpenAIQuota) migrateLegacyOpenAIPolicies(doc)
       if (doc.batch_group != null) doc.batch_group = mergeBatchGroupConfig(doc.batch_group)
       if (doc.redaction != null) doc.redaction = normalizeRedaction(doc.redaction)

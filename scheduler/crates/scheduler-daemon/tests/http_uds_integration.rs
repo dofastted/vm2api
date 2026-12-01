@@ -103,6 +103,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         model_gated_node_keys: vec![],
         skip_session_gate: false,
         session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 

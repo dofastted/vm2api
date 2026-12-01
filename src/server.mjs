@@ -122,6 +122,7 @@ import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
 import { ApiScheduler } from './lib/pool/api-scheduler.mjs'
@@ -333,6 +334,21 @@ async function activateStandby(reason = 'signal') {
         out.catch((e) => console.warn(`[standby] ${name} failed`, e?.message || e))
     } catch (e) {
       console.warn(`[standby] ${name} failed`, e?.message || e)
+    }
+  }
+  if (dailySessionGate?.getConfig?.().enabled) {
+    try {
+      const hydrated =
+        getDbEngine() === 'postgres' && getPgPool?.()
+          ? await dailySessionGate.hydrateAsync()
+          : dailySessionGate.hydrate()
+      if (hydrated?.loaded) {
+        console.log(
+          `[standby] daily session gate re-hydrated: loaded=${hydrated.loaded} day=${hydrated.window?.dayKey} tz=${hydrated.window?.timezone}`,
+        )
+      }
+    } catch (e) {
+      console.warn('[standby] daily session gate re-hydration failed', e?.message || e)
     }
   }
   if (schedulerRuntime) {
@@ -552,6 +568,7 @@ let poolScheduler
 let failoverRunner
 let groupsRepo
 let schedulerRuntime = null
+let dailySessionGate = null
 
 const routingRt = createRoutingRuntime({
   get routingConfig() {
@@ -575,6 +592,10 @@ const routingRt = createRoutingRuntime({
   get accountQuota() {
     return accountQuota
   },
+  get dailySessionGate() {
+    return dailySessionGate
+  },
+  getDailySessionGate: () => dailySessionGate,
   get poolScheduler() {
     return poolScheduler
   },
@@ -662,6 +683,28 @@ routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.c
 routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
 routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
 syncTierDefaultsIntoRouting()
+dailySessionGate = createDailySessionGate({
+  getRoutingConfig: () => routingConfig,
+  db: getDb(),
+  pgPool: getPgPool?.(),
+  onError: (op, err) => console.warn(`[db] daily session gate ${op} failed:`, err?.message || err),
+  onHydrated: () => {
+    void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
+  },
+})
+if (dailySessionGate.getConfig().enabled) {
+  try {
+    const hydrated =
+      getDbEngine() === 'postgres' && getPgPool() ? await dailySessionGate.hydrateAsync() : dailySessionGate.hydrate()
+    if (hydrated.loaded) {
+      console.log(
+        `[db] daily session gate ready: loaded=${hydrated.loaded} day=${hydrated.window?.dayKey} tz=${hydrated.window?.timezone}`,
+      )
+    }
+  } catch (err) {
+    console.warn('[db] daily session gate hydration failed:', err?.message || err)
+  }
+}
 warmupMonitor = createWarmupMonitor({
   config: routingConfig.warmup,
   projectRoot: cfg.paths.project,
@@ -1072,6 +1115,7 @@ notifyMonitor = createNotifyMonitor({
       poolScheduler,
       proxyPool,
       requestLog,
+      dailySessionGate,
     }),
 })
 
@@ -1108,6 +1152,16 @@ backupService.onRestored(async (db) => {
   stickyRouter.reloadConfig(routingConfig)
   accountQuota.reloadConfig(routingConfig)
   accountQuota.loadVmQuotaOverrides(listVms(cfg.paths.project))
+  dailySessionGate?.rebind?.(db, { pgPool: getPgPool?.() })
+  dailySessionGate?.reloadConfig?.(routingConfig)
+  if (dailySessionGate?.getConfig?.().enabled) {
+    try {
+      if (getDbEngine() === 'postgres' && getPgPool()) await dailySessionGate?.hydrateAsync?.()
+      else dailySessionGate?.hydrate?.()
+    } catch (err) {
+      console.warn('[backup-restore] daily session gate hydration failed:', err?.message || err)
+    }
+  }
   requestLog.setConfig({
     mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig.logging?.mode,
     retainDays: routingConfig.logging?.retain_days,
@@ -1126,6 +1180,7 @@ backupService.onRestored(async (db) => {
 
   initPoolRuntime()
   void schedulerRuntime?.syncConfigNow?.('backup_restore').catch(() => {})
+  void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
   reloadActiveVm(cfg)
   vmTestSchedule.reload()
   try {
@@ -1915,6 +1970,7 @@ schedulerRuntime = createSchedulerRuntime({
   apiEndpointStore,
   accountQuota,
   codexRuntimeStore,
+  dailySessionGate,
   poolScheduler: () => poolScheduler,
   geminiScheduler: () => geminiScheduler,
   geminiSlotPrefs,
@@ -1964,6 +2020,8 @@ const handlePanel = createPanelHandler({
   },
   stickyRouter,
   accountQuota,
+  dailySessionGate,
+  getDailySessionGate: () => dailySessionGate,
   get poolScheduler() {
     return poolScheduler
   },

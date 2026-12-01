@@ -88,6 +88,7 @@ fn base_req(
         model_gated_node_keys: vec![],
         skip_session_gate: false,
         session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 
@@ -2968,6 +2969,72 @@ async fn quota_guard_band_keeps_pinned_conversations_and_refuses_new_ones() {
         ExcludeReason::NewSessionBlocked,
     )
     .await;
+}
+
+#[tokio::test]
+async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_continuing_node_keys() {
+    let eng = two_node_engine();
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                new_sessions_blocked: Some(true),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm2"),
+                new_sessions_blocked: Some(true),
+                ..Default::default()
+            },
+        ],
+    });
+
+    // Ephemeral probes without a pinned or continuing session MUST still be excluded
+    // by `new_sessions_blocked` (zero behavior change when daily_session_gate is off).
+    let mut probe = base_req(
+        "r_probe_blocked",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_probe_new",
+        None,
+    );
+    probe.is_ephemeral_probe = true;
+    let err = eng.acquire(probe).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    match err {
+        ScheduleError::PoolExhausted { explain } => {
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "claude_vm:vm1"
+                        && e.reason == ExcludeReason::NewSessionBlocked)
+            );
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "claude_vm:vm2"
+                        && e.reason == ExcludeReason::NewSessionBlocked)
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Verified cross-day committed session passed via `continuing_node_keys` is admitted.
+    let mut resume = base_req(
+        "r_resume_xday",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_old_committed",
+        None,
+    );
+    resume.continuing_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    let ok = eng.acquire(resume).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng, &ok.lease_id);
 }
 
 #[tokio::test]

@@ -142,6 +142,7 @@ import {
   finalizeAssembledAssistantHop,
   mergeAssembledAssistantHop,
   incompleteAssistantClientError,
+  retryAfterSeconds,
   ErrorType,
   ErrorCode,
 } from '../core/errors.mjs'
@@ -1030,6 +1031,46 @@ export function createHandleProtocol(deps) {
           error: {
             type: 'invalid_request_error',
             code: 'poison_abort',
+            message: logBag.error_message,
+          },
+        },
+      }
+    }
+    if (explicitCode === ErrorCode.DAILY_SESSION_LIMIT) {
+      logBag.error_code = ErrorCode.DAILY_SESSION_LIMIT
+      logBag.error_message = originalMessage || 'Anthropic accounts have reached their daily new session limit'
+      const retryAfter =
+        Number(result?.retryAfterSec) > 0
+          ? Math.max(1, Math.ceil(Number(result.retryAfterSec)))
+          : retryAfterSeconds(result?.headers?.['retry-after'])
+      return {
+        status: 429,
+        ...(retryAfter ? { retryAfterSec: retryAfter } : {}),
+        body: {
+          type: 'error',
+          error: {
+            type: ErrorType.RATE_LIMIT,
+            code: ErrorCode.DAILY_SESSION_LIMIT,
+            message: logBag.error_message,
+          },
+        },
+      }
+    }
+    if (explicitCode === 'daily_session_gate_unavailable' || explicitCode === 'daily_session_gate_hydrating') {
+      logBag.error_code = explicitCode
+      logBag.error_message = originalMessage || 'Anthropic daily session gate is temporarily unavailable'
+      const retryAfter =
+        Number(result?.retryAfterSec) > 0
+          ? Math.max(1, Math.ceil(Number(result.retryAfterSec)))
+          : retryAfterSeconds(result?.headers?.['retry-after']) || 5
+      return {
+        status: 503,
+        retryAfterSec: retryAfter,
+        body: {
+          type: 'error',
+          error: {
+            type: 'api_error',
+            code: explicitCode,
             message: logBag.error_message,
           },
         },

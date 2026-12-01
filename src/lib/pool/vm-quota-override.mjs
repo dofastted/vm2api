@@ -14,6 +14,7 @@ const FIELDS = {
   block_on_5h: { kind: 'bool' },
   block_on_7d: { kind: 'bool' },
   weekly_split: { kind: 'bool' },
+  daily_session_limit: { kind: 'int', min: 0, max: 100_000 },
 }
 
 export const VM_QUOTA_FIELDS = Object.keys(FIELDS)
@@ -22,6 +23,12 @@ function parseField(key, value) {
   const spec = FIELDS[key]
   if (spec.kind === 'bool') {
     return typeof value === 'boolean' ? { ok: true, value } : { ok: false, error: `${key} must be a boolean` }
+  }
+  if (spec.kind === 'int') {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < spec.min || value > spec.max) {
+      return { ok: false, error: `${key} must be an integer from ${spec.min} to ${spec.max}` }
+    }
+    return { ok: true, value }
   }
   const n = typeof value === 'number' ? value : Number.NaN
   if (!Number.isFinite(n) || n < 0.3 || n > 1) return { ok: false, error: `${key} must be a ratio from 0.3 to 1` }
@@ -50,7 +57,7 @@ export function parseVmQuotaOverride(raw) {
 
 /** Lenient read of the stored record: hand-edited invalid fields fall back to the global value. */
 export function vmQuotaOverrideOf(vm) {
-  const raw = vm?.policy?.quota
+  const raw = vm?.policy?.quota ?? vm?.quota_override
   if (!raw || typeof raw !== 'object') return null
   const out = {}
   for (const key of VM_QUOTA_FIELDS) {
@@ -74,10 +81,13 @@ export function applyVmQuotaPolicy(policy, override) {
     next.limit_7d = override.limit_7d
     next.weekly_safety_ratio = override.limit_7d
   }
+  if (override.daily_session_limit != null) {
+    next.daily_session_limit = override.daily_session_limit
+  }
   return next
 }
 
-/** Global `quota` block with the VM's block switches / weekly split applied. */
+/** Global `quota` block with the VM's block switches / weekly split / daily session cap applied. */
 export function applyVmQuotaConfig(quota, override) {
   const base = quota && typeof quota === 'object' ? quota : {}
   if (!override) return base
@@ -90,16 +100,39 @@ export function applyVmQuotaConfig(quota, override) {
       enabled: override.weekly_split,
     }
   }
+  if (override.daily_session_limit != null) {
+    next.daily_session_limit = override.daily_session_limit
+  }
   return next
 }
 
-/** Panel view of the fields a VM can override, resolved from a policy + quota block. */
-export function vmQuotaView(policy, quota) {
+function cleanDailySessionLimit(value) {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null
+  if (value < FIELDS.daily_session_limit.min || value > FIELDS.daily_session_limit.max) return null
+  return value
+}
+
+/**
+ * Panel view of the fields a VM can override, resolved from a policy + quota block.
+ * Optional `extra` accepts either a number (`inheritedDailySessionLimit`) or
+ * `{ daily_session_limit, inherited_daily_session_limit }` for the inherited fallback.
+ */
+export function vmQuotaView(policy, quota, extra = null) {
+  const extraLimit =
+    typeof extra === 'number'
+      ? cleanDailySessionLimit(extra)
+      : cleanDailySessionLimit(extra?.daily_session_limit ?? extra?.inherited_daily_session_limit)
+  const dailySessionLimit =
+    cleanDailySessionLimit(quota?.daily_session_limit) ??
+    cleanDailySessionLimit(policy?.daily_session_limit) ??
+    extraLimit ??
+    0
   return {
     limit_5h: Number(policy?.limit_5h ?? policy?.safety_ratio ?? 0.85),
     limit_7d: Number(policy?.limit_7d ?? policy?.weekly_safety_ratio ?? 0.8),
     block_on_5h: quota?.block_on_5h !== false,
     block_on_7d: quota?.block_on_7d !== false,
     weekly_split: weeklySplitConfig(quota || {}).enabled,
+    daily_session_limit: dailySessionLimit,
   }
 }

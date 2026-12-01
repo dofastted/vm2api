@@ -119,6 +119,23 @@ export function isPresetTimezone(value: string): boolean {
   return VM_TIMEZONES.some(([id]) => id === value && id !== VM_TIMEZONE_CUSTOM)
 }
 
+/**
+ * 计算 `TimezonePicker` 下拉值与自定义输入框显隐状态：
+ * - 用户显式选「自定义…」或在自定义输入框内编辑后（`custom === true`），
+ *   即使当前 `value` 仍是预设（如默认值 `'UTC'`）或暂时清空，也保持自定义模式；
+ * - 未显式进入自定义模式但外部 `value` 是非预设 IANA 名称时，自动展开自定义输入；
+ * - 切回任意预设项时调用方重置 `custom = false`，自定义输入框随即收起。
+ */
+export function resolveTimezonePickerState(
+  value: string,
+  custom: boolean
+): { selectValue: string; showCustom: boolean } {
+  const preset = isPresetTimezone(value)
+  const showCustom = custom || (!preset && !!value)
+  const selectValue = showCustom ? VM_TIMEZONE_CUSTOM : preset ? value : ''
+  return { selectValue, showCustom }
+}
+
 export const VM_LOCALES: [string, string][] = [
   ['en_US.UTF-8', 'English'],
   ['zh_CN.UTF-8', '中文'],
