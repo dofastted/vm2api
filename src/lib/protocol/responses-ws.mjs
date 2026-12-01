@@ -19,7 +19,7 @@ import { detectInboundPlatform } from './platform-detect.mjs'
 import {
   clientBlockErrorOf,
   projectCandidateAccounts,
-  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
 import { CLIENT_OVERLOAD_429_MESSAGE, ErrorType } from '../core/errors.mjs'
@@ -647,7 +647,7 @@ export function createResponsesWsHandler({
             .toLowerCase()
           const zeroInject = personaInject === 'zero' || personaPreset === 'zero'
           const official = isOfficialClaudeCodeTraffic(req.headers, hopBody)
-          const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+          const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
           const preDispatchInput = {
             req,
             inbound: hopBody,

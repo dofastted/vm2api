@@ -7,9 +7,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
+import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { ErrorType, ErrorCode, POLICY_BLOCK_STATUS, makeDistillBlockError } from './errors.mjs'
+
+export const DISTILL_RULES_SETTING = 'distill_rules'
+const DISTILL_SETTING_MISSING = Symbol('vm2api.distill_setting_missing')
+const cachedDistillSettingsRepos = new WeakMap()
 
 const HIGH_EFFORT = new Set(['high', 'xhigh', 'max'])
 
@@ -417,18 +424,7 @@ export function validateDistillPatch(body = {}) {
   return [...typeProblems(body), ...sizeProblems(body), ...errorProblems(body.error), ...structureProblems(body)]
 }
 
-export function loadDistillRules(file) {
-  try {
-    if (!file || !fs.existsSync(file)) return normalizeDistillRules(DEFAULT_DISTILL_RULES)
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return normalizeDistillRules(data)
-  } catch {
-    return normalizeDistillRules(DEFAULT_DISTILL_RULES)
-  }
-}
-
-export function saveDistillRules(file, patch) {
-  const cur = loadDistillRules(file)
+function mergeDistillRules(cur, patch) {
   const src = patch && typeof patch === 'object' ? patch : {}
   const merged = {
     ...cur,
@@ -450,8 +446,165 @@ export function saveDistillRules(file, patch) {
     )
     merged.hard_needles = (cur.hard_needles || []).filter((item) => submitted.has(String(item).trim().toLowerCase()))
   }
-  const next = normalizeDistillRules(merged)
+  return normalizeDistillRules(merged)
+}
+
+function resolveDistillSettingsTarget(db = null) {
+  if (db && typeof db.get === 'function' && typeof db.prepare !== 'function') {
+    return { targetDb: db.db || null, repo: db, isDirectRepo: true }
+  }
+  const targetDb = db || (isDbOpen() ? getDb() : null)
+  if (!targetDb) return { targetDb: null, repo: null, isDirectRepo: false }
+  let repo = cachedDistillSettingsRepos.get(targetDb)
+  if (!repo) {
+    repo = new SettingsRepo(targetDb)
+    cachedDistillSettingsRepos.set(targetDb, repo)
+  }
+  return { targetDb, repo, isDirectRepo: false }
+}
+
+function resolveDistillEntityCache(cache = null) {
+  if (cache) {
+    if (cache.entity && typeof cache.entity.getSetting === 'function') {
+      return { entity: cache.entity, enabled: cache.client?.enabled !== false }
+    }
+    if (typeof cache.getSetting === 'function') {
+      return { entity: cache, enabled: cache.cache?.enabled !== false }
+    }
+    return null
+  }
+  try {
+    const rt = getCacheRuntime()
+    if (!rt?.entity) return null
+    return { entity: rt.entity, enabled: rt.client?.enabled !== false }
+  } catch {
+    return null
+  }
+}
+
+function distillSettingCacheKey(targetDb) {
+  if (!targetDb || targetDb.engine === 'postgres') return DISTILL_RULES_SETTING
+  return `${targetDb?.[DB_INSTANCE_ID] || 'sqlite'}:${DISTILL_RULES_SETTING}`
+}
+
+async function readDistillSettingFromDbAsync(targetDb, repo) {
+  const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
+  if (pool && typeof pool.query === 'function') {
+    try {
+      const res = await pool.query('SELECT value FROM settings WHERE key = $1', [DISTILL_RULES_SETTING])
+      const row = res?.rows?.[0]
+      if (!row) return { __missing: true }
+      try {
+        return { value: JSON.parse(row.value) }
+      } catch {
+        return { __missing: true }
+      }
+    } catch {
+      // Fall back to sync SettingsRepo
+    }
+  }
+  const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+  return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+}
+
+export function loadDistillRules(file) {
+  try {
+    if (!file || !fs.existsSync(file)) return normalizeDistillRules(DEFAULT_DISTILL_RULES)
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return normalizeDistillRules(data)
+  } catch {
+    return normalizeDistillRules(DEFAULT_DISTILL_RULES)
+  }
+}
+
+export function saveDistillRules(file, patch) {
+  const cur = loadDistillRules(file)
+  const next = mergeDistillRules(cur, patch)
   atomicWriteJson(file, next)
+  return next
+}
+
+/**
+ * Multi-instance SSOT loader: prefers DB `settings` (`distill_rules`) via
+ * EntityCache (L1 + Redis L2 + singleflight), falling back to local
+ * `config/distill-rules.json` / `DEFAULT_DISTILL_RULES` when DB is unavailable
+ * or has no stored `distill_rules` row yet.
+ */
+export async function loadDistillRulesFromSettings(db = null, cache = null, { file = DEFAULT_FILE } = {}) {
+  try {
+    const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
+    if (repo) {
+      let wrapped
+      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      if (ec && ec.enabled && typeof ec.entity.getSetting === 'function') {
+        wrapped = await ec.entity.getSetting(distillSettingCacheKey(targetDb), () =>
+          readDistillSettingFromDbAsync(targetDb, repo),
+        )
+      } else {
+        wrapped = await readDistillSettingFromDbAsync(targetDb, repo)
+      }
+      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+        return normalizeDistillRules(wrapped.value)
+      }
+    }
+  } catch {
+    // Fall back to local file/defaults when DB or cache is unavailable
+  }
+  return loadDistillRules(file)
+}
+
+/** Sync L1-first variant for synchronous callers (falls back to local file/defaults). */
+export function loadDistillRulesFromSettingsSync(db = null, cache = null, { file = DEFAULT_FILE } = {}) {
+  try {
+    const { targetDb, repo, isDirectRepo } = resolveDistillSettingsTarget(db)
+    if (repo) {
+      let wrapped
+      const ec = isDirectRepo && !cache ? null : resolveDistillEntityCache(cache)
+      if (ec && ec.enabled && typeof ec.entity.getSettingSync === 'function') {
+        wrapped = ec.entity.getSettingSync(distillSettingCacheKey(targetDb), () => {
+          const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+          return val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+        })
+      } else {
+        const val = repo.get(DISTILL_RULES_SETTING, DISTILL_SETTING_MISSING)
+        wrapped = val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
+      }
+      if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
+        return normalizeDistillRules(wrapped.value)
+      }
+    }
+  } catch {
+    // Fall back to local file/defaults
+  }
+  return loadDistillRules(file)
+}
+
+/**
+ * Multi-instance SSOT writer: persists normalized `distill_rules` to DB
+ * `settings`, invalidates EntityCache across instances, and keeps local
+ * `config/distill-rules.json` compatibly synced (best-effort on read-only FS).
+ */
+export async function saveDistillRulesToSettings(db = null, rules = {}, cache = null, { file = DEFAULT_FILE } = {}) {
+  const cur = await loadDistillRulesFromSettings(db, cache, { file })
+  const next = mergeDistillRules(cur, rules)
+  const { targetDb, repo } = resolveDistillSettingsTarget(db)
+  if (repo && typeof repo.set === 'function') {
+    repo.set(DISTILL_RULES_SETTING, next)
+    const ec = resolveDistillEntityCache(cache)
+    if (ec && typeof ec.entity.invalidateSetting === 'function') {
+      try {
+        await ec.entity.invalidateSetting(distillSettingCacheKey(targetDb))
+      } catch {}
+    }
+  }
+  if (file) {
+    try {
+      atomicWriteJson(file, next)
+    } catch {
+      // Tolerate read-only containers when DB settings is the SSOT
+      if (!repo) throw new Error(`Failed to persist distill rules to ${file}`)
+    }
+  }
   return next
 }
 

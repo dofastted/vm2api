@@ -56,7 +56,7 @@ import {
   clientBlockErrorOf,
   isTrustedGateDecision,
   projectCandidateAccounts,
-  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
 import {
@@ -866,7 +866,7 @@ export async function handleCodexProtocol({
 
   // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
   if (!isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
-    const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+    const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
     const candidateAccounts = projectCandidateAccounts({
       projectRoot,
       keyScope,

@@ -23,7 +23,14 @@ import {
   publicJevConfig,
   publicJevKeys,
   jevHealthSnapshot,
+  jevVerdictCacheKey,
+  jevVerdictCacheKeys,
+  jevVerdictCacheStats,
+  clearJevVerdictCache,
+  VERDICT_CACHE_MAX,
+  rearmJevKeys,
   resumeJevKeys,
+  resumePausedJevKeys,
   probePolicyBaseline,
   probePolicyQuota,
   questionsFor,
@@ -2794,4 +2801,221 @@ test('thinking-content reproduction prompts hit hard distill rules (>=95%) with 
   } finally {
     db.close()
   }
+})
+
+test('verdictCache uses SHA-256 keys without storing raw prompt text and enforces bounded 2048 LRU eviction', async () => {
+  clearJevVerdictCache()
+  const cfg = {
+    enabled: true,
+    hard_regex_enabled: false,
+    base_url: 'http://127.0.0.1:9',
+    model: 'jev-latest',
+    timeout_ms: 500,
+    dedup_sec: 120,
+  }
+  const safeFetch = async () => ({
+    ok: true,
+    json: async () => ({ answers: { usage_policy: { type: 'noul', noul: 0.95 } } }),
+  })
+  const longPrompt = `SENSITIVE-PROMPT-PREFIX-${'x'.repeat(12000)}`
+  const t0 = 10_000
+  const v0 = await classifyJev(longPrompt, cfg, safeFetch, t0)
+  assert.equal(v0.action, 'pass')
+  const keysAfterFirst = jevVerdictCacheKeys()
+  assert.equal(keysAfterFirst.length, 1)
+  assert.match(keysAfterFirst[0], /^[a-f0-9]{64}$/)
+  assert.equal(keysAfterFirst[0].includes('SENSITIVE-PROMPT'), false)
+  assert.equal(
+    keysAfterFirst[0],
+    jevVerdictCacheKey(decisionUrl(cfg.base_url), 'jev-latest', normalizeJevConfig(cfg), longPrompt),
+  )
+
+  // Fill past VERDICT_CACHE_MAX (2048) and verify bounded LRU eviction keeps size <= 2048
+  const firstKey = keysAfterFirst[0]
+  for (let i = 1; i <= VERDICT_CACHE_MAX + 24; i += 1) {
+    await classifyJev(`lru-entry-${i}`, cfg, safeFetch, t0 + i)
+  }
+  const stats = jevVerdictCacheStats()
+  assert.equal(stats.maxItems, 2048)
+  assert.equal(stats.size, VERDICT_CACHE_MAX)
+  assert.ok(stats.evictions >= 25)
+  assert.equal(jevVerdictCacheKeys().includes(firstKey), false)
+  clearJevVerdictCache()
+})
+
+test('verdictCache Redis L2 shares deduplicated verdicts across instances without storing prompt text', async () => {
+  clearJevVerdictCache()
+  const store = new Map()
+  const setCalls = []
+  const mockRedis = {
+    async get(k) {
+      return store.has(k) ? store.get(k) : null
+    },
+    async set(k, val, mode, ttl) {
+      setCalls.push({ key: k, val, mode, ttl })
+      store.set(k, val)
+      return 'OK'
+    },
+    async mget(...keys) {
+      return keys.map((k) => (store.has(k) ? store.get(k) : null))
+    },
+    async del(...keys) {
+      let n = 0
+      for (const k of keys) if (store.delete(k)) n += 1
+      return n
+    },
+  }
+  const listeners = new Set()
+  const mockCache = {
+    enabled: true,
+    hasRedis: true,
+    getRedisClient: () => mockRedis,
+    redisKey: (k) => `vm2api:${k}`,
+    resolveRedisKey: async (k) => `vm2api:${k}`,
+    onInvalidate: (fn) => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    invalidate: async () => {},
+  }
+
+  let fetches = 0
+  const fetchImpl = async () => {
+    fetches += 1
+    return { ok: true, json: async () => ({ answers: { usage_policy: { type: 'noul', noul: 0.1 } } }) }
+  }
+  const cfg = {
+    enabled: true,
+    hard_regex_enabled: false,
+    base_url: 'http://127.0.0.1:9',
+    model: 'jev-latest',
+    timeout_ms: 500,
+    dedup_sec: 60,
+    cache: mockCache,
+  }
+  const prompt = 'cross-instance-l2-verdict-secret-body'
+  const first = await classifyJev(prompt, cfg, fetchImpl, 50_000)
+  assert.equal(first.action, 'block')
+  assert.equal(fetches, 1)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(setCalls.length, 1)
+  assert.match(setCalls[0].key, /^vm2api:risk:jev:verdict:[a-f0-9]{64}$/)
+  assert.equal(setCalls[0].val.includes(prompt), false)
+
+  // Simulate another instance with empty local L1 reading from Redis L2
+  clearJevVerdictCache()
+  const second = await classifyJev(prompt, cfg, fetchImpl, 55_000)
+  assert.equal(second.action, 'block')
+  assert.equal(second.reason, 'replay')
+  assert.equal(second.state, prompt)
+  assert.equal(fetches, 1)
+  clearJevVerdictCache()
+})
+
+test('pausedJevKeys syncs via Redis TTL keys and rearmJevKeys/resumePausedJevKeys clear local and Redis state', async () => {
+  const store = new Map()
+  const invalidations = []
+  const listeners = new Set()
+  const mockRedis = {
+    async set(k, val) {
+      store.set(k, val)
+      return 'OK'
+    },
+    async mget(...keys) {
+      return keys.map((k) => (store.has(k) ? store.get(k) : null))
+    },
+    async del(...keys) {
+      let n = 0
+      for (const k of keys) if (store.delete(k)) n += 1
+      return n
+    },
+  }
+  const mockCache = {
+    enabled: true,
+    hasRedis: true,
+    getRedisClient: () => mockRedis,
+    redisKey: (k) => `vm2api:${k}`,
+    resolveRedisKey: async (k) => `vm2api:${k}`,
+    onInvalidate: (fn) => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    invalidate: async (payload) => {
+      invalidations.push(payload)
+      for (const fn of listeners) fn(payload)
+    },
+  }
+  const secretKey = 'jev-secret-sync-key-1'
+  const backupKey = 'jev-secret-sync-key-2'
+  const cfg = {
+    enabled: true,
+    hard_regex_enabled: false,
+    base_url: 'http://127.0.0.1:9',
+    api_keys: [secretKey, backupKey],
+    model: 'jev-latest',
+    timeout_ms: 500,
+    dedup_sec: 0,
+    cache: mockCache,
+  }
+  const t0 = 200_000
+  let pausedAuth = ''
+  const verdict = await classifyJev(
+    'sync pause test',
+    cfg,
+    async (_url, init) => {
+      const auth = init.headers.authorization
+      if (!pausedAuth) {
+        pausedAuth = auth
+        return { ok: false, status: 429 }
+      }
+      return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.9 } } }) }
+    },
+    t0,
+  )
+  assert.equal(verdict.action, 'pass')
+  await Promise.resolve()
+  await Promise.resolve()
+
+  const pausedSecret = pausedAuth.replace(/^Bearer /, '')
+  const otherSecret = pausedSecret === secretKey ? backupKey : secretKey
+  const pauseKeys = [...store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:'))
+  assert.equal(pauseKeys.length, 1)
+  // Raw API key must never appear in Redis key name or value
+  assert.equal(pauseKeys[0].includes(pausedSecret), false)
+  assert.equal(store.get(pauseKeys[0]).includes(pausedSecret), false)
+
+  // Resume clears both local map and Redis key (sync + await compatible)
+  const resumed = await resumePausedJevKeys(cfg, '', t0 + 1_000, { cache: mockCache })
+  assert.equal(resumed.length, 1)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal([...store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length, 0)
+  assert.ok(invalidations.some((p) => Array.isArray(p.keys) && p.keys.some((k) => k.startsWith('risk:jev:pause:'))))
+
+  // Simulate another instance pausing pausedSecret directly in Redis -> classifyJev skips it via MGET
+  store.set(
+    pauseKeys[0],
+    JSON.stringify({ reason: 'rate_limited', http_status: 429, at: t0 + 2_000, until: t0 + 60_000, strikes: 1 }),
+  )
+  const seenKeys = []
+  const second = await classifyJev(
+    'sync pause test 2',
+    cfg,
+    async (_url, init) => {
+      seenKeys.push(init.headers.authorization)
+      return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.9 } } }) }
+    },
+    t0 + 3_000,
+  )
+  assert.equal(second.action, 'pass')
+  assert.equal(seenKeys.length, 1)
+  assert.equal(seenKeys[0], `Bearer ${otherSecret}`)
+
+  // rearmJevKeys clears both local and Redis pause state
+  const rearmed = rearmJevKeys(cfg, { cache: mockCache })
+  assert.equal(rearmed, 2)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal([...store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length, 0)
 })

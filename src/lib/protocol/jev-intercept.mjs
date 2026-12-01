@@ -10,6 +10,9 @@
  * skips the rest of that host for this call only.
  * A line may be `https://host[/v1/systemone] <key>`, or a bare URL for a keyless host.
  */
+import { createHash } from 'node:crypto'
+import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { POLICY_BLOCK_MESSAGE, makePolicyBlockError } from '../core/errors.mjs'
 import { historyPrefixIntact, refusalUserDocument, refusalUserDocumentCache } from '../core/refusal-similarity.mjs'
 import { isNegatedExtraction, normalizeText } from '../core/distill-detect.mjs'
@@ -459,7 +462,32 @@ function askedIds(cfg) {
   return questionIdsOf(cfg)
 }
 
-const verdictCache = new Map()
+export const VERDICT_CACHE_MAX = 2048
+const JEV_VERDICT_PREFIX = 'risk:jev:verdict:'
+const JEV_PAUSE_PREFIX = 'risk:jev:pause:'
+const JEV_AUTH_PAUSE_REDIS_TTL_MS = 24 * 60 * 60 * 1000
+const JEV_PAUSE_REDIS_HEAL_GRACE_MS = 5_000
+
+const verdictCache = new BoundedLruCache(VERDICT_CACHE_MAX)
+const subscribedCacheClients = new WeakSet()
+
+export function clearJevVerdictCache() {
+  verdictCache.clear()
+}
+
+export function jevVerdictCacheStats() {
+  return {
+    size: verdictCache.size(),
+    maxItems: verdictCache.maxItems,
+    hits: verdictCache.hits,
+    misses: verdictCache.misses,
+    evictions: verdictCache.evictions,
+  }
+}
+
+export function jevVerdictCacheKeys() {
+  return [...verdictCache.map.keys()]
+}
 
 function providerOf(id) {
   return POLICY_PROVIDERS.find((item) => item.id === id) || POLICY_PROVIDERS[0]
@@ -1691,11 +1719,17 @@ export function questionsFor(config) {
   return questions
 }
 
-function dedupKey(url, model, config, state) {
+export function jevVerdictCacheKey(url, model, config, state) {
   const asked = Object.entries(questionsFor(config))
     .map(([id, question]) => `${id}:${question.instructions}`)
     .join('\n')
-  return `${url}\0${model}\0${config.safety_threshold}\0${config.block_if_below}\0${asked}\0${state}`
+  return createHash('sha256')
+    .update(`${url}\0${model}\0${config.safety_threshold}\0${config.block_if_below}\0${asked}\0${state}`)
+    .digest('hex')
+}
+
+function dedupKey(url, model, config, state) {
+  return jevVerdictCacheKey(url, model, config, state)
 }
 
 /** Model catalog lives beside systemone: strip /decide and /v1, then add /v1/models. */
@@ -1771,14 +1805,79 @@ export async function listPolicyModels(
   return { url, models }
 }
 
-function cachedVerdict(key, now, windowMs) {
-  const row = verdictCache.get(key)
-  if (!row) return null
-  if (now - row.at > windowMs) {
-    verdictCache.delete(key)
+function activeCacheClient(override = null) {
+  try {
+    const rt = override || getCacheRuntime()
+    const client = rt?.client || (typeof rt?.getRedisClient === 'function' ? rt : null)
+    if (!client || client.enabled === false) return null
+    ensureJevCacheInvalidationListener(client)
+    return client
+  } catch {
     return null
   }
-  return row.verdict
+}
+
+function compactCachedVerdict(verdict) {
+  if (!verdict || typeof verdict !== 'object') return verdict
+  const { state: _omitted, ...rest } = verdict
+  return rest
+}
+
+function trimExpiredVerdicts(now) {
+  if (verdictCache.size() < verdictCache.maxItems) return
+  for (const [k, entry] of verdictCache.map) {
+    if (entry.expiresAt > 0 && entry.expiresAt <= now) {
+      verdictCache.map.delete(k)
+    } else {
+      break
+    }
+  }
+}
+
+async function readCachedVerdictAsync(keyHash, now, windowMs, cacheOverride = null) {
+  const local = verdictCache.get(keyHash, now)
+  if (local.hit) return local.value
+
+  const client = activeCacheClient(cacheOverride)
+  if (!client?.hasRedis) return null
+  const redis = client.getRedisClient?.()
+  if (!redis || typeof redis.get !== 'function') return null
+  try {
+    const rKey = await client.resolveRedisKey(`${JEV_VERDICT_PREFIX}${keyHash}`, [
+      'risk:',
+      'risk:jev:',
+      JEV_VERDICT_PREFIX,
+    ])
+    const raw = await redis.get(rKey)
+    if (raw == null) return null
+    const parsed = JSON.parse(raw)
+    const verdict = parsed?.verdict
+    if (!verdict || typeof verdict !== 'object' || !verdict.action) return null
+    const storedAt = typeof parsed.at === 'number' ? parsed.at : now
+    const age = Math.max(0, now - storedAt)
+    if (age >= windowMs) return null
+    const remainingMs = Math.max(1, windowMs - age)
+    trimExpiredVerdicts(now)
+    verdictCache.set(keyHash, compactCachedVerdict(verdict), remainingMs, now)
+    return verdict
+  } catch {
+    return null
+  }
+}
+
+function writeCachedVerdict(keyHash, verdict, now, windowMs, cacheOverride = null) {
+  const compact = compactCachedVerdict(verdict)
+  trimExpiredVerdicts(now)
+  verdictCache.set(keyHash, compact, windowMs, now)
+
+  const client = activeCacheClient(cacheOverride)
+  if (!client?.hasRedis) return
+  const redis = client.getRedisClient?.()
+  if (!redis || typeof redis.set !== 'function') return
+  client
+    .resolveRedisKey(`${JEV_VERDICT_PREFIX}${keyHash}`, ['risk:', 'risk:jev:', JEV_VERDICT_PREFIX])
+    .then((rKey) => redis.set(rKey, JSON.stringify({ verdict: compact, at: now }), 'PX', windowMs))
+    .catch(() => {})
 }
 
 function unavailable(config, detail = '') {
@@ -1805,6 +1904,134 @@ function jevKeyId(url, apiKey) {
   return `${url}\0${apiKey}`
 }
 
+function jevPauseRedisKey(id) {
+  const hash = createHash('sha256').update(String(id)).digest('hex').slice(0, 32)
+  return `${JEV_PAUSE_PREFIX}${hash}`
+}
+
+function ensureJevCacheInvalidationListener(client) {
+  if (!client || typeof client.onInvalidate !== 'function' || subscribedCacheClients.has(client)) return
+  subscribedCacheClients.add(client)
+  client.onInvalidate((payload) => {
+    const keys = Array.isArray(payload?.keys) ? payload.keys : []
+    const prefixes = Array.isArray(payload?.prefixes) ? payload.prefixes : []
+    if (
+      prefixes.some(
+        (p) => p === 'risk:' || p === 'risk:jev:' || p === JEV_VERDICT_PREFIX || JEV_VERDICT_PREFIX.startsWith(p),
+      )
+    ) {
+      verdictCache.clear()
+    }
+    if (
+      prefixes.some(
+        (p) => p === 'risk:' || p === 'risk:jev:' || p === JEV_PAUSE_PREFIX || JEV_PAUSE_PREFIX.startsWith(p),
+      )
+    ) {
+      pausedJevKeys.clear()
+      return
+    }
+    if (!keys.length) return
+    const pauseKeys = new Set(keys.filter((k) => typeof k === 'string' && k.startsWith(JEV_PAUSE_PREFIX)))
+    if (!pauseKeys.size) return
+    for (const id of [...pausedJevKeys.keys()]) {
+      if (pauseKeys.has(jevPauseRedisKey(id))) pausedJevKeys.delete(id)
+    }
+  })
+}
+
+registerLocalCacheClearer((ctx) => {
+  const prefixes = Array.isArray(ctx?.prefixes) ? ctx.prefixes : []
+  if (
+    !prefixes.length ||
+    prefixes.some((p) => p === 'risk:' || p === 'risk:jev:' || JEV_VERDICT_PREFIX.startsWith(p))
+  ) {
+    verdictCache.clear()
+  }
+  if (!prefixes.length || prefixes.some((p) => p === 'risk:' || p === 'risk:jev:' || JEV_PAUSE_PREFIX.startsWith(p))) {
+    pausedJevKeys.clear()
+  }
+})
+
+function syncPauseToRedis(id, row, now, cacheOverride = null) {
+  const client = activeCacheClient(cacheOverride)
+  if (!client?.hasRedis) return
+  const redis = client.getRedisClient?.()
+  if (!redis || typeof redis.set !== 'function') return
+  const ttlMs = row.until !== null ? Math.max(1_000, row.until - now) : JEV_AUTH_PAUSE_REDIS_TTL_MS
+  const redisKey = client.redisKey(jevPauseRedisKey(id))
+  Promise.resolve()
+    .then(() => redis.set(redisKey, JSON.stringify(row), 'PX', ttlMs))
+    .catch(() => {})
+}
+
+function clearPausedKeysInRedis(ids, cacheOverride = null) {
+  const uniqueIds = [...new Set((ids || []).filter(Boolean))]
+  if (!uniqueIds.length) return
+  const client = activeCacheClient(cacheOverride)
+  if (!client) return
+  const logicalKeys = uniqueIds.map(jevPauseRedisKey)
+  if (client.hasRedis) {
+    const redis = client.getRedisClient?.()
+    if (redis && typeof redis.del === 'function') {
+      const redisKeys = logicalKeys.map((k) => client.redisKey(k))
+      Promise.resolve()
+        .then(() => redis.del(...redisKeys))
+        .catch(() => {})
+    }
+  }
+  if (typeof client.invalidate === 'function') {
+    client.invalidate({ keys: logicalKeys }).catch(() => {})
+  }
+}
+
+async function syncPausedJevKeysFromRedis(targets, now = Date.now(), cacheOverride = null) {
+  const client = activeCacheClient(cacheOverride)
+  if (!client?.hasRedis) return
+  const redis = client.getRedisClient?.()
+  if (!redis || typeof redis.mget !== 'function') return
+  const keyed = (targets || []).filter((target) => target?.apiKey && target?.id)
+  if (!keyed.length) return
+  try {
+    const redisKeys = keyed.map((target) => client.redisKey(jevPauseRedisKey(target.id)))
+    const rows = await redis.mget(...redisKeys)
+    if (!Array.isArray(rows)) return
+    for (let i = 0; i < keyed.length; i += 1) {
+      const id = keyed[i].id
+      const raw = rows[i]
+      if (raw == null) {
+        const local = pausedJevKeys.get(id)
+        if (local && now - local.at >= JEV_PAUSE_REDIS_HEAL_GRACE_MS) {
+          pausedJevKeys.delete(id)
+        }
+        continue
+      }
+      let remote
+      try {
+        remote = JSON.parse(raw)
+      } catch {
+        continue
+      }
+      if (!remote || typeof remote !== 'object' || !remote.reason) continue
+      if (remote.until !== null && now >= remote.until) {
+        pausedJevKeys.delete(id)
+        continue
+      }
+      const local = pausedJevKeys.get(id)
+      if (!local || Number(remote.at || 0) >= Number(local.at || 0)) {
+        pausedJevKeys.set(id, {
+          reason: remote.reason,
+          http_status: Number(remote.http_status) || 0,
+          at: Number(remote.at) || now,
+          until: remote.until == null ? null : Number(remote.until),
+          strikes: Number(remote.strikes) || 1,
+        })
+      }
+    }
+  } catch {
+    // Fail open on Redis errors
+  }
+}
+
 function pauseReasonFor(status) {
   if (status === 401) return 'auth'
   if (status === 429) return 'rate_limited'
@@ -1828,28 +2055,32 @@ function isPaused(id, now = Date.now()) {
   return activePause(id, now) !== null
 }
 
-function pauseJevKey(id, status, now = Date.now()) {
+function pauseJevKey(id, status, now = Date.now(), cacheOverride = null) {
   const reason = pauseReasonFor(status)
   if (!id || !reason) return
   const prev = pausedJevKeys.get(id)
   const strikes = (prev?.strikes || 0) + 1
   const until = reason === 'auth' ? null : now + pauseBackoffMs(strikes)
-  pausedJevKeys.set(id, { reason, http_status: status, at: now, until, strikes })
+  const row = { reason, http_status: status, at: now, until, strikes }
+  pausedJevKeys.set(id, row)
+  syncPauseToRedis(id, row, now, cacheOverride)
 }
 
-function clearPausedKeyById(id) {
+function clearPausedKeyById(id, cacheOverride = null) {
   if (!id) return false
-  return pausedJevKeys.delete(id)
+  const deleted = pausedJevKeys.delete(id)
+  if (deleted) clearPausedKeysInRedis([id], cacheOverride)
+  return deleted
 }
 
-function clearPausedKey(url, apiKey) {
+function clearPausedKey(url, apiKey, cacheOverride = null) {
   if (!apiKey) return false
-  return clearPausedKeyById(jevKeyId(url, apiKey))
+  return clearPausedKeyById(jevKeyId(url, apiKey), cacheOverride)
 }
 
-function pausePolicyKey(url, apiKey, status, now = Date.now()) {
+function pausePolicyKey(url, apiKey, status, now = Date.now(), cacheOverride = null) {
   if (!apiKey) return
-  pauseJevKey(jevKeyId(url, apiKey), status, now)
+  pauseJevKey(jevKeyId(url, apiKey), status, now, cacheOverride)
 }
 
 function pausedUnavailableDetail(all, now = Date.now()) {
@@ -2028,30 +2259,45 @@ export function jevHealthSnapshot(config, now = Date.now()) {
 }
 
 /** Manually resume paused/cooling keys without mutating settings. Omit fingerprint to resume all. */
-export function resumeJevKeys(config, fingerprint = '', now = Date.now()) {
+export function resumeJevKeys(config, fingerprint = '', now = Date.now(), { cache = null } = {}) {
   const normalized = normalizeJevConfig(config)
   const want = String(fingerprint || '').trim()
   const resumed = []
   const seen = new Set()
+  const clearedIds = []
   for (const target of jevTargets(normalized)) {
     if (!target.apiKey) continue
     const fp = jevKeyFingerprint(target.apiKey)
     if (want && fp !== want) continue
     const wasPaused = isPaused(target.id, now)
     pausedJevKeys.delete(target.id)
+    clearedIds.push(target.id)
     if (wasPaused && !seen.has(fp)) {
       seen.add(fp)
       resumed.push(fp)
     }
   }
+  clearPausedKeysInRedis(clearedIds, cache)
   return resumed
 }
 
-function rearmJevKeys(config) {
-  const live = new Set(jevTargets(config).map((target) => target.id))
+/** Alias for `resumeJevKeys` (sync/async compatible: clears local map + Redis pause keys). */
+export function resumePausedJevKeys(config, fingerprint = '', now = Date.now(), options = {}) {
+  return resumeJevKeys(config, fingerprint, now, options)
+}
+
+/** Rearm all configured live JEV keys (clears local map + Redis pause keys + cross-instance broadcast). */
+export function rearmJevKeys(config, { cache = null } = {}) {
+  const normalized = normalizeJevConfig(config)
+  const liveIds = jevTargets(normalized)
+    .filter((target) => target.apiKey)
+    .map((target) => target.id)
+  const live = new Set(liveIds)
   for (const id of [...pausedJevKeys.keys()]) {
     if (live.has(id)) pausedJevKeys.delete(id)
   }
+  clearPausedKeysInRedis(liveIds, cache)
+  return liveIds.length
 }
 
 function flattenJevEndpoints(current, endpoints) {
@@ -2443,6 +2689,7 @@ export function sliceJevState(text, maxChars) {
  * @returns {{ action: 'pass', reason?: string } | { action: 'block', category: string, categories: string[] }}
  */
 export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now = Date.now()) {
+  const cacheOverride = cfg?.cache || null
   const config = normalizeJevConfig(cfg)
   const document = sliceJevState(
     prepareInterceptText(text, {
@@ -2458,12 +2705,13 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
   const windowMs = config.dedup_sec * 1000
   const key = dedupKey(url, model, config, document)
   if (windowMs > 0) {
-    const cached = cachedVerdict(key, now, windowMs)
-    if (cached) return { ...cached, reason: 'replay' }
+    const cached = await readCachedVerdictAsync(key, now, windowMs, cacheOverride)
+    if (cached) return { ...cached, state: document, reason: 'replay' }
   }
   const payload = { state: document, questions: questionsFor(config) }
   if (model) payload.model = model
   const all = jevTargets(config)
+  await syncPausedJevKeysFromRedis(all, now, cacheOverride)
   const targets = all.filter((target) => !isPaused(target.id, now))
   if (!targets.length) return unavailable(config, pausedUnavailableDetail(all, now))
   const start = keyCursor++
@@ -2500,7 +2748,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
         const status = Number(response?.status) || 0
         if (status === 400) recordHttp400(jevKeyFingerprint(target.apiKey), now)
         if (status === 401 || status === 429 || status === 529) {
-          if (target.apiKey) pauseJevKey(target.id, status, now)
+          if (target.apiKey) pauseJevKey(target.id, status, now, cacheOverride)
           continue
         }
         skipUrl.add(target.url)
@@ -2513,7 +2761,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
       const decision = parsePolicyDecision(responsePayload, config)
       if (!decision) return unavailable(config, '审核评分无效')
       attemptUsage.outcome = 'success'
-      clearPausedKeyById(target.id)
+      clearPausedKeyById(target.id, cacheOverride)
       const verdict = decision.hits.length
         ? {
             action: 'block',
@@ -2532,7 +2780,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
             margin: decision.margin,
             scores: decision.scores,
           }
-      if (windowMs > 0) verdictCache.set(key, { verdict, at: now })
+      if (windowMs > 0) writeCachedVerdict(key, verdict, now, windowMs, cacheOverride)
       return verdict
     } catch {
       // Host-level. Do not retire keys, and do not walk the rest of this host.

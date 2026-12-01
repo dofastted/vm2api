@@ -20,9 +20,17 @@ import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { jevDocument, jevModelDocument, normalizeJevConfig } from '../../src/lib/protocol/jev-intercept.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
+import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
+  readCachedSettingAsync,
+  readRuntimeJevConfigAsync,
+  readRuntimeRefusalPolicyAsync,
+  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
@@ -1714,3 +1722,61 @@ for (const { scope = {}, blocked, downgrade, denied } of [
     assert.equal(logs.at(-1).final_state, denied ? null : blocked ? 'policy_blocked' : 'verified')
   })
 }
+
+test('unified-pre-dispatch reuses WeakMap risk repos per DB and reads settings via EntityCache with fallback', async (t) => {
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-1-'))
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-risk-2-'))
+  const db1 = createDatabase({ dbPath: path.join(dir1, 'kin.db') })
+  const db2 = createDatabase({ dbPath: path.join(dir2, 'kin.db') })
+  t.after(() => {
+    db1.close()
+    db2.close()
+    fs.rmSync(dir1, { recursive: true, force: true })
+    fs.rmSync(dir2, { recursive: true, force: true })
+  })
+
+  const settingsRepo = new SettingsRepo(db1)
+  settingsRepo.set('jev_intercept', { enabled: true, base_url: 'http://127.0.0.1:9', safety_threshold: 0.6 })
+  settingsRepo.set('refusal_similarity', 85)
+
+  const cacheClient = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entityCache = new EntityCache(cacheClient)
+  const cacheRuntime = { client: cacheClient, entity: entityCache }
+
+  // 1. WeakMap caches the 3 risk repos per DB instance (zero per-request `new`)
+  const first = await resolveRiskReposAsync({ db: db1, cache: cacheRuntime })
+  const second = resolveRiskRepos({ db: db1, cache: cacheRuntime })
+  assert.ok(first.repo && first.devices && first.sessions)
+  assert.equal(first.repo, second.repo)
+  assert.equal(first.devices, second.devices)
+  assert.equal(first.sessions, second.sessions)
+
+  // Distinct DB receives distinct repo instances
+  const otherDbRepos = await resolveRiskReposAsync({ db: db2, cache: cacheRuntime })
+  assert.notEqual(otherDbRepos.repo, first.repo)
+  assert.notEqual(otherDbRepos.devices, first.devices)
+  assert.notEqual(otherDbRepos.sessions, first.sessions)
+
+  // 2. Async EntityCache reads hit L1 after first load (even before invalidation)
+  const jevCfg1 = await readRuntimeJevConfigAsync(null, { db: db1, cache: cacheRuntime })
+  assert.equal(jevCfg1.enabled, true)
+  assert.equal(jevCfg1.safety_threshold, 0.6)
+  const policy1 = await readRuntimeRefusalPolicyAsync(null, { db: db1, cache: cacheRuntime })
+  assert.equal(policy1.similarity, 85)
+
+  // Direct DB mutation without invalidation proves EntityCache L1 served the cached value
+  settingsRepo.set('refusal_similarity', 95)
+  const cachedVal = await readCachedSettingAsync('refusal_similarity', 90, { db: db1, cache: cacheRuntime })
+  assert.equal(cachedVal, 85)
+
+  // Invalidate EntityCache -> sees updated DB value
+  await entityCache.invalidateSettings()
+  const freshVal = await readCachedSettingAsync('refusal_similarity', 90, { db: db1, cache: cacheRuntime })
+  assert.equal(freshVal, 95)
+
+  // 3. Disabled cache seamlessly degrades to direct SettingsRepo.get
+  const disabledCache = { client: { enabled: false }, entity: entityCache }
+  settingsRepo.set('refusal_similarity', 80)
+  const degradedVal = await readCachedSettingAsync('refusal_similarity', 90, { db: db1, cache: disabledCache })
+  assert.equal(degradedVal, 80)
+})

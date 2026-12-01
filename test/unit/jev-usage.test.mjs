@@ -604,3 +604,204 @@ test('paused/cooling status overrides latest success and resume route enforces a
   )
   resumeJevKeys(cfg)
 })
+
+test('PG async batching coalesces all/day totals into 1 UPSERT per period, supports flush/close, and moves prune off hot path', async () => {
+  const queries = []
+  let txCount = 0
+  let released = 0
+  const mockPool = {
+    async connect() {
+      return {
+        async query(sql, params = []) {
+          const text = String(sql).trim()
+          if (text === 'BEGIN') txCount += 1
+          queries.push({ sql: text, params })
+          if (text.startsWith('INSERT INTO jev_usage_events')) {
+            const ids = params[0] || []
+            return { rows: ids.map((id) => ({ id })), rowCount: ids.length }
+          }
+          return { rows: [], rowCount: 1 }
+        },
+        release() {
+          released += 1
+        },
+      }
+    },
+    async query(sql, params = []) {
+      const text = String(sql).trim()
+      queries.push({ sql: text, params })
+      return { rows: [], rowCount: 3 }
+    },
+  }
+
+  let nowMs = NOW
+  const mockPgDb = { engine: 'postgres', pgPool: mockPool }
+  const repo = new JevUsageRepo(mockPgDb, {
+    now: () => nowMs,
+    batchSize: 64,
+    flushIntervalMs: 60_000,
+    maxPending: 4,
+  })
+
+  // 3 events across 2 Shanghai days (2 on 2026-10-25, 1 on 2026-10-24)
+  repo.record(normalizeJevUsage(value({ created_at: '2026-10-25T02:00:00.000Z' })))
+  repo.record(
+    normalizeJevUsage(
+      value({
+        created_at: '2026-10-25T03:00:00.000Z',
+        outcome: 'http_error',
+        http_status: 429,
+        usage: null,
+      }),
+    ),
+  )
+  repo.record(normalizeJevUsage(value({ created_at: '2026-10-24T12:00:00.000Z' })))
+
+  // Hot path: 0 synchronous PG calls and 0 prune DELETEs before flush()
+  assert.equal(queries.length, 0)
+
+  const flushed = await repo.flush()
+  assert.equal(flushed.flushed, 3)
+  assert.equal(flushed.errors, 0)
+  assert.equal(txCount, 1)
+  assert.equal(released, 1)
+
+  const batchInserts = queries.filter((q) => q.sql.startsWith('INSERT INTO jev_usage_events'))
+  assert.equal(batchInserts.length, 1)
+  assert.equal(batchInserts[0].params[0].length, 3)
+
+  const totalUpserts = queries.filter((q) => q.sql.startsWith('INSERT INTO jev_usage_totals'))
+  // Exactly 1 UPSERT for 'all' + 1 for '2026-10-24' + 1 for '2026-10-25'
+  assert.equal(totalUpserts.length, 3)
+  assert.deepEqual(
+    totalUpserts.map((q) => q.params[0]),
+    ['all', '2026-10-24', '2026-10-25'],
+  )
+  // 'all': 3 requests, 2 successful, 2000 input, 40 output, 1 unknown usage, 84000 nano USD, 1 unknown cost
+  assert.deepEqual(totalUpserts[0].params, ['all', 3, 2, 2000, 40, 1, 84000, 1])
+  assert.deepEqual(totalUpserts[1].params, ['2026-10-24', 1, 1, 1000, 20, 0, 42000, 0])
+  assert.deepEqual(totalUpserts[2].params, ['2026-10-25', 2, 1, 1000, 20, 1, 42000, 1])
+
+  // No prune DELETE ran on hot path
+  assert.equal(
+    queries.some((q) => q.sql.startsWith('DELETE FROM jev_usage_')),
+    false,
+  )
+
+  // Explicit async pruneOldEvents runs bounded PG DELETEs
+  const pruned = await repo.pruneOldEvents(new Date(nowMs).toISOString())
+  assert.deepEqual(pruned, { eventsDeleted: 3, totalsDeleted: 3 })
+  assert.equal(queries.filter((q) => q.sql.startsWith('DELETE FROM jev_usage_')).length, 2)
+
+  // Bounded queue cap drops oldest to prevent OOM when PG flush is stalled, and close() drains remaining
+  let releaseConnect
+  let stalledOnce = false
+  const stalledPool = {
+    async connect() {
+      if (!stalledOnce) {
+        stalledOnce = true
+        await new Promise((resolve) => {
+          releaseConnect = resolve
+        })
+      }
+      return mockPool.connect()
+    },
+    query: mockPool.query,
+  }
+  const cappedRepo = new JevUsageRepo(
+    { engine: 'postgres', pgPool: stalledPool },
+    { now: () => nowMs, batchSize: 2, flushIntervalMs: 60_000, maxPending: 4 },
+  )
+  // First 2 trigger an in-flight flush (spliced out); next 6 queue up against maxPending=4 -> 2 dropped
+  for (let i = 0; i < 8; i += 1) {
+    cappedRepo.record(normalizeJevUsage(value({ request_id: `req-cap-${i}` })))
+  }
+  assert.equal(cappedRepo.droppedEvents, 2)
+  releaseConnect()
+  const closed = await cappedRepo.close()
+  assert.equal(closed.flushed, 0)
+  // Total written to mockPool: 3 from first flush + 6 (2 in-flight + 4 queued) from cappedRepo
+  const cappedInserts = queries.filter((q) => q.sql.startsWith('INSERT INTO jev_usage_events'))
+  assert.equal(
+    cappedInserts.reduce((sum, q) => sum + (q.params[0]?.length || 0), 0),
+    9,
+  )
+})
+
+test('configuredKeysAsync uses async pgPool with short-TTL cache in PG mode and falls back to sync on SQLite', async (t) => {
+  const fpA = jevKeyFingerprint('pg-async-a')
+  const fpB = jevKeyFingerprint('pg-async-b')
+  let poolCalls = 0
+  const mockPool = {
+    async query(sql, params) {
+      poolCalls += 1
+      if (String(sql).includes('GROUP BY key_fingerprint')) {
+        assert.deepEqual(params[0], [fpA, fpB].sort())
+        return {
+          rows: [
+            {
+              key_fingerprint: fpA,
+              requests: '5',
+              successful: '4',
+              estimated_cost_nano_usd: '168000',
+              unknown_cost_requests: '1',
+            },
+          ],
+        }
+      }
+      if (String(sql).includes('DISTINCT ON (key_fingerprint)')) {
+        return {
+          rows: [
+            {
+              key_fingerprint: fpA,
+              created_at: '2026-10-25T02:05:00.000Z',
+              http_status: 200,
+              outcome: 'success',
+            },
+          ],
+        }
+      }
+      return { rows: [] }
+    },
+  }
+
+  let clock = NOW
+  const pgRepo = new JevUsageRepo(
+    { engine: 'postgres', pgPool: mockPool },
+    { now: () => clock, configuredKeysCacheTtlMs: 15_000 },
+  )
+  const first = await pgRepo.configuredKeysAsync([
+    { number: 1, key_fingerprint: fpA, retired: false },
+    { number: 2, key_fingerprint: fpB, retired: false },
+  ])
+  assert.equal(poolCalls, 2)
+  assert.equal(first[0].requests, 5)
+  assert.equal(first[0].estimated_cost_nano_usd, 168000)
+  assert.equal(first[0].status, 'normal')
+  assert.equal(first[1].requests, 0)
+  assert.equal(first[1].status, 'unrequested')
+
+  // Within 15s TTL: 0 extra PG queries, yet dynamic paused_reason reflects immediately
+  clock += 5_000
+  const cached = await pgRepo.configuredKeysAsync([
+    { number: 1, key_fingerprint: fpA, retired: true, paused_reason: 'auth' },
+    { number: 2, key_fingerprint: fpB, retired: false },
+  ])
+  assert.equal(poolCalls, 2)
+  assert.equal(cached[0].status, 'paused')
+  assert.equal(cached[0].requests, 5)
+
+  // After TTL expiry: refreshes from pgPool
+  clock += 11_000
+  await pgRepo.configuredKeysAsync([
+    { number: 1, key_fingerprint: fpA, retired: false },
+    { number: 2, key_fingerprint: fpB, retired: false },
+  ])
+  assert.equal(poolCalls, 4)
+
+  // SQLite fallback matches configuredKeys()
+  const sqliteRepo = fixture(t)
+  sqliteRepo.record(normalizeJevUsage(value({ key_fingerprint: fpA })))
+  const sqliteAsync = await sqliteRepo.configuredKeysAsync([{ number: 1, key_fingerprint: fpA, retired: false }])
+  assert.deepEqual(sqliteAsync, sqliteRepo.configuredKeys([{ number: 1, key_fingerprint: fpA, retired: false }]))
+})

@@ -5,14 +5,21 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   DEFAULT_DISTILL_RULES,
+  DISTILL_RULES_SETTING,
   HARD_DISTILL_PATTERNS,
   detectDistill,
   distillBlockError,
   loadDistillRules,
+  loadDistillRulesFromSettings,
   normalizeDistillRules,
   saveDistillRules,
+  saveDistillRulesToSettings,
   validateDistillPatch,
 } from '../../src/lib/core/distill-detect.mjs'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
+import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { ErrorCode } from '../../src/lib/core/errors.mjs'
 import { evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
 import { matchHardPolicy } from '../../src/lib/protocol/jev-intercept.mjs'
@@ -660,4 +667,54 @@ test('normalize keeps default fingerprints when omitted', () => {
   const r = normalizeDistillRules({ enabled: true })
   assert.ok(r.fingerprints.length >= 5)
   assert.equal(r.error.message, '不允许蒸馏')
+})
+test('loadDistillRulesFromSettings and saveDistillRulesToSettings use DB settings SSOT with EntityCache and local fallback', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-db-'))
+  const file = path.join(dir, 'distill-rules.json')
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entity = new EntityCache(client)
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  // 1. No DB row yet -> falls back to local file rules
+  saveDistillRules(file, { enabled: true, error: { message: '本地回退' } })
+  const fallback = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fallback.error.message, '本地回退')
+
+  // 2. Save via DB settings SSOT persists to settings table, updates local file, and invalidates EntityCache
+  const saved = await saveDistillRulesToSettings(
+    db,
+    { enabled: false, error: { message: '数据库SSOT' }, hard_needles: ['DB-NEEDLE'] },
+    { client, entity },
+    { file },
+  )
+  assert.equal(saved.enabled, false)
+  assert.equal(saved.error.message, '数据库SSOT')
+  assert.deepEqual(saved.hard_needles, ['DB-NEEDLE'])
+
+  const storedInDb = new SettingsRepo(db).get(DISTILL_RULES_SETTING, null)
+  assert.equal(storedInDb.error.message, '数据库SSOT')
+  assert.equal(loadDistillRules(file).error.message, '数据库SSOT')
+
+  // 3. Subsequent load reads through EntityCache (hits L1 even if local file is deleted)
+  fs.rmSync(file, { force: true })
+  const fromCache1 = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fromCache1.enabled, false)
+  assert.equal(fromCache1.error.message, '数据库SSOT')
+  assert.deepEqual(fromCache1.hard_needles, ['DB-NEEDLE'])
+
+  // 4. Updating via saveDistillRulesToSettings invalidates EntityCache immediately for hot reload
+  await saveDistillRulesToSettings(
+    db,
+    { enabled: true, error: { message: '热更新生效' } },
+    { client, entity },
+    { file },
+  )
+  const fromCache2 = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fromCache2.enabled, true)
+  assert.equal(fromCache2.error.message, '热更新生效')
+  assert.deepEqual(fromCache2.hard_needles, ['DB-NEEDLE'])
 })
