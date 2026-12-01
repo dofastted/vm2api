@@ -1323,21 +1323,25 @@ test('list and count filter expired rows in SQL and pruneExpired performs bounde
     insDev.run('active-temp-1', olderAt, olderAt, 'active-temp-1', futureExp)
     insDev.run('active-temp-2', olderAt, olderAt, 'active-temp-2', futureExp)
     for (let i = 0; i < 10; i += 1) {
-      const expIso = new Date(baseMs - (10 - i) * 1_000).toISOString()
+      const expIso = new Date(baseMs - 31 * 24 * 60 * 60 * 1000 - (10 - i) * 1_000).toISOString()
       insDev.run(`expired-dev-${i}`, newerAt, newerAt, `expired-dev-${i}`, expIso)
     }
+    // Recently expired row (< 30d) must be retained by default GC for escalation history
+    const recentExpIso = new Date(baseMs - 10 * 60_000).toISOString()
+    insDev.run('recent-expired-dev', newerAt, newerAt, 'recent-expired-dev', recentExpIso)
 
     assert.equal(devices.count(nowIso), 3, 'count() must exclude expired device/session bans in SQL')
     const activeDevs = devices.list(3, nowIso)
     assert.equal(activeDevs.length, 3, 'list(limit) must not be crowded out by newer expired rows')
     assert.ok(activeDevs.every((r) => r.device_id.startsWith('active-')))
 
-    // Bounded pruneExpired deletes in batches of 4 and never removes active/permanent rows
+    // Bounded pruneExpired deletes >30d expired rows in batches of 4 and preserves active, permanent, and recently expired rows
     assert.equal(await devices.pruneExpired(nowIso, 4), 4)
     assert.equal(await devices.pruneExpired(nowIso, 4), 4)
     assert.equal(await devices.pruneExpired(nowIso, 4), 2)
     assert.equal(await devices.pruneExpired(nowIso, 4), 0)
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM refusal_device_blocks').get().n, 3)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM refusal_device_blocks').get().n, 4)
+    assert.ok(devices.get('recent-expired-dev'), 'recently expired row must survive 30d retention GC')
 
     // Same verification for RefusalGuardsRepo (fixes LIMIT-before-JS-filter bug)
     const insGuard = db.prepare(`
@@ -1386,7 +1390,59 @@ test('list and count filter expired rows in SQL and pruneExpired performs bounde
     assert.equal(await new RefusalGuardsRepo(pgDb).pruneExpired(nowIso, 250), 7)
     assert.equal(pgQueries.length, 2)
     assert.match(pgQueries[0].sql, /DELETE FROM refusal_device_blocks/)
+    assert.equal(
+      pgQueries[0].params[0],
+      new Date(baseMs - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      'PG device block GC must subtract 30d retention window',
+    )
     assert.match(pgQueries[1].sql, /DELETE FROM refusal_guards/)
+  } finally {
+    db.close()
+  }
+})
+
+test('RefusalDeviceBlocksRepo.pruneExpired preserves violations escalation (1 -> 2 -> 3 permanent) and risk_device_aliases across cooldown expiry', async () => {
+  const db = createDatabase({ dbPath: ':memory:' })
+  try {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const steps = [10, 10, 0]
+    const t0 = Date.parse('2026-12-01T12:00:00.000Z')
+    const idBoth = { principal: 'key_esc', deviceId: 'dev-esc-1', machineId: 'mach-esc-1' }
+
+    // 1st violation -> 10m temporary ban + machineId alias bound in risk_device_aliases
+    const v1 = devices.recordViolation(idBoth, { requestId: 'req-1', reason: 'refusal_guard', steps, now: t0 })
+    assert.equal(v1.violations, 1)
+    assert.ok(v1.expires_at, '1st strike should be temporary')
+    const aliasesAfterV1 = db.prepare('SELECT COUNT(*) AS n FROM risk_device_aliases').get().n
+    assert.equal(aliasesAfterV1, 1)
+
+    // 11m later: ban expired; run periodic GC -> row & alias MUST survive
+    const t1 = t0 + 11 * 60_000
+    assert.equal(await devices.pruneExpired(new Date(t1).toISOString(), 500), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM risk_device_aliases').get().n, 1)
+
+    // 2nd violation -> escalates to violations=2 (still 10m temporary)
+    const v2 = devices.recordViolation(idBoth, { requestId: 'req-2', reason: 'refusal_guard', steps, now: t1 })
+    assert.equal(v2.violations, 2)
+    assert.ok(v2.expires_at, '2nd strike should still be temporary')
+
+    // 11m later: ban expired again; run GC -> row & alias MUST survive
+    const t2 = t1 + 11 * 60_000
+    assert.equal(await devices.pruneExpired(new Date(t2).toISOString(), 500), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM risk_device_aliases').get().n, 1)
+
+    // 3rd violation arriving via machineId alias only -> escalates to violations=3 (permanent: expires_at === null)
+    const v3 = devices.recordViolation(
+      { principal: 'key_esc', machineId: 'mach-esc-1' },
+      { requestId: 'req-3', reason: 'refusal_guard', steps, now: t2 },
+    )
+    assert.equal(v3.violations, 3)
+    assert.equal(v3.expires_at, null, '3rd strike must escalate to permanent ban')
+
+    // Even 31 days later, permanent ban is never pruned
+    const t3 = t2 + 31 * 24 * 60 * 60 * 1000
+    assert.equal(await devices.pruneExpired(new Date(t3).toISOString(), 500), 0)
+    assert.equal(devices.get(v3.device_id)?.expires_at, null)
   } finally {
     db.close()
   }

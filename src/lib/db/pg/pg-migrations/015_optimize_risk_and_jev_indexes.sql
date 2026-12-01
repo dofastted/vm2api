@@ -1,4 +1,4 @@
--- 014_optimize_risk_and_jev_indexes.sql
+-- 015_optimize_risk_and_jev_indexes.sql
 -- Idempotent PG18 partial index & fillfactor optimizations for risk audit tables,
 -- usage_logs risk polling, and high-frequency jev_usage_totals HOT updates.
 --

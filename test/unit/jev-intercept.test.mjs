@@ -3019,3 +3019,110 @@ test('pausedJevKeys syncs via Redis TTL keys and rearmJevKeys/resumePausedJevKey
   await Promise.resolve()
   assert.equal([...store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length, 0)
 })
+
+test('401 auth pause persists in Redis without auto-expiry TTL and stays paused when Redis write fails beyond 5s grace', async () => {
+  const setCalls = []
+  const store = new Map()
+  let failRedisSet = false
+  const mockRedis = {
+    async set(k, val, ...rest) {
+      setCalls.push({ key: k, val, rest })
+      if (failRedisSet) throw new Error('redis write failed')
+      store.set(k, val)
+      return 'OK'
+    },
+    async mget(...keys) {
+      return keys.map((k) => (store.has(k) ? store.get(k) : null))
+    },
+    async del(...keys) {
+      let n = 0
+      for (const k of keys) if (store.delete(k)) n += 1
+      return n
+    },
+  }
+  const listeners = new Set()
+  const mockCache = {
+    enabled: true,
+    hasRedis: true,
+    getRedisClient: () => mockRedis,
+    redisKey: (k) => `vm2api:${k}`,
+    resolveRedisKey: async (k) => `vm2api:${k}`,
+    onInvalidate: (fn) => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+    invalidate: async (payload) => {
+      for (const fn of listeners) fn(payload)
+    },
+  }
+
+  const keyAuthOk = 'jev-401-redis-ok-key'
+  const keyAuthFail = 'jev-401-redis-fail-key'
+  const t0 = 500_000
+
+  // 1. 401 pause writes to Redis WITHOUT PX TTL so it stays paused until manually resumed
+  const cfgOk = {
+    enabled: true,
+    hard_regex_enabled: false,
+    base_url: 'http://127.0.0.1:9',
+    api_keys: [keyAuthOk],
+    model: 'jev-latest',
+    timeout_ms: 500,
+    dedup_sec: 0,
+    cache: mockCache,
+  }
+  await classifyJev('auth-401-ok', cfgOk, async () => ({ ok: false, status: 401 }), t0)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(setCalls.length, 1)
+  assert.deepEqual(setCalls[0].rest, [], '401 auth pause must NOT set an auto-expiring Redis TTL')
+
+  // 2. When Redis write fails (key absent in Redis), 401 pause must NOT auto-clear after 5s grace
+  failRedisSet = true
+  const cfgFail = {
+    ...cfgOk,
+    api_keys: [keyAuthFail],
+  }
+  let calls = 0
+  await classifyJev(
+    'auth-401-fail-1',
+    cfgFail,
+    async () => {
+      calls += 1
+      return { ok: false, status: 401 }
+    },
+    t0,
+  )
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(calls, 1)
+
+  // 30 seconds later (well past 5s heal grace) with Redis still returning null -> must STILL be paused!
+  const stillPaused = await classifyJev(
+    'auth-401-fail-2',
+    cfgFail,
+    async () => {
+      calls += 1
+      return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.9 } } }) }
+    },
+    t0 + 30_000,
+  )
+  assert.equal(calls, 1, '401 auth pause must stay paused even if Redis key is missing past 5s grace')
+  assert.equal(stillPaused.reason, 'unavailable')
+  assert.equal(stillPaused.detail, '密钥失效')
+
+  // Only manual resume unpauses it
+  await resumePausedJevKeys(cfgOk, '', t0 + 31_000, { cache: mockCache })
+  await resumePausedJevKeys(cfgFail, '', t0 + 31_000, { cache: mockCache })
+  const afterResume = await classifyJev(
+    'auth-401-fail-3',
+    cfgFail,
+    async () => {
+      calls += 1
+      return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.9 } } }) }
+    },
+    t0 + 32_000,
+  )
+  assert.equal(calls, 2)
+  assert.equal(afterResume.action, 'pass')
+})

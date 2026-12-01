@@ -465,7 +465,6 @@ function askedIds(cfg) {
 export const VERDICT_CACHE_MAX = 2048
 const JEV_VERDICT_PREFIX = 'risk:jev:verdict:'
 const JEV_PAUSE_PREFIX = 'risk:jev:pause:'
-const JEV_AUTH_PAUSE_REDIS_TTL_MS = 24 * 60 * 60 * 1000
 const JEV_PAUSE_REDIS_HEAL_GRACE_MS = 5_000
 
 const verdictCache = new BoundedLruCache(VERDICT_CACHE_MAX)
@@ -1957,10 +1956,14 @@ function syncPauseToRedis(id, row, now, cacheOverride = null) {
   if (!client?.hasRedis) return
   const redis = client.getRedisClient?.()
   if (!redis || typeof redis.set !== 'function') return
-  const ttlMs = row.until !== null ? Math.max(1_000, row.until - now) : JEV_AUTH_PAUSE_REDIS_TTL_MS
   const redisKey = client.redisKey(jevPauseRedisKey(id))
+  const isManualAuthPause = row.reason === 'auth' || row.until === null
   Promise.resolve()
-    .then(() => redis.set(redisKey, JSON.stringify(row), 'PX', ttlMs))
+    .then(() =>
+      isManualAuthPause
+        ? redis.set(redisKey, JSON.stringify(row))
+        : redis.set(redisKey, JSON.stringify(row), 'PX', Math.max(1_000, row.until - now)),
+    )
     .catch(() => {})
 }
 
@@ -2000,7 +2003,15 @@ async function syncPausedJevKeysFromRedis(targets, now = Date.now(), cacheOverri
       const raw = rows[i]
       if (raw == null) {
         const local = pausedJevKeys.get(id)
-        if (local && now - local.at >= JEV_PAUSE_REDIS_HEAL_GRACE_MS) {
+        // 401 auth pauses stay paused until manually resumed (or explicitly
+        // invalidated by another instance); never auto-clear them when Redis
+        // is missing the key (e.g. Redis write failure or flush).
+        if (
+          local &&
+          local.reason !== 'auth' &&
+          local.until !== null &&
+          now - local.at >= JEV_PAUSE_REDIS_HEAL_GRACE_MS
+        ) {
           pausedJevKeys.delete(id)
         }
         continue

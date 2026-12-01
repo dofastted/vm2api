@@ -462,6 +462,7 @@ async function runRiskBoundedGc() {
   riskGcRunning = true
   try {
     try {
+      // Keeps expired rows for 30 days by default so violations escalation & aliases survive.
       await refusalDeviceBlocksRepo.pruneExpired()
     } catch (e) {
       console.warn('[risk-gc] refusal_device_blocks prune failed:', e?.message || e)

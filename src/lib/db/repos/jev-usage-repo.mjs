@@ -1,5 +1,5 @@
 import { getDb, getPgPool, withTransaction } from '../database.mjs'
-import { shanghaiUsageDay } from '../../protocol/jev-usage.mjs'
+import { recordJevUsageDropped, recordJevUsageStorageError, shanghaiUsageDay } from '../../protocol/jev-usage.mjs'
 
 const FIELDS = [
   'id',
@@ -206,6 +206,8 @@ export class JevUsageRepo {
       if (this._queue.length >= this._maxPending) {
         this._queue.shift()
         this.droppedEvents += 1
+        recordJevUsageDropped(1)
+        recordJevUsageStorageError(1)
       }
       this._queue.push(event)
       if (this._queue.length >= this._batchSize) {
@@ -298,7 +300,21 @@ export class JevUsageRepo {
         } catch (err) {
           errors += 1
           this.flushErrors += 1
+          recordJevUsageStorageError(1)
+          // Re-queue failed batch up to bounded capacity so transient PG errors
+          // do not silently drop events; overflow is counted as both dropped & storage error.
+          const combined = [...batch, ...this._queue]
+          const overflow = Math.max(0, combined.length - this._maxPending)
+          if (overflow > 0) {
+            this.droppedEvents += overflow
+            recordJevUsageDropped(overflow)
+            recordJevUsageStorageError(overflow)
+            this._queue = combined.slice(overflow)
+          } else {
+            this._queue = combined
+          }
           console.warn('[jev-usage] async batch flush failed:', err?.message || err)
+          break
         }
       }
       return { flushed, errors }

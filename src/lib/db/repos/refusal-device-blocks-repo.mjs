@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { getDb, getPgPool, withSavepoint } from '../database.mjs'
 
+export const DEFAULT_DEVICE_BLOCK_PRUNE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+
 function normalizeNowIso(nowIso) {
   if (typeof nowIso === 'string' && nowIso.trim()) return nowIso.trim()
   if (typeof nowIso === 'number' && Number.isFinite(nowIso)) return new Date(nowIso).toISOString()
@@ -406,10 +408,23 @@ export class RefusalDeviceBlocksRepo {
     return this.count(cutoff)
   }
 
-  /** Bounded batch GC for expired temporary device/session bans. */
-  async pruneExpired(nowIso = new Date().toISOString(), limit = 500) {
+  /**
+   * Bounded batch GC for expired temporary device/session bans.
+   * Keeps expired rows for `retentionMs` (default 30 days) after expiry so
+   * device escalation counters (`violations`) and `risk_device_aliases`
+   * (`ON DELETE CASCADE`) remain intact across cooldown windows.
+   */
+  async pruneExpired(
+    nowIso = new Date().toISOString(),
+    limit = 500,
+    { retentionMs = DEFAULT_DEVICE_BLOCK_PRUNE_RETENTION_MS } = {},
+  ) {
     const n = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 500)))
-    const cutoff = normalizeNowIso(nowIso)
+    const nowMs = Date.parse(normalizeNowIso(nowIso))
+    const rawRetention = Number(retentionMs)
+    const retainMs =
+      Number.isFinite(rawRetention) && rawRetention >= 0 ? rawRetention : DEFAULT_DEVICE_BLOCK_PRUNE_RETENTION_MS
+    const cutoff = new Date(nowMs - retainMs).toISOString()
     const pool = this._resolvePgPool()
     if (pool) {
       const res = await pool.query(

@@ -718,3 +718,73 @@ test('loadDistillRulesFromSettings and saveDistillRulesToSettings use DB setting
   assert.equal(fromCache2.error.message, '热更新生效')
   assert.deepEqual(fromCache2.hard_needles, ['DB-NEEDLE'])
 })
+
+test('persisted legacy default 403/permission_error/distill_blocked upgrades to 400/policy_blocked while preserving explicit custom overrides', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-legacy-403-'))
+  const file = path.join(dir, 'distill-rules.json')
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const settings = new SettingsRepo(db)
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  // 1. Legacy persisted file with old default tuple (403 + permission_error + distill_blocked) upgrades to 400/policy_blocked
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      enabled: true,
+      error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '旧默认文案' },
+    }),
+  )
+  const fromLegacyFile = loadDistillRules(file)
+  assert.equal(fromLegacyFile.error.status, 400)
+  assert.equal(fromLegacyFile.error.type, 'policy_blocked')
+  assert.equal(fromLegacyFile.error.code, 'distill_blocked')
+  assert.equal(fromLegacyFile.error.message, '旧默认文案')
+  assert.equal(distillBlockError(fromLegacyFile, 'req-legacy-file').status, 400)
+
+  // 2. Legacy persisted DB settings row also upgrades cleanly on loadDistillRulesFromSettings (and sync variant)
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entity = new EntityCache(client)
+  const cache = { client, entity }
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '不允许蒸馏' },
+  })
+  const fromLegacyDb = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(fromLegacyDb.error.status, 400)
+  assert.equal(fromLegacyDb.error.type, 'policy_blocked')
+  assert.equal(distillBlockError(fromLegacyDb, 'req-legacy-db').status, 400)
+
+  // 3. Truly custom persisted status/type (e.g. 429 or custom type) is preserved untouched
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 429, type: 'rate_limit_error', code: 'distill_blocked', message: '限流伪装' },
+  })
+  await entity.invalidateSettings()
+  const customStatus = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(customStatus.error.status, 429)
+  assert.equal(customStatus.error.type, 'rate_limit_error')
+
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 403, type: 'custom_forbidden', code: 'distill_blocked', message: '自定义403' },
+  })
+  await entity.invalidateSettings()
+  const customType = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(customType.error.status, 403)
+  assert.equal(customType.error.type, 'custom_forbidden')
+
+  // 4. Operator explicitly saving 403 + permission_error post-upgrade is preserved across reload
+  await saveDistillRulesToSettings(
+    db,
+    { error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '显式403' } },
+    cache,
+    { file },
+  )
+  const explicit403 = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(explicit403.error.status, 403)
+  assert.equal(explicit403.error.type, 'permission_error')
+  assert.equal(explicit403.error.message, '显式403')
+})

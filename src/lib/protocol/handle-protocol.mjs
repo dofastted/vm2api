@@ -32,6 +32,7 @@ import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
   recordUpstream400SessionBlock,
+  refusalSessionBlockDecision,
   upstreamRiskClientError,
 } from './intercept-gate.mjs'
 import {
@@ -297,18 +298,7 @@ import {
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
 
-/**
- * Which upstream refusals end the caller session. Claude Code's auto-mode
- * classifier is a side request judging one tool action: its refusal stays on
- * that request. The main conversation carries the same transcript, so a real
- * violation still ends the session the first time the conversation itself is
- * refused.
- */
-export function refusalSessionBlockDecision(reason, classifier = null) {
-  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
-  if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
-  return { block: true }
-}
+export { refusalSessionBlockDecision }
 
 /**
  * Drop only genuine internal `response_headers` SSE control frames, never

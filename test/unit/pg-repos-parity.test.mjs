@@ -550,18 +550,21 @@ async function runAll22ReposScenario(db, { pgPool = null } = {}) {
     { principal: 'key_p1', deviceId: 'dev-abc', sessionId: 'sess-ban-1' },
     { requestId: 'req_400_perm', reason: 'upstream_400:unknown', ttlMs: 10 * 60_000, now: nowMs + 2000 },
   )
-  // Temporary session ban visible before expiry, filtered out by list/count after expiry, and removed by pruneExpired
+  // Temporary session ban visible before expiry, filtered out by list/count after expiry,
+  // retained within the 30-day GC retention window, and pruned once past retention.
   devBlocks.blockSession(
     { principal: 'key_p1', sessionId: 'sess-temp-exp' },
     { requestId: 'req_400_temp', reason: 'upstream_400:tool_pair_broken', ttlMs: 60_000, now: nowMs },
   )
   const beforeExpIso = new Date(nowMs + 5_000).toISOString()
   const afterExpIso = new Date(nowMs + 120_000).toISOString()
+  const afterRetentionIso = new Date(nowMs + 31 * 24 * 60 * 60 * 1000).toISOString()
   const countBeforeExp = devBlocks.count(beforeExpIso)
   const listBeforeExpLen = devBlocks.list(200, beforeExpIso).length
   const countAfterExp = devBlocks.count(afterExpIso)
   const listAfterExpLen = devBlocks.list(200, afterExpIso).length
-  const prunedDevices = await devBlocks.pruneExpired(afterExpIso, 100)
+  const prunedWithinRetention = await devBlocks.pruneExpired(afterExpIso, 100)
+  const prunedDevices = await devBlocks.pruneExpired(afterRetentionIso, 100)
   snap.devBlocks = {
     count: devBlocks.count(beforeExpIso),
     violatedKind: viol?.subject_kind,
@@ -573,6 +576,7 @@ async function runAll22ReposScenario(db, { pgPool = null } = {}) {
     listBeforeExpLen,
     countAfterExp,
     listAfterExpLen,
+    prunedWithinRetention,
     prunedDevices,
     permSurvivedPrune: devBlocks.get(permAfterTemp.device_id)?.expires_at === null,
   }

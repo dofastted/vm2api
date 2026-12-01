@@ -4,7 +4,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { loadDistillRules } from '../../src/lib/core/distill-detect.mjs'
+import {
+  loadDistillRules,
+  loadDistillRulesFromSettings,
+  saveDistillRulesToSettings,
+} from '../../src/lib/core/distill-detect.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
+import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
 import { refusalGuardPolicy } from '../../src/lib/core/refusal-guard.mjs'
 import { readJevConfig } from '../../src/lib/protocol/jev-intercept.mjs'
 import { applyUsageProfile, riskPatchForProfile, routingPatchForProfile } from '../../src/lib/admin/usage-profile.mjs'
@@ -156,4 +164,59 @@ test('unknown profile is rejected and a saved profile survives complete', async 
   assert.equal(recordOf(done, 'admin').profile, 'personal')
   const reset = applyOnboardingAction(done, 'admin', 'reset')
   assert.equal(recordOf(reset, 'admin').profile, null)
+})
+
+test('applyUsageProfile persists distill rules to DB SSOT and invalidates EntityCache so refresh cannot revert profile switch', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-profile-db-ssot-'))
+  const distillFile = path.join(dir, 'distill-rules.json')
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const settings = new SettingsRepo(db)
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entity = new EntityCache(client)
+  const cache = { client, entity }
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  // Panel previously saved distill_rules to DB with enabled=true
+  await saveDistillRulesToSettings(db, { enabled: true }, cache, { file: distillFile })
+  assert.equal((await loadDistillRulesFromSettings(db, cache, { file: distillFile })).enabled, true)
+
+  // Switch to personal profile -> DB SSOT + file + memory must all reflect enabled=false
+  let memDistill = null
+  await applyUsageProfile({
+    mode: 'personal',
+    persistRouting: () => ({ ok: true }),
+    settings,
+    db,
+    cache,
+    distillFile,
+    setDistill: (r) => {
+      memDistill = r
+    },
+  })
+  assert.equal(memDistill.enabled, false)
+  assert.equal(loadDistillRules(distillFile).enabled, false)
+  // Simulate settings cache invalidation + refreshDistillFromSettings
+  await entity.invalidateSettings()
+  const reloadedPersonal = await loadDistillRulesFromSettings(db, cache, { file: distillFile })
+  assert.equal(reloadedPersonal.enabled, false, 'DB SSOT must not revert personal profile distill=false')
+
+  // Reverse direction: switch to relay profile -> DB SSOT must turn distill back on
+  await applyUsageProfile({
+    mode: 'relay',
+    persistRouting: () => ({ ok: true }),
+    settings,
+    db,
+    cache,
+    distillFile,
+    setDistill: (r) => {
+      memDistill = r
+    },
+  })
+  assert.equal(memDistill.enabled, true)
+  await entity.invalidateSettings()
+  const reloadedRelay = await loadDistillRulesFromSettings(db, cache, { file: distillFile })
+  assert.equal(reloadedRelay.enabled, true, 'DB SSOT must reflect relay profile distill=true')
 })

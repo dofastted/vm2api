@@ -98,7 +98,7 @@ import { officialCcHome, readOfficialCcStatus, scheduleOfficialCcBootstrap } fro
 import { invalidateLiveCredentialCache } from './panel-live-credentials.mjs'
 import { ensureCodexKernel, stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
 import { listOfficialModels, seedModelCatalog } from '../protocol/models.mjs'
-import { jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
+import { jevUsageDroppedEvents, jevUsageStorageErrors } from '../protocol/jev-usage.mjs'
 import { getModelPolicy, saveModelPolicy, resetModelPolicy, listPolicyModels } from '../protocol/model-policy.mjs'
 import {
   getGptModelPolicy,
@@ -2728,6 +2728,7 @@ export function createPanelHandler(ctx) {
                 mode: body?.mode,
                 persistRouting: (patch) => persistRoutingPatch(patch),
                 settings,
+                db: getDb(),
                 distillFile: distillFile(),
                 setDistill: (rules) => {
                   cfg.distill = rules
@@ -8834,7 +8835,13 @@ export function createPanelHandler(ctx) {
         return json(
           res,
           200,
-          panel.ok({ ...repo.overview(), ...page, keys, storage_errors_since_start: jevUsageStorageErrors() }),
+          panel.ok({
+            ...repo.overview(),
+            ...page,
+            keys,
+            storage_errors_since_start: jevUsageStorageErrors(),
+            dropped_events_since_start: jevUsageDroppedEvents(),
+          }),
         )
       }
       if (req.method === 'GET' && p === '/api/panel/jev-intercept') {

@@ -7,12 +7,14 @@ import { createDatabase, openDatabase, closeDatabase } from '../../src/lib/db/da
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { classifyJev, publicJevKeys, resumeJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
 import {
   installJevUsageRecorder,
   recordJevUsage,
   normalizeJevUsage,
   jevKeyFingerprint,
+  jevUsageDroppedEvents,
   jevUsageStorageErrors,
   shanghaiUsageDay,
   isOfficialTypeSafeUrl,
@@ -804,4 +806,74 @@ test('configuredKeysAsync uses async pgPool with short-TTL cache in PG mode and 
   sqliteRepo.record(normalizeJevUsage(value({ key_fingerprint: fpA })))
   const sqliteAsync = await sqliteRepo.configuredKeysAsync([{ number: 1, key_fingerprint: fpA, retired: false }])
   assert.deepEqual(sqliteAsync, sqliteRepo.configuredKeys([{ number: 1, key_fingerprint: fpA, retired: false }]))
+})
+
+test('the provider usage endpoint is not exposed to non-admin panel roles', () => {
+  assert.equal(authorizePanelRoute('GET', '/api/panel/jev-usage', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/jev-usage', 'user').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/jev-usage', 'super').ok, false)
+})
+
+test('PG batch flush failure increments jevUsageStorageErrors, re-queues failed batch for retry, and counts overflow drops', async () => {
+  let failPool = true
+  const writtenIds = []
+  const mockPool = {
+    async connect() {
+      return {
+        async query(sql, params = []) {
+          const text = String(sql).trim()
+          if (text === 'BEGIN' || text === 'ROLLBACK' || text === 'COMMIT') return { rows: [] }
+          if (failPool) throw new Error('simulated pg blip')
+          if (text.startsWith('INSERT INTO jev_usage_events')) {
+            const ids = params[0] || []
+            writtenIds.push(...ids)
+            return { rows: ids.map((id) => ({ id })), rowCount: ids.length }
+          }
+          return { rows: [], rowCount: 1 }
+        },
+        release() {},
+      }
+    },
+    async query() {
+      throw new Error('simulated pg blip')
+    },
+  }
+
+  const errBefore = jevUsageStorageErrors()
+  const dropBefore = jevUsageDroppedEvents()
+  const repo = new JevUsageRepo(
+    { engine: 'postgres', pgPool: mockPool },
+    { now: () => NOW, batchSize: 2, flushIntervalMs: 60_000, maxPending: 3 },
+  )
+
+  const e1 = normalizeJevUsage(value({ request_id: 'pg-fail-1' }))
+  const e2 = normalizeJevUsage(value({ request_id: 'pg-fail-2' }))
+  const e3 = normalizeJevUsage(value({ request_id: 'pg-fail-3' }))
+  const e4 = normalizeJevUsage(value({ request_id: 'pg-fail-4' }))
+
+  // Enqueue 3 events (< maxPending=3) and trigger flush while PG is failing
+  repo._queue.push(e1, e2, e3)
+  const failedFlush = await repo.flush()
+  assert.equal(failedFlush.flushed, 0)
+  assert.equal(failedFlush.errors, 1)
+  assert.equal(repo.flushErrors, 1)
+  assert.equal(jevUsageStorageErrors(), errBefore + 1, 'failed PG batch flush must increment jevUsageStorageErrors')
+  assert.equal(repo.droppedEvents, 0, 'failed batch within maxPending must be re-queued, not dropped')
+  assert.equal(repo._queue.length, 3, 'all 3 events stay queued for retry')
+
+  // Adding a 4th event while queue is full overflows oldest (e1) -> counts both droppedEvents and storageErrors
+  repo.record(e4)
+  await Promise.resolve()
+  // Wait for auto-triggered flush to settle
+  if (repo._flushPromise) await repo._flushPromise
+  assert.ok(repo.droppedEvents >= 1, 'overflow must increment repo.droppedEvents')
+  assert.ok(jevUsageDroppedEvents() >= dropBefore + 1, 'overflow must increment jevUsageDroppedEvents')
+  assert.ok(jevUsageStorageErrors() >= errBefore + 2, 'overflow + flush failure must increment jevUsageStorageErrors')
+
+  // Once PG recovers, flush drains the re-queued events cleanly
+  failPool = false
+  const recovered = await repo.close()
+  assert.equal(recovered.errors, 0)
+  assert.equal(recovered.flushed, 3)
+  assert.deepEqual(writtenIds, [e2.id, e3.id, e4.id])
 })

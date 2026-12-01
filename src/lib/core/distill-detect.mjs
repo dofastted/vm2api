@@ -300,8 +300,22 @@ function resolveHardNeedles(src, listed, base) {
   return factoryHard.filter((item) => have.has(item.toLowerCase()))
 }
 
+const LEGACY_DISTILL_ERROR_STATUS = 403
+const LEGACY_DISTILL_ERROR_TYPE = 'permission_error'
+
+function isLegacyDefaultDistillError(err) {
+  if (!err || typeof err !== 'object') return false
+  if (err.explicit_status === true) return false
+  return (
+    Number(err.status) === LEGACY_DISTILL_ERROR_STATUS &&
+    String(err.type || '') === LEGACY_DISTILL_ERROR_TYPE &&
+    String(err.code || ErrorCode.DISTILL_BLOCKED) === ErrorCode.DISTILL_BLOCKED
+  )
+}
+
 export function normalizeDistillRules(raw, options = {}) {
   const fill = options.fill !== false
+  const migrateLegacyDefault = options.migrateLegacyDefault === true
   const src = raw && typeof raw === 'object' ? raw : {}
   const base = fill ? factoryRules() : blankDistillRules()
   const err = src.error && typeof src.error === 'object' ? src.error : {}
@@ -311,16 +325,32 @@ export function normalizeDistillRules(raw, options = {}) {
   const hardNeedles = resolveHardNeedles(src, listed, fill ? base : null)
   const hardSet = new Set(hardNeedles.map((item) => item.toLowerCase()))
   const patterns = asStringList(src.patterns, fill ? base.patterns : []).slice(0, 50)
+  const upgradeLegacy = migrateLegacyDefault && isLegacyDefaultDistillError(err)
+  const status = upgradeLegacy
+    ? POLICY_BLOCK_STATUS
+    : clampStatus(err.status == null ? base.error.status : err.status, base.error.status)
+  const type = upgradeLegacy ? ErrorType.POLICY : String(err.type || base.error.type || ErrorType.POLICY)
+  const code = String(err.code || base.error.code || ErrorCode.DISTILL_BLOCKED)
+  const error = {
+    status,
+    type,
+    code,
+    message: message.slice(0, 200),
+  }
+  if (
+    !upgradeLegacy &&
+    err.explicit_status === true &&
+    status === LEGACY_DISTILL_ERROR_STATUS &&
+    type === LEGACY_DISTILL_ERROR_TYPE &&
+    code === ErrorCode.DISTILL_BLOCKED
+  ) {
+    error.explicit_status = true
+  }
   return {
     enabled: src.enabled == null ? base.enabled : src.enabled !== false,
     skip_official: src.skip_official == null ? base.skip_official : src.skip_official !== false,
     skip_zero: src.skip_zero == null ? base.skip_zero : src.skip_zero !== false,
-    error: {
-      status: clampStatus(err.status == null ? base.error.status : err.status, base.error.status),
-      type: String(err.type || base.error.type || ErrorType.POLICY),
-      code: String(err.code || base.error.code || ErrorCode.DISTILL_BLOCKED),
-      message: message.slice(0, 200),
-    },
+    error,
     structure: {
       min_max_tokens: positiveInt(
         st.min_max_tokens == null ? base.structure.min_max_tokens : st.min_max_tokens,
@@ -426,10 +456,27 @@ export function validateDistillPatch(body = {}) {
 
 function mergeDistillRules(cur, patch) {
   const src = patch && typeof patch === 'object' ? patch : {}
+  const nextError = { ...cur.error, ...(src.error || {}) }
+  const explicitOverride =
+    src.error &&
+    typeof src.error === 'object' &&
+    (Object.prototype.hasOwnProperty.call(src.error, 'status') ||
+      Object.prototype.hasOwnProperty.call(src.error, 'type'))
+  if (explicitOverride) {
+    if (
+      Number(nextError.status) === LEGACY_DISTILL_ERROR_STATUS &&
+      String(nextError.type || '') === LEGACY_DISTILL_ERROR_TYPE &&
+      String(nextError.code || ErrorCode.DISTILL_BLOCKED) === ErrorCode.DISTILL_BLOCKED
+    ) {
+      nextError.explicit_status = true
+    } else {
+      delete nextError.explicit_status
+    }
+  }
   const merged = {
     ...cur,
     ...src,
-    error: { ...cur.error, ...(src.error || {}) },
+    error: nextError,
     structure: { ...cur.structure, ...(src.structure || {}) },
   }
   // Old clients only had `needles`. A phrase removed from that list is removed
@@ -511,7 +558,7 @@ export function loadDistillRules(file) {
   try {
     if (!file || !fs.existsSync(file)) return normalizeDistillRules(DEFAULT_DISTILL_RULES)
     const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return normalizeDistillRules(data)
+    return normalizeDistillRules(data, { migrateLegacyDefault: true })
   } catch {
     return normalizeDistillRules(DEFAULT_DISTILL_RULES)
   }
@@ -544,7 +591,7 @@ export async function loadDistillRulesFromSettings(db = null, cache = null, { fi
         wrapped = await readDistillSettingFromDbAsync(targetDb, repo)
       }
       if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
-        return normalizeDistillRules(wrapped.value)
+        return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
       }
     }
   } catch {
@@ -570,7 +617,7 @@ export function loadDistillRulesFromSettingsSync(db = null, cache = null, { file
         wrapped = val === DISTILL_SETTING_MISSING ? { __missing: true } : { value: val }
       }
       if (wrapped && !wrapped.__missing && wrapped.value && typeof wrapped.value === 'object') {
-        return normalizeDistillRules(wrapped.value)
+        return normalizeDistillRules(wrapped.value, { migrateLegacyDefault: true })
       }
     }
   } catch {

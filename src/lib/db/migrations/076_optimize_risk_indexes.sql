@@ -1,5 +1,5 @@
--- 075_optimize_risk_indexes — Align SQLite risk/usage_logs partial indexes with
--- PostgreSQL migration 014_optimize_risk_and_jev_indexes.sql (SQLite does not
+-- 076_optimize_risk_indexes — Align SQLite risk/usage_logs partial indexes with
+-- PostgreSQL migration 015_optimize_risk_and_jev_indexes.sql (SQLite does not
 -- support table fillfactor storage parameters).
 
 DROP INDEX IF EXISTS idx_refusal_guards_model;

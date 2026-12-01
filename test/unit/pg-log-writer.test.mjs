@@ -110,13 +110,13 @@ function parsePgTableColumnTypes(tableName) {
   return typeMap
 }
 
-test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/jev indexes idempotently', async () => {
+test('PG migrations 011, 012, and 015 optimize usage_logs/request_attempts/risk/jev indexes idempotently', async () => {
   const mig011 = '011_drop_duplicate_usage_logs_indexes.sql'
   const mig012 = '012_optimize_usage_logs_and_attempts_indexes.sql'
-  const mig014 = '014_optimize_risk_and_jev_indexes.sql'
+  const mig015 = '015_optimize_risk_and_jev_indexes.sql'
   const sql011 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig011), 'utf8')
   const sql012 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig012), 'utf8')
-  const sql014 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig014), 'utf8')
+  const sql015 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig015), 'utf8')
 
   assert.match(sql011, /DROP INDEX IF EXISTS idx_reqlog_cost_ts;/i)
   assert.match(sql011, /DROP INDEX IF EXISTS idx_usage_logs_request_id;/i)
@@ -157,25 +157,25 @@ test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/
     /CREATE INDEX IF NOT EXISTS idx_alloc_account_id_desc\s+ON account_allocations \(account_id, id DESC\);/i,
   )
 
-  // 014 drops dead/superseded risk indexes, adds partial risk/expiry indexes, and sets jev_usage_totals fillfactor
-  assert.match(sql014, /DROP INDEX IF EXISTS idx_refusal_guards_model;/i)
-  assert.match(sql014, /DROP INDEX IF EXISTS idx_usage_logs_upstream_400;/i)
+  // 015 drops dead/superseded risk indexes, adds partial risk/expiry indexes, and sets jev_usage_totals fillfactor
+  assert.match(sql015, /DROP INDEX IF EXISTS idx_refusal_guards_model;/i)
+  assert.match(sql015, /DROP INDEX IF EXISTS idx_usage_logs_upstream_400;/i)
   assert.match(
-    sql014,
+    sql015,
     /CREATE INDEX IF NOT EXISTS idx_refusal_device_blocks_expires\s+ON refusal_device_blocks \(expires_at\)\s+WHERE expires_at IS NOT NULL;/i,
   )
   assert.match(
-    sql014,
+    sql015,
     /CREATE INDEX IF NOT EXISTS idx_refusal_guards_expires\s+ON refusal_guards \(expires_at\)\s+WHERE expires_at IS NOT NULL;/i,
   )
   assert.match(
-    sql014,
+    sql015,
     /CREATE INDEX IF NOT EXISTS idx_usage_logs_upstream_risk\s+ON usage_logs \(created_at DESC, id DESC\)\s+WHERE upstream_status IN \(400, 401, 403, 422\);/i,
   )
-  assert.match(sql014, /ALTER TABLE jev_usage_totals SET \(fillfactor = 70\);/i)
+  assert.match(sql015, /ALTER TABLE jev_usage_totals SET \(fillfactor = 70\);/i)
 
-  // Verify SQLite migration 075 aligns indexes identically with PG 014
-  const sqliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sqlite-075-idx-'))
+  // Verify SQLite migration 076 aligns indexes identically with PG 015
+  const sqliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sqlite-076-idx-'))
   try {
     const sqliteDb = createDatabase({ dbPath: path.join(sqliteDir, 'kin.db') })
     try {
@@ -185,11 +185,11 @@ test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/
           .all()
           .map((r) => r.name),
       )
-      assert.equal(idxNames.has('idx_refusal_guards_model'), false, 'SQLite 075 must drop idx_refusal_guards_model')
+      assert.equal(idxNames.has('idx_refusal_guards_model'), false, 'SQLite 076 must drop idx_refusal_guards_model')
       assert.equal(
         idxNames.has('idx_usage_logs_upstream_400'),
         false,
-        'SQLite 075 must drop superseded idx_usage_logs_upstream_400',
+        'SQLite 076 must drop superseded idx_usage_logs_upstream_400',
       )
       assert.equal(idxNames.has('idx_refusal_device_blocks_expires'), true)
       assert.equal(idxNames.has('idx_refusal_guards_expires'), true)
@@ -201,7 +201,7 @@ test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/
     fs.rmSync(sqliteDir, { recursive: true, force: true })
   }
 
-  // Verify applyPgMigrations loads and applies 011, 012, and 014 cleanly and idempotently via mock client
+  // Verify applyPgMigrations loads and applies 011, 012, and 015 cleanly and idempotently via mock client
   const appliedVersions = new Map()
   const executedSql = []
   const client = {
@@ -236,7 +236,7 @@ test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/
   assert.ok(
     first.includes(mig011) &&
       first.indexOf(mig012) > first.indexOf(mig011) &&
-      first.indexOf(mig014) > first.indexOf(mig012),
+      first.indexOf(mig015) > first.indexOf(mig012),
   )
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_reqlog_cost_ts')))
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_request_attempt_request')))
