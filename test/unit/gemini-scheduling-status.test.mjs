@@ -9,6 +9,14 @@ import {
   normalizeTargetCapabilities,
 } from '../../src/lib/gemini/direct-client.mjs'
 import {
+  buildGeminiFailureReport,
+  classifyGeminiFailure,
+  isTransientSameAccountRetryable,
+  resolveGeminiErrorScope,
+  shouldInvalidateGeminiCatalog,
+  shouldTripGeminiCircuit,
+} from '../../src/lib/gemini/error-policy.mjs'
+import {
   DEFAULT_GEMINI_ROUTING,
   mergeGeminiRouting,
   normalizeGeminiRouting,
@@ -978,6 +986,30 @@ test('account-level 403s (ToS disabled / suspended / location / auth_failed / pr
           { statusCode: 403, contentType: 'application/json' },
         )
       }
+      if (scenario === 'verify_on_s1' && payload.id === 'env-s1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_verification_required',
+              upstream_reason: 'VALIDATION_REQUIRED',
+              message: 'Browser verification required',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'sub_required_on_s1' && payload.id === 'env-s1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_account_ineligible',
+              upstream_reason: 'SUBSCRIPTION_REQUIRED',
+              message: 'Subscription required for this tier',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
       if (scenario === 'auth_failed_on_s1' && payload.id === 'env-s1') {
         return sseResponse([JSON.stringify({ code: 'gemini_auth_failed', message: 'Auth rejected (403)' })], {
           statusCode: 403,
@@ -1025,14 +1057,31 @@ test('account-level 403s (ToS disabled / suspended / location / auth_failed / pr
   assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
   assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
 
-  // Case C: s1 and s0 both return 403 gemini_location_unsupported -> switches across both to s2 (200)
+  // Case C: s1 and s0 both return 403 gemini_location_unsupported -> switches across both to s2 (200),
+  // reports recoverable auth_error (NEVER permanent_ban).
   scenario = 'location_on_s1_and_s0'
   attemptsSeen.length = 0
   const resLoc = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:loc' })
   assert.equal(resLoc.account_id, 'env-s2')
   assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
-  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
   assert.deepEqual(switchExcludes.at(-1)?.sort(), ['gemini_env:env-s0', 'gemini_env:env-s1'])
+
+  // Case C2: s1 returns 403 gemini_account_verification_required -> auth_error (NEVER permanent_ban)
+  scenario = 'verify_on_s1'
+  attemptsSeen.length = 0
+  const resVerify = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:verify' })
+  assert.equal(resVerify.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
+
+  // Case C3: s1 returns 403 gemini_account_ineligible (SUBSCRIPTION_REQUIRED) -> auth_error (NEVER permanent_ban)
+  scenario = 'sub_required_on_s1'
+  attemptsSeen.length = 0
+  const resSubReq = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:subreq' })
+  assert.equal(resSubReq.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
 
   // Case D: s1 returns gemini_auth_failed -> reports auth_error, switches to s0 (200)
   scenario = 'auth_failed_on_s1'
@@ -1305,4 +1354,387 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     ['env-g1', 'env-g2'],
     'retryable:false 429 must switch directly without same-account retry',
   )
+})
+
+test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribution, OAuth 401, worker-before-503, and helper parity', () => {
+  const now = 1_700_000_000_000
+
+  // 1. Committed stream stops immediately with zero circuit trip while preserving root schedulerErrorClass
+  const committed = classifyGeminiFailure(
+    { code: 'gemini_upstream_unavailable', status: 503, message: 'mid-stream 503' },
+    { attemptUpstreamStatus: 503, committed: true, now },
+  )
+  assert.equal(committed.scope, 'stream')
+  assert.equal(committed.action, 'stop')
+  assert.equal(committed.reason, 'downstream_committed_or_incomplete')
+  assert.equal(committed.circuit, false)
+  assert.equal(committed.retrySameAccount, false)
+  assert.equal(committed.schedulerErrorClass, 'overloaded529')
+  assert.equal(committed.decision.scope, 'stream')
+  assert.equal(committed.decision.action, 'return')
+
+  // 2. License / subscription sync failures stop without circuit trip
+  for (const licCode of ['license_invalid', 'license_required', 'gemini_subscription_sync_pending']) {
+    const f = { code: licCode, status: licCode === 'gemini_subscription_sync_pending' ? 503 : 403 }
+    const p = classifyGeminiFailure(f, { attemptUpstreamStatus: f.status, now })
+    assert.equal(p.action, 'stop', licCode)
+    assert.equal(p.circuit, false, licCode)
+    assert.equal(p.retrySameAccount, false, licCode)
+    assert.equal(shouldTripGeminiCircuit(f, p), false, licCode)
+    assert.notEqual(buildGeminiFailureReport(f, f.status, p).error_class, 'permanent_ban', licCode)
+  }
+  assert.equal(shouldInvalidateGeminiCatalog('license_invalid'), true)
+  assert.equal(shouldInvalidateGeminiCatalog('gemini_oauth_required'), true)
+  assert.equal(shouldInvalidateGeminiCatalog('gemini_quota_exhausted'), false)
+
+  // 3. Content policy refusal (429 content_rejected) -> origin: client, rememberRefusal: true, refusal
+  const refusalFail = {
+    code: 'gemini_content_rejected',
+    status: 429,
+    upstreamStatus: 429,
+    contentRejected: true,
+    message: 'blocked by content policy',
+  }
+  const refusal = classifyGeminiFailure(refusalFail, { attemptUpstreamStatus: 429, now })
+  assert.equal(refusal.decision.origin, 'client')
+  assert.equal(refusal.scope, 'request')
+  assert.equal(refusal.action, 'stop')
+  assert.equal(refusal.reason, 'content_policy_refusal')
+  assert.equal(refusal.rememberRefusal, true)
+  assert.equal(refusal.circuit, false)
+  assert.equal(refusal.schedulerErrorClass, 'refusal')
+  assert.equal(buildGeminiFailureReport(refusalFail, 429, refusal).error_class, 'refusal')
+  assert.equal(resolveGeminiErrorScope('gemini_content_rejected', refusal, { failure: refusalFail }), 'request')
+
+  // 4. Local tool contract failures: undeclared_tool_call allows account switch, forbids same-account retry & circuit
+  const undeclaredFail = {
+    code: 'gemini_inference_invalid_output',
+    status: 502,
+    localError: true,
+    upstreamReason: 'undeclared_tool_call',
+    message: 'undeclared',
+  }
+  const undeclared = classifyGeminiFailure(undeclaredFail, { attemptUpstreamStatus: 200, now })
+  assert.equal(undeclared.scope, 'request')
+  assert.equal(undeclared.action, 'continue')
+  assert.equal(undeclared.retrySameAccount, false)
+  assert.equal(undeclared.circuit, false)
+  assert.equal(undeclared.schedulerErrorClass, 'request_protocol')
+  assert.equal(isTransientSameAccountRetryable(undeclared, undeclaredFail.code, 200), false)
+  assert.equal(shouldTripGeminiCircuit(undeclaredFail, undeclared), false)
+
+  // 5. Local worker busy / unavailable / bridge disconnect MUST precede generic 503/529
+  const busyFail = { code: 'gemini_operation_busy', status: 503, message: 'slot busy' }
+  const busy = classifyGeminiFailure(busyFail, { attemptUpstreamStatus: 503, now })
+  assert.equal(busy.scope, 'worker')
+  assert.equal(busy.reason, 'slot_busy')
+  assert.equal(busy.decision.origin, 'local')
+  assert.equal(busy.decision.scope, 'worker')
+  assert.equal(busy.circuit, false)
+  assert.equal(busy.schedulerErrorClass, 'server5xx')
+  assert.notEqual(buildGeminiFailureReport(busyFail, 503, busy).error_class, 'overloaded529')
+
+  for (const workerErr of [
+    { code: 'gemini_native_worker_unavailable', status: 503, expectedClass: 'server5xx' },
+    { code: 'gemini_native_bridge_timeout', status: 503, expectedClass: 'timeout' },
+    { code: 'gemini_inference_start_failed', status: 503, expectedClass: 'server5xx' },
+  ]) {
+    const p = classifyGeminiFailure(workerErr, { attemptUpstreamStatus: 503, now })
+    assert.equal(p.scope, 'worker', workerErr.code)
+    assert.equal(p.action, 'continue', workerErr.code)
+    assert.equal(p.circuit, false, workerErr.code)
+    assert.equal(p.schedulerErrorClass, workerErr.expectedClass, workerErr.code)
+  }
+
+  const bridgeFail = {
+    code: 'gemini_inference_failed',
+    status: 502,
+    bridgeDisconnected: true,
+    message: 'native bridge disconnected',
+  }
+  const bridge = classifyGeminiFailure(bridgeFail, { attemptUpstreamStatus: 502, now })
+  assert.equal(bridge.scope, 'worker')
+  assert.equal(bridge.circuit, false)
+  assert.equal(shouldTripGeminiCircuit(bridgeFail, bridge, { attemptUpstreamStatus: 502 }), false)
+
+  // 6. Upstream 503 / 529 overload
+  const overload = classifyGeminiFailure(
+    { code: 'gemini_upstream_unavailable', status: 503, message: 'overloaded' },
+    { attemptUpstreamStatus: 503, now },
+  )
+  assert.equal(overload.scope, 'provider')
+  assert.equal(overload.action, 'continue')
+  assert.equal(overload.reason, 'provider_overloaded')
+  assert.equal(overload.circuit, false)
+  assert.equal(overload.retrySameAccount, true)
+  assert.equal(overload.schedulerErrorClass, 'overloaded529')
+
+  // 7. Quota vs short-window 429 with retryAfterMs -> cooldownUntil
+  const accountQuota = classifyGeminiFailure(
+    { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 45_000, message: 'daily limit reached' },
+    { attemptUpstreamStatus: 429, now },
+  )
+  assert.equal(accountQuota.scope, 'account')
+  assert.equal(accountQuota.cooldownUntil, now + 45_000)
+  assert.equal(accountQuota.circuit, false)
+  assert.equal(accountQuota.schedulerErrorClass, 'quota_exhausted')
+
+  const modelRate = classifyGeminiFailure(
+    { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 3_000, message: 'slow down' },
+    { attemptUpstreamStatus: 429, now },
+  )
+  assert.equal(modelRate.scope, 'model')
+  assert.equal(modelRate.cooldownUntil, now + 3_000)
+  assert.equal(modelRate.circuit, false)
+  assert.equal(modelRate.schedulerErrorClass, 'rate_limit429')
+
+  // 8. Proxy / edge 403 -> origin: transport, scope: proxy
+  const proxyFail = { code: 'gemini_proxy_error', status: 502, message: 'socks dial failed' }
+  const proxyPol = classifyGeminiFailure(proxyFail, { attemptUpstreamStatus: 502, now })
+  assert.equal(proxyPol.decision.origin, 'transport')
+  assert.equal(proxyPol.scope, 'proxy')
+  assert.equal(proxyPol.action, 'continue')
+  assert.equal(proxyPol.schedulerErrorClass, 'transport')
+
+  // 9. OAuth 401 (including status 503 on gemini_oauth_required) -> credential refresh, NEVER MAX_SAFE_INTEGER / oauth_no_refresh
+  for (const oauthCase of [
+    { code: 'gemini_oauth_required', status: 401, upstream: 401, expectCircuit: false },
+    { code: 'gemini_oauth_required', status: 503, upstream: 503, expectCircuit: false },
+    { code: 'gemini_auth_failed', status: 403, upstream: 403, expectCircuit: true },
+  ]) {
+    const p = classifyGeminiFailure(oauthCase, { attemptUpstreamStatus: oauthCase.upstream, now })
+    assert.equal(p.scope, 'credential', `${oauthCase.code}:${oauthCase.upstream}`)
+    assert.equal(p.action, 'continue')
+    assert.equal(p.reason, 'oauth_refresh_required')
+    assert.equal(p.decision.credentialRefreshNeeded, true)
+    assert.equal(p.cooldownUntil, null)
+    assert.notEqual(p.cooldownUntil, Number.MAX_SAFE_INTEGER)
+    assert.equal(p.circuit, oauthCase.expectCircuit)
+    assert.equal(p.schedulerErrorClass, 'auth_error')
+  }
+
+  // 10. Fine-grained 403 attribution: confirmed ban vs recoverable 403 vs client_unsupported
+  for (const banCase of [
+    { code: 'gemini_account_suspended', status: 403, message: 'suspended' },
+    { code: 'gemini_account_ineligible', status: 403, upstreamReason: 'TOS_VIOLATION', message: 'ineligible' },
+    {
+      code: 'gemini_account_ineligible',
+      status: 403,
+      message: 'This service has been disabled in this account for violation of Terms of Service.',
+    },
+  ]) {
+    const p = classifyGeminiFailure(banCase, { attemptUpstreamStatus: 403, now })
+    assert.equal(p.scope, 'account')
+    assert.equal(p.action, 'continue')
+    assert.equal(p.circuit, true)
+    assert.equal(p.schedulerErrorClass, 'permanent_ban')
+  }
+
+  for (const recoverableCase of [
+    { code: 'gemini_account_verification_required', status: 403, upstreamReason: 'VALIDATION_REQUIRED' },
+    { code: 'gemini_location_unsupported', status: 403, upstreamReason: 'UNSUPPORTED_REGION' },
+    { code: 'gemini_account_ineligible', status: 403, upstreamReason: 'SUBSCRIPTION_REQUIRED' },
+    { code: 'gemini_account_ineligible', status: 403, upstreamReason: 'INSUFFICIENT_TIER' },
+    {
+      code: 'gemini_account_ineligible',
+      status: 403,
+      upstreamReason: 'ACCOUNT_INELIGIBLE',
+      message:
+        'Google rejected this account as ineligible or it may be disabled (403). If upstream reason is TOS_VIOLATION, appeal with Google or use a different account.',
+    },
+    { code: 'gemini_inference_failed', status: 403, upstreamReason: 'PERMISSION_DENIED', message: 'permission denied' },
+  ]) {
+    const p = classifyGeminiFailure(recoverableCase, { attemptUpstreamStatus: 403, now })
+    assert.equal(p.scope, 'account', `${recoverableCase.code}:${recoverableCase.upstreamReason}`)
+    assert.equal(p.action, 'continue')
+    assert.equal(p.circuit, true)
+    assert.equal(p.schedulerErrorClass, 'auth_error', `${recoverableCase.code}:${recoverableCase.upstreamReason}`)
+    assert.notEqual(
+      buildGeminiFailureReport(recoverableCase, 403, p).error_class,
+      'permanent_ban',
+      `${recoverableCase.code}:${recoverableCase.upstreamReason} must NEVER report permanent_ban`,
+    )
+  }
+
+  const clientUnsup = classifyGeminiFailure(
+    { code: 'gemini_client_unsupported', status: 403, upstreamReason: 'UNSUPPORTED_CLIENT' },
+    { attemptUpstreamStatus: 403, now },
+  )
+  assert.equal(clientUnsup.scope, 'worker')
+  assert.equal(clientUnsup.action, 'continue')
+  assert.equal(clientUnsup.schedulerErrorClass, 'transport')
+  assert.equal(resolveGeminiErrorScope('gemini_client_unsupported', clientUnsup), 'worker')
+
+  // 11. Special worker codes: partial_output_nonretryable & acp_builtin_tool_denied
+  const partial = classifyGeminiFailure(
+    { code: 'gemini_inference_invalid_output', workerCode: 'partial_output_nonretryable', status: 502 },
+    { attemptUpstreamStatus: 502, now },
+  )
+  assert.equal(partial.action, 'stop')
+  assert.equal(partial.circuit, false)
+
+  const builtinDenied = classifyGeminiFailure(
+    {
+      code: 'gemini_inference_invalid_output',
+      workerCode: 'acp_builtin_tool_denied',
+      status: 502,
+      retryable: true,
+      failoverable: false,
+    },
+    { attemptUpstreamStatus: 502, now },
+  )
+  assert.equal(builtinDenied.retrySameAccount, true)
+  assert.equal(builtinDenied.failoverable, false)
+  assert.equal(builtinDenied.circuit, false)
+})
+
+test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to refusal risk and publicError masks license_invalid / 503 only for non-diagnostic clients', async (t) => {
+  const envs = [makeEnv('env-route-1', { capabilities: ['streaming', 'multi_turn', 'generation_config'] })]
+  let mode = 'content_rejected'
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      if (mode === 'content_rejected') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_content_rejected',
+              upstream_status: 429,
+              content_rejected: true,
+              message: 'Prompt rejected by upstream safety filter',
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (mode === 'quota_429') {
+        return sseResponse(
+          [JSON.stringify({ code: 'gemini_quota_exhausted', upstream_status: 429, message: 'rate limit hit' })],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      if (mode === 'license_invalid') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'license_invalid',
+              message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      return sseResponse(
+        [JSON.stringify({ code: 'gemini_subscription_sync_pending', message: 'Subscription sync pending' })],
+        { statusCode: 503, contentType: 'application/json' },
+      )
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  const remembered = []
+  const logs = []
+  const warnings = []
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')))
+
+  const handle = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res._emitFinish?.()
+      return { status, body }
+    },
+    readBody: async (req) => req.body,
+    scheduler,
+    settings: { get: (_key, fallback) => fallback },
+    refusalGuards: {
+      get: () => null,
+      listSignatures: () => [],
+      remember: (entry) => remembered.push(entry),
+    },
+    refusalDevices: {
+      findBan: () => null,
+      recordViolation: () => null,
+    },
+    requestLog: {
+      start: () => ({ request_id: `req-pb-${logs.length + 1}` }),
+      finish: (_ctx, bag) => logs.push(bag),
+    },
+  })
+
+  const call = async ({ apiKeyKind = 'managed', text = 'sensitive prompt', reqHeaders = {} } = {}) => {
+    const headers = {}
+    const finishHooks = []
+    const res = await handle(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        body: { model: 'gemini-4-neon-high', max_tokens: 16, messages: [{ role: 'user', content: text }] },
+        apiKeyKind,
+        apiKeyRecord: { id: 'k-pb', group_type: 'gemini' },
+        headers: reqHeaders,
+        once() {},
+      },
+      {
+        setHeader(k, v) {
+          headers[k.toLowerCase()] = v
+        },
+        once(ev, fn) {
+          if (ev === 'finish') finishHooks.push(fn)
+        },
+        _emitFinish() {
+          for (const fn of finishHooks.splice(0)) fn()
+        },
+      },
+    )
+    return { ...res, headers }
+  }
+
+  // 1. 429 gemini_content_rejected feeds observeUpstreamRisk (records refusal fingerprint & policy risk bucket)
+  const resRefusal = await call({ text: 'blocked content prompt' })
+  assert.equal(resRefusal.status, 429)
+  assert.equal(remembered.length, 1, '429 content_rejected must persist refusal fingerprint via observeUpstreamRisk')
+  assert.equal(logs.at(-1).risk_upstream_reason, 'upstream:usage_policy')
+  assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
+  assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
+
+  // 2. Normal 429 quota_exhausted must NOT feed refusal guard
+  mode = 'quota_429'
+  const resQuota = await call({ text: 'normal quota prompt' })
+  assert.equal(resQuota.status, 429)
+  assert.equal(remembered.length, 1, 'ordinary 429 quota must NOT remember refusal')
+
+  // 3. license_invalid: non-diagnostic client gets masked 429 + warning; internal log retains license_invalid
+  mode = 'license_invalid'
+  const resLicClient = await call({ apiKeyKind: 'managed', text: 'client license check' })
+  assert.equal(resLicClient.status, 429)
+  assert.equal(resLicClient.body.error.code, 'upstream_overloaded')
+  assert.match(resLicClient.body.error.message, /负载过高/)
+  assert.doesNotMatch(JSON.stringify(resLicClient.body), /license|encrypted package/i)
+  assert.ok(Number(resLicClient.headers['retry-after']) >= 5)
+  assert.equal(resLicClient.headers['x-should-retry'], undefined)
+  assert.equal(logs.at(-1).error_code, 'license_invalid')
+  assert.match(logs.at(-1).error_message, /license or encrypted package is invalid/i)
+  assert.ok(warnings.some((w) => w.includes('[crag-license] masked license_invalid')))
+
+  // 4. license_invalid: admin/panelDiagnostics caller keeps real 403 diagnostic error
+  const adminDiagHeaders = { 'x-kin-pin-vm': 'gemini:env-route-1' }
+  const resLicAdmin = await call({ apiKeyKind: 'master', text: 'admin license check', reqHeaders: adminDiagHeaders })
+  assert.equal(resLicAdmin.status, 403)
+  assert.equal(resLicAdmin.body.error.code, 'license_invalid')
+
+  // 5. gemini_subscription_sync_pending (503): non-diagnostic client gets 429; admin keeps 503
+  mode = 'sync_pending'
+  const resSyncClient = await call({ apiKeyKind: 'managed', text: 'client sync check' })
+  assert.equal(resSyncClient.status, 429)
+  assert.match(resSyncClient.body.error.message, /负载过高/)
+  assert.equal(logs.at(-1).error_code, 'gemini_subscription_sync_pending')
+
+  const resSyncAdmin = await call({ apiKeyKind: 'master', text: 'admin sync check', reqHeaders: adminDiagHeaders })
+  assert.equal(resSyncAdmin.status, 503)
+  assert.equal(resSyncAdmin.body.error.code, 'gemini_subscription_sync_pending')
 })
