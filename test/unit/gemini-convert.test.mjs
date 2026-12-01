@@ -1,9 +1,14 @@
 import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
-import { normalizeGeminiOutboundPrompt } from '../../src/lib/gemini/prompt-normalizer.mjs'
+import {
+  MAX_INLINE_TEXT_DECODE_BYTES,
+  canonicalizeInboundForAntigravity,
+  normalizeGeminiOutboundPrompt,
+} from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_ANTIGRAVITY_TURN_TEXT_BYTES,
   SKIP_THOUGHT_SIGNATURE,
   buildGeminiRequest,
   classifyGeminiCapabilities,
@@ -36,6 +41,7 @@ import {
   toOpenAIChatUsage,
   toOpenAIResponsesUsage,
   unsignedToolCallId,
+  validateAntigravityTargetAdmission,
 } from '../../src/lib/protocol/gemini-convert.mjs'
 
 test('geminiCamelCase converts proto keys while preserving caller-owned payloads', () => {
@@ -2497,4 +2503,199 @@ test('Step 2 metering: normalizeGeminiUsage, provider_result decoder, and toAnth
   assert.equal(usageEv.usage.cache_read_input_tokens, 40)
   assert.equal(usageEv.usage.cache_creation_input_tokens, 15)
   assert.equal(usageEv.usage.total_tokens, 180)
+})
+
+test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforces limits/validation, and keeps binary/image semantics', () => {
+  const mdText = '# 设计文档\n\n包含多字节中文与 emoji 🚀 和代码 `const x = 1`。\n'
+  const mdB64 = Buffer.from(mdText, 'utf8').toString('base64')
+  const jsonText = '{"status":"ok","label":"测试"}'
+  const jsonB64 = Buffer.from(jsonText, 'utf8').toString('base64')
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+  // 1. Gemini native `inlineData` with `text/markdown; charset=utf-8`, `application/json`, and `functionResponse.parts`
+  const gemBody = {
+    model: 'gemini-4-hydrogen',
+    contents: [
+      { role: 'user', parts: [{ text: '请读取附件' }] },
+      { role: 'model', parts: [{ functionCall: { id: 'fc_1', name: 'read_doc', args: {} } }] },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc_1',
+              name: 'read_doc',
+              response: { ok: true },
+              parts: [{ inlineData: { mimeType: 'application/json; charset=utf-8', data: jsonB64 } }],
+            },
+          },
+          { inlineData: { mimeType: 'text/markdown; charset=utf-8', data: mdB64 } },
+          { inlineData: { mimeType: 'image/png', data: pngB64 } },
+        ],
+      },
+    ],
+  }
+
+  const gemIr = parseInboundToGemini('gemini', gemBody)
+  validateAntigravityTargetAdmission('gemini', gemBody, { ir: gemIr })
+  const turn2Parts = gemIr.messages[2].parts
+  assert.equal(turn2Parts[0].kind, 'tool_result')
+  assert.equal(turn2Parts[0].files.length, 0)
+  assert.match(turn2Parts[0].text, /"label":"测试"/)
+  assert.deepEqual(turn2Parts[1], { kind: 'text', text: mdText, signature: '' })
+  assert.deepEqual(turn2Parts[2], { kind: 'image', mediaType: 'image/png', data: pngB64 })
+
+  // IR build for Antigravity emits text part (no text/markdown inlineData) while preserving image/png inlineData
+  const agBuilt = buildGeminiRequest(gemIr, { target: 'antigravity', escapeSlashes: false })
+  const agParts = agBuilt.contents[2].parts
+  assert.ok(agParts.some((p) => typeof p.text === 'string' && p.text.includes('包含多字节中文与 emoji 🚀')))
+  assert.ok(agParts.some((p) => p.inlineData?.mimeType === 'image/png' && p.inlineData?.data === pngB64))
+  assert.equal(
+    agParts.some((p) => p.inlineData && p.inlineData.mimeType !== 'image/png'),
+    false,
+  )
+  for (const target of ['antigravity', 'gemini']) {
+    for (const response of [{ ok: true }, { output: 'done' }, { error: 'failed' }, {}]) {
+      const body = structuredClone(gemBody)
+      body.contents[2].parts[0].functionResponse.response = response
+      body.contents[2].parts[0].functionResponse.parts.push({ text: 'tool attachment note' })
+      const built = buildGeminiRequest(parseInboundToGemini('gemini', body), { target, escapeSlashes: false })
+      const parts = built.contents.flatMap((content) => content.parts)
+      const toolResponse = parts.find((part) => part.functionResponse).functionResponse.response
+      if (Object.keys(response).length) assert.deepEqual(toolResponse, response, target)
+      const outboundText = parts
+        .flatMap(
+          (part) =>
+            part.text ?? Object.values(part.functionResponse?.response || {}).filter((v) => typeof v === 'string'),
+        )
+        .join('\n')
+      assert.equal(outboundText.split(jsonText).length - 1, 1, `${target}: tool text attachment emitted once`)
+      assert.equal(outboundText.split('tool attachment note').length - 1, 1, `${target}: nested text emitted once`)
+      assert.deepEqual(body.contents[2].parts[0].functionResponse.response, response)
+    }
+  }
+
+  // Native wire passthrough canonicalizer also converts text inlineData to text parts and stays idempotent
+  const canon1 = canonicalizeInboundForAntigravity('gemini', gemBody, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  const canon2 = canonicalizeInboundForAntigravity('gemini', canon1.body, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.deepEqual(canon2.body, canon1.body)
+  assert.equal(canon1.body.contents[2].parts[1].text, mdText)
+  assert.equal(canon1.body.contents[2].parts[1].inlineData, undefined)
+  assert.equal(canon1.body.contents[2].parts[0].functionResponse.parts[0].text, jsonText)
+  assert.deepEqual(canon1.body.contents[2].parts[2], { inlineData: { mimeType: 'image/png', data: pngB64 } })
+
+  // Anthropic base64 text/markdown document also decodes cleanly and passes Antigravity admission + canonicalization
+  const anthBody = {
+    model: 'gemini-4-hydrogen',
+    max_tokens: 128,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'document', source: { type: 'base64', media_type: 'text/markdown; charset=utf-8', data: mdB64 } },
+        ],
+      },
+    ],
+  }
+  const anthIr = parseInboundToGemini('anthropic', anthBody)
+  validateAntigravityTargetAdmission('anthropic', anthBody, { ir: anthIr })
+  assert.deepEqual(anthIr.messages[0].parts, [{ kind: 'text', text: mdText, signature: '' }])
+  const anthCanon = canonicalizeInboundForAntigravity('anthropic', anthBody, {
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  })
+  assert.deepEqual(anthCanon.body.messages[0].content, [{ type: 'text', text: mdText }])
+
+  // 2. Decoded text MUST still be enforced by Antigravity 190,000-byte single-turn text gate (no bypass)
+  const overTurnLimitB64 = Buffer.from('a'.repeat(MAX_ANTIGRAVITY_TURN_TEXT_BYTES + 1), 'utf8').toString('base64')
+  const overTurnBody = {
+    model: 'gemini-4-hydrogen',
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: overTurnLimitB64 } }] }],
+  }
+  const overTurnIr = parseInboundToGemini('gemini', overTurnBody)
+  assert.throws(
+    () => validateAntigravityTargetAdmission('gemini', overTurnBody, { ir: overTurnIr }),
+    (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
+  )
+
+  // 3. Invalid base64, invalid UTF-8 bytes, and payloads exceeding anti-OOM ceiling all reject with 400
+  assert.throws(
+    () =>
+      parseInboundToGemini('gemini', {
+        model: 'gemini-4-hydrogen',
+        contents: [
+          { role: 'user', parts: [{ inlineData: { mimeType: 'text/markdown', data: '!!!not-valid-base64!!!' } }] },
+        ],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'invalid_media',
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini('gemini', {
+        model: 'gemini-4-hydrogen',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'text/markdown',
+                  data: Buffer.from([0xff, 0xfe, 0x80, 0x81]).toString('base64'),
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'invalid_media',
+  )
+  const overOomB64 = 'A'.repeat(Math.ceil(((MAX_INLINE_TEXT_DECODE_BYTES + 64) * 4) / 3))
+  assert.throws(
+    () =>
+      parseInboundToGemini('gemini', {
+        model: 'gemini-4-hydrogen',
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'text/plain', data: overOomB64 } }] }],
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long',
+  )
+
+  // 4. Non-text binary media (application/pdf, video/mp4, image/svg+xml) remain rejected with 400 on Antigravity
+  //    while non-Antigravity target ('gemini') preserves application/pdf inlineData intact
+  for (const [mimeType, data] of [
+    ['application/pdf', 'JVBERi0xLjQK'],
+    ['video/mp4', 'AAAAIGZ0eXA='],
+    ['image/svg+xml', Buffer.from('<svg></svg>', 'utf8').toString('base64')],
+  ]) {
+    const binBody = {
+      model: 'gemini-4-hydrogen',
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType, data } }] }],
+    }
+    const binIr = parseInboundToGemini('gemini', binBody)
+    assert.throws(
+      () => validateAntigravityTargetAdmission('gemini', binBody, { ir: binIr }),
+      (err) => err?.status === 400 && err?.details?.reason === 'unsupported_media_type',
+      `expected 400 unsupported_media_type for ${mimeType}`,
+    )
+    if (mimeType === 'application/pdf') {
+      const directGemReq = buildGeminiRequest(binIr, { target: 'gemini' })
+      assert.deepEqual(directGemReq.contents[0].parts[0], { inlineData: { mimeType, data } })
+    }
+  }
+
+  // 5. All 4 supported inline image formats (PNG, JPEG, WebP, GIF) pass admission with zero regression
+  for (const mimeType of ['image/png', 'image/jpeg', 'image/webp', 'image/gif']) {
+    const imgBody = {
+      model: 'gemini-4-hydrogen',
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType, data: pngB64 } }] }],
+    }
+    const imgIr = parseInboundToGemini('gemini', imgBody)
+    validateAntigravityTargetAdmission('gemini', imgBody, { ir: imgIr })
+    assert.deepEqual(imgIr.messages[0].parts, [{ kind: 'image', mediaType: mimeType, data: pngB64 }])
+  }
 })

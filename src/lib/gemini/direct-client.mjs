@@ -502,6 +502,7 @@ export const WORKER_BUSY_503_CODES = new Set(['queue_full', 'input_busy', 'ring_
 
 export const WORKER_UNAVAILABLE_503_CODES = new Set([
   'acp_worker_draining',
+  'memory_pressure',
   'native_unavailable',
   'kernel_stopping',
   'worker_channel_closed',
@@ -559,12 +560,25 @@ export function extractCragErrorFields(payload) {
     (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
     (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
     null
+  let detailRetryable = null
+  let detailFailoverable = null
+  const parseOptionalBool = (val) => {
+    if (typeof val === 'boolean') return val
+    if (typeof val === 'string') {
+      const lower = val.trim().toLowerCase()
+      if (lower === 'true') return true
+      if (lower === 'false') return false
+    }
+    return null
+  }
   for (const item of details) {
     if (!item || typeof item !== 'object') continue
     if (typeof item.reason === 'string' && item.reason.trim()) {
       detailReasons.push(item.reason.trim())
     }
     if (item.metadata && typeof item.metadata === 'object') {
+      if (detailRetryable == null) detailRetryable = parseOptionalBool(item.metadata.retryable)
+      if (detailFailoverable == null) detailFailoverable = parseOptionalBool(item.metadata.failoverable)
       if (!appealUrl) {
         for (const key of ['appeal_url', 'appealUrl']) {
           const cand = item.metadata[key]
@@ -651,7 +665,7 @@ export function extractCragErrorFields(payload) {
         ? nested.retryable
         : typeof nestedDetailsObj?.retryable === 'boolean'
           ? nestedDetailsObj.retryable
-          : null
+          : detailRetryable
 
   const failoverable =
     typeof obj.failoverable === 'boolean'
@@ -660,7 +674,7 @@ export function extractCragErrorFields(payload) {
         ? nested.failoverable
         : typeof nestedDetailsObj?.failoverable === 'boolean'
           ? nestedDetailsObj.failoverable
-          : null
+          : detailFailoverable
 
   const contentRejected =
     obj.content_rejected === true ||
