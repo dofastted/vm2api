@@ -11,10 +11,12 @@ import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { computedUpstreamTransport, inferenceWebsocketEnabled } from './codex-route.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
-import { keyScopeFromRequest } from '../admin/key-scope.mjs'
+import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
+import { isDbOpen } from '../db/database.mjs'
 import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
 import { isOfficialClaudeCodeTraffic } from '../identity/crs-persona.mjs'
 import { resolveInferenceBackend } from '../pool/api-protocol.mjs'
+import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import {
   clientBlockErrorOf,
@@ -489,6 +491,7 @@ export function createResponsesWsHandler({
   preDispatch = null,
   schedulerRuntime = null,
   getSchedulerRuntime = null,
+  poolsRepo = null,
 } = {}) {
   const resolveSchedulerRuntime = () =>
     (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
@@ -639,13 +642,25 @@ export function createResponsesWsHandler({
                   platform: framePlatform,
                   accountQuota,
                 })
-          const personaInject = String(routing?.compatibility?.persona_inject || '')
-            .trim()
-            .toLowerCase()
-          const personaPreset = String(routing?.compatibility?.persona_preset || '')
-            .trim()
-            .toLowerCase()
-          const zeroInject = personaInject === 'zero' || personaPreset === 'zero'
+          const frameChannel =
+            framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic'
+          let frameEffectivePool = req._poolAccess?.effectivePool || null
+          if (!frameEffectivePool && (poolsRepo || isDbOpen())) {
+            try {
+              const access = resolvePoolAccessForKey({
+                key: req.apiKeyRecord || null,
+                apiKeyKind: req.apiKeyKind || null,
+                requestedPoolId: requestedPoolIdFromHeaders(req.headers),
+                model: hopBody?.model || null,
+                poolsRepo,
+                ownerScope: frameOwnerScope,
+              })
+              if (access?.ok) frameEffectivePool = access.effectivePool || null
+            } catch {}
+          }
+          const zeroInject = isPoolZeroInjectMode(frameEffectivePool, routing, {
+            nodeProvider: framePlatform || frameChannel,
+          })
           const official = isOfficialClaudeCodeTraffic(req.headers, hopBody)
           const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
           const preDispatchInput = {
@@ -662,8 +677,9 @@ export function createResponsesWsHandler({
             devices: riskState.devices,
             sessions: riskState.sessions,
             candidateAccounts: frameCandidates,
-            poolJevProfile: req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
-            channel: framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic',
+            poolJevProfile:
+              frameEffectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
+            channel: frameChannel,
             backend: frameBackend,
             openaiPlatform: framePlatform === 'openai',
           }
