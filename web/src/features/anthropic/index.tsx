@@ -9,6 +9,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -42,6 +43,7 @@ import {
   type BodyPolicy,
   DIRECT,
   type EndpointDraft,
+  activeKeyCooldowns,
   asBodyPolicy,
   draftFromStored,
   endpointBodyPolicyRequest,
@@ -106,6 +108,25 @@ export function AnthropicConsolePage() {
   const [message, setMessage] = useState('Hi')
   const [testing, setTesting] = useState<number | 'all' | null>(null)
   const [results, setResults] = useState<Record<string, KeyResult>>({})
+  const [now, setNow] = useState(() => Date.now())
+  const hasActiveCooldown = useMemo(() => {
+    const storedById = new Map(
+      (stored.data?.items || []).map((ep) => [ep.id, ep.api_key_entries])
+    )
+    return endpoints.some(
+      (item) =>
+        activeKeyCooldowns(
+          (item.storedId ? storedById.get(item.storedId) : undefined) ??
+            item.keyEntries,
+          now
+        ).length > 0
+    )
+  }, [endpoints, now, stored.data])
+  useEffect(() => {
+    if (!hasActiveCooldown) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [hasActiveCooldown])
   useEffect(() => {
     if (loaded || !stored.data) return
     const rows = (stored.data.items || []).map(draftFromStored)
@@ -253,6 +274,8 @@ export function AnthropicConsolePage() {
                   ...row,
                   storedId: saved.id,
                   keyId: saved.api_key_entries?.[0]?.id || row.keyId,
+                  keyEntries:
+                    saved.api_key_entries as EndpointDraft['keyEntries'],
                   apiKey: '',
                   fetchedModels: undefined,
                   bodyPolicy: savedBodyPolicy,
@@ -391,6 +414,15 @@ export function AnthropicConsolePage() {
             {endpoints.map((item, index) => {
               const result = results[item.id]
               const custom = item.baseUrl.trim() !== defaultUrl
+              const storedEndpoint = item.storedId
+                ? (stored.data?.items || []).find(
+                    (ep) => ep.id === item.storedId
+                  )
+                : undefined
+              const cooldowns = activeKeyCooldowns(
+                storedEndpoint?.api_key_entries ?? item.keyEntries,
+                now
+              )
               return (
                 <div key={item.id} className='px-2 py-2'>
                   <div className='grid items-center gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto]'>
@@ -554,6 +586,23 @@ export function AnthropicConsolePage() {
                       </Button>
                     </div>
                   </div>
+                  {cooldowns.length ? (
+                    <div
+                      className='mt-2 flex flex-wrap gap-1.5 px-1'
+                      data-testid='api-key-cooldowns'
+                    >
+                      {cooldowns.map((cool, idx) => (
+                        <Badge
+                          key={cool.keyId || `${item.id}-cool-${idx}`}
+                          variant='outline'
+                          className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          title={new Date(cool.untilMs).toISOString()}
+                        >
+                          {cool.label}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
                   {protocol === 'anthropic' ? (
                     <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
                       <Switch

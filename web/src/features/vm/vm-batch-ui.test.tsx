@@ -2,15 +2,20 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { api } from '@/lib/api'
+import { clearVmRestriction, restrictionTitle } from './clear-restriction'
 import { VmBatchBar } from './vm-batch-bar'
 import { batchActionPermissions } from './vm-batch-model'
 import { VmTable } from './vm-list-table'
 import { VmRack } from './vm-rack'
 
 vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
+vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
-vi.mock('./vm-perms', () => ({ useVmPerms: () => ({ admin: true }) }))
+vi.mock('./vm-perms', () => ({
+  useVmPerms: () => ({ admin: true, power: true, credential: true }),
+}))
 
 const sampleVms: Vm[] = [
   {
@@ -38,6 +43,60 @@ function wrap(node: React.ReactNode) {
 }
 
 describe('VM batch UI components', () => {
+  it('recovers kernel faults before clearing cooldown and circuit, without rebooting ordinary cooldowns', async () => {
+    const request = vi.mocked(api)
+    request.mockReset()
+    request.mockResolvedValue({ ok: true })
+    await clearVmRestriction({
+      id: 'vm/fault',
+      restriction_reason: 'kernel_faulted',
+      circuit: {
+        state: 'open',
+        failures: 3,
+        threshold: 3,
+        open_until: Date.now() + 60_000,
+        open_ms: 60_000,
+      },
+    })
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/panel/vms/vm%2Ffault/recover',
+      '/api/panel/vms/vm%2Ffault/cooldown/clear',
+      '/api/panel/vms/vm%2Ffault/circuit/reset',
+    ])
+    expect(
+      request.mock.calls.every(([, init]) => init?.method === 'POST')
+    ).toBe(true)
+    request.mockClear()
+    await clearVmRestriction({
+      id: 'vm-cool',
+      cooldown_until: Date.now() + 60_000,
+    })
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/panel/vms/vm-cool/cooldown/clear',
+    ])
+    request.mockClear()
+    request.mockRejectedValueOnce(new Error('recover failed'))
+    await expect(
+      clearVmRestriction({
+        id: 'vm-fail',
+        restriction_reason: 'kernel_faulted',
+      })
+    ).rejects.toThrow('recover failed')
+    expect(request).toHaveBeenCalledTimes(1)
+    request.mockClear()
+    request.mockResolvedValueOnce({
+      ok: false,
+      steps: [{ ok: false, message: 'watchdog reset failed' }],
+    })
+    await expect(
+      clearVmRestriction({
+        id: 'vm-fail',
+        restriction_reason: 'kernel_faulted',
+      })
+    ).rejects.toThrow('watchdog reset failed')
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it('renders admin vs non-admin batch bar actions and counts', () => {
     const adminHtml = wrap(
       <VmBatchBar
@@ -108,5 +167,53 @@ describe('VM batch UI components', () => {
       expect(batchRack).toContain('aria-label="选择 Alpha"')
       expect(batchRack).toContain('取消本区')
     }
+  })
+
+  it('treats account_missing and account_disabled unschedulable reasons as credential reauth', () => {
+    for (const reason of ['account_missing', 'account_disabled']) {
+      const html = wrap(
+        <VmRack
+          vms={[
+            {
+              id: `vm-${reason}`,
+              name: reason,
+              has_token: true,
+              schedulable: false,
+              schedule_state: 'unschedulable',
+              unschedulable_reason: reason,
+            },
+          ]}
+          filter='all'
+          size='l'
+        />
+      )
+      expect(html).toContain('重新授权')
+      expect(html).not.toContain('恢复服务')
+    }
+  })
+
+  it('maps kernel_faulted and restriction_text fallbacks in restrictionTitle', () => {
+    expect(
+      restrictionTitle({
+        id: 'vm-kernel',
+        schedule_state: 'restricted',
+        restriction_reason: 'kernel_faulted',
+        restriction_text: '内核故障',
+      })
+    ).toBe('内核故障')
+    expect(
+      restrictionTitle({
+        id: 'vm-kernel-fallback',
+        schedule_state: 'restricted',
+        restriction_reason: 'kernel_faulted',
+      })
+    ).toBe('内核故障：自动恢复预算已耗尽')
+    expect(
+      restrictionTitle({
+        id: 'vm-restricted-text',
+        schedule_state: 'restricted',
+        restriction_text: '代理受限中',
+      })
+    ).toBe('代理受限中')
   })
 })

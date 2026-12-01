@@ -527,3 +527,73 @@ test('24h window + 0-minute record: local 5h/7d gate stays open while 100% 24h c
   assert.deepEqual(picked.ready, ['vm-24h-low', 'vm-24h-high'])
   assert.deepEqual(picked.parked, ['vm-24h-capped'])
 })
+
+test('classifyCodexFailure unifies grant revocation, org disablement, proxy 403, bare 401 safety, and refusals', async () => {
+  const { classifyCodexFailure } = await import('../../src/lib/pool/codex-slot-pool.mjs')
+  const now = 1_700_000_000_000
+
+  for (const res of [
+    { ok: false, status: 403, body: { error: { code: 'token_revoked', message: 'Token has been revoked' } } },
+    { ok: false, status: 401, body: { error: { code: 'invalid_grant', message: 'Token has been revoked' } } },
+    { ok: false, status: 403, body: { error: { code: 'oauth_revoked' } } },
+  ]) {
+    const cls = classifyCodexFailure(res, { now })
+    assert.equal(cls.grantDead, true)
+    assert.equal(cls.unschedulable, true)
+    assert.equal(cls.decision.stateEffect, 'unschedulable')
+    assert.equal(cls.errorClass, 'permanent_ban')
+  }
+
+  for (const msg of [
+    { code: 'account_deactivated', message: 'Your OpenAI account has been deactivated' },
+    { code: 'workspace_deactivated', message: 'workspace_deactivated' },
+    { code: 'organization_disabled', message: 'Your organization has been disabled' },
+  ]) {
+    const cls = classifyCodexFailure({ ok: false, status: 403, body: { error: msg } }, { now })
+    assert.equal(cls.organizationDisabled, true)
+    assert.equal(cls.unschedulableReason, 'organization_disabled')
+    assert.equal(cls.decision.stateEffect, 'unschedulable')
+    assert.equal(cls.errorClass, 'permanent_ban')
+  }
+
+  const cf403 = classifyCodexFailure(
+    { ok: false, status: 403, error: '<!doctype html>Just a moment... Cloudflare' },
+    { now },
+  )
+  assert.equal(cf403.proxyEdgeForbidden, true)
+  assert.equal(cf403.scope, 'proxy')
+  assert.equal(cf403.decision.origin, 'transport')
+  assert.equal(cf403.decision.scope, 'unit')
+  assert.equal(cf403.decision.stateEffect, 'circuit')
+  assert.equal(cf403.errorClass, 'transport')
+
+  // §2.9: bare 401 must stay recoverable / non-unschedulable
+  const bare401 = classifyCodexFailure({ ok: false, status: 401, body: { error: { code: 'unauthorized' } } }, { now })
+  assert.equal(bare401.grantDead, false)
+  assert.equal(bare401.organizationDisabled, false)
+  assert.equal(bare401.failoverable, true)
+  assert.notEqual(bare401.decision.stateEffect, 'unschedulable')
+
+  const race401 = classifyCodexFailure({ ok: false, status: 401, body: { error: { code: 'invalid_grant' } } })
+  assert.equal(race401.grantDead, false)
+  assert.equal(race401.tokenExpired, true)
+  assert.equal(race401.decision.action, 'retry_same')
+  assert.equal(race401.decision.stateEffect, 'none')
+
+  // Transient 503 never sets unschedulable
+  const transient503 = classifyCodexFailure(
+    { ok: false, status: 503, body: { error: { code: 'overloaded' } } },
+    { now },
+  )
+  assert.equal(transient503.decision.stateEffect, 'none')
+  assert.equal(Boolean(transient503.unschedulable), false)
+
+  // Refusal stops without failover
+  const refusal = classifyCodexFailure(
+    { ok: false, status: 403, body: { error: { code: 'content_policy_violation' } } },
+    { now },
+  )
+  assert.equal(refusal.refusal, true)
+  assert.equal(refusal.failoverable, false)
+  assert.equal(refusal.decision.origin, 'client')
+})

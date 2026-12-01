@@ -55,6 +55,52 @@ export function decisionOrigin(policy = {}) {
   return ORIGIN_BY_SCOPE[policy.scope] || 'upstream'
 }
 
+export const GRANT_REVOKED_RE =
+  /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|oauth_invalid_grant|invalid_grant/i
+
+/** True when upstream text or error code reports an OAuth grant revocation. */
+export function isGrantRevokedText(text) {
+  return GRANT_REVOKED_RE.test(String(text || ''))
+}
+
+const VALID_STATE_EFFECTS = new Set([
+  'none',
+  'cooldown_key',
+  'cooldown_model',
+  'cooldown_account',
+  'circuit',
+  'unschedulable',
+])
+const UNSCHEDULABLE_DECISION_REASONS = new Set([
+  'oauth_revoked',
+  'oauth_invalid_grant',
+  'oauth_no_refresh',
+  'organization_disabled',
+  'account_missing',
+  'account_disabled',
+])
+
+export function decisionStateEffect(policy = {}) {
+  if (VALID_STATE_EFFECTS.has(policy.stateEffect)) return policy.stateEffect
+  if (
+    policy.unschedulable === true ||
+    policy.pauseSchedule === true ||
+    Boolean(policy.unschedulableReason) ||
+    UNSCHEDULABLE_DECISION_REASONS.has(policy.reason)
+  ) {
+    return 'unschedulable'
+  }
+  if (policy.circuit === true) return 'circuit'
+  if (policy.scope === 'key' && (policy.cooldownUntil != null || policy.action === 'continue-and-cooldown')) {
+    return 'cooldown_key'
+  }
+  if (policy.action === 'continue-and-cooldown' || policy.cooldownUntil != null) {
+    if (policy.scope === 'model') return 'cooldown_model'
+    return 'cooldown_account'
+  }
+  return 'none'
+}
+
 /** Stamp origin/scope/action without changing legacy failover fields. */
 export function attachFailureDecision(policy) {
   if (!policy || policy.decision) return policy
@@ -62,6 +108,7 @@ export function attachFailureDecision(policy) {
     origin: decisionOrigin(policy),
     scope: decisionScope(policy),
     action: decisionAction(policy),
+    stateEffect: decisionStateEffect(policy),
     cooldownUntilMs: policy.cooldownUntil ?? null,
     credentialRefreshNeeded: policy.reason === 'oauth_refresh_required',
   }

@@ -847,7 +847,7 @@ export function classify503Subcategory({
       rootCause: appendSafeDetail('Slot worker process exited unexpectedly', combinedMsg),
       source: 'local_slot_worker',
       scope: 'worker',
-      circuit: true,
+      circuit: false,
       retrySameAccount: false,
     }
   }
