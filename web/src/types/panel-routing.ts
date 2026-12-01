@@ -15,6 +15,15 @@ export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
 
 /**
+ * `routing.compatibility.tool_result_prune_cache_mib`。
+ * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
+ */
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = [16, 32, 64, 128] as const
+export type ToolResultPruneCacheMib =
+  (typeof TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS)[number]
+export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -120,6 +129,29 @@ export type RefusalDeviceBlock = {
   expires_at: string | null
 }
 
+export type SessionBlockCopyScenarioId =
+  | 'third_party_client'
+  | 'flagged_session'
+  | 'api_error_refusal'
+  | 'unable_to_respond'
+  | 'upstream_400'
+  | 'jev_session'
+
+export type SessionBlockCopyPresetId =
+  'commercial_warn' | 'gentle' | 'concise' | 'support' | 'bilingual'
+
+export type SessionBlockCopyPreset = {
+  id: SessionBlockCopyPresetId
+  label: string
+  description: string
+  messages: Record<SessionBlockCopyScenarioId, string>
+}
+
+export type SessionBlockCopyScenario = {
+  id: SessionBlockCopyScenarioId
+  label: string
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   blocked_tools: { name: string; message: string }[]
@@ -130,6 +162,8 @@ export type RiskAuditPolicy = {
   downgrade_model: string
   route_margin: number
   model_margin: number
+  commercial_400_notice_enabled?: boolean
+  commercial_400_preset?: SessionBlockCopyPresetId
 }
 
 export type RefusalSessionBlock = {
@@ -153,6 +187,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  session_block_copy_presets?: SessionBlockCopyPreset[]
+  session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
   items: RefusalGuardItem[]
   device_count: number

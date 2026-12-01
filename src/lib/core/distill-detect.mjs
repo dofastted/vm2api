@@ -26,10 +26,6 @@ export const HARD_DISTILL_PATTERNS = Object.freeze([])
 
 const DEFAULT_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../config/distill-rules.json')
 
-export function defaultDistillFile() {
-  return DEFAULT_FILE
-}
-
 function blankDistillRules() {
   return {
     enabled: true,
@@ -182,7 +178,7 @@ export function isOpenaiPlatformModel(inbound, body) {
   return platform.ok === true && platform.platform === 'openai'
 }
 
-export function extractStructure(inbound, body) {
+function extractStructure(inbound, body) {
   const src = body && typeof body === 'object' ? body : inbound || {}
   return {
     messages_count: messageCount(src),

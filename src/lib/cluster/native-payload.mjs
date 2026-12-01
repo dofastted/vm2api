@@ -5,7 +5,7 @@
  *
  *   kin-kernel   slot kernel (prebuilt; ships separately from the Linux payload)
  *   cli-node     wrap dataplane CLI (prebuilt)
- *   cc-node      cc dataplane CLI (prebuilt)
+ *   cc-node      optional legacy cc dataplane CLI (prebuilt; skipped when absent)
  *   kin-worker   OAuth command helper (Go, `GOOS=darwin GOARCH=arm64`)
  *
  * They are read from KIN_DARWIN_PAYLOAD_DIR, default <project>/payload/darwin-arm64.
@@ -20,7 +20,8 @@ import path from 'node:path'
 import { openSftp, runRemote, shellQuote, writeRemoteFile } from './remote-fs.mjs'
 import { ClusterError } from './ssh-link.mjs'
 
-export const NATIVE_PAYLOAD_FILES = Object.freeze(['kin-kernel', 'cli-node', 'cc-node', 'kin-worker'])
+export const NATIVE_PAYLOAD_FILES = Object.freeze(['kin-kernel', 'cli-node', 'kin-worker'])
+export const OPTIONAL_NATIVE_PAYLOAD_FILES = Object.freeze(['cc-node'])
 const COMPLETE_MARK = '.complete'
 const CPU_TYPE_ARM64 = 0x0100000c
 const FAT_MAGIC = 0xcafebabe
@@ -83,6 +84,21 @@ export function describeNativePayload(projectRoot) {
     files.push({ name, src })
     keyParts.push(`${src}\0${st.size}\0${st.mtimeMs}`)
   }
+  for (const name of OPTIONAL_NATIVE_PAYLOAD_FILES) {
+    const src = path.join(dir, name)
+    let st
+    try {
+      st = fs.statSync(src)
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue
+      throw new ClusterError(500, 'native_payload_missing', `缺少 darwin/arm64 产物 ${name}（${src}）`)
+    }
+    if (!st.isFile() || !isDarwinArm64MachO(readHead(src))) {
+      throw new ClusterError(500, 'native_payload_invalid', `${name} 不是 darwin/arm64 Mach-O：${src}`)
+    }
+    files.push({ name, src })
+    keyParts.push(`${src}\0${st.size}\0${st.mtimeMs}`)
+  }
   const key = keyParts.join('\n')
   const hit = digestCache.get(dir)
   if (hit?.key === key) return { dir, files, digest: hit.digest }
@@ -90,6 +106,15 @@ export function describeNativePayload(projectRoot) {
   const digest = hash.digest('hex').slice(0, 16)
   digestCache.set(dir, { key, digest })
   return { dir, files, digest }
+}
+
+/** Whether a validated payload includes an optional binary (e.g. legacy `cc-node`). */
+export function hasNativePayloadFile(projectRoot, name) {
+  try {
+    return describeNativePayload(projectRoot).files.some((entry) => entry.name === name)
+  } catch {
+    return false
+  }
 }
 
 /** Node-side directory of a payload digest. */

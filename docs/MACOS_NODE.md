@@ -4,8 +4,8 @@
 账号、调度和用量仍由现有 Linux 控制面管理。节点上不需要 Docker、OrbStack 或 Linux 虚拟机：每个槽位是
 SSH 用户的两个 launchd 服务（kernel 和 telemetry 边车）。
 
-> 前提：槽位里的 `kin-kernel`、`cli-node`、`cc-node` 需要 **darwin/arm64** 构建。目前发布物只有 linux/amd64，
-> 这三个文件要由维护者另外提供；`kin-worker` 可直接从本仓库交叉编译。产物不全时预检会报出缺哪个文件，槽位不会启动。
+> 前提：槽位里的 `kin-kernel`、`cli-node` 需要 **darwin/arm64** 构建（已退役的 `cc-node` 不再作为必填文件；若目录存在有效 Mach-O `cc-node` 仍会一并兼容携带）。目前发布物只有 linux/amd64，
+> 这两个文件要由维护者另外提供；`kin-worker` 可直接从本仓库交叉编译。必填产物不全时预检会报出缺哪个文件，槽位不会启动。
 
 ## 准备 Mac
 
@@ -22,8 +22,8 @@ SSH 用户的两个 launchd 服务（kernel 和 telemetry 边车）。
 payload/darwin-arm64/
   kin-kernel   # 维护者提供
   cli-node     # 维护者提供
-  cc-node      # 维护者提供
   kin-worker   # cd worker && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o ../payload/darwin-arm64/kin-worker ./cmd/kin-worker
+  # cc-node    # 已退役：不再必填；如保留旧版且为有效 Mach-O 会可选一并携带
 ```
 
 每个文件都必须是 arm64 Mach-O（单架构或含 arm64 的通用二进制），否则预检报 `native_payload_invalid`。
@@ -41,7 +41,7 @@ payload/darwin-arm64/
 | launchd | 存在 `gui/<uid>` 域（用户已登录） |
 | 槽位目录 | `~/.vm2api/vms` 可写（0700） |
 | 套接字 | `~/.vm2api/vms/<id>/run/kernel.sock` 不超过 macOS 的 103 字节上限 |
-| 产物 | darwin/arm64 四个文件齐全 |
+| 产物 | darwin/arm64 三个必填文件（`kin-kernel`、`cli-node`、`kin-worker`）齐全 |
 | 磁盘、内存、休眠 | 只提示 |
 
 不需要构建镜像。
@@ -49,7 +49,7 @@ payload/darwin-arm64/
 ## 节点上的布局
 
 ```
-~/.vm2api/native/<digest>/        kin-kernel、cli-node、cc-node、kin-worker（按内容哈希，多个槽共用）
+~/.vm2api/native/<digest>/        kin-kernel、cli-node、kin-worker（按内容哈希，多个槽共用；如有兼容 cc-node 会可选携带）
 ~/.vm2api/vms/<id>/cli-home       槽位进程的 HOME
 ~/.vm2api/vms/<id>/claude         CLAUDE_CONFIG_DIR（凭证、设置）
 ~/.vm2api/vms/<id>/run            kernel.json、worker.json、令牌、kernel/worker 套接字

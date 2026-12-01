@@ -93,6 +93,7 @@
   },
   "codex": {
     "enabled": true,
+    "skip_session_gate": false,
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
@@ -176,6 +177,8 @@
     "persona_park": false,
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
+    "preserve_pruned_tool_results": false,
+    "tool_result_prune_cache_mib": 32,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {

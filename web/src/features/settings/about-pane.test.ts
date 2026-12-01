@@ -78,4 +78,11 @@ describe('release check display', () => {
     expect(html).toContain('kin-worker / kin-egress')
     expect(html).not.toContain('Go 遥测')
   })
+
+  it('uses kernel sync copy instead of legacy wrap-cli wording while noting the compatible API route', () => {
+    const html = renderStatus({ needs_wrap_cli_sync: true })
+    expect(html).toContain('需要重装槽内 kernel')
+    expect(html).toContain('/api/panel/wrap-cli/sync')
+    expect(html).not.toContain('>wrap-cli/sync<')
+  })
 })

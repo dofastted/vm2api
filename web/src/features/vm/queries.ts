@@ -1,7 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
-  SetupTokenSession,
   TestModelsPayload,
   VmCreateOptions,
   VmCredentialResponse,
@@ -338,19 +337,6 @@ export function testModelsQueryOptions(vmId: string) {
       return api<TestModelsPayload>(`/api/panel/test-models${q}`)
     },
     enabled: !!vmId,
-  })
-}
-
-export function setupTokenSessionQueryOptions(id: string, enabled = true) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'setup-token-session'] as const,
-    queryFn: () =>
-      api<SetupTokenSession>(
-        `/api/panel/vms/${encodeURIComponent(id)}/oauth/setup-token-session`
-      ),
-    enabled: enabled && !!id,
-    staleTime: 10_000,
-    retry: false,
   })
 }
 

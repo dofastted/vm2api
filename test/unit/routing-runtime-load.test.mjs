@@ -5,11 +5,95 @@ import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
+import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
+import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 
 function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
 }
+
+test('Codex SessionGate config defaults off, normalizes files and rejects non-boolean patches', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-codex-gate-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'routing.json')
+  const routingConfig = { codex: { quota: {} } }
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: file,
+    routingConfig,
+  })
+  const present = (config) =>
+    buildRouting({ routingConfig: config, stickyRouter: { stats: () => ({}) } }).data.codex.skip_session_gate
+  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url)))
+  assert.equal(DEFAULT_CODEX_ROUTING.skip_session_gate, false)
+  assert.equal(shipped.codex.skip_session_gate, false)
+  assert.equal(present({}), false)
+  for (const value of [undefined, false, true, null, 'true', 'false', 0, 1, {}, []]) {
+    fs.writeFileSync(file, JSON.stringify({ codex: { quota: {}, skip_session_gate: value } }))
+    const loaded = runtime.loadRoutingConfig()
+    assert.equal(loaded.codex.skip_session_gate, value === true)
+    assert.equal(present({ codex: { skip_session_gate: value } }), value === true)
+    if (value === undefined || typeof value === 'boolean') continue
+    const before = fs.readFileSync(file, 'utf8')
+    await assert.rejects(runtime.persistRoutingPatch({ codex: { skip_session_gate: value } }), {
+      code: 'invalid_codex_skip_session_gate',
+    })
+    assert.deepEqual(routingConfig, { codex: { quota: {} } })
+    assert.equal(fs.readFileSync(file, 'utf8'), before)
+  }
+})
+
+test('Codex SessionGate config persists partial patches and reloads live', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-codex-gate-patch-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'routing.json')
+  const routingConfig = { codex: { user_agent: 'test-client' } }
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: file,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+  })
+  const result = {}
+  let patch
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 4096 } },
+    routingConfig,
+    stickyRouter: { stats: () => ({}) },
+    persistRoutingPatch: (body) => runtime.persistRoutingPatch(body),
+    readBody: async () => patch,
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, body) {
+      Object.assign(result, { status, body })
+    },
+  })
+  const url = new URL('http://localhost/api/panel/routing')
+  patch = { codex: { skip_session_gate: 'true' } }
+  await handlePanel({ method: 'PUT' }, {}, url)
+  assert.equal(result.status, 400)
+  assert.equal(result.body.error.code, 'invalid_codex_skip_session_gate')
+  for (const toggle of [true, false]) {
+    patch = { codex: { skip_session_gate: toggle } }
+    await handlePanel({ method: 'PUT' }, {}, url)
+    assert.equal(result.status, 200)
+    assert.equal(result.body.data.codex.skip_session_gate, toggle)
+    assert.equal(routingConfig.codex.skip_session_gate, toggle)
+    assert.equal(routingConfig.codex.user_agent, 'test-client')
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).codex.skip_session_gate, toggle)
+    assert.equal(runtime.loadRoutingConfig().codex.skip_session_gate, toggle)
+    await handlePanel({ method: 'GET' }, {}, url)
+    assert.equal(result.status, 200)
+    assert.equal(result.body.data.codex.skip_session_gate, toggle)
+    await runtime.persistRoutingPatch({ codex: { user_agent: 'test-client' } })
+    assert.equal(routingConfig.codex.skip_session_gate, toggle)
+  }
+})
 
 test('routing persistence rejects invalid bot URLs before applying other changes', async () => {
   const routingConfig = { sticky: { enabled: true } }

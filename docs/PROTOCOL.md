@@ -1,14 +1,14 @@
 # 协议行为
 
-对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。日期 2026-08-26。
+对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。v1.5 基线（CRAG `5.0.0`，`VERSION=1.5.006`）。
 
 进槽前的封控拦截不在本文，见 [RISK.md](RISK.md)。
 
 上游 hop 始终 `stream:true`。客户端 SSE 透传；非流或 `x-kin-delivery: verified` 则缓冲到 `message_stop` 再聚合。
 
-## CRAG Native V4 部署与协议边界
+## CRAG 原生部署与协议边界（v1.5 / CRAG 5.0.0）
 
-`dataplane: "crag"` 一律采用 native CRAG（当前标准为 **Native V4 Headless Bridge**，`transport: "headless_bridge"`，兼容接收 `"tui"` 别名）与官方 Claude；省略版本和已存的 `legacy` 也走 `crag-v2` 通道，不再安装 `cc-node` 或 `share/crag/kin-kernel`。`KIN_CRAG_V2_ROOT` 指向解压后的签名加密发布目录，必须包含 `encrypted: true` native manifest、完整 SHA-256 成员、架构匹配的 `crag-v2` 启动器、签名 `crag-v2.payload.enc`、发布公钥与官方 Claude（或 Custom OS 只读共享仓中经 `CRAG-OFFICIAL-CLAUDE-V1` 验签的 `claude`）；不接受旧 Node、明文 native 核心或未验签的独立部署变体。
+`dataplane: "crag"` 一律采用 native CRAG（v1.5 默认钉选 `5.0.0`，支持 V5.1 `native_shm` 与 **Native V4 Headless Bridge**，`transport: "headless_bridge"`，兼容接收 `"tui"` 别名）与官方 Claude；省略版本和已存的 `legacy` 也走 `crag-v2` 通道，已退役的 `cc-node` 与 `share/crag/kin-kernel` 不再用于标准安装流程。`KIN_CRAG_V2_ROOT` 指向解压后的签名加密发布目录，必须包含 `encrypted: true` native manifest、完整 SHA-256 成员、架构匹配的 `crag-v2` 启动器、签名 `crag-v2.payload.enc`、发布公钥与官方 Claude（或 Custom OS 只读共享仓中经 `CRAG-OFFICIAL-CLAUDE-V1` 验签的 `claude`）；不接受旧 Node、明文 native 核心或未验签的独立部署变体。
 
 物化后的 `.kin/kin-kernel` 直接 exec `.kin/crag-v2/crag-v2`，内嵌 Claude 位于 `.kin/crag-v2/claude-code-2.1.321/claude`（Custom OS KVM/Docker 槽复用只读共享仓 `/opt/kin/store/claude/current -> versions/2.1.321/claude`）；不复制 Node 或注入旧 CLI 版本。替换产物后沿用现有显式 idle-restart / `restart_crag` 热重载流程；写 `kernel.json` 本身不新增自动重启。判断 idle 必须计入 active、waiting-tool、queued 和实际 PID，不能把 runnable ceiling 与物理容量之差当作运行任务数。
 
@@ -35,11 +35,11 @@
   - 负责槽内许可验签、官方 `claude-code-2.1.321` Headless Bridge 桥接、`PromptSpec v1` 渲染与 Self-Probe、**唯一 `anthropic-beta` 合成真值源（`wire.rs`）**（覆盖 `/v1/messages` 与 `/v1/messages/count_tokens`，含 `inline-tools-2026-09-15`、顶层 `cache_control`、Haiku 5.5、`diagnostics`/`fast-mode`/`compact`/`prompt-caching-scope` 门控与防 `extra_betas` 污染）、工具续接已校验快照恢复与 `native_handoff_v1` / `provider_result_v2`。
   - CRAG **不做**跨轮次消息角色重排、不做第三方提示词搬迁或工具改名、不做账号池故障转移；对未通过 `protocol.rs` 硬约束的字段保持 fail-closed 400。
 
-### 历史 CRAG V4 载荷升级策略（`3.1.26`–`3.1.30` → `3.1.31`）
+### 历史 CRAG 载荷升级策略（V4 `3.1.26`–`3.1.30` → `3.1.31` / v1.5 `5.0.0`）
 
 - V3 历史基线（`<= 3.1.25`，对应 `vm2api <= v1.4.239`）运行官方 CLI 子进程，不受 V4 `409` 工具续接死锁与 `wire.rs` beta 缺陷影响。
 - V4 历史载荷 `payload-2026.11.28-crag-3.1.26`（`v1.4.240`–`v1.4.244`）、`3.1.27`（`v1.4.245`–`v1.4.249`）、`3.1.29`（`v1.4.250`–`v1.4.253`）与 `3.1.30`（`v1.4.254`–`v1.4.258`）在对应历史镜像的 `deploy/payload.json` 与 `CRAG_PINNED_RELEASES` 中均硬编码校验 `size + sha256 + manifestSha256`，因此**禁止覆写旧 tag 附件**。
-- 新版 [`payload-2026.11.28-crag-3.1.31`](https://github.com/dofastted/vm2api/releases/tag/payload-2026.11.28-crag-3.1.31) 采用**零密钥轮换**签名并向后兼容 `v1.4.240`–`v1.4.258`（缺省 `crag_prompt_spec` 时自动兼容旧 `crag_persona_preset`/`crag_prompt`）；任意 `v1.4.240+` 控制面可直接拉取 `payload-2026.11.28-crag-3.1.31` 替换槽位内核（或升级至 `v1.4.259+`）。
+- `payload-2026.11.28-crag-3.1.31` 及当前 v1.5 默认钉选的 [`payload-2026.12.01-crag-5.0.0`](https://github.com/dofastted/vm2api/releases/tag/payload-2026.12.01-crag-5.0.0) 均采用**零密钥轮换**签名并向后兼容存量授权（`crag-v2` `5.0.0` 支持 V5.1 `native_shm` 与授权 AAD 兼容桥）；控制面可直接按「内核」页锁定版本或 `deploy/install.sh crag-update` 替换槽位内核。
 
 
 ## 官方 Claude Code 判定
@@ -104,7 +104,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 |------|----------|
 | `official`（官方提示词） | 仅保留计费头与官方身份句（`You are Claude Code, Anthropic's official CLI for Claude.`）；核心提示词（`harness`）、行为指引（`guidance`）、环境注入（`env` 及子项）均默认关闭并可独立开关。 |
 | `official_full`（完整官方提示词） | 保持现有完整官方 CC 提示词逻辑（默认开启核心提示词与环境注入；行为指引及环境子项独立可控）。 |
-| `zero`（0注入） | 剔除全部官方系统提示词与官方身份句，将官方身份句写入计费头 `prompt_version`；原样保留调用方业务 `system[]` 与缓存断点，不向 `messages[0]` 迁移，不注入任何环境段。 |
+| `zero`（0注入） | 剔除全部官方系统提示词与官方身份句，将官方身份句写入计费头 `prompt_version`；原样保留调用方业务 `system[]` 与缓存断点，不注入任何环境段；官方流量不向 `messages[0]` 迁移。CRAG V4 headless bridge 上的第三方流量（无自定义 zero 模板）因上游会对 system 里的第三方 agent 提示词回 400，改为沿用其它档位的搬迁闸门，把 `system[]` 搬到首条 user 消息开头（`cache_control` 随块保留、`system` 清空）；自定义 zero 模板、旧 TUI worker、池显式 `zero_inject` / `override` / `passthrough` 不搬迁。 |
 | `custom`（自定义） | 由 `vm2api` 编译用户自定义模板块并统一下发到 `cli-node` 或 CRAG。 |
 
 官方 Claude Code 的 `agent_summary` 旁路只按当前完整摘要指令识别，使用独立执行会话, stickyKey 为空. 默认独占席位. 家族模式下, 有效根登记使摘要共享根席位并计入 m, 可与父请求并行执行. 根 VM 不可用时, 已验证的摘要用独立摘要 ID 在其他 VM 申请普通席位, 包括外形与短探测相同的单轮 Haiku 摘要. CRAG 的工具续接按工具 ID 认领，换 session ID 不会隔离继承的 `tool_result`：print 入核前，仅将已识别摘要的末条 user 消息中的工具结果展开为只读标签和原始内容块，保留正文、图片、错误标记、缓存断点及尾随 system 提示。历史工具调用/结果对与正常主请求保持原样；不靠匹配工具输出里的 `tool_result replayed` 文本触发清洗，不吞真实重放错误、不重发已消费结果。
@@ -120,7 +120,7 @@ Go worker JSON 透传，不必因人设重建 worker。
 
 ## DSH 工具结果裁剪与缓存
 
-`routing.compatibility.preserve_pruned_tool_results: true` 可为槽位推理开启 DSH 工具结果裁剪保护；缺省关闭，API 直连端点不启用。它不会修改客户端配置或路由粘性。
+`routing.compatibility.preserve_pruned_tool_results: true` 可为槽位推理开启 DSH 工具结果裁剪保护；缺省关闭，API 直连端点不启用。`routing.compatibility.tool_result_prune_cache_mib` 配置进程内缓存总上限（支持 `16` / `32` / `64` / `128` MiB，缺省 `32`），保存后热生效；面板在「设置 → 协议 → 工具调用历史」里可配。它不会修改客户端配置或路由粘性。
 
 `routing.compatibility.crag_drop_foreign_thinking` 让 CRAG print 在发出前丢掉不是本账号签发的 thinking 块，三态：
 
@@ -132,7 +132,7 @@ Go worker JSON 透传，不必因人设重建 worker。
 
 DSH 在压缩压力下会把旧工具结果改为前4096码点、固定middle-pruned标记和后1024码点。开启后，网关在同一认证密钥、严格的DSH `session-UUID`、模型和完整历史前缀内，仅恢复精确等于该裁剪结果的旧文本。必须有此前完整verified且未重试的请求作为原文基线；仅收到keepalive、取消、失败或不完整流不会提交原文。真正的历史编辑、删消息、工具参数变化及摘要替换不还原。
 
-原文只在进程内保存：TTL 1小时、总量16MiB、最多128会话、每会话2MiB、单工具文本256KiB，待确认快照也计入总预算。凭据和会话仅用于进程HMAC隔离，日志只记录 `hop_meta.tool_result_prune` 的恢复数量和原因，不增加正文日志。并发同会话、快照缺失、超预算或无法确认上下文空间时，整组保持调用方较短的原请求；不做部分还原。重启后从自然成功请求重新建立基线。
+原文只在进程内保存：TTL 1小时、总量默认 32 MiB（支持 16 / 32 / 64 / 128 MiB 可配）、最多128会话、每会话2MiB、单工具文本256KiB，待确认快照也计入总预算。凭据和会话仅用于进程HMAC隔离，日志只记录 `hop_meta.tool_result_prune` 的恢复数量和原因，不增加正文日志。并发同会话、快照缺失、超预算或无法确认上下文空间时，整组保持调用方较短的原请求；不做部分还原。重启后从自然成功请求重新建立基线。
 
 恢复在persona重渲染、额度风险估算和传输前完成。上下文检查使用上一次真实输入/输出、追加消息的UTF-8字节上界、输出预留和16K余量；新增图片、文档或其它无法可靠估价的内容时不恢复。该保护不能让真实摘要或新摘要后的上下文免于冷写，也不能保证上游缓存永不淘汰。
 
@@ -231,6 +231,8 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 ## Codex 模型与运行环境
 
+`routing.codex.skip_session_gate` 为布尔开关，缺省 `false`，可通过 `PUT /api/panel/routing` 局部保存（例如 `{"codex":{"skip_session_gate":true}}`），热生效；非布尔保存值返回 400，旧配置文件的非法值归一为 `false`。启用后，Codex Responses 及转换到 Responses 的兼容入口（Chat、Completions，以及已允许的跨协议入口）仅在请求 body 与内部会话均未携带 `previous_response_id` 时跳过 Rust SessionGate 的单会话 FIFO；任一处携带该字段仍串行。会话粘性选槽、出站 `outbound_session_id` 与缓存复用保持原样，席位计数、节点并发及子代理上限仍生效。独立搜索和图片入口不受此开关影响。
+
 Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.170.0`。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
 
 GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。6.2 两款尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
@@ -270,7 +272,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | `x-kin-debug` / `x-kin-log` | 单请求日志模式覆盖 |
 | `X-Request-ID` | 回写响应头 |
 
-Go worker 用 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage，与非流同一终态记账。
+槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`），与非流同一终态记账。
 
 ## Antigravity / Gemini 路由统一预准入与会话边界（V2）
 

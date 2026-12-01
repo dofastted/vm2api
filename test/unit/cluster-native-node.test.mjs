@@ -53,6 +53,7 @@ function fatWith(...cpuTypes) {
 function payloadDir(t, files = {}) {
   const dir = tmpDir('kin-darwin-payload-')
   for (const name of NATIVE_PAYLOAD_FILES) fs.writeFileSync(path.join(dir, name), files[name] ?? thinArm64(name))
+  if (files['cc-node'] !== undefined) fs.writeFileSync(path.join(dir, 'cc-node'), files['cc-node'])
   const previous = process.env.KIN_DARWIN_PAYLOAD_DIR
   process.env.KIN_DARWIN_PAYLOAD_DIR = dir
   t.after(() => {
@@ -89,7 +90,16 @@ test('native payload names the missing or foreign file and hashes content', (t) 
   assert.equal(describeNativePayload('/unused').digest, first.digest)
 
   fs.writeFileSync(path.join(dir, 'cli-node'), thinArm64('rebuilt with a different body'))
-  assert.notEqual(describeNativePayload('/unused').digest, first.digest)
+  const rebuiltDigest = describeNativePayload('/unused').digest
+  assert.notEqual(rebuiltDigest, first.digest)
+
+  fs.writeFileSync(path.join(dir, 'cc-node'), thinArm64('optional cc-node'))
+  const withCc = describeNativePayload('/unused')
+  assert.deepEqual(
+    withCc.files.map((f) => f.name),
+    [...NATIVE_PAYLOAD_FILES, 'cc-node'],
+  )
+  assert.notEqual(withCc.digest, rebuiltDigest)
 
   fs.writeFileSync(path.join(dir, 'cc-node'), Buffer.from('\x7fELF\x02\x01\x01\x00linux'))
   assert.throws(
@@ -100,6 +110,9 @@ test('native payload names the missing or foreign file and hashes content', (t) 
       return true
     },
   )
+  fs.rmSync(path.join(dir, 'cc-node'))
+  assert.equal(describeNativePayload('/unused').digest, rebuiltDigest)
+
   fs.rmSync(path.join(dir, 'kin-kernel'))
   assert.throws(
     () => describeNativePayload('/unused'),
@@ -216,7 +229,7 @@ function bindMac(t, { ready = true, root = '/Users/kin/.vm2api', projectRoot = '
 }
 
 test('a macOS node slot gets the native host: node paths, no Docker', (t) => {
-  payloadDir(t)
+  const dir = payloadDir(t)
   bindMac(t)
   const vm = { id: 'vm-07', node_id: 'node-mac' }
   assert.equal(nodePlatform('node-mac'), 'darwin')
@@ -227,7 +240,11 @@ test('a macOS node slot gets the native host: node paths, no Docker', (t) => {
   assert.equal(host.supports('codex'), false)
   const digest = describeNativePayload('/unused').digest
   assert.equal(host.bins.cli, `/Users/kin/.vm2api/native/${digest}/cli-node`)
-  assert.equal(host.bins.cc, `/Users/kin/.vm2api/native/${digest}/cc-node`)
+  assert.equal(host.bins.cc, `/Users/kin/.vm2api/native/${digest}/cli-node`)
+  fs.writeFileSync(path.join(dir, 'cc-node'), thinArm64('optional cc-node'))
+  const withCcDigest = describeNativePayload('/unused').digest
+  assert.equal(host.bins.cc, `/Users/kin/.vm2api/native/${withCcDigest}/cc-node`)
+  fs.rmSync(path.join(dir, 'cc-node'))
   assert.equal(host.slotPaths(vm).run, '/Users/kin/.vm2api/vms/vm-07/run')
   assert.throws(
     () => host.dockerApi(),

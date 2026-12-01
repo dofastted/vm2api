@@ -654,7 +654,7 @@ export function RefusalRecords({
                     </p>
                   ) : null}
                   <p className='text-xs text-muted-foreground tabular-nums'>
-                    {item.reason || 'upstream_refusal'}
+                    {formatBanReasonLabel(item.reason || 'upstream_refusal')}
                     {item.model ? ` · ${item.model}` : ''} · 命中{' '}
                     {item.hit_count} 次 · {fmtExpiresAt(item.last_seen_at)}
                   </p>

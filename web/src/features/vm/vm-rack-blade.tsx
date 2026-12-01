@@ -79,7 +79,7 @@ const TIER_VARS: Record<string, CSSProperties> = {
 
 /** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
-  /^(oauth_|no_credential$|credential_|organization_disabled$)/
+  /^(oauth_|no_credential$|credential_|organization_disabled$|account_missing$|account_disabled$)/
 
 /** 等级只占左沿一截色标与徽标，不再整卡染色——机架是一块底，等级是标签。 */
 export function tierStyle(vm: Vm): CSSProperties | undefined {

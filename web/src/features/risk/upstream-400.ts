@@ -40,9 +40,21 @@ export function upstream400CategoryLabel(category: string | null | undefined) {
   return UPSTREAM_400_CATEGORY_LABELS[category] || category
 }
 
+const UPSTREAM_REFUSAL_REASON_LABELS: Record<string, string> = {
+  'upstream:flagged_session': 'Flag Session · 上游已标记会话',
+  'upstream:api_error_refusal': 'API Error Refusal · 上游违规拒答',
+  'upstream:unable_to_respond': 'Unable to Respond · 上游策略违规',
+  'upstream:usage_policy': 'Usage Policy · 上游使用政策拒答',
+  'upstream:configured_policy': '自定义上游拒答短语',
+  upstream_refusal: '上游拒答封锁',
+}
+
 export function formatBanReasonLabel(reason: string | null | undefined) {
   const raw = String(reason || '').trim()
   if (!raw) return 'refusal_guard'
+  if (UPSTREAM_REFUSAL_REASON_LABELS[raw]) {
+    return `${UPSTREAM_REFUSAL_REASON_LABELS[raw]} (${raw})`
+  }
   if (raw === 'upstream_400') return '上游 400 · 其他请求错误 (upstream_400)'
   if (raw.startsWith('upstream_400:')) {
     const cat = raw.slice('upstream_400:'.length)

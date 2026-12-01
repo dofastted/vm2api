@@ -204,9 +204,11 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     end() {},
   }
   let leaseSeq = 0
+  const acquired = []
   const slotIds = ['gpt-a', 'gpt-b']
   const mockSchedulerRuntime = {
     async acquireNode(params) {
+      acquired.push(params)
       const excluded = new Set(params.excludeNodes || [])
       const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
       if (!picked) {
@@ -260,7 +262,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 for (const [name, body, headers, streamed] of [
@@ -603,6 +639,32 @@ test('Codex 401 revoked does not rotate or retry', async (t) => {
   assert.equal(fx.args.logBag.codex_access_rotated, undefined)
   // 两个槽都没碰 token 端点
   assert.equal(refreshCalls, 0)
+})
+
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
 })
 
 test('Codex 401 token-expired passes through when the rotation fails', async (t) => {

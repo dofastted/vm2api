@@ -1790,7 +1790,7 @@ export function makeWrapSample(projectRoot, { glibcFromDir = '' } = {}) {
   if (!check.ok) {
     return {
       ...check,
-      error: `${check.error}。单独制作需要 share/wrap-cli 已有 cli-node 和 cc-node；kernel 可从主机 kin-kernel 补。不要从正在跑 wrap 的槽原地覆盖。`,
+      error: `${check.error}。单独制作需要 share/wrap-cli 已有 cli-node（旧 cc 平面可选 cc-node）；kernel 可从主机 kin-kernel 补。不要从正在跑 wrap 的槽原地覆盖。`,
     }
   }
   fs.writeFileSync(

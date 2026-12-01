@@ -12,7 +12,7 @@
  *   node scripts/egress-maintenance.mjs reprovision --apply
  *   node scripts/egress-maintenance.mjs rollback --snapshot=DIR
  *
- *   --root=PATH   install directory (default /opt/kin-gateway)
+ *   --root=PATH   install directory (default /opt/vm2api; fallback /opt/kin-gateway if present)
  *   --force       act on an incomplete live set; see the refusal it bypasses
  *   --json        machine-readable output
  *
@@ -22,6 +22,7 @@
 import path from 'node:path'
 import { ProxyPool } from '../src/lib/vm/proxy-pool.mjs'
 import { listVms } from '../src/lib/vm/vm-registry.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 import { ensureProxyEgress, proxyEgressReady } from '../src/lib/vm/egress.mjs'
 import { reprovision } from '../src/lib/vm/egress-reprovision.mjs'
 import {
@@ -37,7 +38,7 @@ const action = argv.find((a) => !a.startsWith('-')) || 'verify'
 const flag = (name) => argv.includes(`--${name}`)
 const value = (name) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3)
 
-const projectRoot = value('root') || '/opt/kin-gateway'
+const projectRoot = resolveProjectRoot(value('root'))
 const dataDir = path.join(projectRoot, 'data')
 const apply = flag('apply')
 const force = flag('force')

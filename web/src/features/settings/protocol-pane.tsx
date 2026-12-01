@@ -2,12 +2,14 @@ import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
 } from '@/types/panel-routing'
 import {
   Brain,
   Check,
   Clock3,
   Database,
+  History,
   Scaling,
   ShieldCheck,
 } from 'lucide-react'
@@ -24,8 +26,10 @@ import {
   ccEntrypointFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 
@@ -69,6 +73,8 @@ export function ProtocolPane({
   const countTokens = compat.count_tokens === true
   const relay = detectProxiedOfficialCcFromCompat(compat)
   const cch = cchEnabledFromCompat(compat)
+  const preservePrunedTools = preservePrunedToolResultsFromCompat(compat)
+  const toolPruneCacheMib = toolResultPruneCacheMibFromCompat(compat)
   const blockedClients =
     compat.blocked_clients &&
     typeof compat.blocked_clients === 'object' &&
@@ -231,6 +237,54 @@ export function ProtocolPane({
           保存后作为新会话和自有缺省标记的
           TTL。已有会话锁定值不变，官方透传仍保留调用方断点及缺失 TTL。
         </p>
+      </PaneSection>
+      <PaneSection
+        icon={History}
+        title='工具调用历史'
+        desc='槽位推理下在控制面进程内缓存已验证的工具结果原文，避免 DSH 裁剪旧工具输出导致上游缓存失效。API 直连不启用，重启后从自然成功请求重新建立基线。'
+        aside={
+          <Badge variant={preservePrunedTools ? 'default' : 'secondary'}>
+            {preservePrunedTools ? `已开 · ${toolPruneCacheMib} MiB` : '已关'}
+          </Badge>
+        }
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='保护被裁剪的工具调用历史'
+            desc={
+              preservePrunedTools
+                ? '开：在同认证密钥、同 DSH 会话、同模型与完整历史前缀内，精确还原被 middle-pruned 裁剪的旧工具结果原文。'
+                : '已关：原样转发调用方裁剪后的工具结果历史，不写入进程内原文缓存。'
+            }
+          >
+            <Switch
+              checked={preservePrunedTools}
+              onCheckedChange={(on) =>
+                onCompatChange({ ...compat, preserve_pruned_tool_results: on })
+              }
+              aria-label='保护被裁剪的工具调用历史'
+            />
+          </SettingRow>
+          <SettingRow
+            label='历史缓存上限'
+            desc='控制面进程内保存工具调用历史原文的总内存预算（默认 32 MiB；单会话上限 2 MiB，单工具文本 256 KiB，TTL 1 小时）。保存后热生效，无需重启控制面。'
+          >
+            <ChipGroup
+              label='历史缓存上限'
+              value={String(toolPruneCacheMib)}
+              options={TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.map((mib) => [
+                String(mib),
+                `${mib} MiB`,
+              ])}
+              onChange={(value) =>
+                onCompatChange({
+                  ...compat,
+                  tool_result_prune_cache_mib: Number(value),
+                })
+              }
+            />
+          </SettingRow>
+        </div>
       </PaneSection>
       <PaneSection
         icon={Database}

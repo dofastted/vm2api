@@ -52,21 +52,6 @@ function deadCmp(a: Vm, b: Vm): number {
     .localeCompare(String(b.name || b.id || '').toLowerCase())
 }
 
-/**
- * 按状态优先级排序，同级内按名称（无效凭证组例外，见 `deadCmp`）。
- * 默认顺序让运维先看到还能用的槽位，坏的沉到底部。
- */
-export function sortVmsByStatus(vms: Vm[]): Vm[] {
-  return vms.slice().sort((a, b) => {
-    const d = statusRank(a) - statusRank(b)
-    if (d) return d
-    if (vmCredDead(a) && vmCredDead(b)) return deadCmp(a, b)
-    return String(a.name || a.id || '')
-      .toLowerCase()
-      .localeCompare(String(b.name || b.id || '').toLowerCase())
-  })
-}
-
 export function sortVms(
   vms: Vm[],
   key: VmSortKey,

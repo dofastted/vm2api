@@ -1406,8 +1406,8 @@ const PLAIN_TEXT_EXTENSIONS = new Set([
   'tex',
 ])
 
-const BASE64_GRAMMAR_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
-const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
+const INLINE_TEXT_BASE64_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true })
 
 export function normalizeMediaMimeType(rawMime) {
   return normalizeGeminiMediaMime(rawMime)
@@ -1440,65 +1440,83 @@ export function inferPlainTextMimeFromFilename(filename) {
   return PLAIN_TEXT_EXTENSIONS.has(ext) ? 'text/plain' : ''
 }
 
-export function decodeInlinePlainTextBase64(rawData) {
+/**
+ * Strictly decode an inline base64 payload when `mimeType` is omitted (caller-verified)
+ * or is a plain-text MIME. Enforces base64 grammar, pre-decode byte ceiling (anti-OOM),
+ * and fatal UTF-8 validation.
+ */
+export function decodeInlinePlainTextBase64(
+  rawData,
+  mimeType = undefined,
+  { maxBytes = MAX_INLINE_TEXT_DECODE_BYTES } = {},
+) {
+  const mime = mimeType === undefined ? '' : normalizeMediaMimeType(mimeType)
+  if (mimeType !== undefined && !isInlinePlainTextMime(mime)) {
+    return { ok: false, reason: 'unsupported_mime', mime }
+  }
   if (typeof rawData !== 'string') {
-    return { ok: false, reason: 'invalid_media', message: 'Inline text media data must be a base64 string.' }
+    return { ok: false, reason: 'invalid_base64', mime }
   }
-  const compact = rawData.replace(/\s+/g, '')
-  if (!compact) return { ok: true, text: '' }
-  if (compact.length % 4 === 1 || !BASE64_GRAMMAR_RE.test(compact)) {
-    return { ok: false, reason: 'invalid_media', message: 'Invalid base64 encoding in inline text payload.' }
+  if (rawData === '') {
+    return { ok: true, text: '', mime, bytes: 0 }
   }
-  const std = compact.replace(/-/g, '+').replace(/_/g, '/')
-  const padLen = (4 - (std.length % 4)) % 4
-  const padded = padLen ? std + '='.repeat(padLen) : std
-  const paddingChars = padded.endsWith('==') ? 2 : padded.endsWith('=') ? 1 : 0
-  const estimatedBytes = Math.floor((padded.length * 3) / 4) - paddingChars
-  if (estimatedBytes > MAX_INLINE_TEXT_DECODE_BYTES) {
-    return {
-      ok: false,
-      reason: 'inline_text_too_large',
-      message: `Inline text media exceeds ${MAX_INLINE_TEXT_DECODE_BYTES} bytes (${estimatedBytes} bytes).`,
-    }
+  const clean = rawData.replace(/\s+/g, '')
+  if (
+    !clean ||
+    clean.length < 2 ||
+    clean.length % 4 === 1 ||
+    !INLINE_TEXT_BASE64_RE.test(clean) ||
+    (/[+/]/.test(clean) && /[-_]/.test(clean))
+  ) {
+    return { ok: false, reason: 'invalid_base64', mime }
   }
-  const buf = Buffer.from(padded, 'base64')
-  if (buf.length > MAX_INLINE_TEXT_DECODE_BYTES) {
-    return {
-      ok: false,
-      reason: 'inline_text_too_large',
-      message: `Inline text media exceeds ${MAX_INLINE_TEXT_DECODE_BYTES} bytes (${buf.length} bytes).`,
-    }
+  const normalized = clean.includes('-') || clean.includes('_') ? clean.replace(/-/g, '+').replace(/_/g, '/') : clean
+  const padLen = (4 - (normalized.length % 4)) % 4
+  const padded = padLen ? normalized + '='.repeat(padLen) : normalized
+  const paddingLen = padded.endsWith('==') ? 2 : padded.endsWith('=') ? 1 : 0
+  const estimatedBytes = Math.floor((padded.length * 3) / 4) - paddingLen
+  if (estimatedBytes > maxBytes) {
+    return { ok: false, reason: 'too_large', mime, maxBytes, actualBytes: estimatedBytes }
+  }
+  let buf
+  try {
+    buf = Buffer.from(padded, 'base64')
+  } catch {
+    return { ok: false, reason: 'invalid_base64', mime }
+  }
+  if (buf.byteLength > maxBytes) {
+    return { ok: false, reason: 'too_large', mime, maxBytes, actualBytes: buf.byteLength }
   }
   try {
-    return { ok: true, text: FATAL_UTF8_DECODER.decode(buf) }
+    const text = UTF8_FATAL_DECODER.decode(buf)
+    return { ok: true, text, mime, bytes: buf.byteLength }
   } catch {
-    return { ok: false, reason: 'invalid_media', message: 'Inline text media payload is not valid UTF-8.' }
+    return { ok: false, reason: 'invalid_utf8', mime }
   }
 }
 
 export function decodeInlineTextDataUri(rawUrl, fallbackMime = '', filename = '') {
   if (typeof rawUrl !== 'string' || !rawUrl) return null
   const trimmed = rawUrl.trim()
-  const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(trimmed)
+  const m = /^data:([^,]*?)(;base64)?,([\s\S]*)$/i.exec(trimmed)
   if (m) {
     const mime = m[1] || fallbackMime || inferPlainTextMimeFromFilename(filename)
     if (!isInlinePlainTextMime(mime)) return null
     if (m[2]) {
-      const res = decodeInlinePlainTextBase64(m[3])
-      return res.ok ? res.text : null
+      const decoded = decodeInlinePlainTextBase64(m[3], mime)
+      return decoded.ok ? decoded.text : null
     }
     try {
-      const decoded = decodeURIComponent(m[3])
-      if (Buffer.byteLength(decoded, 'utf8') > MAX_INLINE_TEXT_DECODE_BYTES) return null
-      return decoded
+      const text = decodeURIComponent(m[3])
+      return Buffer.byteLength(text, 'utf8') <= MAX_INLINE_TEXT_DECODE_BYTES ? text : null
     } catch {
       return null
     }
   }
   const effectiveMime = fallbackMime || inferPlainTextMimeFromFilename(filename)
   if (isInlinePlainTextMime(effectiveMime) && !/^(?:https?|gs|file|s3):/i.test(trimmed)) {
-    const res = decodeInlinePlainTextBase64(trimmed)
-    return res.ok ? res.text : null
+    const decoded = decodeInlinePlainTextBase64(trimmed, effectiveMime)
+    return decoded.ok ? decoded.text : null
   }
   return null
 }
@@ -4315,7 +4333,7 @@ export function canonicalizeInboundForAntigravity(
           const mime = rawInline.mimeType ?? rawInline.mime_type ?? ''
           const b64 = rawInline.data
           if (typeof b64 === 'string' && isInlinePlainTextMime(mime)) {
-            const dec = decodeInlinePlainTextBase64(b64)
+            const dec = decodeInlinePlainTextBase64(b64, mime)
             if (dec.ok) {
               turnChanged = true
               nextParts.push({ text: formatTurnText(dec.text || '.') })

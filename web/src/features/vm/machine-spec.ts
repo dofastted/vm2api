@@ -13,8 +13,6 @@ import {
   isCragDebian13Kernel,
 } from '@/features/vm/create-options'
 
-export const VM_PLATFORM_OPTIONS = ['anthropic', 'openai'] as const
-export const VM_DATAPLANE_OPTIONS = ['wrap', 'crag'] as const
 export const VM_KERNEL_OPTIONS = KERNELS.map((k) => k.id)
 export const VM_REGION_OPTIONS = VM_REGIONS.map(([id]) => id)
 export const VM_LOCALE_OPTIONS = VM_LOCALES.map(([id]) => id)

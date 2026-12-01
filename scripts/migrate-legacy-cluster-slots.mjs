@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 /**
- * Migrate legacy cluster slot containers to the persistent Go-service mount.
+ * Migrate legacy cluster slot containers to the persistent `/opt/kin-live` mount
+ * via `runFleetUpdate(..., { action: 'telemetry' })`.
  * This never rebuilds a VM: the old container is renamed and retained as a
  * stopped rollback copy, while the replacement reuses its image and settings.
  */

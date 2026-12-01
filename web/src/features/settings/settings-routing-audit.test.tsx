@@ -88,6 +88,8 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
+    expect(compat.preserve_pruned_tool_results).toBe(false)
+    expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
 
   it('does not call inheritProtocolOnSlots from SettingsPage source', () => {
