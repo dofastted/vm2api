@@ -405,6 +405,80 @@ test('fingerprint ignores stream and max_tokens, includes model', () => {
   assert.notEqual(a, c)
 })
 
+test('Gemini native contents, systemInstruction, and inline/file attachments produce distinct non-empty fingerprints', () => {
+  const reqA = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: { parts: [{ text: 'Follow safety rules.' }] },
+    contents: [{ role: 'user', parts: [{ text: 'Explain how a mutex lock works.' }] }],
+  }
+  const reqASame = {
+    model: 'gemini-2.5-pro',
+    system_instruction: { parts: [{ text: 'Follow safety rules.' }] },
+    contents: [{ role: 'user', parts: [{ text: 'Explain   how a mutex lock works.' }] }],
+    generationConfig: { maxOutputTokens: 256 },
+  }
+  const reqB = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: { parts: [{ text: 'Follow safety rules.' }] },
+    contents: [{ role: 'user', parts: [{ text: 'Write a short poem about rain.' }] }],
+  }
+  const reqDiffSystem = {
+    model: 'gemini-2.5-pro',
+    systemInstruction: { parts: [{ text: 'Different system policy.' }] },
+    contents: [{ role: 'user', parts: [{ text: 'Explain how a mutex lock works.' }] }],
+  }
+  const reqImg1 = {
+    model: 'gemini-2.5-pro',
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: 'Describe this image' }, { inlineData: { mimeType: 'image/png', data: 'AAAA' } }],
+      },
+    ],
+  }
+  const reqImg2 = {
+    model: 'gemini-2.5-pro',
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: 'Describe this image' }, { inlineData: { mimeType: 'image/png', data: 'BBBB' } }],
+      },
+    ],
+  }
+  const reqFile1 = {
+    model: 'gemini-2.5-pro',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: 'Summarize file' },
+          { fileData: { mimeType: 'application/pdf', fileUri: 'gs://bucket/a.pdf' } },
+        ],
+      },
+    ],
+  }
+  const reqFile2 = {
+    model: 'gemini-2.5-pro',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: 'Summarize file' },
+          { fileData: { mimeType: 'application/pdf', fileUri: 'gs://bucket/b.pdf' } },
+        ],
+      },
+    ],
+  }
+  const emptyGemini = refusalFingerprint({ model: 'gemini-2.5-pro' })
+  assert.equal(refusalFingerprint(reqA), refusalFingerprint(reqASame))
+  assert.notEqual(refusalFingerprint(reqA), refusalFingerprint(reqB))
+  assert.notEqual(refusalFingerprint(reqA), emptyGemini)
+  assert.notEqual(refusalFingerprint(reqB), emptyGemini)
+  assert.notEqual(refusalFingerprint(reqA), refusalFingerprint(reqDiffSystem))
+  assert.notEqual(refusalFingerprint(reqImg1), refusalFingerprint(reqImg2))
+  assert.notEqual(refusalFingerprint(reqFile1), refusalFingerprint(reqFile2))
+})
+
 test('a refusal for one attachment does not match a different file on the same prompt', () => {
   const request = (data) =>
     body([

@@ -324,6 +324,81 @@ export function blockedRiskTool(inbound, body, rules = []) {
 
 const ATTACHMENT_TYPES = new Set(['document', 'file', 'input_file', 'image', 'image_url', 'input_image', 'input_audio'])
 
+function geminiTargetOf(source) {
+  if (!source || typeof source !== 'object') return null
+  if (
+    source.contents !== undefined ||
+    source.systemInstruction !== undefined ||
+    source.system_instruction !== undefined
+  ) {
+    return source
+  }
+  const nested = source.request
+  if (
+    nested &&
+    typeof nested === 'object' &&
+    (nested.contents !== undefined || nested.systemInstruction !== undefined || nested.system_instruction !== undefined)
+  ) {
+    return nested
+  }
+  return null
+}
+
+function geminiPartsText(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(geminiPartsText).filter(Boolean).join('\n')
+  if (!value || typeof value !== 'object') return ''
+  if (value.functionResponse || value.function_response) return ''
+  if (typeof value.text === 'string') return value.text
+  if (Array.isArray(value.parts)) return geminiPartsText(value.parts)
+  return ''
+}
+
+function geminiPromptParts(source) {
+  const target = geminiTargetOf(source)
+  if (!target) return { systems: [], users: [] }
+  const systems = []
+  const users = []
+  for (const sys of [target.systemInstruction, target.system_instruction]) {
+    const text = geminiPartsText(sys)
+    if (text) systems.push(text)
+  }
+  const rawContents = target.contents
+  if (typeof rawContents === 'string') {
+    if (rawContents) users.push(rawContents)
+  } else if (Array.isArray(rawContents)) {
+    for (const item of rawContents) {
+      if (typeof item === 'string') {
+        if (item) users.push(item)
+        continue
+      }
+      if (!item || typeof item !== 'object') continue
+      const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+      if (role === 'system' || role === 'developer') {
+        const text = geminiPartsText(item)
+        if (text) systems.push(text)
+        continue
+      }
+      if (role && role !== 'user') continue
+      const text = geminiPartsText(item)
+      if (text) users.push(text)
+    }
+  }
+  return { systems, users }
+}
+
+function geminiPromptText(inbound, body) {
+  const sources = body && body !== inbound ? [inbound, body] : [inbound]
+  const systems = []
+  const users = []
+  for (const source of sources) {
+    const part = geminiPromptParts(source)
+    systems.push(...part.systems)
+    users.push(...part.users)
+  }
+  return [...systems, ...users].join('\n')
+}
+
 function* refusalAttachments(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
   const input = Array.isArray(body?.input) ? body.input : []
@@ -339,17 +414,35 @@ function* refusalAttachments(body) {
     if (!Array.isArray(node.content)) continue
     for (let index = node.content.length - 1; index >= 0; index--) pending.push(node.content[index])
   }
+  const gemini = geminiTargetOf(body)
+  if (Array.isArray(gemini?.contents)) {
+    for (const item of gemini.contents) {
+      if (!item || typeof item !== 'object') continue
+      const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+      if (role && role !== 'user') continue
+      if (!Array.isArray(item.parts)) continue
+      for (const part of item.parts) {
+        if (!part || typeof part !== 'object') continue
+        if (part.inlineData || part.inline_data || part.fileData || part.file_data) {
+          yield part
+        }
+      }
+    }
+  }
 }
 
 export function refusalFingerprint(body = {}, inbound = body) {
   const prompt = extractPrompt(inbound, body)
+  const geminiPrompt = geminiPromptText(inbound, body)
   const model = String(body?.model || inbound?.model || '')
     .trim()
     .toLowerCase()
   const bodyTools = toolNamesOf(body)
   const payload = {
     model,
-    prompt: normalizeText([prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : ''].join('\n')),
+    prompt: normalizeText(
+      [prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : '', geminiPrompt].join('\n'),
+    ),
     tools: bodyTools.length ? bodyTools : toolNamesOf(inbound),
   }
   const attachments = [...refusalAttachments(inbound ?? body)].map((item) =>
