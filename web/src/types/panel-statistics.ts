@@ -90,7 +90,7 @@ export type LeaderboardEntry = {
   cacheCreationTokens: number
   cacheCreation5mTokens: number
   cacheCreation1hTokens: number
-  /** cache_read / (input + cache_read)，0-1。 */
+  /** cache_read / (input + cache_read + cache_creation)，0-1。 */
   cacheHitRate: number
   /** 官方标准价。 */
   totalCost: number
