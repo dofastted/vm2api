@@ -32,12 +32,6 @@ vi.mock('./vm-actions-context', () => ({ useVmActions: () => ({}) }))
 vi.mock('./vm-action-menu', () => ({ VmActionMenu: () => null }))
 vi.mock('./vm-owner-line', () => ({ VmRentedMark: () => null }))
 vi.mock('./vm-perms', () => ({ useVmPerms: () => ({ admin: false }) }))
-vi.mock('./use-vm-column-order', () => ({
-  useVmColumnOrder: () => ({
-    order: ['vm', 'sched', 'status'],
-    isDefault: true,
-  }),
-}))
 vi.mock('@/components/ui/dialog', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/ui/dialog')>()),
   DialogContent: ({ children }: { children: ReactNode }) => <>{children}</>,

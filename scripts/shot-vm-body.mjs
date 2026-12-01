@@ -11,7 +11,8 @@
  *   then the same KIN agent + slot Environment blocks (text + cache kept)
  *
  * Headers / thinking / session / tools / cache stay from prepareOutboundEnvelope.
- * Production /v1 rewrite is not changed. Go worker JSON-passthroughs the body.
+ * Production /v1 rewrite is not changed. Transport forwards the body via the
+ * slot cli-hop / CRAG kernel path (go-worker-client is a historical module name).
  *
  *   node scripts/shot-vm-body.mjs --vm vm-13 --dump
  *   node scripts/shot-vm-body.mjs --vm vm-13 --dump --system "调用方 system"
