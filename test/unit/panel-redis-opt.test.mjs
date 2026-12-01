@@ -1035,6 +1035,71 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     assert.equal(getDistill.statusCode, 200)
     assert.ok(getDistill.body.data.needles.includes('panel-ssot-needle-01'))
     assert.ok(panelCfg.distill?.needles?.includes('panel-ssot-needle-01'))
+
+    // 10. GET /api/panel/refusal-guards uses DashboardCache SWR ('panel', 10s/30s) + ETag/304 + refresh=1 bypass + mutation invalidation
+    const rgSwrCalls = []
+    let rgLoaderRuns = 0
+    const origRgSwr = dashCache.getOrSetSWR.bind(dashCache)
+    dashCache.getOrSetSWR = (ns, key, loader, opts) => {
+      if (key?.ep === 'refusal-guards') {
+        rgSwrCalls.push({ ns, opts })
+        return origRgSwr(
+          ns,
+          key,
+          async () => {
+            rgLoaderRuns += 1
+            return loader()
+          },
+          opts,
+        )
+      }
+      return origRgSwr(ns, key, loader, opts)
+    }
+    try {
+      const rg1 = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rg1.statusCode, 200)
+      assert.equal(rg1.body.ok, true)
+      assert.equal(rgLoaderRuns, 1)
+      assert.equal(rgSwrCalls.length, 1)
+      assert.equal(rgSwrCalls[0].ns, 'panel')
+      assert.equal(rgSwrCalls[0].opts.freshTtlMs, 10_000)
+      assert.equal(rgSwrCalls[0].opts.ttlMs, 30_000)
+      assert.ok(rg1.getHeader('etag'))
+
+      const rg304 = await call('GET', '/api/panel/refusal-guards', {
+        auth: adminAuth,
+        headers: { 'if-none-match': rg1.getHeader('etag') },
+      })
+      assert.equal(rg304.statusCode, 304)
+      assert.equal(rgLoaderRuns, 1, 'second refusal-guards call within fresh window must hit SWR cache')
+
+      // Direct DB update is still masked by SWR until ?refresh=1 bypasses it
+      new SettingsRepo(db).set('refusal_similarity', 85)
+      const rgCached = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rgCached.statusCode, 200)
+      assert.equal(rgCached.body.data.similarity, 90)
+      assert.equal(rgLoaderRuns, 1)
+
+      const rgBypass = await call('GET', '/api/panel/refusal-guards?refresh=1', { auth: adminAuth })
+      assert.equal(rgBypass.statusCode, 200)
+      assert.equal(rgBypass.body.data.similarity, 85)
+      assert.equal(rgLoaderRuns, 2, 'refresh=1 must bypass refusal-guards SWR cache and entity setting cache')
+
+      // PUT mutation invalidates panel namespace and returns fresh snapshot immediately
+      const putRg = await call('PUT', '/api/panel/refusal-guards', {
+        auth: adminAuth,
+        body: { similarity: 95 },
+      })
+      assert.equal(putRg.statusCode, 200)
+      assert.equal(putRg.body.data.similarity, 95)
+
+      const rgAfterPut = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rgAfterPut.statusCode, 200)
+      assert.equal(rgAfterPut.body.data.similarity, 95)
+      assert.equal(rgLoaderRuns, 3, 'PUT /api/panel/refusal-guards must invalidate panel SWR cache')
+    } finally {
+      dashCache.getOrSetSWR = origRgSwr
+    }
   } finally {
     closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })

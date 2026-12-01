@@ -663,7 +663,7 @@ test('aligned windows keep boundary, sign, unpriced and Fable rules per row', ()
   }
 })
 
-test('protocolEntryStats uses a single SQL scan, derives keywords in memory, and matches protocolEntryStatsAsync', async () => {
+test('protocolEntryStats uses a single SQL scan without keywords and matches protocolEntryStatsAsync', async () => {
   const { dir, db, repo } = freshDb()
   try {
     const since = '2026-11-20T00:00:00.000Z'
@@ -753,7 +753,7 @@ test('protocolEntryStats uses a single SQL scan, derives keywords in memory, and
         error_message: '请求被协议拦截: beta',
         intercept: gateVerdict({ kind: 'block', by: 'distill', keyword: 'beta' }),
       },
-      // Blocked row with empty error_message — counted in blocked/blocks, skipped in keywords
+      // Blocked row with empty error_message — counted in blocked/blocks
       {
         created_at: '2026-11-20T01:23:00.000Z',
         path: '/v1/messages',
@@ -794,10 +794,7 @@ test('protocolEntryStats uses a single SQL scan, derives keywords in memory, and
     assert.equal(syncStats.blocked, 4)
     assert.equal(syncStats.passed, 3)
     assert.equal(syncStats.upstreamRefusals, 1)
-    assert.deepEqual(syncStats.keywords, [
-      { keyword: 'alpha', count: 2 },
-      { keyword: 'beta', count: 1 },
-    ])
+    assert.equal(Object.hasOwn(syncStats, 'keywords'), false, 'dead keywords field must not be emitted')
     assert.deepEqual(syncStats.routes, [{ kind: 'pool', target: 'pool_alpha', count: 1 }])
     assert.equal(
       syncStats.blocks.reduce((sum, r) => sum + r.count, 0),

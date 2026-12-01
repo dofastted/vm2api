@@ -38,10 +38,10 @@ import {
 } from '../core/distill-detect.mjs'
 import {
   applyRefusalGuardPatch,
-  refusalGuardPolicy,
   SESSION_BLOCK_COPY_PRESETS,
   SESSION_BLOCK_COPY_SCENARIOS,
 } from '../core/refusal-guard.mjs'
+import { readRuntimeRefusalPolicyAsync } from '../protocol/unified-pre-dispatch.mjs'
 import {
   applyJevPatch,
   buildScopeInventory,
@@ -1361,22 +1361,32 @@ export function createPanelHandler(ctx) {
     return cfg.distill
   }
 
-  function refusalGuardSnapshot() {
-    const settings = new SettingsRepo()
-    const repo = new RefusalGuardsRepo()
-    const devices = new RefusalDeviceBlocksRepo()
-    const sessions = new RefusalSessionBlocksRepo()
-    const read = (key, fallback) => settings.get(key, fallback)
+  async function refusalGuardSnapshotAsync({ bypassSettings = false } = {}) {
+    const db = resolvePanelDb()
+    const repo = new RefusalGuardsRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const nowIso = new Date().toISOString()
+    const policyOpts = bypassSettings ? { db, cache: { client: { enabled: false } } } : { db }
+    const [policy, count, items, deviceCount, deviceList, sessionCount, sessionList] = await Promise.all([
+      readRuntimeRefusalPolicyAsync(null, policyOpts),
+      repo.countAsync(nowIso),
+      repo.listAsync(200, nowIso),
+      devices.countAsync(nowIso),
+      devices.listAsync(200, nowIso),
+      sessions.countAsync(),
+      sessions.listAsync(200),
+    ])
     return {
-      ...refusalGuardPolicy(read),
+      ...policy,
       session_block_copy_presets: SESSION_BLOCK_COPY_PRESETS,
       session_block_copy_scenarios: SESSION_BLOCK_COPY_SCENARIOS,
-      count: repo.count(),
-      items: repo.list(),
-      device_count: devices.count(),
-      devices: devices.list(),
-      session_count: sessions.count(),
-      sessions: sessions.list(),
+      count,
+      items,
+      device_count: deviceCount,
+      devices: deviceList,
+      session_count: sessionCount,
+      sessions: sessionList,
     }
   }
 
@@ -8623,7 +8633,22 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(cfg.distill))
       }
       if (req.method === 'GET' && p === '/api/panel/refusal-guards') {
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const load = async () => panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: bypass }))
+        let dashboard = null
+        try {
+          dashboard = getCacheRuntime()?.dashboard || null
+        } catch {}
+        const payload =
+          dashboard && typeof dashboard.getOrSetSWR === 'function'
+            ? await dashboard.getOrSetSWR(
+                'panel',
+                { ep: 'refusal-guards', scope: cacheScopeOf(resolvePanelDb()) },
+                load,
+                { freshTtlMs: 10_000, ttlMs: 30_000, bypass },
+              )
+            : await load()
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'PUT' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8638,7 +8663,7 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/refusal-guards\/[0-9a-f]{64}$/i.test(p)) {
         const fp = p.split('/').pop()
@@ -8649,7 +8674,7 @@ export function createPanelHandler(ctx) {
             error: { type: 'not_found_error', code: 'refusal_guard_not_found', message: '指纹不存在' },
           })
         }
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-guards') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8664,7 +8689,7 @@ export function createPanelHandler(ctx) {
           })
         }
         new RefusalGuardsRepo().clear()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-session-blocks') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8680,7 +8705,7 @@ export function createPanelHandler(ctx) {
               error: { type: 'not_found_error', code: 'refusal_session_not_found', message: '会话不存在' },
             })
           }
-          return json(res, 200, panel.ok(refusalGuardSnapshot()))
+          return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
           return json(res, 400, {
@@ -8694,7 +8719,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         devicesRepo.clearSessions()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-device-blocks') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
@@ -8716,7 +8741,7 @@ export function createPanelHandler(ctx) {
           if (existing?.subject_kind === 'session' && existing.session_id) {
             sessionsRepo.remove(existing.session_id)
           }
-          return json(res, 200, panel.ok(refusalGuardSnapshot()))
+          return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
           return json(res, 400, {
@@ -8730,7 +8755,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         sessionsRepo.clear()
-        return json(res, 200, panel.ok(refusalGuardSnapshot()))
+        return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'GET' && p === '/api/panel/protocol-entry') {
         const bypass = url.searchParams.get('refresh') === '1'

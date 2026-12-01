@@ -116,8 +116,30 @@ export class RefusalSessionBlocksRepo {
     return this._list.all(n).map(rowToRec)
   }
 
+  async listAsync(limit = 200) {
+    const n = Math.min(500, Math.max(1, Number(limit) || 200))
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        'SELECT * FROM refusal_session_blocks ORDER BY last_seen_at DESC, session_id LIMIT $1',
+        [n],
+      )
+      return (res?.rows || []).map(rowToRec)
+    }
+    return this.list(n)
+  }
+
   count() {
     return Number(this._count.get()?.n) || 0
+  }
+
+  async countAsync() {
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query('SELECT COUNT(*) AS n FROM refusal_session_blocks')
+      return Number(res?.rows?.[0]?.n) || 0
+    }
+    return this.count()
   }
 
   remove(sessionId) {

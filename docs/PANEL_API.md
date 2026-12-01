@@ -452,28 +452,29 @@ Claude `routing.quota` 的 5h/7d 闸分三段（`critical_band` 默认 0.05，`g
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET/PUT | `/distill` | 协议入口蒸馏拦截。命中后返回 `error` 里配置的状态、code 和文案，不 hop 凭证 |
+| GET/PUT | `/distill` | 协议入口蒸馏拦截。以数据库 `settings['distill_rules']` 为 SSOT（启动及跨实例缓存失效时热加载，本地 `src/config/distill-rules.json` 作为兼容回退与同步副本）。命中后默认返回不可重试的 HTTP 400 `policy_blocked`（`code=distill_blocked`，支持在 `error` 里显式覆盖状态码、type、code 与文案），不 hop 凭证 |
 
-`PUT` 热更新 `src/config/distill-rules.json`。字段：`enabled`、`skip_official`（官方 Claude Code 放行普通针、指纹和结构）、`skip_zero`（`persona_preset/inject=zero` 放行这些）、`error.{status,type,code,message}`、`hard_needles[]`（收割包装：官方和 0 注入也拦；面板删掉即停，不会补回）、`needles[]`、`patterns[]`（附加正则，官方和 0 注入也拦）、`fingerprints[]`、`structure.{min_max_tokens,require_no_tools,require_single_turn,contest_pattern}`。`contest_pattern` 为空则不做赛题结构收割。思考预算是否算收割，用的是同一个 `min_max_tokens`，不是写死的 8192。确定性蒸馏短语在硬正则的 distill 类别里，不在这里补回。**不含**单独的 `Persistable response items`（普通 agent 信封）。仅 admin。
+`PUT` 写入数据库 `settings['distill_rules']`（并同步回写 `src/config/distill-rules.json` 与广播缓存失效）。字段：`enabled`、`skip_official`（官方 Claude Code 放行普通针、指纹和结构）、`skip_zero`（`persona_preset/inject=zero` 放行这些）、`error.{status,type,code,message}`、`hard_needles[]`（收割包装：官方和 0 注入也拦；面板删掉即停，不会补回）、`needles[]`、`patterns[]`（附加正则，官方和 0 注入也拦）、`fingerprints[]`、`structure.{min_max_tokens,require_no_tools,require_single_turn,contest_pattern}`。`contest_pattern` 为空则不做赛题结构收割。思考预算是否算收割，用的是同一个 `min_max_tokens`，不是写死的 8192。确定性蒸馏短语在硬正则的 distill 类别里，不在这里补回。**不含**单独的 `Persistable response items`（普通 agent 信封）。仅 admin。
 
 ## 拒答缓存
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET/PUT | `/refusal-guards` | 精确指纹，以及可选的用户正文近似（`similarity_enabled`，`similarity` 为 80/85/90/95，默认开、90）。命中 HTTP 400 `policy_blocked`，`code=refusal_guard`，不 hop。相似度只比用户正文。`device_block_enabled` 默认开：命中后按 `risk_audit.ban_steps` 封禁阶梯（默认 `[10, 10, 0]`，即第 1 次 10 分钟、第 2 次 10 分钟、第 3 次永久，非递减）封禁入站设备。`session_block_enabled` 默认开（独立于 `enabled`），控制根会话封锁与会话级临时/永久封禁。`risk_audit` 包含 `ban_steps`、`blocked_tools`、`block_system_prompt_rewrite`、`upstream_policy_phrases`、`downgrade_pool`、`downgrade_endpoint`、`downgrade_model`、`route_margin`、`model_margin`。响应带 `count`、`items`、`device_count`、`devices`、`session_count`、`sessions` |
+| GET/PUT | `/refusal-guards` | 精确指纹，以及可选的用户正文近似（`similarity_enabled`，`similarity` 为 80/85/90/95，默认开、90）。命中 HTTP 400 `policy_blocked`，`code=refusal_guard`，不 hop。相似度只比用户正文。`device_block_enabled` 默认开：命中后按 `risk_audit.ban_steps` 封禁阶梯（默认 `[10, 10, 0]`，即第 1 次 10 分钟、第 2 次 10 分钟、第 3 次永久，非递减）封禁入站设备。`session_block_enabled` 默认开（独立于 `enabled`），控制根会话封锁与会话级临时/永久封禁。`risk_audit` 包含 `ban_steps`、`blocked_tools`、`block_system_prompt_rewrite`、`upstream_policy_phrases`、`downgrade_pool`、`downgrade_endpoint`、`downgrade_model`、`route_margin`、`model_margin`、`commercial_400_notice_enabled` 及会话封禁文案预设配置。响应带 `count`、`items`、`device_count`、`devices`、`session_count`、`sessions`（列表与计数均在 SQL 层自动过滤已过期项；`GET` 走短 TTL SWR 缓存与 ETag/304，支持 `?refresh=1` 旁路缓存） |
 | DELETE | `/refusal-guards/:fingerprint` | 删除一条 64 位 hex 指纹 |
 | DELETE | `/refusal-guards` | 须 `{ "confirm": true }` 清空 |
-| DELETE | `/refusal-session-blocks` | `{ "session_id" }` 解封一条全局根会话封锁；`{ "confirm": true }` 清空 `refusal_session_blocks`（仅操作根会话封锁表，不删除 `refusal_device_blocks` 中租户隔离的会话记录） |
+| DELETE | `/refusal-session-blocks` | **双表对称解封**：`{ "session_id" }` 同时移除 `refusal_session_blocks` 中的全局根会话封锁与 `refusal_device_blocks` 中 `subject_kind='session'` 的租户隔离会话记录（不伤及同设备 `subject_kind='device'` 封禁）；`{ "confirm": true }` 清空 `refusal_session_blocks` 及 `refusal_device_blocks` 中全部 `subject_kind='session'` 记录 |
 | DELETE | `/refusal-device-blocks` | `{ "device_id" }` 按记录键（含租户隔离哈希键）解封单条设备或会话封禁（若该记录为会话封禁且关联 `session_id`，会同步移除对应根会话封锁）；`{ "confirm": true }` **级联清空** `refusal_device_blocks` 与 `refusal_session_blocks`（包含所有设备封禁与根会话封锁）。空 device、短于 8 字符的值不会入库 |
 
-`PUT { enabled }` 写入 SQLite `settings.refusal_guard_enabled`；同接口支持更新 `similarity_enabled`、`similarity`、`device_block_enabled`、`session_block_enabled` 与 `risk_audit`。环境变量 `REFUSAL_GUARD=0` 仍强制关闭拒答缓存。与蒸馏拦截独立：0 注入跳过普通蒸馏针，本缓存仍生效。`count_tokens` 同样在 peek / worker hop 之前拦截。device 取入站 `metadata.user_id.device_id`，否则显式 `device_id` / `x-kin-device-id`，不用 IP、UA 或 API key。仅 admin。
+`PUT { enabled }` 写入数据库 `settings.refusal_guard_enabled`；同接口支持更新 `similarity_enabled`、`similarity`、`device_block_enabled`、`session_block_enabled` 与 `risk_audit`。环境变量 `REFUSAL_GUARD=0` 仍强制关闭拒答缓存。与蒸馏拦截独立：0 注入跳过普通蒸馏针，本缓存仍生效。`count_tokens` 同样在 peek / worker hop 之前拦截。device 取入站 `metadata.user_id.device_id`，否则显式 `device_id` / `x-kin-device-id`，不用 IP、UA 或 API key。仅 admin。
 
 ## 决策模型与硬正则
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET/PUT | `/jev-intercept` | 协议入口。前置顺序：会话/设备封禁 → 禁用工具 → 系统提示词改写 → 蒸馏 → 去掉 reminder、按需展开 base64 后的硬正则 → 拒答缓存 → JEV 决策模型。没配地址则跳过模型；模型失败默认放行。`fail_open: false` 时模型不可用返回 503（`overloaded_error` / `policy_blocked`），不封设备 |
-| GET | `/jev-usage` | 仅 admin。返回 JEV 调用总览（`started_at`、`day`、`timezone`、`total`、`today`、`detail_retention_days: 30`）、分页事件 `rows`（支持 `limit`、`cursor_created_at`、`cursor_id`、`key_fingerprint`）、`has_more`、`next_cursor`、`keys` 与 `storage_errors_since_start` |
+| GET | `/protocol-entry` | 今日协议关卡拦截、放行与降级路线统计（单扫聚合 + SWR 缓存 + ETag/304，支持 `?refresh=1` 旁路缓存） |
+| GET | `/jev-usage` | 仅 admin。返回 JEV 调用总览（`started_at`、`day`、`timezone`、`total`、`today`、`detail_retention_days: 30`）、分页事件 `rows`（支持 `limit`、`cursor_created_at`、`cursor_id`、`key_fingerprint`）、`has_more`、`next_cursor`、`keys` 与 `storage_errors_since_start`（支持 `?refresh=1` 旁路密钥用量聚合缓存） |
 | POST | `/jev-intercept/resume` | 仅 admin。手动恢复暂停或冷却中的 JEV 密钥（`{ "key_fingerprint"?: "<12位hex>" }`，省略则恢复全部，无需重新保存密钥列表），返回 `{ resumed, keys }` |
 
 `PUT` 写入 SQLite `settings.jev_intercept`。字段：`enabled`（默认关）、`hard_regex_enabled`（默认开）、`openai_platform_enabled`（默认关）、`provider`（`jev` 默认、`laya`、`modernbert`）、`base_url`、`model`、`timeout_ms`（200–8000，默认 4000）、`patterns[]`、`rules`（逐条编辑/禁用/删除硬正则规则；`null` 与空数组 `[]` 回退内置规则；关掉整层用 `hard_regex_enabled: false`）、`api_key` 或 `api_keys`（最多 999 把）、`question_ids`（题库 id，缺省为全部）。省略密钥保持原值；`api_key: ""` 或 `api_keys: []` 清除。一行可以是裸 key（用 `base_url`），或 `https://host/v1/systemone <key>` 打到另一个 systemone。`401` 永久暂停该 key（可调用 `POST /jev-intercept/resume` 或重新保存密钥恢复）；`429` / `529` 触发自动指数退避冷却（`30s / 60s / 120s / 300s`，冷却期满自动恢复，也可调用 `POST /jev-intercept/resume` 提前恢复）。网络错误和其它 HTTP 状态只跳过这一跳的同一主机，不暂停 key；失败放行的原因写在放行 keyword（`网络异常` 或 `上游 <status>`）。另有 `safety_instruction`（空则不加自定义题）、`safety_threshold`（0–1，默认 0.5）、`block_if_below`（默认开）、`fail_open`（默认开）、`dedup_sec`（0–3600，默认 60）、`max_state_chars`（256–64000，默认 16000）、`expand_base64`、`strip_reminders`（后两个默认开）。GET 不回密钥，回 `api_key_set`、`api_key_count`、`question_bank`、`providers`、`builtin_rules`、`rules`、`rules_customized`、`openai_platform_enabled`。

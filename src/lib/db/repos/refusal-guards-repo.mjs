@@ -365,8 +365,40 @@ export class RefusalGuardsRepo {
     return this._list.all(normalizeNowIso(nowIso), n).map(rowToRec)
   }
 
+  async listAsync(limit = 200, nowIso = new Date().toISOString()) {
+    const n = Math.min(500, Math.max(1, Number(limit) || 200))
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
+                source_request_id, error_message, preview, expires_at
+         FROM refusal_guards
+         WHERE expires_at IS NULL OR expires_at > $1
+         ORDER BY last_seen_at DESC, fingerprint
+         LIMIT $2`,
+        [cutoff, n],
+      )
+      return (res?.rows || []).map(rowToRec)
+    }
+    return this.list(n, cutoff)
+  }
+
   count(nowIso = new Date().toISOString()) {
     return Number(this._count.get(normalizeNowIso(nowIso))?.n) || 0
+  }
+
+  async countAsync(nowIso = new Date().toISOString()) {
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        'SELECT COUNT(*) AS n FROM refusal_guards WHERE expires_at IS NULL OR expires_at > $1',
+        [cutoff],
+      )
+      return Number(res?.rows?.[0]?.n) || 0
+    }
+    return this.count(cutoff)
   }
 
   /** Bounded batch GC for expired refusal guards. */

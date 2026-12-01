@@ -469,7 +469,9 @@ export function invalidateRiskBanCache(opts = {}) {
 function attachBanRepoInvalidationHooks(repo, kind) {
   if (!repo || !repo.db) return
   const methods =
-    kind === 'session' ? ['block', 'remove', 'clear'] : ['block', 'blockSession', 'recordViolation', 'remove', 'clear']
+    kind === 'session'
+      ? ['block', 'remove', 'clear']
+      : ['block', 'blockSession', 'recordViolation', 'remove', 'removeSessionByValue', 'clear', 'clearSessions']
   const proto = Object.getPrototypeOf(repo)
   if (proto && proto !== Object.prototype) {
     if (wrappedBanProtos.has(proto)) return

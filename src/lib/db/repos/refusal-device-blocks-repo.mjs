@@ -372,8 +372,38 @@ export class RefusalDeviceBlocksRepo {
     return this._list.all(normalizeNowIso(nowIso), n).map(rowToRec)
   }
 
+  async listAsync(limit = 200, nowIso = new Date().toISOString()) {
+    const n = Math.min(500, Math.max(1, Number(limit) || 200))
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        `SELECT * FROM refusal_device_blocks
+         WHERE expires_at IS NULL OR expires_at > $1
+         ORDER BY last_seen_at DESC, device_id
+         LIMIT $2`,
+        [cutoff, n],
+      )
+      return (res?.rows || []).map(rowToRec)
+    }
+    return this.list(n, cutoff)
+  }
+
   count(nowIso = new Date().toISOString()) {
     return Number(this._count.get(normalizeNowIso(nowIso))?.n) || 0
+  }
+
+  async countAsync(nowIso = new Date().toISOString()) {
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        'SELECT COUNT(*) AS n FROM refusal_device_blocks WHERE expires_at IS NULL OR expires_at > $1',
+        [cutoff],
+      )
+      return Number(res?.rows?.[0]?.n) || 0
+    }
+    return this.count(cutoff)
   }
 
   /** Bounded batch GC for expired temporary device/session bans. */
