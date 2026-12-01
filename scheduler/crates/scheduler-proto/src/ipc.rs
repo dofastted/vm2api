@@ -236,6 +236,10 @@ pub struct AcquireRequest {
     /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
     #[serde(default = "default_true")]
     pub session_affinity_first: bool,
+    /// Nodes where `session_id` was already committed on an earlier calendar day
+    /// (verified from persistent DB), exempting those nodes from `new_sessions_blocked`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

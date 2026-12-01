@@ -536,6 +536,8 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
+  /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
+  daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
   openai_quota_policy?:
     | (OpenAIQuotaPolicy & {
@@ -906,15 +908,48 @@ export type OfficialCcStatus = {
   [key: string]: unknown
 }
 
+export type DailySessionTierKey =
+  'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
+
+export type DailySessionGateConfig = {
+  enabled: boolean
+  reset_timezone: string
+  tier_limits: Record<DailySessionTierKey, number>
+}
+
+export type VmDailySessionsView = {
+  enabled: boolean
+  active: boolean
+  used: number
+  pending: number
+  limit: number
+  remaining: number | null
+  blocked: boolean
+  day_key: string
+  timezone: string
+  reset_at: string
+  reset_at_ms: number
+  tier_key: DailySessionTierKey
+  source: 'override' | 'tier' | 'disabled' | 'unsupported'
+}
+
 export type VmQuotaView = {
   limit_5h: number
   limit_7d: number
   block_on_5h: boolean
   block_on_7d: boolean
   weekly_split: boolean
+  /** 每日新建主会话上限；0 = 不限。 */
+  daily_session_limit?: number
 }
 
-export type VmQuotaOverride = Partial<VmQuotaView>
+export type VmQuotaOverride = Omit<
+  Partial<VmQuotaView>,
+  'daily_session_limit'
+> & {
+  /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
+  daily_session_limit?: number | null
+}
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
 export type VmActiveHours = {

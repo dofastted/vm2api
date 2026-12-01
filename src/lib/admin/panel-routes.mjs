@@ -966,10 +966,19 @@ export function createPanelHandler(ctx) {
     if (typeof ctx.getSchedulerRuntime === 'function') return ctx.getSchedulerRuntime()
     return typeof ctx.schedulerRuntime === 'function' ? ctx.schedulerRuntime() : ctx.schedulerRuntime || null
   }
+  const resolveDailySessionGate = () => {
+    if (typeof ctx.getDailySessionGate === 'function') return ctx.getDailySessionGate()
+    return typeof ctx.dailySessionGate === 'function' ? ctx.dailySessionGate() : ctx.dailySessionGate || null
+  }
   const notifySchedulerConfigChanged = (reason) => {
     const rt = resolveSchedulerRuntime()
     if (!rt || typeof rt.syncConfigNow !== 'function') return
     void rt.syncConfigNow(reason).catch(() => {})
+  }
+  const notifySchedulerTelemetry = () => {
+    const rt = resolveSchedulerRuntime()
+    if (!rt || typeof rt.pushTelemetryNow !== 'function') return
+    void rt.pushTelemetryNow().catch(() => {})
   }
   const handleSchedulerPools = createSchedulerPoolsHandler({
     getDb: () => apiKeyStore?.db || ctx.getDb?.() || getDb(),
@@ -1900,7 +1909,9 @@ export function createPanelHandler(ctx) {
     }
     stickyRouter.reloadConfig(ctx.routingConfig)
     accountQuota.reloadConfig(ctx.routingConfig)
+    resolveDailySessionGate()?.reloadConfig?.(ctx.routingConfig)
     ctx.poolScheduler?.reloadConfig?.(poolSchedulerConfig())
+    notifySchedulerTelemetry()
     try {
       await ensureRedaction(ctx.routingConfig, { projectRoot: cfg.paths.project })
     } catch {}
@@ -2278,6 +2289,7 @@ export function createPanelHandler(ctx) {
         },
       }
     }
+    notifySchedulerTelemetry()
     return { ok: true, applied, publicEngineRuntime }
   }
 
@@ -4236,6 +4248,7 @@ export function createPanelHandler(ctx) {
               proxyPool,
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
+              dailySessionGate: resolveDailySessionGate(),
               bypass,
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
@@ -4271,6 +4284,7 @@ export function createPanelHandler(ctx) {
               ownerUserId,
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
+              dailySessionGate: resolveDailySessionGate(),
               bypass,
             }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
@@ -5241,6 +5255,7 @@ export function createPanelHandler(ctx) {
           kernelHealth: panelKernelHealth,
           clusterNodes: clusterNodesOf(ctx),
           supplierTagStore,
+          dailySessionGate: resolveDailySessionGate(),
           role: ident.role,
           bypass,
         })
@@ -5279,6 +5294,7 @@ export function createPanelHandler(ctx) {
               kernelHealth: panelKernelHealth,
               clusterNodes: clusterNodesOf(ctx),
               supplierTagStore,
+              dailySessionGate: resolveDailySessionGate(),
               role: panelIdentity(req).role,
             })
             return json(res, 200, detail)
@@ -5564,6 +5580,7 @@ export function createPanelHandler(ctx) {
           if (parsedQuotaOverride) {
             const vm = applyVmQuotaOverride(id, parsedQuotaOverride.value)
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+            notifySchedulerTelemetry()
           }
           if (hasModels) {
             const parsed = parseAllowedModelsPatch(body.allowed_models, { vm: currentVm })
@@ -5738,6 +5755,7 @@ export function createPanelHandler(ctx) {
             kernelHealth: panelKernelHealth,
             clusterNodes: clusterNodesOf(ctx),
             supplierTagStore,
+            dailySessionGate: resolveDailySessionGate(),
             role: panelIdentity(req).role,
           })
           if (slotPolicyResult && detail?.data) {
@@ -9040,6 +9058,7 @@ export function createPanelHandler(ctx) {
                 poolScheduler: ctx.poolScheduler,
                 proxyPool,
                 requestLog,
+                dailySessionGate: resolveDailySessionGate(),
               })),
           })
           return json(res, 200, panel.ok(result))

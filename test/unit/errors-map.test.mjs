@@ -104,6 +104,37 @@ test('fable_requires_max remains a dedicated HTTP 429', () => {
   assert.equal(rewritten.body.error.message, 'Fable requires an available Max account')
 })
 
+test('daily_session_limit remains a dedicated HTTP 429 without upstream_* details', () => {
+  const rawBody = {
+    type: 'error',
+    error: {
+      type: 'rate_limit_error',
+      code: 'daily_session_limit',
+      message: 'Anthropic accounts have reached their daily new session limit; resets at 2026-12-02T00:00:00.000Z',
+    },
+  }
+  const mapped = mapUpstreamError(429, rawBody, { 'retry-after': '120' })
+  const rewritten = rewritePoolErrorForClient(mapped, rawBody)
+  assert.equal(rewritten.status, 429)
+  assert.equal(rewritten.retryAfterSec, 120)
+  assert.equal(rewritten.body.error.type, 'rate_limit_error')
+  assert.equal(rewritten.body.error.code, 'daily_session_limit')
+  assert.equal(rewritten.body.error.message, rawBody.error.message)
+  assert.equal(rewritten.body.error.details, undefined)
+
+  const withoutRetryAfter = mapUpstreamError(429, rawBody)
+  assert.equal(withoutRetryAfter.status, 429)
+  assert.equal(withoutRetryAfter.retryAfterSec, undefined)
+  assert.equal(withoutRetryAfter.body.error.code, 'daily_session_limit')
+  assert.equal(withoutRetryAfter.body.error.details, undefined)
+
+  const strict = passthroughUpstreamError(429, rawBody, { 'retry-after': '90' })
+  assert.equal(strict.status, 429)
+  assert.equal(strict.retryAfterSec, 90)
+  assert.equal(strict.body.error.code, 'daily_session_limit')
+  assert.equal(strict.body.error.details, undefined)
+})
+
 test('incomplete upstream stream maps to 502, not api_error 500', () => {
   const mapped = mapUpstreamError(200, {
     type: 'error',

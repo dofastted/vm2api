@@ -18,6 +18,8 @@ import {
   createHandleAgentSessions,
   deriveScopedKernelSessionId,
 } from '../../src/lib/protocol/handle-agent-sessions.mjs'
+import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
@@ -669,11 +671,16 @@ function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
   return {
     logs,
     billing,
-    async request(body, signal = null, configureResponse = null) {
+    async request(
+      body,
+      signal = null,
+      configureResponse = null,
+      apiKeyRecord = { id: 'key-allowed', group_type: 'all' },
+    ) {
       nextBody = body
       const res = makeAgentRes()
       configureResponse?.(res)
-      await handleAgentSessions(makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' }, signal }), res)
+      await handleAgentSessions(makeAgentReq({ apiKeyRecord, signal }), res)
       return res
     },
   }
@@ -1264,4 +1271,171 @@ test('L2-11: POST /v1/agent/sessions fails closed without Rust scheduler, enforc
   assert.equal(/\bpickSlot\b/.test(src), false, 'pickSlot bypass must be removed')
   assert.equal(/\bvmInflight\b/.test(src), false, 'vmInflight read must be removed')
   assert.equal(/\bstickyRouter\b/.test(src), false, 'Node stickyRouter bypass must be removed')
+})
+
+test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header release, cross-day resume, admin pin exemption, acquireManagedKey throw safety, and tenant isolation', async (t) => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for Agent Sessions daily gate test')
+  const root = temp(t)
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => db.close())
+
+  const gateConfig = {
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+  }
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db })
+
+  let mode = 'fail'
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res, body) {
+      if (mode === 'fail') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'boom before stream' } }))
+      }
+      res.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': body.session_id })
+      res.end(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          usage: { input_tokens: 2, output_tokens: 1 },
+          total_cost_usd: 0.001,
+        }) + '\n',
+      )
+    },
+  })
+
+  const realVm = {
+    id: 'vm-a',
+    name: 'vm-a',
+    platform: 'anthropic',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    shm_profile: 'native_multisession',
+    policy: { maxConcurrency: 4, concurrencyOverride: true },
+    claude: {
+      account_uuid: 'acc-agent-dsg',
+      subscription_type: 'pro',
+      access_token: 'at-a',
+      refresh_token: 'rt-a',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    },
+  }
+
+  // Seed a prior-day committed session for tenantA (`old-agent-sess`) to verify cross-day resume (Major 5)
+  const tenantA = { id: 'key-agent-a', group_type: 'all' }
+  const tenantB = { id: 'key-agent-b', group_type: 'all' }
+  const oldKernelSessionId = deriveScopedKernelSessionId('managed:key-agent-a', 'old-agent-sess')
+  db.prepare(
+    'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('anthropic', 'acc-agent-dsg', '2026-11-30', oldKernelSessionId, 'vm-a', Date.now() - 30 * 3_600_000)
+  dailySessionGate.hydrate()
+
+  const routing = {
+    inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
+    agent_sessions: { allowed_key_ids: ['key-agent-a', 'key-agent-b'] },
+    quota: { daily_session_gate: gateConfig },
+  }
+
+  const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-dsg-sched-'))
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { data: schedDir, project: schedDir } },
+    getDb: () => db,
+    getVms: () => [realVm],
+    getRoutingConfig: () => routing,
+    dailySessionGate,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(schedDir, 'run', 'scheduler.sock'),
+      tokenPath: path.join(schedDir, 'run', 'scheduler.token'),
+      capFile: path.join(schedDir, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  t.after(async () => {
+    try {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    } catch {}
+    fs.rmSync(schedDir, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.syncConfigNow('agent_dsg_init')
+  await rt.pushTelemetryNow()
+
+  let throwOnAcquireKey = false
+  const reqBodies = new Map()
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: writeJsonRes,
+    readBody: async (req) => reqBodies.get(req),
+    requireAuth: () => true,
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5_000 } },
+    apiKeyStore: {
+      acquire: async () => {
+        if (throwOnAcquireKey) throw new Error('managed_key_store_boom')
+        return { ok: true }
+      },
+      release: () => {},
+      recordUsage: () => {},
+    },
+    schedulerRuntime: rt,
+    getRoutingConfig: () => routing,
+    listVms: () => [realVm],
+    slotExec: () => ({ vmId: 'vm-a', homeDir: slot.homeDir, vm: { id: 'vm-a', dataplane: 'crag' } }),
+    dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
+    env: {},
+  })
+
+  const send = async (body, { apiKeyRecord = tenantA, apiKeyKind = 'managed', headers = {} } = {}) => {
+    const req = makeAgentReq({ apiKeyRecord, apiKeyKind, headers })
+    reqBodies.set(req, body)
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    return res
+  }
+
+  // 1. Major 6: acquireManagedKey() rejection leaks ZERO pending reservations and keeps slot unblocked
+  throwOnAcquireKey = true
+  await assert.rejects(() => send({ session_id: 'key-boom', prompt: 'hi' }), /managed_key_store_boom/)
+  throwOnAcquireKey = false
+  assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
+  assert.equal(dailySessionGate.statusForVm(realVm).blocked, false)
+
+  // 2. Pre-header 500 error releases reservation without counting
+  mode = 'fail'
+  const rFail = await send({ session_id: 'agent-fail-1', prompt: 'hello', stream: false })
+  assert.equal(rFail.statusCode, 500)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 0)
+  assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
+
+  // 3. Streaming 200 commits once and caps slot (1/1)
+  mode = 'ok'
+  const rOk = await send({ session_id: 'default', prompt: 'hello from A' })
+  assert.equal(rOk.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+  assert.equal(dailySessionGate.statusForVm(realVm).blocked, true)
+  await rt.pushTelemetryNow()
+
+  // 4. Major 5: Cross-day resume of yesterday's committed session succeeds even when today's cap is full!
+  const rOld = await send({ session_id: 'old-agent-sess', prompt: 'resume yesterday' })
+  assert.equal(rOld.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+
+  // 5. Major 10: Admin x-kin-pin-vm bypasses daily limit on Agent Sessions without counting
+  const rPin = await send(
+    { session_id: 'admin-diag-sess', prompt: 'diag' },
+    { apiKeyRecord: null, apiKeyKind: 'master', headers: { 'x-kin-pin-vm': 'vm-a' } },
+  )
+  assert.equal(rPin.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+
+  // 6. Cross-tenant isolation: Tenant B using the same raw session_id ("default") is rejected with 429 daily_session_limit
+  const rTenantB = await send({ session_id: 'default', prompt: 'hello from B' }, { apiKeyRecord: tenantB })
+  assert.equal(rTenantB.statusCode, 429)
+  const bBody = JSON.parse(Buffer.concat(rTenantB.chunks).toString('utf8'))
+  assert.equal(bBody.error?.code, 'daily_session_limit')
+  assert.ok(Number(rTenantB.headers['retry-after']) >= 1)
 })

@@ -61,6 +61,13 @@ import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from '
 import { isOrganizationDisabledUsageResult } from '../pool/upstream-error-policy.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy, vmQuotaOverrideOf, vmQuotaView } from '../pool/vm-quota-override.mjs'
+import {
+  isAnthropicSessionVm,
+  normalizeDailySessionGate,
+  resolveDayWindow,
+  resolveEffectiveDailySessionPolicy,
+  resolveInheritedDailySessionLimit,
+} from '../pool/daily-session-gate.mjs'
 import { GATE_OPEN, gatePolicyFields, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
 import { guardUsageTier, inferClaudeTier } from '../pool/claude-tier.mjs'
 import { fableRequiresMaxEnabled, slotDeniesFableForPlan } from '../pool/slot-model-gate.mjs'
@@ -897,6 +904,7 @@ export async function buildDashboard({
   proxyPool = null,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
   bypass = false,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
@@ -943,6 +951,7 @@ export async function buildDashboard({
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
+      dailySessionGate,
     }),
   )
   const accounts = liveAccounts(snap.accounts, listed)
@@ -1046,6 +1055,7 @@ export async function buildVmList({
   requestLog = null,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
@@ -1079,6 +1089,7 @@ export async function buildVmList({
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
       supplierTag: supplierById?.get(v.id) || null,
+      dailySessionGate,
     }),
   )
   const accounts = snap?.accounts || []
@@ -1118,6 +1129,7 @@ export async function buildVmDetail({
   slotProcessStatus = readSlotProcessStatus,
   clusterNodes = [],
   supplierTagStore = null,
+  dailySessionGate = null,
   role = 'admin',
   bypass = false,
 }) {
@@ -1161,6 +1173,7 @@ export async function buildVmDetail({
     codexInflightByVmId: codexObs.inflightByVmId,
     codexRpmByVmId: codexObs.rpmByVmId,
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
+    dailySessionGate,
   })
   const acc = findAccount(accountQuota, summary, snap)
   const billing = await (async () => {
@@ -1941,7 +1954,10 @@ export async function buildRouting({
   })
   return ok({
     sticky: routingConfig?.sticky || {},
-    quota: routingConfig?.quota || {},
+    quota: {
+      ...(routingConfig?.quota || {}),
+      daily_session_gate: normalizeDailySessionGate(routingConfig?.quota?.daily_session_gate),
+    },
     concurrency: routingConfig?.concurrency || {},
     tiers,
     logging: routingConfig?.logging || {},
@@ -1978,6 +1994,7 @@ export async function snapshotAccountPool({
   poolScheduler = null,
   proxyPool = null,
   requestLog = null,
+  dailySessionGate = null,
   bypass = false,
 }) {
   const active = getActiveVmId(cfg.paths.project)
@@ -2010,6 +2027,7 @@ export async function snapshotAccountPool({
       runtimeById,
       codexInflightByVmId: codexObs.inflightByVmId,
       codexRpmByVmId: codexObs.rpmByVmId,
+      dailySessionGate,
     }),
   )
   const accounts = snap?.accounts || []
@@ -2473,6 +2491,39 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     : limits.subagents == null
       ? resolveSessionSlots(v, extras.routingConfig || {})
       : limits.seats
+  const now = Date.now()
+  const isAnthropicVm = !isCodex && isAnthropicSessionVm(v)
+  const dailyVm =
+    isAnthropicVm && !v.account_uuid && acc?.account_id && acc.account_id !== v.id
+      ? { ...v, account_uuid: acc.account_id }
+      : v
+  const gateConfig = extras.routingConfig?.quota?.daily_session_gate
+  const inheritedDailySessionLimit = isAnthropicVm ? resolveInheritedDailySessionLimit(dailyVm, gateConfig) : 0
+  let dailySessions = null
+  if (isAnthropicVm) {
+    if (typeof extras.dailySessionGate?.statusForVm === 'function') {
+      dailySessions = extras.dailySessionGate.statusForVm(dailyVm, now)
+    } else {
+      const gate = normalizeDailySessionGate(gateConfig)
+      const pol = resolveEffectiveDailySessionPolicy(dailyVm, gate)
+      const win = resolveDayWindow(now, gate.reset_timezone)
+      dailySessions = {
+        enabled: pol.enabled,
+        active: pol.active,
+        used: 0,
+        pending: 0,
+        limit: pol.limit,
+        remaining: pol.active ? pol.limit : null,
+        blocked: false,
+        day_key: win.dayKey,
+        timezone: win.timezone,
+        reset_at: win.resetAt,
+        reset_at_ms: win.resetAtMs,
+        tier_key: pol.tier_key,
+        source: pol.source,
+      }
+    }
+  }
   const triad = resolveScheduleState({
     vm: v,
     availability,
@@ -2482,6 +2533,8 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     circuit,
     seats: isCodex ? null : { used: Number(seatRow?.seats_used) || 0, max: seatsMax },
     sessions: isCodex ? { active: codexSessions?.active, max: codexSessions?.max } : null,
+    dailySessions,
+    now,
   })
   return {
     id: v.id,
@@ -2564,8 +2617,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
           fatalWindowHours: extras.routingConfig?.warmup?.fatal_window_hours ?? 0,
         }),
     quota_override: quotaOverride,
-    quota_policy: isCodex ? null : vmQuotaView(policy, vmQuotaConfig),
-    quota_inherited: isCodex ? null : vmQuotaView(inheritedPolicy, globalQuotaConfig),
+    quota_policy: isCodex
+      ? null
+      : vmQuotaView(policy, vmQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),
+    quota_inherited: isCodex
+      ? null
+      : vmQuotaView(inheritedPolicy, globalQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),
+    daily_sessions: dailySessions,
     openai_quota_policy: isCodex ? v.quota_policy || null : null,
     rpm: isCodex
       ? Math.max(

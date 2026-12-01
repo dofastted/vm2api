@@ -11,7 +11,7 @@ import {
 import {
   VM_TIMEZONE_CUSTOM,
   VM_TIMEZONES,
-  isPresetTimezone,
+  resolveTimezonePickerState,
 } from '@/features/vm/create-options'
 
 type TimezonePickerProps = {
@@ -34,10 +34,8 @@ export function TimezonePicker({
   disabled,
   className,
 }: TimezonePickerProps) {
-  const preset = isPresetTimezone(value)
-  const [custom, setCustom] = useState(!preset && !!value)
-  const selectValue = preset ? value : custom ? VM_TIMEZONE_CUSTOM : ''
-  const showCustom = custom && !preset
+  const [custom, setCustom] = useState(false)
+  const { selectValue, showCustom } = resolveTimezonePickerState(value, custom)
   const now = showCustom ? zoneNowLabel(value) : ''
 
   return (
@@ -75,7 +73,10 @@ export function TimezonePicker({
             aria-label='自定义时区'
             disabled={disabled}
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              if (!custom) setCustom(true)
+              onChange(e.target.value)
+            }}
           />
           <span className='w-28 shrink-0 text-xs text-muted-foreground'>
             {now || (validTimezone(value) ? '' : '无效时区')}

@@ -454,6 +454,47 @@ export function VmStatusBoard(props: Props) {
             </div>
             {isCodexVm(vm) ? null : (
               <>
+                {vm.daily_sessions &&
+                vm.daily_sessions.source !== 'unsupported' ? (
+                  <Field label='今日新会话' compact>
+                    <div className='space-y-0.5 tabular-nums'>
+                      <div
+                        className={
+                          vm.daily_sessions.blocked
+                            ? 'font-medium text-[color:var(--status-caution)]'
+                            : undefined
+                        }
+                      >
+                        {vm.daily_sessions.used} /{' '}
+                        {vm.daily_sessions.limit > 0
+                          ? vm.daily_sessions.limit
+                          : '不限'}
+                        {vm.daily_sessions.pending > 0
+                          ? `（在途 ${vm.daily_sessions.pending}）`
+                          : ''}
+                      </div>
+                      <div className='text-[11px] text-muted-foreground'>
+                        {vm.daily_sessions.timezone}
+                        {vm.daily_sessions.active ||
+                        vm.daily_sessions.blocked ? (
+                          <>
+                            {' · '}
+                            <ResetAt
+                              value={
+                                vm.daily_sessions.reset_at_ms ||
+                                vm.daily_sessions.reset_at
+                              }
+                              now={now}
+                            />
+                            {' 重置'}
+                          </>
+                        ) : !vm.daily_sessions.enabled ? (
+                          ' · 已关闭'
+                        ) : null}
+                      </div>
+                    </div>
+                  </Field>
+                ) : null}
                 <Field label='5h 重置' compact>
                   <ResetAt value={reset5} now={now} />
                 </Field>
