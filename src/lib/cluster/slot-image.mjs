@@ -32,9 +32,6 @@ import { codexKernelBinPath } from '../transport/codex-kernel-supervisor.mjs'
 import { ClusterError } from './ssh-link.mjs'
 import { tarStream } from './tar.mjs'
 
-// Service binaries are supplied by the persistent per-slot slot-bin mount.
-export const REMOTE_WORKER_BIN = '/opt/kin-live/kin-worker'
-
 function binOr(envKey, fallback) {
   const env = String(process.env[envKey] || '').trim()
   return env && fs.existsSync(env) ? env : fallback

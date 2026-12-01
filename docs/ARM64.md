@@ -245,10 +245,7 @@ QEMU 准备失败时先阅读脚本错误，再运行 `--check` 核对恢复后�
 
 ## Native CLI for local ARM64 Docker slots
 
-The ARM control image now builds a native CLI overlay. The Rust kernel and
-OAuth/cc-node payloads remain amd64/QEMU; only the long-lived inference CLI
-runs on native ARM64 Bun. This avoids a reproducible `native stdin write
-blocked for 10s` failure while sending large frames to the emulated CLI.
+The ARM control image now builds a native CLI overlay (`kin-api-kernel`, `kin-redact`, `kin-proto-front`, and `kin-scheduler` are also compiled natively for ARM64, and `deploy/Dockerfile.arm64-control` fetches payloads with `--skip-os`). The Rust kernel (`kin-kernel`, `kin-codex-kernel` `0.4.10`) and OAuth/computer payloads remain amd64/QEMU (`cc-node` is retired in v1.5); only the long-lived inference CLI runs on native ARM64 Bun. This avoids a reproducible `native stdin write blocked for 10s` failure while sending large frames to the emulated CLI.
 
 `deploy/arm64-cli.json` pins the existing CLI, its embedded JavaScript, Bun
 and the unpacking tool by SHA-256. `deploy/build-native-cli.py` extracts only

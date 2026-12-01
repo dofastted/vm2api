@@ -180,7 +180,7 @@ function kvmContainerMemory(mem) {
 
 export { OS_REGISTRY, OS_CATALOG, OS_ORDER, imageForKernel, normalizeOsKernel } from './os-catalog.mjs'
 export { dockerLxcfsMountArgs } from './custom-os-runtime.mjs'
-export { normalizeTimezone, normalizeTimezone as normalizeUsTimezone, US_TIMEZONES } from '../core/timezone.mjs'
+export { normalizeTimezone, US_TIMEZONES } from '../core/timezone.mjs'
 export const STANDARD_LOCALE = 'en_US.UTF-8'
 
 const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
@@ -188,10 +188,6 @@ const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
 export function kernelForIndex(i) {
   const pool = GENERAL_OS_ORDER.length ? GENERAL_OS_ORDER : OS_ORDER
   return pool[(Number(i) - 1) % pool.length]
-}
-
-export function timezoneForIndex(i) {
-  return US_TIMEZONES[(Number(i) - 1) % US_TIMEZONES.length]
 }
 
 /**
@@ -2390,24 +2386,4 @@ export function stopVmRuntime(vm) {
   vm.runtime.stopped = true
   vm.runtime.pid = null
   return { ok: true, action: 'stopped', runtime: vm.runtime }
-}
-
-export function listRuntimeVms() {
-  const r = sh([
-    'docker',
-    'ps',
-    '-a',
-    '--filter',
-    'label=kin.vm=1',
-    '--format',
-    '{{.Names}}\t{{.Status}}\t{{.Label "kin.vm.id"}}\t{{.Label "kin.vm.os"}}',
-  ])
-  if (!r.ok || !r.stdout) return []
-  return r.stdout
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [name, status, id, os] = line.split('\t')
-      return { name, status, id, os }
-    })
 }

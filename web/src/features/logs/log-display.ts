@@ -172,7 +172,11 @@ export function resolveLiveMeta(
     finiteNumberOrNull(row.attemptCount)
   const rawStarted = live?.started_at ?? live?.startedAt
   let startedAtMs: number | null = null
-  if (typeof rawStarted === 'number' && Number.isFinite(rawStarted) && rawStarted > 0) {
+  if (
+    typeof rawStarted === 'number' &&
+    Number.isFinite(rawStarted) &&
+    rawStarted > 0
+  ) {
     startedAtMs = rawStarted < 1e12 ? rawStarted * 1000 : rawStarted
   } else if (typeof rawStarted === 'string' && rawStarted) {
     const parsed = Date.parse(rawStarted)
@@ -187,8 +191,7 @@ export function resolveLiveMeta(
     finiteNumberOrNull(live?.ttftMs)
   const vmId = live?.vm_id ?? live?.vmId ?? row.vmId ?? null
   const accountId = live?.account_id ?? live?.accountId ?? row.accountId ?? null
-  const activeProvider =
-    live?.active_provider ?? live?.activeProvider ?? null
+  const activeProvider = live?.active_provider ?? live?.activeProvider ?? null
   return {
     phase: rawPhase || null,
     attemptCount,
@@ -543,11 +546,6 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
 /** 尝试的展示名：槽位名 → 槽位 id → 账号。 */
 export function chainItemName(item: ProviderChainItem): string {
   return item.vmName || item.vmId || item.providerName || '未知'
-}
-
-/** 重试次数 = 尝试数 - 1（每条 request_attempts 都是真实上游请求）。 */
-export function retryCount(chain: readonly ProviderChainItem[]): number {
-  return Math.max(0, chain.length - 1)
 }
 
 /** 最终服务方：已提交下游的那次，否则最后一次。 */

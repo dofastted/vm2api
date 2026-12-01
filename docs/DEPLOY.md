@@ -14,7 +14,7 @@ VM2API_ADMIN_PASSWORD='面板密码'
 VM2API_DB_SECRET='再一串'
 ```
 
-抄本：[deploy/env.example](deploy/env.example)。`VM2API_*` 优先于 `KIN_*`。
+抄本：[.env.example](../.env.example)。`VM2API_*` 优先于 `KIN_*`。
 
 宿主机开了 UFW / firewalld 且入站默认拒绝时，必须先放行槽出口网关，见下文「防火墙」。否则槽内请求全部 `502 incomplete_response`，面板代理探测却显示正常。
 
@@ -48,20 +48,22 @@ CRAG V2 的资产、工作区和设备授权目录分别使用 Linux 私有 run 
 
 ### CRAG V2 二进制更新
 
-vm2api 从自己的公开 payload Release 下载 `crag-v2-licensed-amd64.tar.gz` 签名加密包，无需私有供应仓凭据。「内核」页默认提供 3.1.4 标准版，也可选择 3.1.2、3.1.3 原发行和 Compact 修复版。这些发行使用同一授权身份，已激活的槽不必重新输入许可或增加占位就能升降级。下载只更新共用下载指针，不影响运行中的槽；确认安装后才应用。启用 `CRAGH2` 后不要回滚到 3.1.1 及更早内核。
+vm2api 从自己的公开 payload Release 下载 `crag-v2-licensed-amd64.tar.gz` 签名加密包，无需私有供应仓凭据。[`deploy/payload.json`](../deploy/payload.json) 当前钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换；兼容 V5.1 / V4 历史版本），面板「内核」页（`/wrap`）默认按锁定版本拉取 `5.0.0`，也可按需选择历史版本标签。同一发行公钥签发的历史发行使用同一授权身份，已激活的槽不必重新输入许可或增加占位就能升降级。下载只更新共用下载指针，不影响运行中的槽；确认安装后才应用。启用 `CRAGH2` 后不要回滚到 3.1.1 及更早内核。
 
 宿主配额按同时运行和正在启动的订阅槽计算，不按已下载的版本数计算。原槽更新只占一个位置；正式停机后保留原绑定，其他槽需要座席时才回收已确认停止且不在操作中的 `CRAGH2` 座席。机况未知不算已停止；`CRAGH1` 不支持回收。单设备许可不消耗订阅槽。由 vm2api 负责受管 CRAG 的重启，避免 Docker 自行恢复绕过槽位准入。
 
 旧授权资产只作历史恢复：`payload-2026.11.16-crag-3.1.2-legacy` 使用不同载荷密钥，现行官方版本不接受该密钥的历史 `CRAGU1`、`CRAGL1` 或 `CRAGS1`。为仍有效的旧许可可通过明确完整标签保留兼容包；常规更新不会预先重签或撤销旧槽。`manifest.version` 的 `v2` 是协议族，实际下载发行版见指针的 `release.payload_tag`。
 
-amd64 默认一键安装/升级会自动完成出厂包初始化和最新版获取，不需要先在面板手动拉取。也可在服务器独立更新，不升级或重启控制面：
+amd64 默认通过 `deploy/install.sh` 一键安装/升级时会自动完成出厂包初始化并运行 `update-crag.mjs` 获取 CRAG，不需要先在面板手动拉取；注意面板一键更新（`scripts/panel-upgrade.sh`）重建控制面后只跑无参 `scripts/fleet-services.mjs`（同步 `wrap-cli` 与 telemetry）和 `scripts/vm-maintain.mjs`，**不会自动升级 CRAG**。需单独升级或指定版本时，请在面板「内核」页安装或直接在服务器执行：
 
 ```bash
-sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.11.17-crag-3.1.4
+sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.12.01-crag-5.0.0
 # 仅用于历史授权恢复；正常面板版本列表不提供这个版本
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.11.16-crag-3.1.2-legacy
-# 省略 --crag-version：从 vm2api 公开 payload Release 选最新完整签名包
+# 省略 --crag-version：按当前默认策略调用 update-crag.mjs（deploy/install.sh 本身不接受 --latest）
 sudo bash /opt/vm2api/deploy/install.sh crag-update
+# 若需直接追 GitHub 最新 CRAG，须直接调用 update-crag.mjs
+node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api --latest
 ```
 
 需要包含 `scripts/seed-crag.mjs`、`scripts/update-crag.mjs` 的消费端源码/镜像；只下载一个新版 shell 到旧镜像不足以补齐 Node 更新器。支持已有 Docker 控制面和主机 Node 部署；读取进程环境或 `.env` 的 `VM2API_API_KEY` / `KIN_API_KEY`。无 `.env` 的主机 systemd 部署可由 root 从既有 `vm2api.service` 进程环境读取 key/port，不复制或打印完整环境；也可用进程环境 `PORT` 指定本地控制面端口。普通 amd64 `install` / `upgrade` 即使没有 CRAG 缓存也执行获取；`--no-start` / `--no-sync-wrap` 跳过，显式 `crag-update --no-start` 报错。当前 CRAG 发行包仅支持 amd64，ARM64 一键安装明确提示并跳过 CRAG 获取，不影响原有安装路径。缺少有效出厂包时，拉取只信任随官方 vm2api 交付的 `deploy/payload.json` 固定公钥摘要；未携带此摘要的部署仍需可信出厂包。
@@ -92,7 +94,7 @@ sudo bash /opt/vm2api/deploy/install.sh check
 sudo bash /opt/vm2api/deploy/install.sh changelog
 ```
 
-保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`cli-node`、`cc-node`）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制加上当前 Go `kin-worker` 遥测重建槽位镜像，再换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.2.22`。槽位重建可选「保留原数据」或「重建新特征」。
+保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
 在 Ubuntu 24.04 等使用 apt 的 Linux amd64 宿主上，一键安装和升级会补齐缺少的 Gemini 宿主依赖，并自动准备 [Gemini 默认组件](gemini-host.md)。管理员在「导入 → Gemini」输入兑换码激活；已有 Gemini 载荷不会被替换。`--no-start` 不安装依赖，也不下载或启动 Gemini。
 
@@ -141,7 +143,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 2026-10-11 起仓库历史已重写以移除构建产物，所有 tag 的提交号都变了。旧的源码安装用新版 `deploy/install.sh upgrade`（脚本已改为 `git fetch --force --tags`），不要用旧面板的一键更新做这次迁移。
 
-升级到 **v1.2.22** 见下面「已部署机升级到 1.2.22」。更新控制面和槽内 kernel，但不要 `docker rm` 槽。
+早期 `1.2.x` 手工升级步骤已归档至文末[历史版本升级归档（1.2.x）](#历史版本升级归档12x仅作参考)；现行版本升级请直接使用 `deploy/install.sh upgrade` 或面板一键更新，不要 `docker rm` 槽。
 
 Docker Desktop / WSL 下 `curl 127.0.0.1:8787` 可能失败：
 
@@ -165,7 +167,7 @@ kin-<槽> 容器 → keg* 网桥 → 宿主机 kin-egress（网关 IP:端口）�
 
 宿主机 `kin-egress` 的运行方式（v1.4.134 起）：控制面在 Docker 中运行（compose 设置 `VM2API_CONTAINER_NAME` 并挂载 `docker.sock`）时，每个代理的 `kin-egress` 作为独立的 host 网络容器 `kin-cp-egress-<代理>`（`--restart unless-stopped`）运行，控制面重启不会打断槽位 DNS；其他情况作为控制面子进程运行。可用 `KIN_EGRESS_RUNTIME=process|container` 强制指定。从容器方式切回进程方式时，控制面会先删除同一代理遗留的 `kin-cp-egress-*` 容器再占用端口；降级到 v1.4.133 及更早版本前，请先执行 `docker ps -aq --filter name=kin-cp-egress- | xargs -r docker rm -f`，否则旧版本看不到这些容器的进程，会一直等待端口释放。
 
-**代理故障与恢复（Unreleased）：** 单条宿主 `kin-egress` 故障只限制当前依赖该 helper 的本机运行或暂停槽位；同一代理上的远端槽和本机 GPT 槽不依赖这个 helper。代理端点自身连续探测失败仍按代理池阈值处理，影响绑定该代理的槽位。Docker inspect 或 `ss` 不可用不算已确认故障，不新增或清除槽位限制。
+**代理故障与恢复：** 单条宿主 `kin-egress` 故障只限制当前依赖该 helper 的本机运行或暂停槽位；同一代理上的远端槽和本机 GPT 槽不依赖这个 helper。代理端点自身连续探测失败仍按代理池阈值处理，影响绑定该代理的槽位。Docker inspect 或 `ss` 不可用不算已确认故障，不新增或清除槽位限制。
 
 定时探测（启用时）和面板「探测」使用同一恢复逻辑：代理协议探测成功，需要宿主 helper 的槽还须确认其 TCP 监听；随后只清除当前绑定代理留下的自动 `proxy_cooldown`，即使代理行此前已显示健康也会核对。手动禁用代理仍须点「启用」；手动调度关、维护锁、凭据或内核造成的不可调度不会被清除。监听检查不是 DNS 或真实推理验收；若恢复后请求仍失败，按下方步骤从槽内验证网络。
 
@@ -261,7 +263,7 @@ location / {
 
 ## 本机 Node（备选）
 
-`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth}` 与 `share/`；`npm run build:egress && npm run build:worker`；`npm run build:scheduler`（需本机安装 Rust / Cargo 1.86+，等价于 `cd scheduler && cargo build --release --locked --bin kin-scheduler` 并安装到 `bin/kin-scheduler`，也可用 `KIN_SCHEDULER_BIN` 指定路径）；`npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`；以及占位 `vms/active.json`。单元：[deploy/vm2api.service](deploy/vm2api.service)。细节见 [BUILD.md](BUILD.md)。
+`npm run fetch:payload` 拉 `bin/kin-{kernel,codex-kernel,oauth-auth,computer,worker,egress,slot-gate}` 与 `share/`（控制面容器构建传 `--skip-os` 跳过 `share/os/crag-debian13`，本机或 KVM 宿主机如需 Debian 13 客体基础资产请勿传 `--skip-os` 或单跑 `--crag-debian13`）；从源码编译控制面组件：`npm run build:scheduler`（Rust 1.86.0，`bin/kin-scheduler`，或以 `KIN_SCHEDULER_BIN` 指定路径）、`npm run build:proto-front`（Go 1.25，`bin/kin-proto-front`），以及 `bin/kin-api-kernel`、`bin/kin-redact`；再执行 `npm ci`、`pnpm -C web install --frozen-lockfile && npm run build:web`，以及占位 `vms/active.json`。systemd 单元名通常为 `vm2api.service`（执行 `node src/server.mjs` 并引用同目录 `.env`）。细节见 [BUILD.md](BUILD.md)。
 
 > **注意**：`kin-scheduler` 仅随 Docker 控制面镜像预编译，不随 `deploy/payload.json` 或 GitHub Release 附件分发。本机 Node / systemd 部署若缺少可执行 `bin/kin-scheduler`，控制面虽能启动（`/health` 返回 `200`），但所有推理数据面将按 fail-closed 统一返回 `503`（`scheduler_unavailable`）。
 
@@ -301,7 +303,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 
 # 指定 tag
-sudo bash /opt/vm2api/deploy/install.sh upgrade --version v1.2.22
+sudo bash /opt/vm2api/deploy/install.sh upgrade --version v1.5.006
 
 # 只检查
 sudo bash /opt/vm2api/deploy/install.sh check
@@ -319,7 +321,37 @@ Docker 的宿主 ID 文件须只读挂载到控制面的 `/run/crag-host-machine
 
 如果服务健康但本机 CRAG 订阅显示「状态不可用」，用 `namei -l` 核对实际数据目录的每级父目录。CRAG 会拒绝组或其他用户可写的父目录；确认安装根目录无需组写权限后，只移除该目录的组写位，不要递归修改数据目录和槽位权限。
 
-## 已部署机升级到 1.2.22
+## Ubuntu AppArmor 与 Docker 原生 Claude
+
+在 `kernel.apparmor_restrict_unprivileged_userns=1` 的宿主上，单独设置
+`apparmor=unconfined` 仍可能使原生 Claude 在创建 user/mount namespace 后进入
+`unprivileged_userns` 限制，导致 bind mount 返回 `Permission denied (os error 13)`。
+
+安装/升级脚本在启动控制面前，加载并持久保存 `vm2api-crag-docker` AppArmor
+profile，显式允许 `userns`。不关闭宿主 sysctl，不授予槽位 privileged 或额外
+capability，现有 seccomp 和 `no-new-privileges` 保持不变。策略检查或加载失败会
+终止安装，并保留错误信息；已有同名非托管策略不会被覆盖。
+
+手动 Compose 部署需先在 **Docker 宿主机** 执行新版本安装脚本中的准备命令：
+
+```bash
+sudo bash deploy/install.sh prepare-native
+```
+
+随后更新控制面，并通过面板重载正在使用的 CRAG v2 槽位。Docker restart 无法
+更改 AppArmor profile；旧 `unconfined` 槽位会在正常重载/启动路径中重建。
+已停用槽位不会由准备命令启动，在下次手动启动时应用新配置。profile 未加载时
+Docker 会明确拒绝创建槽位，不退回 `unconfined`。命令必须在 Docker daemon
+所在宿主执行，不能在控制面容器或远端 Docker 客户端机器上执行。
+
+## 历史版本升级归档（1.2.x，仅作参考）
+
+> 以下 `1.2.x` 手工升级步骤仅作历史存档（其中 `kin-cookie-auth`、`cli-dist` 与 Go 推理路径均已退役）。当前 v1.5 版本请使用上文的 `deploy/install.sh upgrade` 或面板一键更新。
+
+<details>
+<summary>点击展开 1.2.2 – 1.2.22 历史升级步骤归档</summary>
+
+### 已部署机升级到 1.2.22
 
 1.2.22 修复 Anthropic 工具循环缓存边界：Node 保留上一轮稳定断点，槽内 kernel 只补当前尾部。升级必须同时更新 `bin/kin-kernel` 和 `share/wrap-cli/kin-kernel.bin`，再同步所有槽；不要 `docker rm` 槽。
 
@@ -653,29 +685,8 @@ curl -sS -X POST http://127.0.0.1:8787/api/panel/wrap-cli/sync \
 
 未启动的槽下次 start 会铺新文件，不必先 sync。
 
+</details>
+
 ---
 
 交流见仓库 [README](../README.md)。
-
-### Ubuntu AppArmor 与 Docker 原生 Claude
-
-在 `kernel.apparmor_restrict_unprivileged_userns=1` 的宿主上，单独设置
-`apparmor=unconfined` 仍可能使原生 Claude 在创建 user/mount namespace 后进入
-`unprivileged_userns` 限制，导致 bind mount 返回 `Permission denied (os error 13)`。
-
-安装/升级脚本在启动控制面前，加载并持久保存 `vm2api-crag-docker` AppArmor
-profile，显式允许 `userns`。不关闭宿主 sysctl，不授予槽位 privileged 或额外
-capability，现有 seccomp 和 `no-new-privileges` 保持不变。策略检查或加载失败会
-终止安装，并保留错误信息；已有同名非托管策略不会被覆盖。
-
-手动 Compose 部署需先在 **Docker 宿主机** 执行新版本安装脚本中的准备命令：
-
-```bash
-sudo bash deploy/install.sh prepare-native
-```
-
-随后更新控制面，并通过面板重载正在使用的 CRAG v2 槽位。Docker restart 无法
-更改 AppArmor profile；旧 `unconfined` 槽位会在正常重载/启动路径中重建。
-已停用槽位不会由准备命令启动，在下次手动启动时应用新配置。profile 未加载时
-Docker 会明确拒绝创建槽位，不退回 `unconfined`。命令必须在 Docker daemon
-所在宿主执行，不能在控制面容器或远端 Docker 客户端机器上执行。

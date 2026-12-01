@@ -30,7 +30,6 @@ import {
   sharedIpOf,
   sharedChainName,
   sharedEgressId,
-  sharedMembersOf,
   sharedNetworkName,
   sharedNodeIdForVm,
   sharedRoutes,
@@ -1538,14 +1537,6 @@ export async function waitEgressExit(
   return { ok: true }
 }
 
-export async function drainEgressForProxyConfig(projectRoot, proxyId) {
-  for (const pid of egressPidsForProxyConfig(projectRoot, proxyId)) {
-    const stopped = await stopOwnedEgress(pid)
-    if (!stopped.ok) return stopped
-  }
-  return { ok: true }
-}
-
 export async function waitPortReleased(host, port, timeoutMs = 3000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
@@ -1897,19 +1888,6 @@ export async function ensureSharedEgress(projectRoot, opts = {}) {
   return runExclusiveProxyEgress(projectRoot, sharedEgressId(opts?.nodeId), () => startSharedEgress(projectRoot, opts))
 }
 
-/**
- * Bring a node's shared helper in line with the VMs on it.
- *
- * The one-line form for a call site that holds the VM list. Where
- * `ensureProxyEgress` is handed the one proxy whose helper it ensures, this is
- * handed the node's VMs and derives the membership, because a shared helper's
- * config depends on all of them rather than on any one.
- */
-export async function ensureSharedEgressForVms(projectRoot, vms = [], { nodeId = '', proxyUrlOf, ...opts } = {}) {
-  const members = sharedMembersOf(vms, { nodeId, proxyUrlOf: proxyUrlOf || ((vm) => boundProxyUrl(vm?.proxy)) })
-  return ensureSharedEgress(projectRoot, { nodeId, members, ...opts })
-}
-
 /** The route table the helper is currently configured with, as written on disk. */
 export function persistedEgressRoutes(projectRoot, proxyId) {
   try {
@@ -2065,24 +2043,6 @@ export async function ensureSharedEgressForVm(
     }
     return { ...started, ip, subnet: net.subnet, dropped: existing.length - pruned.length }
   })
-}
-
-export function stopSharedEgress(projectRoot, nodeId = '', { runDocker = docker, runIptables = iptables } = {}) {
-  const info = inspectSharedEgressNetwork(nodeId, runDocker)
-  const stopped = stopEgressProcess(projectRoot, sharedEgressId(nodeId), { runDocker })
-  if (info?.subnet) {
-    removeIptables(
-      sharedIptablesPlan({
-        chain: sharedChainName(nodeId),
-        bridge: info.bridge,
-        subnet: info.subnet,
-        tcpPort: 0,
-        dnsPort: 0,
-      }),
-      runIptables,
-    )
-  }
-  return { ok: true, proxy_id: sharedEgressId(nodeId), ...stopped }
 }
 
 export function stopProxyEgress(projectRoot, proxyId, { subnet, runDocker = docker, runIptables = iptables } = {}) {

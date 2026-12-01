@@ -64,15 +64,3 @@ export const CHROME_HEADERS = Object.freeze({
   'sec-fetch-mode': 'cors',
   'sec-fetch-dest': 'empty',
 })
-
-export const OFFICIAL_CLI_HEADERS = Object.freeze({
-  'x-app': 'cli',
-  'x-stainless-lang': 'js',
-  'x-stainless-os': 'Linux',
-  'x-stainless-arch': 'x64',
-  'x-stainless-runtime': 'node',
-  'x-stainless-runtime-version': 'v26.12.1',
-  'x-stainless-package-version': '0.128.0',
-  'x-stainless-retry-count': '0',
-  'x-stainless-timeout': '600',
-})
