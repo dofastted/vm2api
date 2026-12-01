@@ -221,7 +221,6 @@ export function forwardApi({
             },
             Math.min(80, leftMs),
           )
-          retryTimer.unref?.()
           return
         }
         fail(err)

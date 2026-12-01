@@ -451,7 +451,6 @@ async function execUnixStream(client, transport, socketPath, { long = false, sig
           }
           resolve(stream)
         }, 250)
-        readyTimer.unref?.()
       })
     })
   } catch (err) {
@@ -472,7 +471,6 @@ export function execCollect(client, command, { timeoutMs = 30_000, maxBytes = 1 
       channel?.close()
       reject(new ClusterError(504, 'exec_timeout', '远端执行超时'))
     }, timeoutMs)
-    timer.unref?.()
     client.exec(command, (err, stream) => {
       if (err) {
         clearTimeout(timer)

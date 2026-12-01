@@ -1082,7 +1082,6 @@ export class ClusterManager {
         if (state === 'ready' || state === 'error' || state === 'backoff') done()
       }
       const timer = setTimeout(done, timeoutMs)
-      timer.unref?.()
       link.on('state', onState)
     })
     if (link.state !== 'connecting') link.reconnect()

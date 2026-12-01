@@ -68,7 +68,6 @@ export async function dockerRequest(
     const timer = setTimeout(() => {
       req.destroy(new ClusterError(504, 'docker_timeout', `Docker API 超时：${method} ${path}`))
     }, timeoutMs)
-    timer.unref?.()
     req.on('error', (err) => {
       stream.destroy?.()
       stream.close?.()
@@ -162,7 +161,6 @@ export async function withDockerDeadline(connect, operation, timeoutMs = 15_000)
           reject(timeout)
           for (const stream of streams) stream.destroy()
         }, timeoutMs)
-        timer.unref?.()
       }),
       Promise.resolve().then(() => operation(scopedConnect)),
     ])
@@ -619,7 +617,6 @@ async function hijackExecStart(connect, execId, startBody) {
     const timer = setTimeout(() => {
       req.destroy(new ClusterError(504, 'docker_timeout', `Docker API 超时：POST ${start}`))
     }, 30_000)
-    timer.unref?.()
     req.on('upgrade', (_res, raw, head) => {
       if (head?.length) raw.unshift(head)
       finish(resolve, raw)
