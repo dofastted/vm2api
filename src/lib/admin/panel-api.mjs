@@ -98,6 +98,7 @@ import { officialCcHome, readOfficialCcStatus, normalizeOfficialCcConfig } from 
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { publicNotifyConfig, summarizePoolAvailability } from './notify.mjs'
 import { cacheHitStats } from './cache-metrics.mjs'
 import { estimateWindow, projectWindowRemaining, usedRatioOf } from './window-estimate.mjs'
@@ -1918,6 +1919,7 @@ export async function buildRouting({
     codex: normalizeCodexRouting(routingConfig?.codex),
     gemini: normalizeGeminiRouting(routingConfig?.gemini),
     official_cc: normalizeOfficialCcConfig(routingConfig?.official_cc),
+    oauth: { captcha_solver: publicCaptchaSolverConfig(routingConfig?.oauth?.captcha_solver) },
     health_probe: normalizeHealthProbeConfig(routingConfig?.health_probe),
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),

@@ -36,6 +36,7 @@ import { normalizeOfficialCcConfig } from '../oauth/official-cc-bootstrap.mjs'
 import { normalizeHealthProbeConfig } from './health-probe.mjs'
 import { normalizeUsageProbeConfig } from '../oauth/usage-probe-monitor.mjs'
 import { normalizeWarmupConfig } from '../pool/account-warmup.mjs'
+import { mergeCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 import { mergeNotifyConfig, validateNotifyRoutingPatch } from './notify.mjs'
 import { normalizeRedaction } from '../redaction/policy.mjs'
 import { ensureRedaction } from '../redaction/runtime.mjs'
@@ -686,6 +687,12 @@ export function createRoutingRuntime(ctx) {
         next.smbios = { ...(prev.smbios || {}), ...body.vm.smbios }
       }
       routingConfig.vm = normalizeVmConfig(next)
+    }
+    if (body.oauth && Object.hasOwn(body.oauth, 'captcha_solver')) {
+      routingConfig.oauth = {
+        ...(routingConfig.oauth || {}),
+        captcha_solver: mergeCaptchaSolverConfig(routingConfig.oauth?.captcha_solver, body.oauth.captcha_solver),
+      }
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {
       const nextTelemetry = { ...(routingConfig.telemetry || {}) }

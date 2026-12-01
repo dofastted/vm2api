@@ -17,7 +17,71 @@ export const OAUTH_CAPABILITIES = Object.freeze([
   'setup-token-short-lived',
   // KIN_OAUTH_PROXY_FALLBACK=local：出口被拒时用本地出口重试浏览器段。
   'proxy-fallback-local',
+  // 可选 YesCaptcha 兼容服务：仅 setup-token 缺少 attestation 时解码并重试一次。
+  'setup-token-hcaptcha-attestation',
 ])
+
+const invalidCaptchaSolver = () =>
+  Object.assign(new TypeError('captcha solver requires a valid HTTP(S) URL and client key, or both cleared'), {
+    code: 'invalid_captcha_solver',
+  })
+
+function normalizeCaptchaSolverConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  return {
+    base_url: String(src.base_url || '').trim(),
+    client_key: String(src.client_key || '').trim(),
+  }
+}
+
+/** Runtime-only value: the plaintext key stays inside the helper stdin payload. */
+export function captchaSolverForRouting(routing = {}) {
+  return normalizeCaptchaSolverConfig(routing?.oauth?.captcha_solver)
+}
+
+export function publicCaptchaSolverConfig(raw = {}) {
+  const config = normalizeCaptchaSolverConfig(raw)
+  return {
+    base_url: config.base_url,
+    client_key: '',
+    client_key_set: Boolean(config.client_key),
+  }
+}
+
+/**
+ * Empty client_key preserves the saved secret. Clearing requires an explicit
+ * clear_client_key plus an empty URL, so a partial configuration cannot persist.
+ */
+export function mergeCaptchaSolverConfig(previous = {}, patch = {}) {
+  const prev = normalizeCaptchaSolverConfig(previous)
+  const src = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const suppliedKey = String(src.client_key || '').trim()
+  const next = {
+    base_url: Object.hasOwn(src, 'base_url') ? String(src.base_url || '').trim() : prev.base_url,
+    client_key: suppliedKey || prev.client_key,
+  }
+  if (src.clear_client_key === true) next.client_key = ''
+  if (Boolean(next.base_url) !== Boolean(next.client_key)) throw invalidCaptchaSolver()
+  if (!next.base_url) return next
+  let parsed
+  try {
+    parsed = new URL(next.base_url)
+  } catch {
+    throw invalidCaptchaSolver()
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw invalidCaptchaSolver()
+  }
+  next.base_url = next.base_url.replace(/\/+$/, '')
+  return next
+}
 
 export const OAUTH_PROFILES = Object.freeze({
   oauth: Object.freeze({ scope: FULL_OAUTH_SCOPE, expiresIn: null, locked: false }),

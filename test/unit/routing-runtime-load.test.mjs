@@ -540,6 +540,70 @@ function persistHarness(root, routingFile, routingConfig) {
   })
 }
 
+test('persistRoutingPatch stores captcha solver secrets privately and preserves them across patches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-captcha-solver-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: { base_url: 'https://solver.example/api', client_key: 'fixture-secret' },
+      },
+    })
+    let saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: 'fixture-secret',
+    })
+    assert.equal(fs.statSync(routingFile).mode & 0o777, 0o600)
+    const view = buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+    assert.deepEqual(view.data.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: '',
+      client_key_set: true,
+    })
+    assert.equal(JSON.stringify(view).includes('fixture-secret'), false)
+
+    await runtime.persistRoutingPatch({ sticky: { session_ttl_seconds: 120 } })
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://new-solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.equal(saved.sticky.session_ttl_seconds, 120)
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://new-solver.example',
+      client_key: 'fixture-secret',
+    })
+
+    const beforeInvalid = fs.readFileSync(routingFile, 'utf8')
+    await assert.rejects(
+      runtime.persistRoutingPatch({
+        oauth: { captcha_solver: { base_url: 'not-a-url', client_key: 'key' } },
+      }),
+      { code: 'invalid_captcha_solver' },
+    )
+    assert.equal(fs.readFileSync(routingFile, 'utf8'), beforeInvalid)
+
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: { base_url: '', client_key: '', clear_client_key: true },
+      },
+    })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, { base_url: '', client_key: '' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-vm-load-'))
   const file = path.join(root, 'routing.json')
