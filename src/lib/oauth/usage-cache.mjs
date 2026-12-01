@@ -11,6 +11,7 @@ import { isOfficialUsageRateLimited } from './crs-usage-probe.mjs'
 export const API_CACHE_TTL_MS = 3 * 60_000
 export const API_ERROR_CACHE_TTL_MS = 60_000
 export const API_QUERY_MAX_JITTER_MS = 800
+const MAX_USAGE_CACHE_ENTRIES = 4096
 
 const USAGE_FETCH_META = Symbol('usage_fetch_meta')
 
@@ -49,7 +50,13 @@ function isFailureResult(result) {
   return true
 }
 
-export function createUsageCache({ now = () => Date.now(), random = Math.random, jitter = true } = {}) {
+export function createUsageCache({
+  now = () => Date.now(),
+  random = Math.random,
+  jitter = true,
+  maxEntries = MAX_USAGE_CACHE_ENTRIES,
+} = {}) {
+  const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : MAX_USAGE_CACHE_ENTRIES
   const store = new Map()
   const flights = new Map()
   const accountEpochs = new Map()
@@ -64,6 +71,19 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
     singleflight_joins: 0,
     upstream_fetches: 0,
     upstream_failures: 0,
+  }
+
+  const pruneStore = (observedAt) => {
+    if (store.size < cap) return
+    for (const [k, entry] of store) {
+      const ttl = entry.kind === 'ok' ? API_CACHE_TTL_MS : API_ERROR_CACHE_TTL_MS
+      if (observedAt - entry.at >= ttl) store.delete(k)
+    }
+    while (store.size >= cap) {
+      const oldest = store.keys().next().value
+      if (oldest === undefined) break
+      store.delete(oldest)
+    }
   }
 
   const peek = (accountId) => {
@@ -82,11 +102,17 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
   }
 
   const rememberOk = (id, result) => {
-    store.set(id, { kind: 'ok', result, error: null, at: now() })
+    const observedAt = now()
+    if (!store.has(id)) pruneStore(observedAt)
+    else store.delete(id)
+    store.set(id, { kind: 'ok', result, error: null, at: observedAt })
   }
 
   const rememberError = (id, error, result = null) => {
-    store.set(id, { kind: 'error', result, error, at: now() })
+    const observedAt = now()
+    if (!store.has(id)) pruneStore(observedAt)
+    else store.delete(id)
+    store.set(id, { kind: 'error', result, error, at: observedAt })
   }
 
   const load = async (accountId, fetcher, { force = false, skipJitter = false } = {}) => {
@@ -156,9 +182,18 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
         globalEpoch += 1
         store.clear()
         flights.clear()
+        accountEpochs.clear()
       } else {
         const id = String(accountId)
-        accountEpochs.set(id, (accountEpochs.get(id) || 0) + 1)
+        if (flights.has(id)) {
+          accountEpochs.set(id, (accountEpochs.get(id) || 0) + 1)
+          if (accountEpochs.size > cap) {
+            for (const key of accountEpochs.keys()) {
+              if (!flights.has(key)) accountEpochs.delete(key)
+              if (accountEpochs.size <= cap) break
+            }
+          }
+        }
         store.delete(id)
         flights.delete(id)
       }

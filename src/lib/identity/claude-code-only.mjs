@@ -5,7 +5,7 @@
  */
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { detectProxiedOfficialCcFromRouting } from './crs-persona.mjs'
-import { verifyDirectClaudeCodeHeaders, verifyOfficialClaudeCode } from './official-cc-verifier.mjs'
+import { verifyOfficialClaudeCode } from './official-cc-verifier.mjs'
 
 export function claudeCodeOnlyFromRouting(routing) {
   return routing?.compatibility?.claude_code_only === true
@@ -13,14 +13,6 @@ export function claudeCodeOnlyFromRouting(routing) {
 
 function headerText(headers, key) {
   return String(headers?.[key] ?? '').trim()
-}
-
-/**
- * Complete direct Claude Code header bundle (strict UA + x-app + anthropic-version +
- * browser-access + all 8 Stainless JS headers + UUIDv4 session header + optional beta).
- */
-export function hasClaudeCodeClientHeaders(headers = {}, { requireCodeBeta = true } = {}) {
-  return verifyDirectClaudeCodeHeaders(headers, { requireCodeBeta }).ok
 }
 
 /**
