@@ -1888,6 +1888,10 @@ export class RequestLogStore {
     return this.repo.protocolEntryStats(opts)
   }
 
+  async protocolEntryStatsAsync(opts = {}) {
+    return this.repo.protocolEntryStatsAsync(opts)
+  }
+
   listDebug({
     limit = 20,
     exclude_error_class = null,

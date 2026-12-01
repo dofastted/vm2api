@@ -21,29 +21,26 @@ import {
   isUpstreamRefusal,
   isUpstreamSessionBlockReason,
   refusalAuditIdentity,
-  refusalGuardPolicy,
   refusalPreview,
   refusalSessionId,
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
-import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
+import { isDbOpen } from '../db/database.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
-import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
-import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
-import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
-import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
-import { readJevConfig } from './jev-intercept.mjs'
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
   recordUpstream400SessionBlock,
+  refusalSessionBlockDecision,
   upstreamRiskClientError,
 } from './intercept-gate.mjs'
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
   projectCandidateAccounts,
+  readRuntimeJevConfigAsync,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
 import {
@@ -302,18 +299,7 @@ import {
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
 
-/**
- * Which upstream refusals end the caller session. Claude Code's auto-mode
- * classifier is a side request judging one tool action: its refusal stays on
- * that request. The main conversation carries the same transcript, so a real
- * violation still ends the session the first time the conversation itself is
- * refused.
- */
-export function refusalSessionBlockDecision(reason, classifier = null) {
-  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
-  if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
-  return { block: true }
-}
+export { refusalSessionBlockDecision }
 
 /**
  * Drop only genuine internal `response_headers` SSE control frames, never
@@ -440,30 +426,13 @@ export function createHandleProtocol(deps) {
       requestLog?.updatePhase?.(requestId, patch)
     } catch {}
   }
-  const cachedSettingsRepos = new WeakMap()
-  const cachedRefusalGuardsRepos = new WeakMap()
-  const cachedRefusalDeviceRepos = new WeakMap()
-  const cachedRefusalSessionRepos = new WeakMap()
-  const SETTING_MISSING = Symbol('setting_missing')
-  const readCachedSetting = (key, fallback = null) => {
-    if (deps.settings) return deps.settings.get(key, fallback)
-    if (!isDbOpen()) return fallback
-    const db = getDb()
-    let repo = cachedSettingsRepos.get(db)
-    if (!repo) {
-      repo = new SettingsRepo(db)
-      cachedSettingsRepos.set(db, repo)
-    }
-    const cache = getCacheRuntime()
-    if (!cache?.client?.enabled) return repo.get(key, fallback)
-    const cacheKey = db.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
-    const wrapped = cache.entity.getSettingSync(cacheKey, () => {
-      const val = repo.get(key, SETTING_MISSING)
-      return val === SETTING_MISSING ? { __missing: true } : { value: val }
+  const resolveHandleRiskState = () =>
+    resolveRiskReposAsync({
+      settings: deps.settings || null,
+      refusalGuards: deps.refusalGuards || null,
+      refusalDevices: deps.refusalDevices || null,
+      refusalSessions: deps.refusalSessions || null,
     })
-    if (!wrapped || wrapped.__missing) return fallback
-    return wrapped.value
-  }
   const cfg = deps.cfg
   const requestLog = deps.requestLog
   const stickyRouter = deps.stickyRouter
@@ -743,8 +712,7 @@ export function createHandleProtocol(deps) {
       }
     }
     const details = result?.explain || result?.body?.error?.details || {}
-    const policyRefusal =
-      !opaqueCrag429 && logBag.risk_upstream_reason && logBag.risk_upstream_reason !== 'upstream:billing_refusal'
+    const policyRefusal = Boolean(!opaqueCrag429 && logBag.risk_upstream_reason)
     const mapped = policyRefusal
       ? upstreamRiskClientError(
           logBag.risk_upstream_reason,
@@ -842,14 +810,6 @@ export function createHandleProtocol(deps) {
     return finalizeAssembledAssistantHop(result)
   }
 
-  function readRuntimeJev() {
-    try {
-      return readJevConfig((key, fallback) => readCachedSetting(key, fallback))
-    } catch {
-      return readJevConfig()
-    }
-  }
-
   function applyGateDecisionToLogBag(decision, logBag, { mandatoryOnly = false } = {}) {
     if (!decision) return
     if (!mandatoryOnly && decision.intercept) logBag.intercept = decision.intercept
@@ -857,7 +817,6 @@ export function createHandleProtocol(deps) {
     if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
       logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
     }
-    if (!mandatoryOnly) logBag.risk_wait = false
     if (decision.jev_passed) {
       logBag._jevPassed = true
       if (decision.jev_state) logBag._jevPassState = decision.jev_state
@@ -956,7 +915,7 @@ export function createHandleProtocol(deps) {
           : isZeroInjectMode(req?._poolAccess?.effectivePool || null, channel),
       distillRules: cfg.distill,
       policy: riskState.policy,
-      jev: mandatoryOnly ? null : readRuntimeJev(),
+      jev: mandatoryOnly ? null : await readRuntimeJevConfigAsync(deps.settings || null),
       repo: riskState.repo,
       devices: riskState.devices,
       sessions: riskState.sessions,
@@ -1137,54 +1096,6 @@ export function createHandleProtocol(deps) {
     )
   }
 
-  function refusalRepo() {
-    if (deps.refusalGuards) return deps.refusalGuards
-    try {
-      if (!isDbOpen()) return null
-      const db = getDb()
-      let repo = cachedRefusalGuardsRepos.get(db)
-      if (!repo) {
-        repo = new RefusalGuardsRepo(db)
-        cachedRefusalGuardsRepos.set(db, repo)
-      }
-      return repo
-    } catch {
-      return null
-    }
-  }
-
-  function deviceRepo() {
-    if (deps.refusalDevices) return deps.refusalDevices
-    try {
-      if (!isDbOpen()) return null
-      const db = getDb()
-      let repo = cachedRefusalDeviceRepos.get(db)
-      if (!repo) {
-        repo = new RefusalDeviceBlocksRepo(db)
-        cachedRefusalDeviceRepos.set(db, repo)
-      }
-      return repo
-    } catch {
-      return null
-    }
-  }
-
-  function sessionRepo() {
-    if (deps.refusalSessions) return deps.refusalSessions
-    try {
-      if (!isDbOpen()) return null
-      const db = getDb()
-      let repo = cachedRefusalSessionRepos.get(db)
-      if (!repo) {
-        repo = new RefusalSessionBlocksRepo(db)
-        cachedRefusalSessionRepos.set(db, repo)
-      }
-      return repo
-    } catch {
-      return null
-    }
-  }
-
   /** An upstream content refusal ends the caller session for good (own switch, default on). */
   function blockRefusedSession({ inbound, body, headers, result, requestId, policy, sessions, reason = null }) {
     if (policy?.session_block_enabled === false) return
@@ -1203,14 +1114,6 @@ export function createHandleProtocol(deps) {
       return ban
     } catch {
       /* the refusal itself still goes back to the caller */
-    }
-  }
-
-  function refusalPolicy() {
-    try {
-      return refusalGuardPolicy((key, fallback) => readCachedSetting(key, fallback))
-    } catch {
-      return refusalGuardPolicy()
     }
   }
 
@@ -1546,7 +1449,7 @@ export function createHandleProtocol(deps) {
         },
       }
     }
-    const riskState = { policy: refusalPolicy(), repo: refusalRepo(), devices: deviceRepo(), sessions: sessionRepo() }
+    const riskState = await resolveHandleRiskState()
     const gateArgs = {
       req,
       inbound,
@@ -5008,12 +4911,7 @@ export function createHandleProtocol(deps) {
       headers: req.headers,
       principal: riskPrincipal(req),
     })
-    const searchRiskState = {
-      policy: refusalPolicy(),
-      repo: refusalRepo(),
-      devices: deviceRepo(),
-      sessions: sessionRepo(),
-    }
+    const searchRiskState = await resolveHandleRiskState()
     if (
       await applyProtocolIntercept({
         req,
@@ -5328,12 +5226,7 @@ export function createHandleProtocol(deps) {
       headers: req.headers,
       principal: riskPrincipal(req),
     })
-    const imagesRiskState = {
-      policy: refusalPolicy(),
-      repo: refusalRepo(),
-      devices: deviceRepo(),
-      sessions: sessionRepo(),
-    }
+    const imagesRiskState = await resolveHandleRiskState()
     if (
       await applyProtocolIntercept({
         req,

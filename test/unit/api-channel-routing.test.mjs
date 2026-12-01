@@ -379,7 +379,7 @@ for (const [protocol, model, upstreamProtocol, modelOverride, review = {}] of [
           assert.equal(response.status, 429, JSON.stringify(response.body))
           assert.equal(response.body.error.code, 'pool_overloaded')
         } else {
-          assert.equal(response.status, 403, JSON.stringify(response.body))
+          assert.equal(response.status, 400, JSON.stringify(response.body))
           assert.equal(response.body.error.code, 'policy_blocked')
         }
         assert.equal(captured.length, 0, 'blocked content must never reach the API upstream')

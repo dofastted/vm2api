@@ -259,12 +259,8 @@ export function isWrapConnectionError(message = '') {
   return WRAP_CONNECTION_MESSAGE.test(String(message || ''))
 }
 
-export function isUsagePolicyErrorMessage(message = '') {
-  return USAGE_POLICY_MESSAGE.test(String(message || ''))
-}
-
 /** Usage Policy text the upstream will not answer for this prompt. */
-export function isUnanswerablePromptMessage(message = '') {
+export function isUsagePolicyErrorMessage(message = '') {
   return USAGE_POLICY_MESSAGE.test(String(message || ''))
 }
 
@@ -346,6 +342,50 @@ export function makePolicyOverloadError({ requestId, retryAfterSec = 600 } = {})
   }
 }
 
+/** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
+export const POLICY_BLOCK_STATUS = 400
+export const POLICY_BLOCK_MESSAGE = '请求被协议拦截'
+
+export function makePolicyBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.POLICY_BLOCKED,
+  message = POLICY_BLOCK_MESSAGE,
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const numStatus = Number(status)
+  const safeStatus =
+    Number.isFinite(numStatus) && numStatus >= 400 && numStatus <= 599 ? Math.floor(numStatus) : POLICY_BLOCK_STATUS
+  return makeError({
+    type: type || ErrorType.POLICY,
+    code: code || ErrorCode.POLICY_BLOCKED,
+    message: message || POLICY_BLOCK_MESSAGE,
+    status: safeStatus,
+    request_id: requestId,
+    details: { retryable: false, ...(details && typeof details === 'object' ? details : {}) },
+  })
+}
+
+export function makeDistillBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.DISTILL_BLOCKED,
+  message = '',
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const safeCode = code || ErrorCode.DISTILL_BLOCKED
+  return makePolicyBlockError({
+    requestId,
+    type: type || ErrorType.POLICY,
+    code: safeCode,
+    message: message || safeCode,
+    status,
+    details,
+  })
+}
+
 /** Policy refusals are request rejections, not login failures or transient service failures. */
 export function makeRefusalGuardError({
   requestId,
@@ -373,7 +413,7 @@ export function makeRefusalGuardError({
     type: ErrorType.POLICY,
     code: ErrorCode.REFUSAL_GUARD,
     message: message || REFUSAL_GUARD_MESSAGES[kind],
-    status: 400,
+    status: POLICY_BLOCK_STATUS,
     request_id: requestId,
     details: safeDetails,
   })
@@ -1052,6 +1092,17 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   if (riskBucket) out.risk_bucket = riskBucket
   const punishment = sanitizeErrorToken(src.punishment, 64)
   if (punishment) out.punishment = punishment
+  const banSkipped = sanitizeErrorToken(src.ban_skipped, 64)
+  if (banSkipped) out.ban_skipped = banSkipped
+  if (typeof src.session_block_ms === 'number' && Number.isFinite(src.session_block_ms) && src.session_block_ms >= 0) {
+    out.session_block_ms = src.session_block_ms
+  }
+  const banReason = sanitizeErrorToken(src.ban_reason, 128)
+  if (banReason) out.ban_reason = banReason
+  const expiresAt = sanitizeInterruptedAt(src.expires_at)
+  if (expiresAt != null) out.expires_at = expiresAt
+  const tool = sanitizeErrorToken(src.tool, 128)
+  if (tool) out.tool = tool
   const u400Category = sanitizeErrorToken(src.upstream_400_category, 48)
   if (u400Category) out.upstream_400_category = u400Category
   const u400Action = sanitizeErrorToken(src.upstream_400_action, 32)
@@ -1089,6 +1140,11 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
       'gate_miss',
       'risk_bucket',
       'punishment',
+      'ban_skipped',
+      'session_block_ms',
+      'ban_reason',
+      'expires_at',
+      'tool',
       'upstream_400_category',
       'upstream_400_action',
     ]) {
@@ -1403,7 +1459,7 @@ export function mapUpstreamError(status, body, headers = {}) {
       upstreamStatus: status,
     })
   }
-  if (isUnanswerablePromptMessage(msg)) {
+  if (isUsagePolicyErrorMessage(msg)) {
     return makeRefusalGuardError({
       requestId: request_id,
       details: {

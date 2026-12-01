@@ -229,14 +229,11 @@ export type JevScopeAccount = {
   account_tier?: string | null
   /** `claude:max` / `gpt:plus`. The chip id. */
   scope_key?: string
-  type?: string
   schedulable: boolean
 }
 
 export type JevScopeInventory = {
   account_platform_plan_options?: JevScopeOption[]
-  account_type_options?: JevScopeOption[]
-  account_plan_type_options?: JevScopeOption[]
   accounts_total: number
   accounts: JevScopeAccount[]
 }
@@ -307,7 +304,6 @@ export type JevInterceptConfig = {
   expand_base64: boolean
   strip_reminders: boolean
   categories: string[]
-  builtin_patterns: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]
   rules_customized?: boolean

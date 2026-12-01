@@ -21,15 +21,17 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
-import { refusalAuditIdentity, refusalGuardPolicy, riskPrincipal } from '../core/refusal-guard.mjs'
+import { refusalAuditIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
-import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
-import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
-import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
-import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
-import { readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
+import { scopeAccountFromVm } from './jev-intercept.mjs'
 import { recordUpstream400SessionBlock, runProtocolIntercept } from './intercept-gate.mjs'
+import {
+  getCachedRefusalDeviceBlocksRepo,
+  readRuntimeJevConfigAsync,
+  readRuntimeRefusalPolicy,
+  resolveRiskReposAsync,
+} from './unified-pre-dispatch.mjs'
 import { inboundBodyLimit, readRoutingConfigFile } from '../core/config.mjs'
 import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 import {
@@ -284,57 +286,24 @@ function distillContext(
   return { official, zeroInject }
 }
 
-function refusalPolicy(deps) {
-  try {
-    const settings = deps.settings || new SettingsRepo()
-    return refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
-  } catch {
-    return refusalGuardPolicy()
-  }
-}
-
-function refusalRepo(deps) {
-  if (deps.refusalGuards) return deps.refusalGuards
-  try {
-    return new RefusalGuardsRepo()
-  } catch {
-    return null
-  }
-}
-
-function deviceRepo(deps) {
-  if (deps.refusalDevices) return deps.refusalDevices
-  try {
-    return new RefusalDeviceBlocksRepo()
-  } catch {
-    return null
-  }
-}
-
-function sessionRepo(deps) {
-  if (deps.refusalSessions) return deps.refusalSessions
-  try {
-    return new RefusalSessionBlocksRepo()
-  } catch {
-    return null
-  }
-}
-
 /** Distill, hard regex, refusal cache, and jev. `wait` means the slot is required before a verdict. */
 export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
-  let jev
-  try {
-    const settings = deps.settings || new SettingsRepo()
-    jev = readJevConfig((key, fallback) => settings.get(key, fallback))
-  } catch {
-    jev = readJevConfig()
-  }
+  const [jev, riskState] = await Promise.all([
+    readRuntimeJevConfigAsync(deps.settings || null),
+    resolveRiskReposAsync({
+      settings: deps.settings || null,
+      refusalGuards: deps.refusalGuards || null,
+      refusalDevices: deps.refusalDevices || null,
+      refusalSessions: deps.refusalSessions || null,
+    }),
+  ])
   const decision = await runProtocolIntercept({
     inbound,
     body: inbound,
     headers: req?.headers,
     identity: refusalAuditIdentity({
       inbound: deps.rawInbound || inbound,
+      body: inbound,
       headers: req?.headers,
       principal: riskPrincipal(req),
     }),
@@ -346,12 +315,12 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       allowPassthrough: deps.allowPassthrough,
     }),
     distillRules: deps.cfg?.distill,
-    policy: refusalPolicy(deps),
+    policy: riskState.policy,
     jev,
     poolJevProfile: deps.effectivePool?.jev_profile || req?.poolJevProfile || req?.apiKeyRecord?.jev_profile || null,
-    repo: refusalRepo(deps),
-    devices: deviceRepo(deps),
-    sessions: sessionRepo(deps),
+    repo: riskState.repo,
+    devices: riskState.devices,
+    sessions: riskState.sessions,
     account: deps.account || null,
   })
   return { error: decision?.action === 'block' ? decision.error : null, wait: decision.wait === true }
@@ -702,8 +671,8 @@ export async function handleUserCountTokens(req, res, deps) {
         principal: riskPrincipal(req),
       }),
       result: hop,
-      policy: refusalPolicy(deps),
-      devices: deviceRepo(deps),
+      policy: readRuntimeRefusalPolicy(deps.settings || null),
+      devices: deps.refusalDevices || getCachedRefusalDeviceBlocksRepo(),
     })
   }
   const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))

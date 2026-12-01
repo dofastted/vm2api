@@ -192,7 +192,7 @@ export function AccountScopeSettings({
       <CollapsibleContent className='space-y-6 border-t px-4 py-4'>
         <p className='text-xs leading-5 text-muted-foreground'>
           账号范围同时用于前置蒸馏、类别正则与
-          Jev，不跳过封禁、系统改写或禁用工具。 都不选 =
+          JEV，不跳过封禁、系统改写或禁用工具。 都不选 =
           全部账号。指定账号和勾选取并集。只选 GPT 套餐时 Claude
           照旧全进关卡；选了 Claude 套餐或指定了账号，才按槽位收窄 Claude。GPT
           没设范围时仍看「OpenAI 平台」。

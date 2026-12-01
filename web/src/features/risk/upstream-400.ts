@@ -1,6 +1,3 @@
-export type Upstream400Action =
-  'session_10m' | 'skipped' | 'no_session' | 'permanent_kept'
-
 /**
  * Mirrors `UPSTREAM_400_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
  */

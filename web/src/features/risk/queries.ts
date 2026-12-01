@@ -28,7 +28,6 @@ export type GateStats = {
   passed: number
   /** 今日通过前置关卡后仍被上游拒答的漏放请求数。 */
   upstreamRefusals?: number
-  keywords: { keyword: string; count: number }[]
   blocks?: GateRow[]
   passes?: GateRow[]
   routes?: {

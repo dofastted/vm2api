@@ -12,8 +12,10 @@ import {
   isWrapConnectionError,
   isUsagePolicyErrorMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
+  makePolicyBlockError,
+  makeDistillBlockError,
   makeRefusalGuardError,
+  POLICY_BLOCK_STATUS,
   isAssistantMessageBody,
   isCompleteAssistantMessage,
   isIncompleteAssistantMessage,
@@ -320,11 +322,10 @@ test('third-party extra-usage 400 and 503 are non-retryable third_party_client e
   const msg =
     'HTTP 400: Third-party apps now draw from your extra usage, not your plan limits. Claim it at claude.ai/settings/usage.'
   assert.equal(isUsagePolicyErrorMessage(msg), false)
-  assert.equal(isUnanswerablePromptMessage(msg), false)
   assert.equal(isThirdPartyClientMessage(msg), true)
   assert.equal(isThirdPartyClientMessage('400 no third-party apps allowed on subscription'), true)
   assert.equal(isThirdPartyClientMessage('Extra usage required for this model'), false)
-  assert.equal(isUnanswerablePromptMessage('Extra usage required for this model'), false)
+  assert.equal(isUsagePolicyErrorMessage('Extra usage required for this model'), false)
   for (const status of [400, 503]) {
     const mapped = mapUpstreamError(status, {
       type: 'error',
@@ -1492,4 +1493,34 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
       })
     }
   }
+})
+
+test('makePolicyBlockError and makeDistillBlockError share the non-retryable 400 policy_blocked SSOT contract', () => {
+  assert.equal(POLICY_BLOCK_STATUS, 400)
+  const policyErr = makePolicyBlockError({ requestId: 'req-pol', details: { reason: 'hard_regex:crack' } })
+  assert.equal(policyErr.status, 400)
+  assert.equal(policyErr.body.error.type, 'policy_blocked')
+  assert.equal(policyErr.body.error.code, 'policy_blocked')
+  assert.equal(policyErr.body.error.request_id, 'req-pol')
+  assert.deepEqual(policyErr.body.error.details, { reason: 'hard_regex:crack', retryable: false })
+
+  const distillDef = makeDistillBlockError({ requestId: 'req-dist-1', message: '不允许蒸馏' })
+  assert.equal(distillDef.status, 400)
+  assert.equal(distillDef.body.error.type, 'policy_blocked')
+  assert.equal(distillDef.body.error.code, 'distill_blocked')
+  assert.equal(distillDef.body.error.message, '不允许蒸馏')
+  assert.deepEqual(distillDef.body.error.details, { retryable: false })
+
+  const distillCustom = makeDistillBlockError({
+    requestId: 'req-dist-2',
+    status: 403,
+    type: 'permission_error',
+    code: 'custom_distill',
+    message: 'custom msg',
+  })
+  assert.equal(distillCustom.status, 403)
+  assert.equal(distillCustom.body.error.type, 'permission_error')
+  assert.equal(distillCustom.body.error.code, 'custom_distill')
+  assert.equal(distillCustom.body.error.message, 'custom msg')
+  assert.deepEqual(distillCustom.body.error.details, { retryable: false })
 })

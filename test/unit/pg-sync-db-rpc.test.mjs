@@ -245,4 +245,54 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
       db.close()
     }
   })
+
+  it('classifies refusal hit_count updates as <table>:hit without triggering broad table invalidation', async () => {
+    const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
+      if (msg.op === 'run') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { changes: 1, lastInsertRowid: 0 } })
+        return
+      }
+      if (msg.op === 'begin') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
+        return
+      }
+      if (msg.op === 'commit') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      reply(msg.sab, { id: msg.id, ok: true, result: null })
+    }`)
+    const emitted = []
+    const db = new PgSyncDb({
+      worker,
+      port,
+      ownsWorker: true,
+      rpcTimeoutMs: 2_000,
+      onMutation: (tables) => emitted.push(tables),
+    })
+    try {
+      db.prepare(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE device_id = ?',
+      ).run('2026-12-01T00:00:00.000Z', 'dev-1')
+      db.prepare(
+        'UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE session_id = ?',
+      ).run('2026-12-01T00:00:00.000Z', 'sess-1')
+      db.prepare('UPDATE refusal_guards SET hit_count = hit_count + 1, last_seen_at = ? WHERE fingerprint = ?').run(
+        '2026-12-01T00:00:00.000Z',
+        'fp-1',
+      )
+      db.prepare('DELETE FROM refusal_device_blocks WHERE device_id = ?').run('dev-1')
+      db.prepare('INSERT INTO refusal_guards (fingerprint) VALUES (?)').run('fp-2')
+
+      assert.deepEqual(emitted, [
+        ['refusal_device_blocks:hit'],
+        ['refusal_session_blocks:hit'],
+        ['refusal_guards:hit'],
+        ['refusal_device_blocks'],
+        ['refusal_guards'],
+      ])
+    } finally {
+      db.close()
+    }
+  })
 })

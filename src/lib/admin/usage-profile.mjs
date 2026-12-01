@@ -4,8 +4,8 @@
  * relay writes the shipped quota and risk defaults back.
  * Persona, probes, health cache, and every other switch stay untouched.
  */
-import { saveDistillRules } from '../core/distill-detect.mjs'
-import { applyRefusalGuardPatch } from '../core/refusal-guard.mjs'
+import { saveDistillRules, saveDistillRulesToSettings } from '../core/distill-detect.mjs'
+import { applyRefusalGuardPatch, refusalGuardPolicy } from '../core/refusal-guard.mjs'
 import { DEFAULT_TIER_POLICIES } from '../pool/quota-tiers.mjs'
 import { OPENAI_QUOTA_DEFAULTS } from '../pool/openai-quota-policy.mjs'
 import { applyJevPatch, POLICY_NOUL } from '../protocol/jev-intercept.mjs'
@@ -81,14 +81,26 @@ export function riskPatchForProfile(mode) {
       enabled: !personal,
       similarity_enabled: !personal,
       device_block_enabled: !personal,
+      session_block_enabled: !personal,
+      risk_audit: {
+        block_system_prompt_rewrite: !personal,
+      },
     },
   }
 }
 
 /**
- * @param {{ mode: string, persistRouting: (patch: object) => unknown, settings: { get: Function, set: Function }, distillFile: string, setDistill?: (rules: object) => void }} input
+ * @param {{ mode: string, persistRouting: (patch: object) => unknown, settings: { get: Function, set: Function }, db?: unknown, cache?: unknown, distillFile: string, setDistill?: (rules: object) => void }} input
  */
-export async function applyUsageProfile({ mode, persistRouting, settings, distillFile, setDistill } = {}) {
+export async function applyUsageProfile({
+  mode,
+  persistRouting,
+  settings,
+  db = null,
+  cache = null,
+  distillFile,
+  setDistill,
+} = {}) {
   const profile = normalizeUsageProfile(mode)
   if (!profile) {
     const err = new Error('mode 必须是 personal 或 relay')
@@ -97,7 +109,10 @@ export async function applyUsageProfile({ mode, persistRouting, settings, distil
   }
   const routing = await persistRouting(routingPatchForProfile(profile))
   const risk = riskPatchForProfile(profile)
-  const distill = saveDistillRules(distillFile, risk.distill)
+  const distillTarget = db || (settings && typeof settings.set === 'function' ? settings : null)
+  const distill = distillTarget
+    ? await saveDistillRulesToSettings(distillTarget, risk.distill, cache, { file: distillFile })
+    : saveDistillRules(distillFile, risk.distill)
   if (typeof setDistill === 'function') setDistill(distill)
   const jev = applyJevPatch(settings, risk.jev)
   if (!jev.ok) {
@@ -105,7 +120,14 @@ export async function applyUsageProfile({ mode, persistRouting, settings, distil
     err.code = 'invalid_profile'
     throw err
   }
-  const refusal = applyRefusalGuardPatch(settings, risk.refusal)
+  const currentRefusal = refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+  const refusal = applyRefusalGuardPatch(settings, {
+    ...risk.refusal,
+    risk_audit: {
+      ...currentRefusal.risk_audit,
+      ...risk.refusal.risk_audit,
+    },
+  })
   if (!refusal.ok) {
     const err = new Error(refusal.problems.join('；'))
     err.code = 'invalid_profile'

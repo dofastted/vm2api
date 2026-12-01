@@ -157,12 +157,15 @@ import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
 import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/telemetry-rewrite.mjs'
-import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool } from './lib/db/database.mjs'
+import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool, isDbOpen } from './lib/db/database.mjs'
 import { startDashboardAggregator, stopDashboardAggregator } from './lib/db/pg/dashboard-aggregator.mjs'
 import { startPgLogWriter, stopPgLogWriter } from './lib/db/pg/pg-log-writer.mjs'
-import { closeCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
+import { closeCacheRuntime, getCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
 import { armWriteBehind, flushWrites } from './lib/db/write-behind.mjs'
+import { DISTILL_RULES_SETTING, loadDistillRulesFromSettings } from './lib/core/distill-detect.mjs'
 import { JevUsageRepo } from './lib/db/repos/jev-usage-repo.mjs'
+import { RefusalDeviceBlocksRepo } from './lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from './lib/db/repos/refusal-guards-repo.mjs'
 import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
 import { runLegacyImport } from './lib/db/legacy-import.mjs'
@@ -401,7 +404,83 @@ if (getDbEngine() === 'postgres' && getPgPool()) {
   startPgLogWriter(getPgPool())
 }
 const jevUsageRepo = new JevUsageRepo()
+const refusalDeviceBlocksRepo = new RefusalDeviceBlocksRepo()
+const refusalGuardsRepo = new RefusalGuardsRepo()
 installJevUsageRecorder((event) => jevUsageRepo.record(event))
+const distillRulesFile = path.join(cfg.paths.root, 'config', 'distill-rules.json')
+try {
+  cfg.distill = await loadDistillRulesFromSettings(getDb(), getCacheRuntime(), { file: distillRulesFile })
+} catch (e) {
+  console.warn('[distill] boot load from settings failed', e?.message || e)
+}
+let refreshingDistill = false
+let pendingDistillRefresh = false
+const refreshDistillFromSettings = async () => {
+  if (refreshingDistill) {
+    pendingDistillRefresh = true
+    return
+  }
+  refreshingDistill = true
+  try {
+    do {
+      pendingDistillRefresh = false
+      if (!isDbOpen()) break
+      cfg.distill = await loadDistillRulesFromSettings(getDb(), getCacheRuntime(), { file: distillRulesFile })
+    } while (pendingDistillRefresh)
+  } catch (e) {
+    console.warn('[distill] settings sync refresh failed', e?.message || e)
+  } finally {
+    refreshingDistill = false
+  }
+}
+const unsubDistillInvalidation = getCacheRuntime().client.onInvalidate((payload) => {
+  const keys = Array.isArray(payload?.keys) ? payload.keys : []
+  const prefixes = Array.isArray(payload?.prefixes) ? payload.prefixes : []
+  const hitsDistillKey = keys.some(
+    (k) =>
+      k === `entity:setting:${DISTILL_RULES_SETTING}` ||
+      (k.startsWith('entity:setting:') && k.endsWith(`:${DISTILL_RULES_SETTING}`)),
+  )
+  const hitsSettingsPrefix = prefixes.some(
+    (p) => p === 'entity:' || p === 'entity:setting:' || 'entity:setting:'.startsWith(p),
+  )
+  if (hitsDistillKey || hitsSettingsPrefix) {
+    void refreshDistillFromSettings()
+  }
+})
+const RISK_GC_INTERVAL_MS = 10 * 60_000
+let riskGcTimer = null
+let riskGcRunning = false
+function stopRiskGcTimer() {
+  if (riskGcTimer) {
+    clearInterval(riskGcTimer)
+    riskGcTimer = null
+  }
+}
+async function runRiskBoundedGc() {
+  if (riskGcRunning || !isDbOpen()) return
+  riskGcRunning = true
+  try {
+    try {
+      // Keeps expired rows for 30 days by default so violations escalation & aliases survive.
+      await refusalDeviceBlocksRepo.pruneExpired()
+    } catch (e) {
+      console.warn('[risk-gc] refusal_device_blocks prune failed:', e?.message || e)
+    }
+    try {
+      await refusalGuardsRepo.pruneExpired()
+    } catch (e) {
+      console.warn('[risk-gc] refusal_guards prune failed:', e?.message || e)
+    }
+    try {
+      await jevUsageRepo.pruneOldEvents()
+    } catch (e) {
+      console.warn('[risk-gc] jev_usage_events prune failed:', e?.message || e)
+    }
+  } finally {
+    riskGcRunning = false
+  }
+}
 try {
   loadModelPolicy()
 } catch (e) {
@@ -2085,6 +2164,10 @@ const gracefulShutdown = createGracefulShutdown({
     stopLeaderJobs()
   },
   afterDrain: async () => {
+    stopRiskGcTimer()
+    try {
+      unsubDistillInvalidation?.()
+    } catch {}
     foreignLoadWriter?.stop()
     // Let host cleanup finish without extending shutdown to the launch deadline.
     await Promise.race([geminiTerminalDrain, delay(2000, undefined, { ref: false })])
@@ -2118,6 +2201,12 @@ const gracefulShutdown = createGracefulShutdown({
       await apiKeyStore.close()
     } catch (e) {
       console.warn('[shutdown] api-key usage flush failed', e?.message || e)
+    }
+    try {
+      installJevUsageRecorder(null)
+      await jevUsageRepo.close()
+    } catch (e) {
+      console.warn('[shutdown] jev-usage flush failed', e?.message || e)
     }
     try {
       await stopPgLogWriter()
@@ -2831,6 +2920,14 @@ server.listen(cfg.port, cfg.host, () => {
     if (getDbEngine() === 'postgres' && process.env.VM2API_DASHBOARD_AGGREGATOR_DISABLED !== '1') {
       startDashboardAggregator(getPgPool())
       onLeaderStop(() => stopDashboardAggregator())
+    }
+    {
+      stopRiskGcTimer()
+      riskGcTimer = setInterval(() => {
+        void runRiskBoundedGc()
+      }, RISK_GC_INTERVAL_MS)
+      riskGcTimer.unref?.()
+      onLeaderStop(stopRiskGcTimer)
     }
     if (process.env.KIN_CRS_MOCK !== '1') {
       void cragSubscription.recover().catch(() => {

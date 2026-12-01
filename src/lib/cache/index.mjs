@@ -146,11 +146,19 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
       panelNamespaces.add('filter-options')
     }
 
+    // Structural ban/guard mutations invalidate their exact risk cache prefixes.
+    // Routine hit_count / last_seen_at increments emit `<table>:hit` and deliberately
+    // skip cluster-wide `risk:bans:*` / `risk:guards:*` L1+L2 eviction storms.
     if (set.has('refusal_session_blocks')) {
+      runLocalCacheClearers({ db: null, prefixes: ['risk:bans:session:'], reason: 'table_mutated' })
       client.invalidate({ prefixes: ['risk:bans:session:'] }).catch(() => {})
     }
     if (set.has('refusal_device_blocks') || set.has('risk_device_aliases')) {
+      runLocalCacheClearers({ db: null, prefixes: ['risk:bans:device:'], reason: 'table_mutated' })
       client.invalidate({ prefixes: ['risk:bans:device:'] }).catch(() => {})
+    }
+    if (set.has('refusal_guards')) {
+      client.invalidate({ prefixes: ['risk:guards:'] }).catch(() => {})
     }
 
     if (
