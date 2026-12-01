@@ -621,6 +621,16 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
       [{ role: 'user', content: '<LOCAL-COMMAND-CAVEAT>x</LOCAL-COMMAND-CAVEAT>hello world' }],
     ],
     [
+      'uppercase_inner_tag_in_caveat',
+      suffixFp332,
+      [{ role: 'user', content: '<local-command-caveat>x</SYSTEM-REMINDER>y</local-command-caveat>hello world' }],
+    ],
+    [
+      'caveat_then_unclosed_reminder_rolls_back',
+      computeClaudeCodeFingerprintUtf16('<system-reminder>unclosed', '2.1.332'),
+      [{ role: 'user', content: '<local-command-caveat>a</local-command-caveat><system-reminder>unclosed' }],
+    ],
+    [
       'repeated_caveat',
       suffixFp332,
       [
@@ -642,6 +652,24 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
     assert.equal(res.official, false, `${label} must be rejected`)
     assert.equal(res.allowPassthrough, false, `${label} must not passthrough`)
     assert.ok(res.billing.failReasons.includes('fp3_mismatch'), `${label} must fail with fp3_mismatch`)
+  }
+
+  // A <system-reminder> may legitimately quote meta tag literals (CLAUDE.md, docs); it must stay official
+  // (dev closes the block at the first </system-reminder>), and a non-ASCII look-alike must not count as a tag.
+  for (const [label, text] of [
+    [
+      'reminder_quotes_caveat_literal',
+      '<system-reminder>The documentation mentions `<local-command-caveat>` as a literal tag.</system-reminder>\nhello world',
+    ],
+    ['reminder_quotes_uppercase_literal', '<system-reminder>x</LOCAL-COMMAND-CAVEAT>y</system-reminder>hello world'],
+    [
+      'caveat_with_non_ascii_lookalike',
+      '<local-command-caveat>x<system-rem\u0130nder>y</local-command-caveat>hello world',
+    ],
+  ]) {
+    const res = proxiedCheck(suffixFp332, [{ role: 'user', content: text }])
+    assert.equal(res.official, true, `${label} must stay official`)
+    assert.equal(res.billing.fp3Verified, true, `${label} must verify fp3`)
   }
 
   // NBSP parity positive check: Node preserves NBSP after wrapper exactly like Go (f99 for 2.1.332)

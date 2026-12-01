@@ -575,8 +575,19 @@ func trimASCII(text string) string {
 	return strings.Trim(text, " \t\r\n")
 }
 
+// asciiLower lowercases A-Z only: strings.ToLower is Unicode-aware and disagrees with JavaScript (e.g. U+0130).
+func asciiLower(text string) string {
+	b := []byte(text)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 func containsAnyMetaWrapperTag(text string) bool {
-	lower := strings.ToLower(text)
+	lower := asciiLower(text)
 	for _, token := range metaWrapperTagTokens {
 		if strings.Contains(lower, token) {
 			return true
@@ -587,7 +598,8 @@ func containsAnyMetaWrapperTag(text string) bool {
 
 // consumeLeadingMetaWrappers mirrors consumeLeadingMetaWrappers in official-cc-verifier.mjs:
 // exact canonical lowercase tags, ASCII-only whitespace ([ \t\r\n]), at most one
-// <local-command-caveat>, and fail-closed on unclosed, nested, or overlapping tags.
+// <local-command-caveat>, and fail-closed on an unclosed wrapper or a caveat that contains another wrapper tag.
+// A <system-reminder> keeps first-close semantics because it legitimately quotes tag literals.
 func consumeLeadingMetaWrappers(text string) (stripped string, count int, valid bool) {
 	rest := text
 	caveatCount := 0
@@ -614,7 +626,8 @@ func consumeLeadingMetaWrappers(text string) (stripped string, count int, valid 
 			return text, 0, false
 		}
 		inner := trimmed[len(openTag) : len(openTag)+relClose]
-		if containsAnyMetaWrapperTag(inner) {
+		// Only the local-command-caveat block has fixed prose; a <system-reminder> may quote tag literals.
+		if openTag == "<local-command-caveat>" && containsAnyMetaWrapperTag(inner) {
 			return text, 0, false
 		}
 		rest = trimmed[len(openTag)+relClose+len(closeTag):]

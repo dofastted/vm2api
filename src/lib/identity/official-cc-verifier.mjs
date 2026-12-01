@@ -605,8 +605,13 @@ function trimAscii(text) {
   return start === 0 && end === text.length ? text : text.slice(start, end)
 }
 
+/** ASCII-only lowercasing: String#toLowerCase is Unicode-aware and disagrees with Go (e.g. U+0130), so it must not be used here. */
+function asciiLower(text) {
+  return text.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32))
+}
+
 function containsAnyMetaWrapperTag(text) {
-  const lower = text.toLowerCase()
+  const lower = asciiLower(text)
   for (const token of META_WRAPPER_TAG_TOKENS) {
     if (lower.includes(token)) return true
   }
@@ -616,7 +621,7 @@ function containsAnyMetaWrapperTag(text) {
 /**
  * Consume canonical lowercase leading meta wrapper blocks (<system-reminder> or
  * at most one <local-command-caveat>) separated only by ASCII whitespace ([ \t\r\n]).
- * Stops and marks invalid on any unclosed, nested, or overlapping wrapper tag so
+ * Stops and marks invalid on any unclosed wrapper, or a <local-command-caveat> that contains another wrapper tag, so
  * malformed input is never partially stripped.
  */
 function consumeLeadingMetaWrappers(raw) {
@@ -645,7 +650,9 @@ function consumeLeadingMetaWrappers(raw) {
       return { stripped: text, count: 0, valid: false }
     }
     const inner = trimmed.slice(openTag.length, closeIdx)
-    if (containsAnyMetaWrapperTag(inner)) {
+    // Only the local-command-caveat block has fixed prose, so any wrapper tag inside it is a smuggling attempt.
+    // A <system-reminder> legitimately quotes tag literals (CLAUDE.md, docs), so it keeps first-close semantics.
+    if (openTag === '<local-command-caveat>' && containsAnyMetaWrapperTag(inner)) {
       return { stripped: text, count: 0, valid: false }
     }
     rest = trimmed.slice(closeIdx + closeTag.length)

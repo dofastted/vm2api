@@ -666,6 +666,36 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 				wantOK:  false,
 			},
 			{
+				name:    "uppercase_inner_tag_in_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</SYSTEM-REMINDER>y</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "caveat_then_unclosed_reminder_rolls_back",
+				billing: makeBillingLine("2.1.332", "cli", "<system-reminder>unclosed", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>a</local-command-caveat><system-reminder>unclosed"}},
+				wantOK:  false,
+			},
+			{
+				name:    "reminder_quotes_caveat_literal_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<system-reminder>The documentation mentions `<local-command-caveat>` as a literal tag.</system-reminder>\nhello world"}},
+				wantOK:  true,
+			},
+			{
+				name:    "reminder_quotes_uppercase_literal_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<system-reminder>x</LOCAL-COMMAND-CAVEAT>y</system-reminder>hello world"}},
+				wantOK:  true,
+			},
+			{
+				name:    "caveat_with_non_ascii_lookalike_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x<system-rem\u0130nder>y</local-command-caveat>hello world"}},
+				wantOK:  true,
+			},
+			{
 				name:    "repeated_caveat_not_stripped",
 				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
 				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>a</local-command-caveat><local-command-caveat>b</local-command-caveat>hello world"}},
