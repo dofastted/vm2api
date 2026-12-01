@@ -30,6 +30,7 @@ import { OFFICIAL_303_AGENT_IDENTITY, OFFICIAL_303_HARNESS } from '../../src/lib
 import { prepareCragPrintBody, resolveCragPrintPersona } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { sanitizeCragBodyWhitelist } from '../../src/lib/protocol/crag-whitelist.mjs'
 import { prepareCliNodeRequest, prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
+import { shouldPreserveCliNodeZeroRoleSystem } from '../../src/lib/protocol/handle-protocol.mjs'
 import { resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
 import { resolveGlobalPromptPolicy } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { workerEnvelope } from '../../src/lib/transport/go-worker-client.mjs'
@@ -698,4 +699,27 @@ test('Cross-repo parity fixes (items 1-8): pool append/override, cli-node env de
   assert.deepEqual(reqPrepared.crag_prompt_spec, specMode1)
   const reqWithoutFlag = prepareCragRequest(withHealthFlag, { capabilities: ['headless_claude_bridge_v1'] })
   assert.equal('crag_prompt_spec' in reqWithoutFlag, false)
+})
+
+test('L1-08: shouldPreserveCliNodeZeroRoleSystem honors capability & override toggle, and validatePersonaRoutingPatch validates boolean', () => {
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, []), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({ compatibility: {} }, ['headless_claude_bridge_v1']), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, ['zero_role_system_passthrough_v1']), true)
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: true } }, []),
+    true,
+  )
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: false } }, [
+      'zero_role_system_passthrough_v1',
+    ]),
+    false,
+  )
+
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: true } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: false } }), [])
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: 'yes' } })[0],
+    /cli_node_preserve_zero_role_system/,
+  )
 })

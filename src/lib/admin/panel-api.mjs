@@ -612,6 +612,12 @@ export function validatePersonaRoutingPatch(body = {}) {
       )
     }
   }
+  if (
+    compat.cli_node_preserve_zero_role_system != null &&
+    typeof compat.cli_node_preserve_zero_role_system !== 'boolean'
+  ) {
+    problems.push('cli_node_preserve_zero_role_system 必须是布尔')
+  }
   if (Object.prototype.hasOwnProperty.call(compat, 'cch_enabled') && typeof compat.cch_enabled !== 'boolean') {
     problems.push('cch_enabled 必须是布尔')
   }
