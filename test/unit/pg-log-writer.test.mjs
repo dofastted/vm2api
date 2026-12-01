@@ -110,11 +110,13 @@ function parsePgTableColumnTypes(tableName) {
   return typeMap
 }
 
-test('PG migrations 011 and 012 optimize usage_logs/request_attempts/account_allocations indexes idempotently', async () => {
+test('PG migrations 011, 012, and 014 optimize usage_logs/request_attempts/risk/jev indexes idempotently', async () => {
   const mig011 = '011_drop_duplicate_usage_logs_indexes.sql'
   const mig012 = '012_optimize_usage_logs_and_attempts_indexes.sql'
+  const mig014 = '014_optimize_risk_and_jev_indexes.sql'
   const sql011 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig011), 'utf8')
   const sql012 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig012), 'utf8')
+  const sql014 = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, mig014), 'utf8')
 
   assert.match(sql011, /DROP INDEX IF EXISTS idx_reqlog_cost_ts;/i)
   assert.match(sql011, /DROP INDEX IF EXISTS idx_usage_logs_request_id;/i)
@@ -155,7 +157,51 @@ test('PG migrations 011 and 012 optimize usage_logs/request_attempts/account_all
     /CREATE INDEX IF NOT EXISTS idx_alloc_account_id_desc\s+ON account_allocations \(account_id, id DESC\);/i,
   )
 
-  // Verify applyPgMigrations loads and applies 011 & 012 cleanly and idempotently via mock client
+  // 014 drops dead/superseded risk indexes, adds partial risk/expiry indexes, and sets jev_usage_totals fillfactor
+  assert.match(sql014, /DROP INDEX IF EXISTS idx_refusal_guards_model;/i)
+  assert.match(sql014, /DROP INDEX IF EXISTS idx_usage_logs_upstream_400;/i)
+  assert.match(
+    sql014,
+    /CREATE INDEX IF NOT EXISTS idx_refusal_device_blocks_expires\s+ON refusal_device_blocks \(expires_at\)\s+WHERE expires_at IS NOT NULL;/i,
+  )
+  assert.match(
+    sql014,
+    /CREATE INDEX IF NOT EXISTS idx_refusal_guards_expires\s+ON refusal_guards \(expires_at\)\s+WHERE expires_at IS NOT NULL;/i,
+  )
+  assert.match(
+    sql014,
+    /CREATE INDEX IF NOT EXISTS idx_usage_logs_upstream_risk\s+ON usage_logs \(created_at DESC, id DESC\)\s+WHERE upstream_status IN \(400, 401, 403, 422\);/i,
+  )
+  assert.match(sql014, /ALTER TABLE jev_usage_totals SET \(fillfactor = 70\);/i)
+
+  // Verify SQLite migration 075 aligns indexes identically with PG 014
+  const sqliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sqlite-075-idx-'))
+  try {
+    const sqliteDb = createDatabase({ dbPath: path.join(sqliteDir, 'kin.db') })
+    try {
+      const idxNames = new Set(
+        sqliteDb
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+          .all()
+          .map((r) => r.name),
+      )
+      assert.equal(idxNames.has('idx_refusal_guards_model'), false, 'SQLite 075 must drop idx_refusal_guards_model')
+      assert.equal(
+        idxNames.has('idx_usage_logs_upstream_400'),
+        false,
+        'SQLite 075 must drop superseded idx_usage_logs_upstream_400',
+      )
+      assert.equal(idxNames.has('idx_refusal_device_blocks_expires'), true)
+      assert.equal(idxNames.has('idx_refusal_guards_expires'), true)
+      assert.equal(idxNames.has('idx_usage_logs_upstream_risk'), true)
+    } finally {
+      sqliteDb.close()
+    }
+  } finally {
+    fs.rmSync(sqliteDir, { recursive: true, force: true })
+  }
+
+  // Verify applyPgMigrations loads and applies 011, 012, and 014 cleanly and idempotently via mock client
   const appliedVersions = new Map()
   const executedSql = []
   const client = {
@@ -181,10 +227,14 @@ test('PG migrations 011 and 012 optimize usage_logs/request_attempts/account_all
   const mockPool = { connect: async () => client }
 
   const first = await applyPgMigrations(mockPool)
-  assert.equal(first.at(-1), mig012)
+  assert.ok(first.includes(mig011))
+  assert.ok(first.includes(mig012))
+  assert.equal(first.at(-1), mig014)
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_reqlog_cost_ts')))
   assert.ok(executedSql.some((s) => s.includes('DROP INDEX IF EXISTS idx_request_attempt_request')))
   assert.ok(executedSql.some((s) => s.includes('idx_alloc_account_id_desc')))
+  assert.ok(executedSql.some((s) => s.includes('idx_usage_logs_upstream_risk')))
+  assert.ok(executedSql.some((s) => s.includes('ALTER TABLE jev_usage_totals SET (fillfactor = 70)')))
 
   const second = await applyPgMigrations(mockPool)
   assert.deepEqual(second, [])
@@ -895,9 +945,9 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
   try {
     await applyPgMigrations(pool)
 
-    // Verify 011 + 012 dropped redundant indexes while preserving required indexes
+    // Verify 011 + 012 + 014 dropped redundant/superseded indexes while preserving required indexes
     const idxRes = await pool.query(
-      `SELECT tablename, indexname FROM pg_indexes WHERE schemaname = $1 AND tablename IN ('usage_logs', 'request_attempts', 'account_allocations')`,
+      `SELECT tablename, indexname FROM pg_indexes WHERE schemaname = $1 AND tablename IN ('usage_logs', 'request_attempts', 'account_allocations', 'refusal_guards', 'refusal_device_blocks')`,
       [schema],
     )
     const usageNames = new Set(idxRes.rows.filter((r) => r.tablename === 'usage_logs').map((r) => r.indexname))
@@ -913,6 +963,7 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
       'idx_usage_logs_model_created',
       'idx_usage_logs_session_created',
       'idx_reqlog_account',
+      'idx_usage_logs_upstream_400',
     ]) {
       assert.equal(usageNames.has(gone), false, `expected ${gone} dropped`)
     }
@@ -925,7 +976,7 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
       'idx_usage_logs_vm_owner',
       'idx_reqlog_vm',
       'idx_usage_logs_outbound_session_created',
-      'idx_usage_logs_upstream_400',
+      'idx_usage_logs_upstream_risk',
       'idx_usage_logs_pricing_null',
     ]) {
       assert.equal(usageNames.has(kept), true, `expected ${kept} preserved`)
@@ -936,6 +987,21 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
 
     const allocNames = new Set(idxRes.rows.filter((r) => r.tablename === 'account_allocations').map((r) => r.indexname))
     assert.equal(allocNames.has('idx_alloc_account_id_desc'), true)
+
+    const guardNames = new Set(idxRes.rows.filter((r) => r.tablename === 'refusal_guards').map((r) => r.indexname))
+    assert.equal(guardNames.has('idx_refusal_guards_model'), false)
+    assert.equal(guardNames.has('idx_refusal_guards_expires'), true)
+
+    const devBlockNames = new Set(
+      idxRes.rows.filter((r) => r.tablename === 'refusal_device_blocks').map((r) => r.indexname),
+    )
+    assert.equal(devBlockNames.has('idx_refusal_device_blocks_expires'), true)
+
+    const jevOptRes = await pool.query(
+      `SELECT c.reloptions FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'jev_usage_totals'`,
+      [schema],
+    )
+    assert.ok((jevOptRes.rows?.[0]?.reloptions || []).includes('fillfactor=70'))
 
     const writer = createPgLogWriter(pool, { batchSize: 16, concurrency: 2, flushIntervalMs: 5000 })
     const oldTs = '2026-10-01T00:00:00.000Z'

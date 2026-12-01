@@ -942,7 +942,7 @@ test('risk audit counts only routed hops and looks up upstream 400s by original 
   assert.equal(view.listBatch({ request_id: original.request_id }).logs[0].id, requests[0].id)
 })
 
-test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', () => {
+test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', async () => {
   const store = tmpStore()
   logOne(store, {
     status: 429,
@@ -977,6 +977,7 @@ test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/
   const stats = store.protocolEntryStats({ since: '1970-01-01T00:00:00.000Z' })
   assert.equal(stats.blocked, 1)
   assert.equal(stats.upstreamRefusals, 1)
+  assert.deepEqual(await store.protocolEntryStatsAsync({ since: '1970-01-01T00:00:00.000Z' }), stats)
 
   const view = new UsageLogsView(store.db)
   const jevOnly = view.listBatch({ via: 'jev', include_muted: true }).logs

@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { translateSqliteToPg } from '../../src/lib/db/pg/sql-compat.mjs'
+import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { codexBodyToAnthropicMessage } from '../../src/lib/protocol/codex-convert.mjs'
 import { estimateWindow } from '../../src/lib/admin/window-estimate.mjs'
 
@@ -655,6 +657,192 @@ test('aligned windows keep boundary, sign, unpriced and Fable rules per row', ()
     })
     const empty = stats.accounts.find((a) => a.account_id === 'acc-2')
     assert.equal(empty, undefined, 'an account with no usage rows has no account row')
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('protocolEntryStats uses a single SQL scan, derives keywords in memory, and matches protocolEntryStatsAsync', async () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const since = '2026-11-20T00:00:00.000Z'
+    const routeVerdict = gateVerdict({
+      kind: 'pass',
+      by: 'jev',
+      route: { kind: 'pool', target: 'pool_alpha', score: 0.7 },
+    })
+    seed(repo, [
+      // Before `since` — must be excluded
+      {
+        created_at: '2026-11-19T23:59:59.000Z',
+        path: '/v1/messages',
+        status: 403,
+        via: 'hard-regex',
+        error_code: 'policy_blocked',
+        error_message: '请求被协议拦截: oldword',
+      },
+      // Non-inference non-blocked — must be excluded
+      {
+        created_at: '2026-11-20T01:00:00.000Z',
+        path: '/v1/models',
+        status: 200,
+      },
+      // Warmup intercept on inference path — counted in total, excluded from passed/passes
+      {
+        created_at: '2026-11-20T01:05:00.000Z',
+        path: '/v1/messages',
+        via: 'warmup-intercept',
+        status: 200,
+      },
+      // Passed inference with routed hop
+      {
+        created_at: '2026-11-20T01:10:00.000Z',
+        path: '/v1/messages',
+        status: 200,
+        attempt_count: 1,
+        intercept: routeVerdict,
+      },
+      // Passed inference with routed verdict but attempt_count=0 (not hopped -> not in routes)
+      {
+        created_at: '2026-11-20T01:12:00.000Z',
+        path: '/v1/responses',
+        status: 503,
+        attempt_count: 0,
+        error_message: 'distinct upstream error A',
+        intercept: routeVerdict,
+      },
+      // Passed inference with upstream refusal
+      {
+        created_at: '2026-11-20T01:15:00.000Z',
+        path: '/v1/chat/completions',
+        status: 400,
+        attempt_count: 1,
+        error_code: 'content_filter_refusal',
+        error_message: 'distinct upstream error B',
+        intercept: gateVerdict({ kind: 'pass', by: 'regex' }),
+      },
+      // Blocked rows (two messages collapsing to keyword 'alpha', one to 'beta', one on non-inference path)
+      {
+        created_at: '2026-11-20T01:20:00.000Z',
+        path: '/v1/messages',
+        status: 403,
+        via: 'hard-regex',
+        final_state: 'policy_blocked',
+        error_code: 'policy_blocked',
+        error_message: '请求被协议拦截: rule-1: alpha',
+        intercept: gateVerdict({ kind: 'block', by: 'hard-regex', keyword: 'alpha', rule: 'r1' }),
+      },
+      {
+        created_at: '2026-11-20T01:21:00.000Z',
+        path: '/v1/messages',
+        status: 403,
+        via: 'jev',
+        final_state: 'policy_blocked',
+        error_code: 'policy_blocked',
+        error_message: '请求被协议拦截: rule-2: alpha',
+        intercept: gateVerdict({ kind: 'block', by: 'jev', keyword: 'alpha', rule: 'r2' }),
+      },
+      {
+        created_at: '2026-11-20T01:22:00.000Z',
+        path: '/v1/other',
+        status: 403,
+        via: 'distill-detect',
+        final_state: 'distill_blocked',
+        error_code: 'distill_blocked',
+        error_message: '请求被协议拦截: beta',
+        intercept: gateVerdict({ kind: 'block', by: 'distill', keyword: 'beta' }),
+      },
+      // Blocked row with empty error_message — counted in blocked/blocks, skipped in keywords
+      {
+        created_at: '2026-11-20T01:23:00.000Z',
+        path: '/v1/messages',
+        status: 503,
+        via: 'refusal-guard',
+        final_state: 'refusal_device',
+        error_code: 'refusal_guard',
+        error_message: '',
+        intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'device' }),
+      },
+    ])
+
+    // Count exact SQL statements prepared during protocolEntryStats()
+    const preparedSqls = []
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = (sql) => {
+      preparedSqls.push(sql)
+      return origPrepare(sql)
+    }
+    let syncStats
+    try {
+      syncStats = repo.protocolEntryStats({ since })
+    } finally {
+      db.prepare = origPrepare
+    }
+
+    assert.equal(preparedSqls.length, 1, 'protocolEntryStats must execute only 1 single-scan SQL query')
+    assert.doesNotMatch(preparedSqls[0], /LIMIT\s+50/i, 'separate keywords SQL must be removed')
+
+    // Verify SQL translates cleanly to PostgreSQL ($1 bind, no residual ?)
+    const translated = translateSqliteToPg(preparedSqls[0])
+    assert.equal(translated.special, null)
+    assert.match(translated.sql, /\$1/)
+    assert.doesNotMatch(translated.sql, /\?/)
+
+    assert.equal(syncStats.since, since)
+    assert.equal(syncStats.total, 8)
+    assert.equal(syncStats.blocked, 4)
+    assert.equal(syncStats.passed, 3)
+    assert.equal(syncStats.upstreamRefusals, 1)
+    assert.deepEqual(syncStats.keywords, [
+      { keyword: 'alpha', count: 2 },
+      { keyword: 'beta', count: 1 },
+    ])
+    assert.deepEqual(syncStats.routes, [{ kind: 'pool', target: 'pool_alpha', count: 1 }])
+    assert.equal(
+      syncStats.blocks.reduce((sum, r) => sum + r.count, 0),
+      4,
+    )
+    assert.equal(
+      syncStats.passes.reduce((sum, r) => sum + r.count, 0),
+      3,
+    )
+
+    // Fallback path (no pgPool / isolated SQLite): degrades to sync and matches identically
+    let fallbackCalls = 0
+    const origSync = repo.protocolEntryStats.bind(repo)
+    repo.protocolEntryStats = (opts) => {
+      fallbackCalls += 1
+      return origSync(opts)
+    }
+    try {
+      const fallbackStats = await repo.protocolEntryStatsAsync({ since })
+      assert.equal(fallbackCalls, 1)
+      assert.deepEqual(fallbackStats, syncStats)
+    } finally {
+      repo.protocolEntryStats = origSync
+    }
+
+    // Async pgPool path via _readRowsAsync (simulate PG returning bigint strings)
+    const asyncSqls = []
+    repo._readRowsAsync = async (sql, params) => {
+      asyncSqls.push({ sql, params })
+      return db
+        .prepare(sql)
+        .all(...params)
+        .map((row) => ({
+          ...row,
+          blocked: String(row.blocked),
+          hopped: String(row.hopped),
+          warmup: String(row.warmup),
+          count: String(row.count),
+          upstream_refusals: String(row.upstream_refusals),
+        }))
+    }
+    const asyncStats = await repo.protocolEntryStatsAsync({ since })
+    assert.equal(asyncSqls.length, 1, 'protocolEntryStatsAsync must issue only 1 async query')
+    assert.deepEqual(asyncSqls[0].params, [since])
+    assert.deepEqual(asyncStats, syncStats)
   } finally {
     db.close()
     fs.rmSync(dir, { recursive: true, force: true })
