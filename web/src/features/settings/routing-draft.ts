@@ -9,8 +9,10 @@ import {
   cchEnabledFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 import { numberOf, openaiPolicy, recordOf } from './quota-values'
 
@@ -408,6 +410,8 @@ export function buildRoutingSavePayload(
       crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
         cragDropForeignThinkingFromCompat(compat)
       ),
+      preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
+      tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
     }
   }
   if (changedSections.has('inference')) {

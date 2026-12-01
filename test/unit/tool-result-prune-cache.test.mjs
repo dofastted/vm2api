@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { dshPruneScope, ToolResultPruneCache } from '../../src/lib/protocol/tool-result-prune-cache.mjs'
+import {
+  TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES,
+  TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  ToolResultPruneCache,
+  dshPruneScope,
+  normalizeToolResultPruneCacheMib,
+  toolResultPruneCacheBytes,
+} from '../../src/lib/protocol/tool-result-prune-cache.mjs'
 
 const MARKER = '\n\n[... tool result middle pruned ...]\n\n'
 const SESSION_A = 'session-b13948f6-62b2-4c14-8370-a4f98001ccc7'
@@ -808,3 +816,74 @@ test('new tool input business type fields do not masquerade as content blocks', 
   assert.equal(tx.restored, 1)
   tx.rollback()
 })
+
+test('default cache budget is 32 MiB and supports 16/32/64/128 MiB tiers with live resizing', () => {
+  assert.deepEqual(TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS, [16, 32, 64, 128])
+  assert.equal(TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB, 32)
+  assert.equal(TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES, 32 * 1024 * 1024)
+  assert.equal(new ToolResultPruneCache().maxBytes, 32 * 1024 * 1024)
+
+  for (const mib of [16, 32, 64, 128]) {
+    assert.equal(normalizeToolResultPruneCacheMib(mib), mib)
+    assert.equal(toolResultPruneCacheBytes({ tool_result_prune_cache_mib: mib }), mib * 1024 * 1024)
+  }
+  for (const bad of [undefined, null, 0, 8, 24, 256, '64', true, NaN]) {
+    assert.equal(normalizeToolResultPruneCacheMib(bad), 32)
+  }
+
+  const original = body()
+  const probe = createCache()
+  seed(probe, original)
+  const oneEntry = probe.stats().bytes
+  const cache = createCache({ maxBytes: oneEntry * 4, maxEntryBytes: oneEntry * 2 })
+  seed(cache, original, { scope: scope('s1') })
+  seed(cache, original, { scope: scope('s2') })
+  seed(cache, original, { scope: scope('s3') })
+  assert.equal(cache.stats().entries, 3)
+
+  // Shrinking evicts oldest unlocked baselines immediately while preserving locked in-flight sessions.
+  const locked = prepare(cache, original, { scope: scope('s1') })
+  cache.setMaxBytes(oneEntry * 2)
+  assert.equal(cache.maxBytes, oneEntry * 2)
+  assert.ok(cache.stats().bytes <= oneEntry * 2)
+  assert.ok(cache.entries.has(`${scope('s1')}:${original.model}`))
+  locked.rollback()
+})
+
+for (const outcome of ['commit', 'rollback', 'unverified']) {
+  test(`shrinking with all sessions locked enforces the budget after ${outcome}`, () => {
+    const mib = 1024 * 1024
+    const cache = createCache({ maxBytes: 64 * mib, maxTextBytes: 2 * mib })
+    const original = body([text('large', 1_050_000)])
+    const scopes = Array.from({ length: 20 }, (_, i) => scope(`locked-${i}`))
+    for (const scope of scopes) seed(cache, original, { scope })
+    const transactions = scopes.map((scope) => prepare(cache, original, { scope }))
+    assert.equal(cache.stats().pending, 20)
+
+    cache.setMaxBytes(16 * mib)
+    assert.equal(cache.stats().entries, 20, 'shrinking must preserve locked baselines')
+    assert.ok(cache.stats().bytes > cache.maxBytes)
+
+    for (const [index, tx] of transactions.entries()) {
+      if (outcome === 'rollback') tx.rollback()
+      else tx.commit(outcome === 'commit' ? VERIFIED : { verified: false })
+      assert.equal(cache.stats().pending, 19 - index)
+      if (cache.stats().bytes > cache.maxBytes) {
+        assert.ok(
+          [...cache.entries.keys()].every((key) => cache.locks.has(key)),
+          'over-budget entries must all still be locked',
+        )
+      }
+    }
+    const settled = cache.stats()
+    assert.equal(settled.pending, 0)
+    assert.ok(settled.bytes > 0)
+    assert.ok(settled.bytes <= 16 * mib, `settled cache exceeds budget: ${settled.bytes}`)
+    cache.setMaxBytes(16 * mib)
+    for (const tx of transactions) {
+      tx.commit(VERIFIED)
+      tx.rollback()
+    }
+    assert.deepEqual(cache.stats(), settled, 'settlement must remain idempotent')
+  })
+}

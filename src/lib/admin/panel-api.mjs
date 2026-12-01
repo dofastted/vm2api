@@ -113,6 +113,10 @@ import {
 } from '../identity/persona-template.mjs'
 import { PERSONA_STANDING_MAX } from '../identity/crs-persona.mjs'
 import { MESSAGES_BREAKPOINT_MODES } from '../protocol/cache-ttl.mjs'
+import {
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  normalizeToolResultPruneCacheMib,
+} from '../protocol/tool-result-prune-cache.mjs'
 import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
@@ -593,6 +597,20 @@ export function validatePersonaRoutingPatch(body = {}) {
   }
   if (compat.crag_strict_passthrough != null && typeof compat.crag_strict_passthrough !== 'boolean') {
     problems.push('crag_strict_passthrough 必须是布尔')
+  }
+  if (compat.preserve_pruned_tool_results != null && typeof compat.preserve_pruned_tool_results !== 'boolean') {
+    problems.push('preserve_pruned_tool_results 必须是布尔')
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(compat, 'tool_result_prune_cache_mib') &&
+    compat.tool_result_prune_cache_mib != null
+  ) {
+    const mib = compat.tool_result_prune_cache_mib
+    if (typeof mib !== 'number' || !TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.includes(mib)) {
+      problems.push(
+        `tool_result_prune_cache_mib 必须是 ${TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.join(' / ')}，收到 ${mib}`,
+      )
+    }
   }
   if (Object.prototype.hasOwnProperty.call(compat, 'cch_enabled') && typeof compat.cch_enabled !== 'boolean') {
     problems.push('cch_enabled 必须是布尔')
@@ -1797,6 +1815,8 @@ function presentCompatibility(compat) {
   const windowTokens = Number(out.auto_compact_window)
   out.auto_compact_window =
     Number.isInteger(windowTokens) && windowTokens >= 100_000 && windowTokens <= 1_000_000 ? windowTokens : null
+  out.preserve_pruned_tool_results = out.preserve_pruned_tool_results === true
+  out.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(out.tool_result_prune_cache_mib)
   return out
 }
 
