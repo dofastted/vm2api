@@ -422,7 +422,14 @@ test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on
   assert.equal(okRes.flushed, 2)
   assert.equal(okRes.failed, 0)
   const batchSql = pgQueries[1].sql
-  assert.match(batchSql, /UPDATE api_keys AS k[\s\S]*FROM \(VALUES/)
+  const batchParams = pgQueries[1].params
+  assert.match(batchSql, /UPDATE api_keys AS k[\s\S]*FROM UNNEST\(/)
+  assert.equal(batchParams.length, 10, 'PG usage batch must use fixed 10-parameter UNNEST')
+  assert.deepEqual(
+    batchParams[1],
+    [kA.id, kB.id].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    'PG usage batch must sort keyIds lexicographically to prevent 40P01 deadlocks',
+  )
   assert.match(batchSql, /\(\$1::text\)::timestamptz/)
   assert.match(batchSql, /NULLIF\(k\.window_5h_start, ''\)::timestamptz/)
   assert.match(batchSql, /NULLIF\(k\.window_1d_start, ''\)::timestamptz/)
@@ -449,15 +456,19 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
 
   // 1. Multi-batch tick draining (>200 dirty keys drained in one tick, not capped at 1 batch)
   const seenBatches = []
+  const seenSorted = []
   const batchPgPool = {
     query: async (_sql, params) => {
-      seenBatches.push((params.length - 1) / 9)
+      assert.equal(params.length, 10)
+      seenBatches.push(params[1].length)
+      const ids = params[1]
+      seenSorted.push(ids.every((id, idx) => idx === 0 || ids[idx - 1] <= id))
       return { rows: [] }
     },
   }
   const tickStore = new ApiKeyStore({ db, writeBehindUsage: true, usageFlushIntervalMs: 60_000, pgPool: batchPgPool })
   const billing = getCacheRuntime().billing
-  for (let i = 0; i < 250; i += 1) {
+  for (let i = 249; i >= 0; i -= 1) {
     await billing.accumulateKeyUsage(`key_tick_${i}`, {
       requests: 1,
       quota_requests_used: 1,
@@ -469,6 +480,7 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
   const drained = await tickStore._drainUsageTick()
   assert.equal(drained, 250, 'single tick must drain across multiple 200-key batches until empty')
   assert.deepEqual(seenBatches, [200, 50])
+  assert.deepEqual(seenSorted, [true, true], 'each PG UNNEST batch must be sorted by keyId')
   await tickStore.close()
 
   // 2. Throttled console.error observability on repeated flush failures (without swallowing errors)

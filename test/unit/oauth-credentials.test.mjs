@@ -5,16 +5,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { listVms, isCodexVm, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
+import { evaluateAccount } from '../../src/lib/pool/availability.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
   needsRefresh,
   expiresAtToMs,
   normalizeOauth,
+  mirrorWorkerCredentialsToVm,
   persistOauthToVm,
   markVmRestriction,
   clearVmQuotaRestriction,
   markVmAuthCooldown,
   clearVmAuthCooldown,
   clearRecoverableVmCooldown,
+  readVmTempPark,
+  setVmTempPark,
+  clearVmTempPark,
   restoreScheduleAfterLiveCredential,
   readWorkerCredentialFile,
   readSlotCredentialIdentity,
@@ -696,6 +702,219 @@ test('custom duration quota park (quota_24h_header) is preserved by auth healing
     assert.equal(vm.temp_unschedulable_until, undefined)
     assert.equal(vm.claude.temp_unschedulable_reason, undefined)
     assert.equal(vm.claude.temp_unschedulable_until, undefined)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('temp park SSOT keeps claude.* and top-level identical across expired quota -> auth cooldown and writes 0600 (A2/A3)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-a2-a3-'))
+  try {
+    const vmPath = path.join(dir, 'vm-a2.json')
+    const now = Date.now()
+    const expiredUntil = now - 60_000
+    const futureQuota = now + 30_000
+    const futureAuth = now + 300_000
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: 'vm-a2',
+        status: 'running',
+        schedulable: true,
+        claude: { has_access: true, has_refresh: true },
+      }),
+      { mode: 0o644 },
+    )
+
+    // 1. Quota restriction sets both mirrors and enforces 0600 file permissions.
+    markVmRestriction(vmPath, { until: futureQuota, reason: 'quota_5h_header' })
+    let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, futureQuota)
+    assert.equal(vm.claude.temp_unschedulable_until, futureQuota)
+    assert.equal(vm.temp_unschedulable_reason, 'quota_5h_header')
+    assert.equal(vm.claude.temp_unschedulable_reason, 'quota_5h_header')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(vmPath).mode & 0o777, 0o600)
+    }
+
+    // 2. Simulate quota park expiring, then 401 triggers markVmAuthCooldown.
+    vm.temp_unschedulable_until = expiredUntil
+    vm.claude.temp_unschedulable_until = expiredUntil
+    fs.writeFileSync(vmPath, JSON.stringify(vm, null, 2), { mode: 0o644 })
+
+    markVmAuthCooldown(vmPath, {
+      until: futureAuth,
+      reason: 'authentication_failed_after_refresh',
+      generation: 7,
+    })
+    vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, futureAuth, 'top-level until must match claude.* after auth cooldown')
+    assert.equal(vm.claude.temp_unschedulable_until, futureAuth)
+    assert.equal(vm.temp_unschedulable_reason, 'authentication_failed_after_refresh')
+    assert.equal(vm.claude.temp_unschedulable_reason, 'authentication_failed_after_refresh')
+    assert.equal(vm.claude.oauth_401_generation, 7)
+    assert.deepEqual(readVmTempPark(vm, { now }), {
+      until: futureAuth,
+      reason: 'authentication_failed_after_refresh',
+      active: true,
+    })
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(vmPath).mode & 0o777, 0o600)
+    }
+
+    // 3. Clearing auth cooldown clears BOTH claude.* and top-level fields.
+    clearVmAuthCooldown(vmPath)
+    vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, undefined)
+    assert.equal(vm.temp_unschedulable_reason, undefined)
+    assert.equal(vm.claude.temp_unschedulable_until, undefined)
+    assert.equal(vm.claude.temp_unschedulable_reason, undefined)
+    assert.equal(vm.claude.oauth_401_generation, undefined)
+
+    // 4. Setting until <= now (or null) deletes both until fields (single-RMW local restriction).
+    markVmRestriction(vmPath, { until: futureQuota, reason: 'quota_5h_header' })
+    markVmRestriction(vmPath, { until: null, reason: 'quota_5h_local' })
+    vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, undefined)
+    assert.equal(vm.claude.temp_unschedulable_until, undefined)
+    assert.equal(vm.temp_unschedulable_reason, 'quota_5h_local')
+    assert.equal(vm.claude.temp_unschedulable_reason, 'quota_5h_local')
+
+    // 5. clearVmQuotaRestriction and clearRecoverableVmCooldown enforce 0600 permissions.
+    fs.chmodSync(vmPath, 0o644)
+    clearVmQuotaRestriction(vmPath)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(vmPath).mode & 0o777, 0o600)
+    }
+    markVmRestriction(vmPath, { until: futureQuota, reason: 'rate_limited' })
+    fs.chmodSync(vmPath, 0o644)
+    clearRecoverableVmCooldown(vmPath)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(vmPath).mode & 0o777, 0o600)
+    }
+
+    // 6. Helper contract checks: readVmTempPark prefers active future deadline over stale expired mirror.
+    const skewed = {
+      temp_unschedulable_until: expiredUntil,
+      temp_unschedulable_reason: 'quota_5h_header',
+      claude: {
+        temp_unschedulable_until: futureAuth,
+        temp_unschedulable_reason: 'authentication_failed_after_refresh',
+      },
+    }
+    assert.deepEqual(readVmTempPark(skewed, { now }), {
+      until: futureAuth,
+      reason: 'authentication_failed_after_refresh',
+      active: true,
+    })
+    setVmTempPark(skewed, { until: expiredUntil, reason: 'quota_5h_local', now })
+    assert.equal(skewed.temp_unschedulable_until, undefined)
+    assert.equal(skewed.claude.temp_unschedulable_until, undefined)
+    clearVmTempPark(skewed)
+    assert.equal(skewed.temp_unschedulable_reason, undefined)
+    assert.equal(skewed.claude.temp_unschedulable_reason, undefined)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota parks while clearing auth cooldowns (M1)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-oauth-m1-quota-'))
+  try {
+    const vmPath = path.join(dir, 'vm-m1.json')
+    const homeDir = path.join(dir, 'cli-home')
+    const now = Date.now()
+    const quotaUntil = now + 3_600_000
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: 'vm-m1',
+        status: 'running',
+        schedulable: true,
+        claude: { has_access: true, has_refresh: true },
+      }),
+    )
+
+    // 1. Quota park via markVmRestriction MUST survive persistOauthToVm and mirrorWorkerCredentialsToVm
+    markVmRestriction(vmPath, { until: quotaUntil, reason: 'quota_5h' })
+    persistOauthToVm(vmPath, {
+      access_token: 'sk-ant-oat01-FRESH',
+      refresh_token: 'sk-ant-ort01-FRESH',
+      expires_at: now + 7_200_000,
+    })
+    writeWorkerCredentialFile(homeDir, {
+      access_token: 'sk-ant-oat01-MIRRORED',
+      refresh_token: 'sk-ant-ort01-MIRRORED',
+      expires_at: now + 7_200_000,
+    })
+    mirrorWorkerCredentialsToVm(vmPath, homeDir)
+
+    let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, quotaUntil)
+    assert.equal(vm.temp_unschedulable_reason, 'quota_5h')
+    assert.equal(vm.claude.temp_unschedulable_until, quotaUntil)
+    assert.equal(vm.claude.temp_unschedulable_reason, 'quota_5h')
+    assert.deepEqual(readVmTempPark(vm, { now }), {
+      until: quotaUntil,
+      reason: 'quota_5h',
+      active: true,
+    })
+
+    // Both downstream readers (scheduler-runtime & availability) must still see the active quota park.
+    const avail = evaluateAccount({ vm, now })
+    assert.equal(avail.accept, false)
+    assert.equal(avail.key, 'cool')
+    assert.equal(avail.reason, 'cooldown')
+    assert.equal(avail.until, quotaUntil)
+    const schedRuntime = createSchedulerRuntime({
+      cfg: { paths: { project: '' } },
+      getRoutingConfig: () => ({ pool: {}, concurrency: {} }),
+      getVms: () => [vm],
+      accountQuota: {},
+      client: { isStandby: true, stopped: true },
+      telemetryIntervalMs: 0,
+    })
+    const tel = schedRuntime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:vm-m1')
+    assert.ok(tel)
+    assert.equal(tel.schedulable, false)
+    assert.equal(tel.temp_unschedulable_until_ms, quotaUntil)
+    assert.equal(tel.temp_unschedulable_reason, 'quota_5h')
+
+    // 2. Legacy skewed record: top-level quota park + claude auth cooldown -> refresh drops auth cooldown & preserves quota park on both mirrors
+    vm.temp_unschedulable_until = quotaUntil
+    vm.temp_unschedulable_reason = 'quota_5h'
+    vm.claude.temp_unschedulable_until = now + 7_200_000
+    vm.claude.temp_unschedulable_reason = 'authentication_failed_after_refresh'
+    vm.claude.oauth_401_generation = 4
+    fs.writeFileSync(vmPath, JSON.stringify(vm))
+
+    persistOauthToVm(vmPath, {
+      access_token: 'sk-ant-oat01-HEAL-SKEW',
+      refresh_token: 'sk-ant-ort01-HEAL-SKEW',
+      expires_at: now + 9_000_000,
+    })
+    vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.temp_unschedulable_until, quotaUntil)
+    assert.equal(vm.temp_unschedulable_reason, 'quota_5h')
+    assert.equal(vm.claude.temp_unschedulable_until, quotaUntil)
+    assert.equal(vm.claude.temp_unschedulable_reason, 'quota_5h')
+    assert.equal(vm.claude.oauth_401_generation, undefined)
+
+    // 3. Non-quota auth cooldowns ('auth_failed', 'oauth_refresh_failed') ARE cleared on refresh
+    for (const authReason of ['auth_failed', 'oauth_refresh_failed']) {
+      markVmAuthCooldown(vmPath, { until: now + 300_000, reason: authReason, generation: 8 })
+      persistOauthToVm(vmPath, {
+        access_token: `sk-ant-oat01-${authReason}`,
+        refresh_token: `sk-ant-ort01-${authReason}`,
+        expires_at: now + 10_000_000,
+      })
+      vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+      assert.equal(vm.temp_unschedulable_until, undefined, `${authReason} must clear top-level until`)
+      assert.equal(vm.temp_unschedulable_reason, undefined, `${authReason} must clear top-level reason`)
+      assert.equal(vm.claude.temp_unschedulable_until, undefined, `${authReason} must clear claude until`)
+      assert.equal(vm.claude.temp_unschedulable_reason, undefined, `${authReason} must clear claude reason`)
+      assert.equal(vm.claude.oauth_401_generation, undefined)
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

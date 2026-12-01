@@ -8,6 +8,7 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
+import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
 
@@ -1196,6 +1197,92 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   const patchCodex = await callPatch('vm-codex-1', { quota_override: { daily_session_limit: 5 } })
   assert.equal(patchCodex.status, 400)
   assert.equal(patchCodex.body.error.code, 'gpt_quota_override_forbidden')
+})
+
+test('applyRoutingOpenAIQuota and legacy OpenAI migration read disk VM without persisting CodexRuntimeStore overlay (m2)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-codex-overlay-'))
+  const vmsDir = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  const vmFile = path.join(vmsDir, 'vm-codex-m2.json')
+  fs.mkdirSync(vmsDir, { recursive: true })
+  const diskVm = {
+    id: 'vm-codex-m2',
+    name: 'codex-m2',
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    status: 'running',
+    refresh_error: 'disk_refresh_err',
+    codex: {
+      email: 'disk@example.com',
+      plan_type: 'plus',
+      refresh_error: 'disk_refresh_err',
+      refresh_error_at: '2026-01-01T00:00:00.000Z',
+    },
+    policy: { maxConcurrency: 2, maxRpm: 0, maxSessions: 0 },
+  }
+  fs.writeFileSync(vmFile, JSON.stringify(diskVm, null, 2))
+  fs.writeFileSync(routingFile, JSON.stringify({ codex: {} }))
+
+  const runtimeRecord = {
+    vm_id: 'vm-codex-m2',
+    email: 'runtime-overlay@example.com',
+    plan_type: 'pro',
+    refresh_error: null,
+    refresh_error_at: null,
+    extra: {
+      codex_5h_used_percent: 42,
+      codex_7d_used_percent: 15,
+    },
+    used_5h_pct: 42,
+    used_7d_pct: 15,
+    usage_updated_at: '2026-02-01T00:00:00.000Z',
+    updated_at: '2026-02-01T00:00:00.000Z',
+  }
+  setActiveCodexRuntimeStore({
+    mergeVm(vm) {
+      return vm?.id === 'vm-codex-m2' ? mergeCodexRuntimeIntoVm(vm, runtimeRecord) : vm
+    },
+  })
+
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig: { codex: { quota: { max_concurrency: 5, max_rpm: 30, max_sessions: 4 } } },
+    })
+
+    // 1. Legacy migration via loadRoutingConfig (routing.json lacks codex.quota)
+    runtime.loadRoutingConfig()
+    let saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+
+    // 2. applyRoutingOpenAIQuota updates policy without leaking runtime overlay into vm.json
+    const applied = runtime.applyRoutingOpenAIQuota({ max_concurrency: 5, max_rpm: 30, max_sessions: 4 })
+    assert.equal(applied.concurrency, 1)
+    assert.equal(applied.rpm, 1)
+    assert.equal(applied.sessions, 1)
+    saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.policy.maxConcurrency, 5)
+    assert.equal(saved.policy.maxRpm, 30)
+    assert.equal(saved.policy.maxSessions, 4)
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+  } finally {
+    setActiveCodexRuntimeStore(null)
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and avoids mutating live routingConfig on failure', async (t) => {

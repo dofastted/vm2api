@@ -70,6 +70,7 @@ import {
 import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
 import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
@@ -388,21 +389,13 @@ function extractQuotaPctsForVm(vm, acct, now) {
   return { u5, u7 }
 }
 
-function parseTempUnschedulableUntilMs(vm) {
-  const raw = vm?.temp_unschedulable_until ?? vm?.claude?.temp_unschedulable_until
-  if (raw == null || raw === '') return null
-  const asNum = Number(raw)
-  if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum)
-  const parsed = Date.parse(String(raw))
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
-}
-
 function tempUnschedulableState(vm, now = Date.now()) {
-  const untilMs = parseTempUnschedulableUntilMs(vm)
-  const reasonRaw = vm?.temp_unschedulable_reason ?? vm?.claude?.temp_unschedulable_reason ?? null
-  const reason = reasonRaw != null && String(reasonRaw).trim() ? String(reasonRaw).trim() : null
-  const active = untilMs != null && untilMs > now
-  return { active, untilMs: active ? untilMs : null, reason }
+  const park = readVmTempPark(vm, { now })
+  return {
+    active: park.active,
+    untilMs: park.active ? park.until : null,
+    reason: park.reason,
+  }
 }
 
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */

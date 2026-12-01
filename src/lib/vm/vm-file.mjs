@@ -54,10 +54,10 @@ export function listVmRecordFiles(dir) {
  *
  * A scheduling attempt reads every slot record, and the pool re-runs the
  * attempt on every request, retry and failover. Caching UTF-8 text (never a
- * parsed object) keyed by path + (mtimeMs, size, ino) avoids repeating those
- * decodes while the on-disk identity is unchanged. A matching signature is a
- * freshness hint, not a byte-identity proof: writers that change bytes
- * without a new mtime/size/inode can miss. Callers always receive a newly
+ * parsed object) keyed by path + statSignature(dev:ino:size:mtimeNs:ctimeNs)
+ * avoids repeating those decodes while the on-disk identity is unchanged.
+ * Using bigint stat with ctimeNs catches same-size external rewrites even
+ * when mtime is preserved or restored. Callers always receive a newly
  * parsed object, so mutating a returned record cannot poison the next read.
  *
  * `KIN_VM_READ_CACHE_MS=0` disables the cache (escape hatch). The name is
@@ -80,6 +80,10 @@ function isNotFound(err) {
   return err && err.code === 'ENOENT'
 }
 
+function statSignature(stat) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+}
+
 function putReadCache(file, entry) {
   if (readCache.has(file)) readCache.delete(file)
   readCache.set(file, entry)
@@ -100,14 +104,15 @@ export function readFileCached(file) {
   }
   let stat
   try {
-    stat = fs.statSync(file)
+    stat = fs.statSync(file, { bigint: true })
   } catch (err) {
     readCache.delete(file)
     if (isNotFound(err)) return null
     throw err
   }
+  const sig = statSignature(stat)
   const hit = readCache.get(file)
-  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size && hit.ino === stat.ino) {
+  if (hit && hit.sig === sig) {
     putReadCache(file, hit)
     return hit.text
   }
@@ -119,7 +124,7 @@ export function readFileCached(file) {
     if (isNotFound(err)) return null
     throw err
   }
-  putReadCache(file, { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, text })
+  putReadCache(file, { sig, text })
   return text
 }
 
@@ -141,10 +146,6 @@ function deepFreeze(value) {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value
   for (const child of Object.values(value)) deepFreeze(child)
   return Object.freeze(value)
-}
-
-function statSignature(stat) {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
 }
 
 function parseFrozen(file) {
@@ -224,16 +225,40 @@ export function vmLockBusy(key) {
  * registration seam to avoid an import cycle and to keep unit tests
  * (no DB) behavior-identical.
  */
+const VM_WRITE_HOOK_WARN_THROTTLE_MS = 30_000
 let vmWriteHook = null
-export function setVmWriteHook(fn) {
-  vmWriteHook = typeof fn === 'function' ? fn : null
+let vmWriteHookFailureCount = 0
+const vmWriteHookLastWarnAt = new Map()
+
+export function getVmWriteHookFailureCount() {
+  return vmWriteHookFailureCount
 }
 
-function notifyVmWrite(filePath) {
+export function setVmWriteHook(fn) {
+  vmWriteHook = typeof fn === 'function' ? fn : null
+  vmWriteHookLastWarnAt.clear()
+}
+
+function notifyVmWrite(filePath, parsedOrData) {
   if (!vmWriteHook) return
   try {
-    vmWriteHook(filePath)
-  } catch {}
+    vmWriteHook(filePath, parsedOrData)
+  } catch (err) {
+    vmWriteHookFailureCount += 1
+    const key = String(filePath || '')
+    const now = Date.now()
+    const last = vmWriteHookLastWarnAt.get(key) || 0
+    if (now - last >= VM_WRITE_HOOK_WARN_THROTTLE_MS) {
+      vmWriteHookLastWarnAt.set(key, now)
+      if (vmWriteHookLastWarnAt.size > VM_READ_CACHE_MAX_ENTRIES) {
+        const oldest = vmWriteHookLastWarnAt.keys().next().value
+        if (oldest !== undefined) vmWriteHookLastWarnAt.delete(oldest)
+      }
+      console.warn(
+        `[vm-file] write hook failed for ${path.basename(key) || key} (failures=${vmWriteHookFailureCount}): ${err?.message || err}`,
+      )
+    }
+  }
 }
 
 export function withVmLock(key, fn) {
@@ -255,10 +280,9 @@ export function withVmLock(key, fn) {
   return run
 }
 
-export function atomicWriteJson(filePath, obj, { mode } = {}) {
+function writeAtomicText(filePath, data, parsedOrData, { mode } = {}) {
   const dir = path.dirname(filePath)
   const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
-  const data = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)
   const opts = mode ? { mode } : undefined
   fs.writeFileSync(tmp, data, opts)
   try {
@@ -275,8 +299,13 @@ export function atomicWriteJson(filePath, obj, { mode } = {}) {
     } catch {}
   }
   invalidateReadCache(filePath)
-  notifyVmWrite(filePath)
+  notifyVmWrite(filePath, parsedOrData)
   return true
+}
+
+export function atomicWriteJson(filePath, obj, { mode } = {}) {
+  const data = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2)
+  return writeAtomicText(filePath, data, obj, { mode })
 }
 
 export function writeJsonIfChanged(filePath, obj, { mode } = {}) {
@@ -286,8 +315,7 @@ export function writeJsonIfChanged(filePath, obj, { mode } = {}) {
       return false
     }
   } catch {}
-  atomicWriteJson(filePath, data, { mode })
-  return true
+  return writeAtomicText(filePath, data, obj, { mode })
 }
 
 /** Resolve controller/slot binary with `/opt/vm2api` primary and `/opt/kin-gateway` legacy compat fallback. */
