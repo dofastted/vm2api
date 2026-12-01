@@ -268,6 +268,7 @@ function fixture({
   responseHeaders = {},
   responseFactory = () => Readable.from(frames),
   streamSilenceGraceMs,
+  thinkingCommitGraceMs,
   onCancel,
 } = {}) {
   let calls = 0
@@ -278,7 +279,7 @@ function fixture({
   const openStream = () => {
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
-    const response = Object.assign(responseFactory(), {
+    const response = Object.assign(responseFactory(calls), {
       statusCode: 200,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
@@ -312,6 +313,7 @@ function fixture({
     attemptsRepo,
     getRoutingConfig,
     streamSilenceGraceMs,
+    ...(thinkingCommitGraceMs !== undefined ? { thinkingCommitGraceMs } : {}),
     callHost: async (op, args) => {
       const env = {
         id: args?.id || envIds[0],
@@ -2487,5 +2489,471 @@ test('Responses synthesized output retains reasoning, message identity and tool 
       assert.equal(result.output[1].content[0].text, 'answer')
       assert.deepEqual(JSON.parse(result.output[2].arguments), { q: 'test' })
     }
+  }
+})
+
+function trackSchedulerTimers(t) {
+  const activeTimers = new Map()
+  const recordedTimers = []
+  const hook = createHook({
+    init: function initThinkingTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initThinkingTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/scheduler.mjs:')) {
+        activeTimers.set(id, resource)
+        recordedTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      activeTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    await immediate()
+    hook.disable()
+    assert.equal(activeTimers.size, 0, 'all scheduler timers must be cleared on reader exit')
+    assert.ok(
+      recordedTimers.every((timer) => timer.hasRef()),
+      'scheduler timers must stay ref-ed (no .unref() trap in Node 22)',
+    )
+  })
+  return { activeTimers, recordedTimers }
+}
+
+function timedStream(plan, { endAt = null, errorAt = null } = {}) {
+  const timers = []
+  const stream = new Readable({
+    read() {},
+    destroy(err, cb) {
+      for (const timer of timers) clearTimeout(timer)
+      cb(err)
+    },
+  })
+  for (const [delay, chunk] of plan) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(chunk)
+      }, delay),
+    )
+  }
+  if (errorAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.destroy(new Error('simulated upstream reset'))
+      }, errorAt),
+    )
+  } else if (endAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(null)
+      }, endAt),
+    )
+  }
+  return stream
+}
+
+for (const spec of [
+  {
+    protocol: 'anthropic',
+    path: '/v1/messages',
+    body: { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_t1', model, usage: { input_tokens: 10, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'step one' } })}\n\n`,
+    ],
+    thinkingMatch: /"thinking":"step one"/,
+    finalChunks: [
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: 'final answer' } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ],
+  },
+  {
+    protocol: 'gemini',
+    path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'think then answer' }] }] },
+    thinkingChunks: [
+      frame({ candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'step one' }] } }] }),
+    ],
+    thinkingMatch: /"thought":true/,
+    finalChunks: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'final answer' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+      }),
+    ],
+  },
+  {
+    protocol: 'openai-chat',
+    path: '/v1/chat/completions',
+    body: { model, stream: true, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'step one' }, finish_reason: null }],
+      }),
+    ],
+    thinkingMatch: /"reasoning_content":"step one"/,
+    finalChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { content: 'final answer' }, finish_reason: 'stop' }],
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+  {
+    protocol: 'openai-responses',
+    path: '/v1/responses',
+    body: { model, stream: true, input: 'think then answer' },
+    thinkingChunks: [
+      frame({ type: 'response.created', response: { id: 'resp_t1', model, status: 'in_progress' } }),
+      frame({ type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'step one' }),
+    ],
+    thinkingMatch: /"delta":"step one"/,
+    finalChunks: [
+      frame({ type: 'response.output_text.delta', output_index: 1, delta: 'final answer' }),
+      frame({
+        type: 'response.completed',
+        response: {
+          id: 'resp_t1',
+          model,
+          status: 'completed',
+          output: [
+            {
+              id: 'msg_1',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'final answer' }],
+            },
+          ],
+        },
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+]) {
+  test(`thinking flush timer commits a single thinking chunk after default grace without a second frame (${spec.protocol})`, async (t) => {
+    trackSchedulerTimers(t)
+    const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    try {
+      let openedAt = 0
+      const commitTimes = []
+      const writes = []
+      const runtime = createMockSchedulerRuntime({
+        onCommit: () => commitTimes.push(Date.now() - openedAt),
+      })
+      const f = fixture({
+        native: true,
+        runtime,
+        responseFactory: () => {
+          openedAt = Date.now()
+          return timedStream(
+            [
+              [0, spec.thinkingChunks.join('')],
+              [550, spec.finalChunks.join('')],
+            ],
+            { endAt: 560 },
+          )
+        },
+      })
+      const res = await f.call(spec.body, {
+        path: spec.path,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      })
+      assert.equal(res.status, 200, res.text)
+      assert.equal(f.logs[0].final_state, 'verified')
+      const firstThinkingWrite = writes.find((w) => spec.thinkingMatch.test(w.chunk))
+      assert.ok(firstThinkingWrite, `expected thinking write in ${JSON.stringify(writes)}`)
+      assert.ok(
+        firstThinkingWrite.at >= 200 && firstThinkingWrite.at < 500,
+        `expected default 250ms timer flush before 550ms text arrival, got ${firstThinkingWrite.at}ms`,
+      )
+      assert.equal(commitTimes.length, 1, 'lease must commit once when thinking flushes')
+      assert.ok(commitTimes[0] < 500, `expected lease commit before 550ms text arrival, got ${commitTimes[0]}ms`)
+      assert.match(res.text, /final answer/)
+      assert.equal(
+        res.text.match(new RegExp(spec.thinkingMatch.source, 'g'))?.length,
+        1,
+        'thinking chunk must not be duplicated',
+      )
+    } finally {
+      if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+      else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+    }
+  })
+}
+
+test('thinking flush timer cancels on pre-commit stream error and fails over without leaking attempt 1 thinking', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Single thinking frame at t=0, retryable SSE error at t=30ms, socket held open
+          // past the 250ms grace window until t=360ms: timer must already be cleared!
+          return timedStream(
+            [
+              [
+                0,
+                `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_fail', model } })}\n\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'attempt-1-secret-thought' } })}\n\n`,
+              ],
+              [
+                30,
+                `event: error\ndata: ${JSON.stringify({ type: 'error', status: 503, error: { type: 'api_error', code: 'gemini_upstream_unavailable', message: 'transient upstream failure' } })}\n\n`,
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', model } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'recovered on env-2' } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        ])
+      },
+    })
+    const res = await f.call(
+      { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] },
+      { path: '/v1/messages' },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'pre-commit error must fail over to env-2')
+    assert.match(res.text, /recovered on env-2/)
+    assert.doesNotMatch(res.text, /attempt-1-secret-thought/, 'cancelled timer must not leak attempt 1 thinking')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer cancels on thinking-only empty terminal before EOF and fails over cleanly', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Thinking frame at t=0, empty STOP terminal at t=30ms, socket held open past 250ms grace until t=360ms.
+          return timedStream(
+            [
+              [
+                0,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'empty-stop-thought' }] } }],
+                }),
+              ],
+              [
+                30,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }],
+                  usageMetadata: { promptTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 15 },
+                }),
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          frame({
+            candidates: [
+              { content: { role: 'model', parts: [{ text: 'recovered after empty stop' }] }, finishReason: 'STOP' },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+        ])
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'thinking-only empty STOP must fail over to env-2')
+    assert.match(res.text, /recovered after empty stop/)
+    assert.doesNotMatch(res.text, /empty-stop-thought/, 'terminal frame must cancel thinking flush timer')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer clears cleanly on substantive frame, client abort, and transport error', async (t) => {
+  trackSchedulerTimers(t)
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'pondering' }] } }],
+  })
+
+  // 1. Substantive frame before grace flushes immediately and clears timer.
+  {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 250,
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [30, frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'fast answer' }] } }] })],
+            [40, frame({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }] })],
+          ],
+          { endAt: 45 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.ok(writes[0].at < 200, `substantive frame must flush immediately, got ${writes[0].at}ms`)
+    assert.match(res.text, /pondering/)
+    assert.match(res.text, /fast answer/)
+  }
+
+  // 2. Client abort before grace clears timer so no frame ever emits later.
+  {
+    const controller = new AbortController()
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      responseFactory: () => timedStream([[0, thinkingFrame]], { endAt: 500 }),
+    })
+    const abortTimer = setTimeout(() => controller.abort(new Error('client closed')), 30)
+    try {
+      await assert.rejects(
+        f.scheduler.stream({
+          model,
+          inboundProtocol: 'gemini',
+          rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          wantStream: true,
+          signal: controller.signal,
+          onRawSseFrame: (chunk) => emitted.push(chunk),
+        }),
+      )
+    } finally {
+      clearTimeout(abortTimer)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'aborted stream must never flush thinking after abort')
+  }
+
+  // 3. Transport error before grace clears timer so no frame ever emits later.
+  {
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      getRoutingConfig: () => ({
+        gemini: { failover: { max_account_switches: 0 } },
+        failover: { max_same_account_retries: 0 },
+      }),
+      responseFactory: () => timedStream([[0, thinkingFrame]], { errorAt: 30 }),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        wantStream: true,
+        onRawSseFrame: (chunk) => emitted.push(chunk),
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'errored stream must never flush thinking after transport error')
+  }
+})
+
+test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate commit, custom window, fallback, and negative opt-out', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'env-thought' }] } }],
+  })
+  const doneFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'env-answer' }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 },
+  })
+  const runTimed = async ({ pauseMs, explicitGrace } = {}) => {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      ...(explicitGrace !== undefined ? { thinkingCommitGraceMs: explicitGrace } : {}),
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [pauseMs, doneFrame],
+          ],
+          { endAt: pauseMs + 10 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    return writes.find((w) => w.chunk.includes('env-thought'))?.at ?? -1
+  }
+
+  try {
+    // 1. Env = 0 -> immediate flush on first thinking chunk (no wait for pauseMs).
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '0'
+    const zeroMs = await runTimed({ pauseMs: 180 })
+    assert.ok(zeroMs >= 0 && zeroMs < 80, `expected immediate flush for env=0, got ${zeroMs}ms`)
+
+    // 2. Env = 70 -> timer flushes around 70ms before 280ms text arrival.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '70'
+    const customMs = await runTimed({ pauseMs: 280 })
+    assert.ok(customMs >= 50 && customMs < 230, `expected ~70ms timer flush for env=70, got ${customMs}ms`)
+
+    // 3. Invalid env falls back safely to default 250ms.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = 'not-a-number'
+    const fallbackMs = await runTimed({ pauseMs: 480 })
+    assert.ok(fallbackMs >= 200 && fallbackMs < 430, `expected default 250ms fallback, got ${fallbackMs}ms`)
+
+    // 4. Explicit negative grace disables thinking-triggered commit until substantive text arrives.
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    const optOutMs = await runTimed({ pauseMs: 320, explicitGrace: -1 })
+    assert.ok(optOutMs >= 290, `expected negative grace to hold until 320ms text, got ${optOutMs}ms`)
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
   }
 })
