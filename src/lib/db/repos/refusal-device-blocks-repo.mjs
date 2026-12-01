@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto'
-import { getDb } from '../database.mjs'
+import { getCacheRuntime } from '../../cache/index.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen } from '../database.mjs'
+
+function invalidateDeviceBanCache(db) {
+  const client = getCacheRuntime()?.client
+  if (!client) return
+  const scope = !db ? 'mock:' : isDbOpen() && db === getDb() ? '' : `${db?.[DB_INSTANCE_ID] || 'isolated'}:`
+  client.invalidate({ prefixes: [`risk:bans:device:${scope}`] }).catch(() => {})
+}
 
 function subjectKey(identity, kind, value = kind === 'session' ? identity.sessionId : identity.deviceId) {
   return value
@@ -62,7 +70,11 @@ export class RefusalDeviceBlocksRepo {
     this._list = db.prepare('SELECT * FROM refusal_device_blocks ORDER BY last_seen_at DESC, device_id LIMIT ?')
     this._count = db.prepare('SELECT COUNT(*) AS n FROM refusal_device_blocks')
     this._remove = db.prepare('DELETE FROM refusal_device_blocks WHERE device_id = ?')
+    this._removeSessionByValue = db.prepare(
+      "DELETE FROM refusal_device_blocks WHERE subject_kind = 'session' AND (identity_value = ? OR session_id = ?)",
+    )
     this._clear = db.prepare('DELETE FROM refusal_device_blocks')
+    this._clearSessions = db.prepare("DELETE FROM refusal_device_blocks WHERE subject_kind = 'session'")
   }
 
   get(deviceId) {
@@ -244,7 +256,21 @@ export class RefusalDeviceBlocksRepo {
     return this._remove.run(id).changes > 0
   }
 
+  removeSessionByValue(sessionId) {
+    const id = String(sessionId || '').trim()
+    if (!id) return false
+    const removed = this._removeSessionByValue.run(id, id).changes > 0
+    if (this.db) invalidateDeviceBanCache(this.db)
+    return removed
+  }
+
   clear() {
     return this._clear.run().changes
+  }
+
+  clearSessions() {
+    const changes = this._clearSessions.run().changes
+    if (this.db) invalidateDeviceBanCache(this.db)
+    return changes
   }
 }

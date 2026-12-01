@@ -960,8 +960,9 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     })
     assert.equal(delSess.statusCode, 200)
     assert.equal((await cacheClient.get('risk:bans:session:sess-1')).hit, false)
-    assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, true)
+    assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, false)
 
+    await cacheClient.set('risk:bans:device:dev-1', { blocked: true }, { ttlMs: 15_000 })
     await cacheClient.set('risk:bans:session:sess-2', { blocked: true }, { ttlMs: 15_000 })
     const delDev = await call('DELETE', '/api/panel/refusal-device-blocks', {
       auth: adminAuth,
