@@ -1,6 +1,7 @@
 import { runFleetUpdate } from '../src/lib/vm/fleet-update.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 
-const root = process.argv[2] || '/opt/kin-gateway'
+const root = resolveProjectRoot(process.argv[2])
 const concurrency = Number(process.argv[3] || 4)
 const report = await runFleetUpdate(root, {
   action: 'roll',

@@ -4,7 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { buildPanelOauthConfig, resolvePanelOauthEgress, runSlotOauth } from '../../src/lib/transport/slot-oauth.mjs'
+import {
+  buildPanelOauthConfig,
+  resolvePanelOauthEgress,
+  resolvePanelWorkerBin,
+  runSlotOauth,
+} from '../../src/lib/transport/slot-oauth.mjs'
+import { resolvePackagedBin, resolveProjectRoot } from '../../src/lib/vm/vm-file.mjs'
 
 const localProxyVm = { id: 'vm-07', proxy: { id: 'px-local', kind: 'local' } }
 const socksProxyVm = { id: 'vm-07', proxy: { id: 'px-1', url: 'socks5://user:pass@10.0.0.2:1080' } }
@@ -358,4 +364,53 @@ test('slot oauth guard prevents node-fetch Anthropic host calls', () => {
       `forbidden host fetch in ${path.relative(process.cwd(), file)}`,
     )
   }
+})
+
+test('resolvePackagedBin and resolveProjectRoot prefer v1.5 /opt/vm2api paths and fall back cleanly', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-bin-root-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const projectA = path.join(dir, 'vm2api')
+  const projectB = path.join(dir, 'kin-gateway')
+  fs.mkdirSync(path.join(projectA, 'bin'), { recursive: true })
+  fs.mkdirSync(path.join(projectB, 'bin'), { recursive: true })
+
+  // 1. Default packaged bin falls back to /opt/vm2api/bin/<name> when absent on disk,
+  // while includeSystemBins=false keeps isolated projectRoot searches free of host /opt/vm2api bins.
+  assert.equal(
+    resolvePackagedBin('kin-nonexistent-bin', { envVars: [], includeRepoRoot: false }),
+    '/opt/vm2api/bin/kin-nonexistent-bin',
+  )
+  assert.equal(
+    resolvePackagedBin('kin-worker', {
+      envVars: [],
+      projectRoot: path.join(dir, 'empty'),
+      includeRepoRoot: false,
+      includeSystemBins: false,
+      fallback: '',
+    }),
+    '',
+  )
+
+  // 2. Project bin overrides defaults, and KIN_PANEL_WORKER_BIN overrides project bin
+  const workerFile = path.join(projectA, 'bin', 'kin-worker')
+  fs.writeFileSync(workerFile, '#!/bin/sh\n')
+  assert.equal(resolvePanelWorkerBin(projectA), workerFile)
+  const prevEnv = process.env.KIN_PANEL_WORKER_BIN
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.KIN_PANEL_WORKER_BIN
+    else process.env.KIN_PANEL_WORKER_BIN = prevEnv
+  })
+  process.env.KIN_PANEL_WORKER_BIN = '/custom/bin/kin-worker'
+  assert.equal(resolvePanelWorkerBin(projectA), '/custom/bin/kin-worker')
+
+  // 3. resolveProjectRoot prefers explicit -> env -> existing v1.5 dir -> existing legacy dir
+  assert.equal(resolveProjectRoot('/explicit/root', { env: { KIN_PROJECT_ROOT: '/env/root' } }), '/explicit/root')
+  assert.equal(resolveProjectRoot('', { env: { KIN_PROJECT_ROOT: '/env/root' } }), '/env/root')
+  assert.equal(resolveProjectRoot('', { env: {}, candidates: [projectA, projectB] }), projectA)
+  fs.rmSync(projectA, { recursive: true, force: true })
+  assert.equal(resolveProjectRoot('', { env: {}, candidates: [projectA, projectB] }), projectB)
+  assert.equal(
+    resolveProjectRoot('', { env: {}, candidates: [path.join(dir, 'missing-a'), path.join(dir, 'missing-b')] }),
+    path.join(dir, 'missing-a'),
+  )
 })
