@@ -555,8 +555,12 @@ export function createHandleProtocol(deps) {
     } catch {}
   }
 
-  function respondKeyGateError(res, gate) {
+  function respondKeyGateError(res, gate, logBag) {
     const err = makeApiKeyGateError(gate)
+    // Response finish persists logBag. Record the same normalized error before
+    // sending it, so a local concurrency gate is not logged as an opaque upstream 429.
+    logBag.error_code = err.body.error.code
+    logBag.error_message = err.body.error.message
     if (err.headers) {
       for (const [header, value] of Object.entries(err.headers)) {
         if (value != null) res.setHeader?.(header, value)
@@ -606,9 +610,7 @@ export function createHandleProtocol(deps) {
     const gate = await acquireManagedKey(managedKey)
     if (!gate.ok) {
       stats.errors++
-      logBag.error_code = gate.code
-      logBag.error_message = gate.message
-      return respondKeyGateError(res, gate)
+      return respondKeyGateError(res, gate, logBag)
     }
     try {
       return await run()
@@ -3071,7 +3073,7 @@ export function createHandleProtocol(deps) {
         const gate = await acquireManagedKey(managedKey)
         if (!gate.ok) {
           stats.errors++
-          return respondKeyGateError(res, gate)
+          return respondKeyGateError(res, gate, logBag)
         }
       }
       const clientAbort = bindClientAbort(req, res)
@@ -3491,7 +3493,7 @@ export function createHandleProtocol(deps) {
       const gate = await acquireManagedKey(managedKey)
       if (!gate.ok) {
         stats.errors++
-        return respondKeyGateError(res, gate)
+        return respondKeyGateError(res, gate, logBag)
       }
     }
 

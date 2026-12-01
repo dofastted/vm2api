@@ -163,6 +163,60 @@ test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 200, error_message: 'stream first-byte timeout' }), null)
 })
 
+test('session admission failures are platform errors, not provider timeouts or rate limits', () => {
+  for (const code of [
+    'session_busy',
+    'session_in_flight',
+    'session_queue_full',
+    'session_queue_timeout',
+    'session_node_busy',
+  ]) {
+    for (const status of [429, 529]) {
+      const cls = classifyRequestError({ status, error_code: code, error_message: 'session_queue_timeout' })
+      assert.equal(cls.error_class, 'other', `${code}@${status}`)
+      assert.equal(cls.error_owner, 'platform', `${code}@${status}`)
+      assert.equal(cls.error_code, code)
+    }
+  }
+  const detail = classifyRequestError({
+    status: 429,
+    error_code: 'http_429',
+    error_details: { sub_category: 'session_queue_timeout' },
+  })
+  assert.equal(detail.error_class, 'other')
+  assert.equal(detail.error_owner, 'platform')
+})
+
+test('provider timeout and rate-limit classifications remain unchanged', () => {
+  for (const [row, expectedClass] of [
+    [{ status: 504, error_code: 'upstream_timeout', error_message: 'upstream timeout' }, 'timeout'],
+    [{ status: 429, error_code: 'upstream_rate_limit' }, 'rate_limit'],
+    [{ status: 504 }, 'timeout'],
+    [{ status: 429 }, 'rate_limit'],
+    [{ status: 529, error_code: 'provider_overloaded' }, 'overloaded'],
+  ]) {
+    const cls = classifyRequestError(row)
+    assert.equal(cls.error_class, expectedClass)
+    assert.equal(cls.error_owner, 'provider')
+  }
+})
+
+test('error collection keeps session and key concurrency failures out of provider buckets', () => {
+  const bag = collectErrors([
+    { status: 529, error_code: 'session_busy', error_message: 'session_queue_timeout' },
+    { status: 429, error_code: 'session_queue_timeout' },
+    { status: 429, error_code: 'api_key_concurrency_limit', error_message: 'API key concurrency limit (2)' },
+  ])
+  assert.equal(bag.total, 3)
+  assert.deepEqual(
+    bag.by_class.map(({ id, owner, count }) => ({ id, owner, count })),
+    [
+      { id: 'other', owner: 'platform', count: 2 },
+      { id: 'quota', owner: 'platform', count: 1 },
+    ],
+  )
+})
+
 test('collectErrors groups by class and code', () => {
   const bag = collectErrors([
     {
