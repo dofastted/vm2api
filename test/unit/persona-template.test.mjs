@@ -228,9 +228,10 @@ test('agent standing preset flags default off and isolate per preset', () => {
   assert.equal(agentStandingVar({ agent_standing: '', agent_standing_presets: { official: true } }, 'official'), '')
 })
 
-test('zero prompt_version uses the interactive CLI identity', () => {
+test('zero billing prompt uses the interactive CLI identity', () => {
   const billing = buildZeroBillingText('ping', '2.1.241', 's-2')
-  assert.ok(billing.includes(`prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(billing.includes(`prompt=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(!billing.includes('prompt_version='))
   assert.ok(!billing.includes(CRS_OFFICIAL_SYSTEM))
   assert.ok(!billing.includes(CRS_COMPACT_IDENTITY))
 })
@@ -416,7 +417,7 @@ test('zero preset ignores a stored overlay_preset and never parks', () => {
     assert.equal(out.messages, messages)
     assert.ok(!firstUserText(out).includes('MANDATORY'))
     assert.equal(out.system.length, 1)
-    assert.match(out.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.match(out.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
     assert.equal(
       out.system.some((block) => block.text === '\u200b'),
       false,
@@ -573,7 +574,7 @@ test('hop mode official_full is a template preset, not overwrite', () => {
     assert.equal(out.system[2].text, OFFICIAL_303_HARNESS)
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
     assert.match(envMessages(out)[0], /^# Environment/)
-    assert.doesNotMatch(out.system[0].text, /prompt_version=/)
+    assert.doesNotMatch(out.system[0].text, /\b(?:prompt|prompt_version)=/)
   })
 })
 
@@ -826,7 +827,7 @@ test('template edits are hot-read without a restart', () => {
       },
       { routingFile: file },
     )
-    assert.match(after.system[0].text, /prompt_version=</)
+    assert.match(after.system[0].text, /\bprompt=</)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
