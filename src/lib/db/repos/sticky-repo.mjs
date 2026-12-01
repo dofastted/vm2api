@@ -81,6 +81,57 @@ export class StickyRepo {
     return this._deleteByAccount.run(accountId || '', vmId || '').changes
   }
 
+  /**
+   * Delete sticky_sessions rows matching panel sticky filter criteria.
+   * Returns `{ deleted, keys }` so callers can invalidate L1/Redis caches and record reset tombstones.
+   */
+  removeByFilter({
+    sessionId = null,
+    machineId = null,
+    identityId = null,
+    scopeKind = null,
+    nodeId = null,
+    accountId = null,
+    allowAll = false,
+  } = {}) {
+    if (allowAll) {
+      const keys = this._all.all().map((r) => r.key)
+      const changes = this.db.prepare('DELETE FROM sticky_sessions').run().changes
+      return { deleted: changes, keys }
+    }
+    const sid = String(sessionId || (scopeKind === 'session' ? identityId : '') || '').trim()
+    const mid = String(machineId || (scopeKind === 'machine' ? identityId : '') || '').trim()
+    const anyId = !scopeKind && identityId ? String(identityId).trim() : ''
+    const vm = String(nodeId || '').trim()
+    const acct = String(accountId || '').trim()
+    if (!sid && !mid && !anyId && !vm && !acct) return { deleted: 0, keys: [] }
+
+    const matchesRow = (row) => {
+      const k = String(row?.key || '')
+      if (vm && row?.vm_id !== vm) return false
+      if (acct && row?.account_id !== acct) return false
+      const matchSession = (target) =>
+        k === `sess:${target}` ||
+        k === `family2:${target}` ||
+        k.endsWith(`:sess:${target}`) ||
+        k.endsWith(`:family:${target}`) ||
+        k === target
+      const matchMachine = (target) =>
+        row?.device_id === target || k === `dev2:${target}` || k.endsWith(`:dev2:${target}`)
+      if (sid && !matchSession(sid)) return false
+      if (mid && !matchMachine(mid)) return false
+      if (anyId && !matchSession(anyId) && !matchMachine(anyId)) return false
+      return true
+    }
+
+    const keys = []
+    for (const row of this._all.all()) {
+      if (matchesRow(row)) keys.push(row.key)
+    }
+    for (const key of keys) this._delete.run(key)
+    return { deleted: keys.length, keys }
+  }
+
   purgeExpired(now = Date.now()) {
     return this._purge.run(now).changes
   }
