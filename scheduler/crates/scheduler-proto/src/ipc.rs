@@ -10,6 +10,10 @@ fn default_attempt_no() -> u32 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_max_items() -> usize {
     500
 }
@@ -228,6 +232,10 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
+    /// Pool-level `session_affinity_first` (defaults to `true`): when `false`,
+    /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
+    #[serde(default = "default_true")]
+    pub session_affinity_first: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -473,4 +481,79 @@ pub struct SchedulerEvent {
     pub request_id: Option<RequestId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveSessionEntry {
+    pub session_id: CompactString,
+    pub inflight: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveNodeSnapshot {
+    pub node_key: NodeKey,
+    pub node_type: NodeType,
+    pub node_id: CompactString,
+    pub enabled: bool,
+    pub schedulable: bool,
+    pub unschedulable_reason: Option<CompactString>,
+    pub in_flight: u32,
+    pub external_in_flight: u32,
+    pub effective_in_flight: u32,
+    pub max_concurrency: u32,
+    pub active_sessions: u32,
+    pub max_sessions: u32,
+    pub active_primary_sessions: u32,
+    pub max_primary_sessions: u32,
+    pub sessions: Vec<LiveSessionEntry>,
+    pub weight_tier: u16,
+    pub sub_weight: u16,
+    pub quota_util_5h_pct: f32,
+    pub quota_util_7d_pct: f32,
+    pub sink_seq: u64,
+    pub consecutive_failures: u32,
+    pub probe_in_flight: bool,
+    pub permanent_unschedulable: bool,
+    pub permanent_reason: Option<CompactString>,
+    pub node_cooldown_until_ms: u64,
+    pub cooldown_left_ms: u64,
+    pub node_cooldown_reason: Option<CompactString>,
+    pub active_model_cooldowns: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePoolRankEntry {
+    pub node_key: NodeKey,
+    pub node_id: CompactString,
+    pub rank: Option<u32>,
+    pub tier: u16,
+    pub sub_bucket: u8,
+    pub in_flight: u32,
+    pub max_concurrency: u32,
+    pub active_sessions: u32,
+    pub max_sessions: u32,
+    pub exclude_reason: Option<CompactString>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePoolSnapshot {
+    pub pool_id: PoolId,
+    pub intra_tier_strategy: IntraTierStrategy,
+    pub queue_depth: u32,
+    pub queue_max: u32,
+    pub ranked_nodes: Vec<LivePoolRankEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveSnapshotResponse {
+    pub ok: bool,
+    pub ts_ms: u64,
+    pub config_version: u64,
+    pub active_leases: usize,
+    pub active_session_gates: usize,
+    pub global_queue_depth: u32,
+    pub queue_max: u32,
+    pub nodes: Vec<LiveNodeSnapshot>,
+    pub pools: Vec<LivePoolSnapshot>,
 }

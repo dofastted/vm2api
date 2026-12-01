@@ -8,7 +8,18 @@ export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
 export function cragGeminiPersonaFromCompat(
   compat: Compat | undefined
 ): CragGeminiPersona {
-  return compat?.craggemini_persona_preset === 'zero' ? 'zero' : 'official_full'
+  const raw = String(compat?.craggemini_persona_preset ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '-')
+  return raw === 'zero' ||
+    raw === '0' ||
+    raw === 'replace' ||
+    raw === '0-inject' ||
+    raw === '0inject' ||
+    raw === 'zero-inject'
+    ? 'zero'
+    : 'official_full'
 }
 
 export function cragGeminiGlobalPromptFromCompat(

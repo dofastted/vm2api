@@ -7,10 +7,7 @@ import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { getVm, listVms, persistCodexUsage } from '../../src/lib/vm/vm-registry.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { codexQuotaPark, CODEX_DEFAULT_PARK_MS } from '../../src/lib/protocol/codex-usage.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 function fixture(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-stale-'))

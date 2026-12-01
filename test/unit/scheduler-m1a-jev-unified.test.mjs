@@ -15,7 +15,6 @@ import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { jevDocument, jevModelDocument, normalizeJevConfig } from '../../src/lib/protocol/jev-intercept.mjs'
@@ -818,7 +817,6 @@ test('Claude Phase-3 scope-wait inversion eliminated: scoped JEV blocks BEFORE s
 })
 
 test('Codex Phase-3 scope-wait inversion eliminated: scoped JEV blocks BEFORE Codex slot admission (0 slot leases)', async (t) => {
-  resetOpenAIAccountRuntime()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm1a-codex-scope-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routingFile = path.join(root, 'routing.json')
@@ -1301,7 +1299,6 @@ test('Security MEDIUM: Gemini text extraction matches parseGeminiNativeInbound a
 })
 
 test('Codex standalone pre-dispatch preserves downgrade pool/route, JEV pass diagnostics, and Responses SSE policyRefusal error frame', async (t) => {
-  resetOpenAIAccountRuntime()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm1a-codex-standalone-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routing = {

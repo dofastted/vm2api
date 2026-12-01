@@ -34,7 +34,6 @@ import { HISTORY_WINDOW_MS, rollWindowHistory } from './window-history.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from './quota-tiers.mjs'
 import { resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { isFableCreditsRequiredMessage, isOrganizationDisabledUsageResult } from './upstream-error-policy.mjs'
-import { SessionLimitRegistry } from './session-limit.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy } from './vm-quota-override.mjs'
 import {
   FABLE_PROBE_MODEL,
@@ -49,6 +48,7 @@ import { isTestProbeSource } from './schedule-eligibility.mjs'
 import {
   estimateRequestRisk,
   guardLargeColdEnabled,
+  isRequestTooLargeInBand,
   largeColdThresholdOf,
   resolveRequestRisk,
 } from './quota-request-risk.mjs'
@@ -181,7 +181,6 @@ export class AccountQuota {
     this.staleSettled = new Map()
     this.observedUtil = new Map()
     this.reservationBand = new Map() // accountId → Map<reservation, boolean> (in-band at acquire)
-    this.sessions = config?.sessions instanceof SessionLimitRegistry ? config.sessions : new SessionLimitRegistry()
     // vm_id → normalized `vm.policy.quota`; vm.json is the source of truth, this is the hot-path copy.
     this.vmQuota = new Map()
     this._resetGenCache = new Map() // accountId -> { gens, at }
@@ -2091,14 +2090,7 @@ export class AccountQuota {
 
   /** Called only for a draining account: a large cold (or stale-reading large) call is not taken here. */
   _requestTooLargeInBand({ quotaConfig, risk, stale }) {
-    if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
-    const threshold = largeColdThresholdOf(quotaConfig)
-    const uncached = Number(risk.uncachedTokens) || 0
-    const large = risk.largeCold === true || uncached >= threshold
-    if (!large) return false
-    const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
-    const staleLarge = stale > 0 && large
-    return coldLarge || staleLarge
+    return isRequestTooLargeInBand({ quotaConfig, risk, stale })
   }
 
   _observeUtil(accountId, { u5 = null, u7 = null, source = 'headers' } = {}) {
@@ -3720,11 +3712,6 @@ export function applyOfficialWindow(incoming = {}) {
     status: statusFromProbeWindow(raw, incoming.status) || 'allowed',
     ...(incoming.stale ? { stale: true, stale_reason: incoming.stale_reason || null } : {}),
   }
-}
-
-/** @deprecated official /usage is authoritative; kept for older tests. */
-export function applyProbeWindow(existing = {}, incoming = {}) {
-  return applyOfficialWindow(incoming) || existing || { utilization: 0, reset: null, status: 'active' }
 }
 
 function epochToIso(v) {

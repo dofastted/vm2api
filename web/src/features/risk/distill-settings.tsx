@@ -123,7 +123,7 @@ export function DistillSettings({
               onCheckedChange={(v) => patch({ skip_official: v })}
             />
           </ToggleItem>
-          <ToggleItem label='0 注入放行' desc='拒答缓存仍生效'>
+          <ToggleItem label='0注入放行' desc='拒答缓存仍生效'>
             <Switch
               checked={draft.skip_zero !== false}
               onCheckedChange={(v) => patch({ skip_zero: v })}
@@ -181,7 +181,7 @@ export function DistillSettings({
             meta={hardCount ? `${hardCount} 条` : '还没有'}
           >
             <p className='mb-2 text-xs text-muted-foreground'>
-              一行一条。官方客户端和 0 注入也拦。删掉即停，不会补回。
+              一行一条。官方客户端和 0注入也拦。删掉即停，不会补回。
             </p>
             <Textarea
               aria-label='收割包装'
@@ -209,7 +209,7 @@ export function DistillSettings({
             meta={patternCount ? `${patternCount} 条` : '还没有'}
           >
             <p className='mb-2 text-xs text-muted-foreground'>
-              一行一条。官方客户端和 0 注入也拦。内置蒸馏正则在「硬正则」关的
+              一行一条。官方客户端和 0注入也拦。内置蒸馏正则在「硬正则」关的
               distill 类别里。
             </p>
             <Textarea

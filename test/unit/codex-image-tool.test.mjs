@@ -6,7 +6,6 @@ import path from 'node:path'
 import { handleCodexProtocol, imageGenUsageFromSseLine } from '../../src/lib/protocol/handle-codex.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const IMAGE_GEN = {
@@ -19,7 +18,6 @@ const IMAGE_GEN = {
 let root
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-image-'))

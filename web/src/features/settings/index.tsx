@@ -395,6 +395,12 @@ export function SettingsPage() {
                       Record<string, unknown> | undefined) || {}
                   }
                   inference={inference}
+                  oauth={
+                    (draft.oauth as Record<string, unknown> | undefined) || {}
+                  }
+                  onOauthChange={(next) =>
+                    setDraft((current) => ({ ...current, oauth: next }))
+                  }
                   onCompatChange={(next) =>
                     setDraft((current) => ({ ...current, compatibility: next }))
                   }

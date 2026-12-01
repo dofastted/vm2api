@@ -86,7 +86,7 @@ export const POOL_ROLE_LABELS: Record<PoolRole, string> = {
 
 export const SYSTEM_PROMPT_MODE_LABELS: Record<SystemPromptMode, string> = {
   official: '官方提示词',
-  zero_inject: '0 注入',
+  zero_inject: '0注入',
   override: '自定义覆写',
   append: '尾部追加',
   passthrough: '原样透传',
@@ -859,9 +859,11 @@ export function formatExplainSummary(
 
   let promptLabel = '原样透传（无注入）'
   if (resp.prompt_policy?.mode) {
+    const mode = resp.prompt_policy.mode
     const m =
-      SYSTEM_PROMPT_MODE_LABELS[resp.prompt_policy.mode] ||
-      resp.prompt_policy.mode
+      mode === 'custom'
+        ? '自定义模板（全局）'
+        : SYSTEM_PROMPT_MODE_LABELS[mode] || mode
     promptLabel =
       resp.prompt_policy.applies === false
         ? `${m}（当前节点非 Anthropic，恒透传）`

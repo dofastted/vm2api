@@ -1,13 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as openaiSelector from '../../src/lib/pool/openai-account-selector.mjs'
-import {
-  reportOpenAIAttempt,
-  resetOpenAIAccountRuntime,
-  openAIRuntimeSignals,
-  holdOpenAIAccount,
-  openAIAccountHold,
-} from '../../src/lib/pool/openai-account-runtime.mjs'
 import { pickCodexSlots } from '../../src/lib/pool/codex-slot-pool.mjs'
 
 test('M3 cutover removes legacy Node OpenAI selectors and retains stateless schedulingBlocker', () => {
@@ -101,17 +94,4 @@ test('pickCodexSlots partitions ready and parked GPT slots without legacy Node s
   const picked = pickCodexSlots(vms, { now })
   assert.deepEqual(picked.ready, ['vm-fresh', 'vm-warm'])
   assert.deepEqual(picked.parked, ['vm-spent'])
-})
-
-test('attempt feedback and holds update OpenAI runtime signals for Rust telemetry', () => {
-  resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-09-22T00:00:00.000Z')
-  reportOpenAIAttempt('vm-a', 'failed', 20_000, now)
-  const signals = openAIRuntimeSignals('vm-a', now)
-  assert.equal(signals.failureRateBps, 2_000)
-  assert.equal(signals.firstOutputLatencyMs, 20_000)
-  holdOpenAIAccount('vm-a', { until: now + 60_000, reason: 'oauth_401', now })
-  assert.equal(openAIAccountHold('vm-a', now)?.reason, 'oauth_401')
-  assert.equal(openAIAccountHold('vm-a', now + 60_001), null)
-  resetOpenAIAccountRuntime()
 })

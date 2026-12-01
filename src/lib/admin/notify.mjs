@@ -9,6 +9,7 @@ import { createHmac } from 'node:crypto'
 import net from 'node:net'
 import tls from 'node:tls'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
+import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
 
 export const SECRET_KEEP = '__KEEP__'
 export const DEFAULT_NOTIFY = Object.freeze({
@@ -260,9 +261,12 @@ export function publicNotifyConfig(raw = {}) {
   }
 }
 
-export function publicRoutingNotify(routing = {}) {
+export function publicRoutingConfig(routing = {}) {
   return {
     ...routing,
+    oauth: {
+      captcha_solver: publicCaptchaSolverConfig(routing?.oauth?.captcha_solver),
+    },
     notify: publicNotifyConfig(routing?.notify),
   }
 }

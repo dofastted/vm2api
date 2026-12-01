@@ -8,7 +8,6 @@ import {
   runCodexKernelHop,
   handleCodexProtocol,
 } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const LIMIT = 128 * 1024
@@ -316,7 +315,6 @@ test('runCodexKernelHop does not stack reasoning fallback after emit, transport 
 })
 
 test('handleCodexProtocol counts the extra attempt on the same slot and records the retry body', async () => {
-  resetOpenAIAccountRuntime()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-hist-'))
   writeGptVm(root, 'vm-gpt-a')
   writeGptVm(root, 'vm-gpt-b')
@@ -377,6 +375,5 @@ test('handleCodexProtocol counts the extra attempt on the same slot and records 
   assert.equal(encryptedItems(bodies[1].input).length, 1)
   assert.equal(encryptedItems(logBag.outbound_body.input).length, 1)
   assert.equal(encryptedItems(logBag.outbound_body.input)[0].encrypted_content, recent)
-  resetOpenAIAccountRuntime()
   fs.rmSync(root, { recursive: true, force: true })
 })

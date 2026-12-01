@@ -313,7 +313,7 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
       </QueryClientProvider>
     )
     expect(html).toContain('data-testid="zero-inject-callout"')
-    expect(html).toContain('0 注入直通模式')
+    expect(html).toContain('0注入直通模式')
     expect(html).toContain('prompt_version')
     expect(html).toContain('0 块')
     expect(html).toContain('调用方原样直通')

@@ -5,10 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 const rejectedToolSchema = {
   ok: false,

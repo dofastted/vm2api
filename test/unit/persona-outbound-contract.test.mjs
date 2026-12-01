@@ -129,7 +129,7 @@ async function outbound(
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
     ...(backend === 'api' ? { schedulerRuntime: apiRt } : {}),
     apiScheduler: {
-      pick: pickApi,
+      matchEndpoints: pickApi,
       async acquire(requestedModel, opts = {}) {
         const picked = pickApi()
         const acquired = await (opts.schedulerRuntime || apiRt).acquireNode({

@@ -1,12 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   ApiScheduler,
+  buildApiEndpointTelemetryUpdate,
+  evaluateEndpointKeyHealth,
   stripPrefix,
   resolveUpstreamPool,
   modelIdsForEndpoint,
 } from '../../src/lib/pool/api-scheduler.mjs'
+import { runApiInference } from '../../src/lib/pool/api-protocol.mjs'
 import { formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
 
 const ep = (over = {}) => ({
   id: 'ep1',
@@ -175,4 +184,104 @@ test('official endpoint catalog includes protocol models even with single or emp
   assert.equal(picked.ok, true)
   assert.equal(picked.endpoint.id, 'ep-claude')
   assert.equal(picked.upstream_model, 'claude-sonnet-4-6')
+})
+
+test('L2-13: ApiScheduler rotates sub-keys, pushes key-health telemetry, closes runApiInference.pick fallback, and leaves zero .pick() inference calls', async () => {
+  const telemetryBatches = []
+  let leaseSeq = 0
+  const fakeRuntime = {
+    async acquireNode(params) {
+      return {
+        lease_id: `lease-${++leaseSeq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId,
+        selected_node: { node_type: 'api_endpoint', node_id: 'ep-rot', node_key: 'api_endpoint:ep-rot' },
+      }
+    },
+    async releaseLease() {},
+    enqueueTelemetry(updates) {
+      telemetryBatches.push(updates)
+    },
+  }
+
+  const s = new ApiScheduler({ schedulerRuntime: fakeRuntime })
+  const now = Date.now()
+  const epRot = ep({
+    id: 'ep-rot',
+    prefix: '',
+    models: [{ name: 'claude-sonnet-4-6', alias: 'claude-sonnet-4-6' }],
+    api_key_entries: [
+      { id: 'k1', api_key: 'sk-1', disabled: false },
+      { id: 'k2', api_key: 'sk-2', disabled: false },
+      { id: 'k3-cooled', api_key: 'sk-3', disabled: false, cooldown_until: new Date(now + 60_000).toISOString() },
+    ],
+  })
+  s.reload([epRot, ep({ id: 'ep-dead', prefix: '' })])
+
+  // 1. Multi-sub-key rotation skips cooled k3 and cycles k1 -> k2 -> k1 while surviving reload().
+  const a1 = await s.acquire('claude-sonnet-4-6', { now })
+  const a2 = await s.acquire('claude-sonnet-4-6', { now })
+  s.reload([epRot]) // ep-dead cursor pruned if any; ep-rot cursor preserved
+  const a3 = await s.acquire('claude-sonnet-4-6', { now })
+  assert.equal(a1.key.id, 'k1')
+  assert.equal(a2.key.id, 'k2')
+  assert.equal(a3.key.id, 'k1')
+
+  // 2. When all enabled sub-keys enter cooldown, notifyEndpointHealth pushes schedulable=false + temp_unschedulable_until_ms.
+  const untilIso = new Date(now + 45_000).toISOString()
+  const allCooled = ep({
+    id: 'ep-rot',
+    prefix: '',
+    models: [{ name: 'claude-sonnet-4-6', alias: 'claude-sonnet-4-6' }],
+    api_key_entries: [
+      { id: 'k1', api_key: 'sk-1', disabled: false, cooldown_until: untilIso },
+      { id: 'k2', api_key: 'sk-2', disabled: false, cooldown_until: new Date(now + 20_000).toISOString() },
+    ],
+  })
+  s.reload([allCooled])
+  const health = evaluateEndpointKeyHealth(allCooled, now)
+  assert.equal(health.enabledCount, 2)
+  assert.equal(health.readyCount, 0)
+  assert.equal(health.earliestCooldownUntilMs, now + 20_000)
+
+  const pushed = s.notifyEndpointHealth('ep-rot', now)
+  assert.deepEqual(telemetryBatches.at(-1), [pushed])
+  assert.equal(pushed.node_key, 'api_endpoint:ep-rot')
+  assert.equal(pushed.schedulable, false)
+  assert.equal(pushed.unschedulable_reason, 'no_ready_api_key')
+  assert.equal(pushed.temp_unschedulable_until_ms, now + 20_000)
+  assert.equal(pushed.temp_unschedulable_reason, 'all_api_keys_cooling')
+
+  const healthyUpd = buildApiEndpointTelemetryUpdate(epRot, now)
+  assert.equal(healthyUpd.schedulable, true)
+  assert.equal(healthyUpd.temp_unschedulable_until_ms, 0)
+  assert.equal(healthyUpd.temp_unschedulable_reason, null)
+
+  // 3. runApiInference without pre-selected Rust `picked` fails closed 503 scheduler_unavailable and never calls scheduler.pick.
+  let pickCalled = false
+  const failClosed = await runApiInference({
+    convertedBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    scheduler: {
+      pick() {
+        pickCalled = true
+        return { ok: true }
+      },
+    },
+  })
+  assert.equal(pickCalled, false)
+  assert.equal(failClosed.ok, false)
+  assert.equal(failClosed.status, 503)
+  assert.equal(failClosed.body?.error?.code, 'scheduler_unavailable')
+
+  // 4. Static hygiene check: zero .pick( calls on scheduler/apiScheduler in data-plane/server files.
+  for (const rel of ['src/lib/pool/api-protocol.mjs', 'src/lib/protocol/handle-protocol.mjs', 'src/server.mjs']) {
+    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
+    assert.equal(
+      /\b(?:apiScheduler|scheduler)\??\.pick\b/.test(src),
+      false,
+      `${rel} must not contain any apiScheduler.pick / scheduler.pick reference`,
+    )
+  }
+  const consoleSrc = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/admin/anthropic-console.mjs'), 'utf8')
+  assert.equal(/\bscheduler\.pick\(/.test(consoleSrc), true, 'anthropic-console retains synchronous debug lookup')
 })

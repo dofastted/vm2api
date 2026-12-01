@@ -2,6 +2,7 @@
  * User protocol: POST /v1/messages/count_tokens and GET /v1/usage.
  * Peek only — never bind/unbind sticky or bill tokens_in.
  */
+import crypto from 'node:crypto'
 import {
   isCragLicenseInvalidResult,
   makeError,
@@ -14,6 +15,12 @@ import {
   ErrorType,
   ErrorCode,
 } from '../core/errors.mjs'
+import {
+  SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
+  formatNodeKey,
+  formatSchedulerError,
+} from '../scheduler/scheduler-runtime.mjs'
 import { refusalAuditIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
@@ -45,14 +52,17 @@ import { peekRustHealth } from '../transport/kernel-router.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
+import { isHealthRealBypass } from '../admin/health-probe.mjs'
 import { keyAllowsVm, keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial } from '../admin/key-scope.mjs'
-import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
+import { officialFamilyBodyPassthrough } from '../identity/crs-persona.mjs'
+import { resolveSlotPersonaPreset } from '../vm/slot-engine.mjs'
+import { requestedPoolIdFromHeaders, resolvePoolSystemPromptPolicy } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { validateImageDimensions } from './images.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot } from '../vm/codex-slot.mjs'
-import { pickCodexSlots } from '../pool/codex-slot-pool.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
@@ -129,18 +139,17 @@ export async function peekCurrentAccount({
   signal,
   usersRepo = null,
   keyScopeOverride = null,
+  poolAccess = null,
+  schedulerRuntime = null,
 } = {}) {
   const detected = detectInboundPlatform(model)
   const platform = detected.ok ? detected.platform : undefined
   const identity = resolveInboundIdentity({ inbound, body: inbound, headers: req?.headers || {} })
   const stickyKey =
-    (platform === 'anthropic' && identity.sessionId && stickyRouter?.sessionPoolKeys
-      ? stickyRouter.sessionPoolKeys(req, inbound, {
-          sessionId: identity.sessionId,
-          deviceId: identity.deviceId,
-          migrate: false,
-        }).stickyKey
-      : stickyRouter?.extractPoolKey?.(req, inbound, { platform })) || null
+    (stickyRouter?.config?.enabled !== false
+      ? (platform === 'anthropic' && identity.sessionId && stickyRouter?.canonicalSessionKey?.(identity.sessionId)) ||
+        stickyRouter?.extractPoolKey?.(req, inbound, { platform })
+      : null) || null
   if (!poolScheduler?.peekAccount) {
     return { ok: false, code: 'no_eligible_accounts' }
   }
@@ -151,13 +160,25 @@ export async function peekCurrentAccount({
   if (platform && keyScope.group_type !== 'all' && keyScope.group_type !== platform) {
     return { ok: false, code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type }
   }
-  return poolScheduler.peekAccount({
-    model,
-    stickyKey,
-    signal,
-    ownerScope: ownerScopeFromRequest(req, usersRepo),
-    keyScope,
-  })
+  try {
+    return await poolScheduler.peekAccount({
+      model,
+      stickyKey,
+      inboundIdentity: identity,
+      signal,
+      ownerScope: ownerScopeFromRequest(req, usersRepo),
+      keyScope,
+      apiKeyRecord: req?.apiKeyRecord || null,
+      apiKeyKind: req?.apiKeyKind || null,
+      poolAccess,
+      schedulerRuntime,
+    })
+  } catch (err) {
+    if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+      return { ok: false, code: 'scheduler_unavailable' }
+    }
+    throw err
+  }
 }
 
 /** Same client contract as Messages: Fable gate 429, capacity 529 / pool-wide limit 429 with Retry-After, else 503 (or 429 on non-diagnostic count_tokens). */
@@ -197,11 +218,14 @@ function sendPoolFail(res, json, peeked, { panelDiagnostics = true } = {}) {
   return json(res, mapped.status, mapped.body)
 }
 
-export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {}) {
+export function sanitizeThirdPartyCountTokensBody(body, { routing = null, preserveSystem = false } = {}) {
   if (!body || typeof body !== 'object') return body
-  const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
-  const folded = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
-  const standard = toStandardAnthropicBody(folded, {
+  let prepared = body
+  if (!preserveSystem) {
+    const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
+    prepared = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
+  }
+  const standard = toStandardAnthropicBody(prepared, {
     official: false,
     rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
     preserveToolNames: false,
@@ -215,7 +239,13 @@ export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {})
 function distillContext(
   req,
   inbound,
-  { effectivePool = null, routing: routingArg = null, nodeProvider = null, official: officialOverride = null } = {},
+  {
+    effectivePool = null,
+    routing: routingArg = null,
+    nodeProvider = null,
+    official: officialOverride = null,
+    allowPassthrough: allowPassthroughOverride = null,
+  } = {},
 ) {
   let routing = routingArg
   if (!routing) {
@@ -225,12 +255,33 @@ function distillContext(
       routing = null
     }
   }
-  const official =
-    typeof officialOverride === 'boolean'
-      ? officialOverride
-      : verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-          .official === true
-  const zeroInject = isPoolZeroInjectMode(effectivePool, routing || {}, { nodeProvider })
+  let official = officialOverride === true
+  let allowPassthrough = allowPassthroughOverride === true
+  if (typeof officialOverride !== 'boolean') {
+    const verdict = verifyOfficialClaudeCode(req?.headers || {}, inbound, {
+      routing: routing || {},
+      countTokens: true,
+    })
+    official = verdict.official === true
+    allowPassthrough = verdict.allowPassthrough === true
+  } else if (typeof allowPassthroughOverride !== 'boolean') {
+    allowPassthrough = officialOverride
+  }
+  const isInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const normalizedProvider = String(nodeProvider || '')
+    .trim()
+    .toLowerCase()
+  if (normalizedProvider === 'google' || normalizedProvider === 'gemini') {
+    const zeroInject = !isInternalCall && resolveCragGeminiPromptPolicy(routing || {}).preset === 'zero'
+    return { official, zeroInject }
+  }
+  const policy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, { nodeProvider, isInternalCall })
+  const effectiveOfficialPassthrough =
+    official &&
+    allowPassthrough &&
+    officialFamilyBodyPassthrough(official, routing || {}) &&
+    !(policy.applies && policy.mode !== 'official')
+  const zeroInject = effectiveOfficialPassthrough ? false : policy.isZeroInject === true
   return { official, zeroInject }
 }
 
@@ -260,6 +311,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       routing: deps.routing || null,
       nodeProvider: deps.nodeProvider || null,
       official: deps.official,
+      allowPassthrough: deps.allowPassthrough,
     }),
     distillRules: deps.cfg?.distill,
     policy: riskState.policy,
@@ -497,8 +549,9 @@ export async function handleUserCountTokens(req, res, deps) {
   const ccVerdict =
     targetPlatform === 'anthropic'
       ? verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
-      : { official: false }
+      : { official: false, allowPassthrough: false }
   const officialTraffic = ccVerdict.official === true
+  const allowOfficialPassthrough = ccVerdict.allowPassthrough === true
   if (
     claudeCodeOnlyFromRouting(routing) &&
     targetPlatform === 'anthropic' &&
@@ -567,6 +620,7 @@ export async function handleUserCountTokens(req, res, deps) {
     routing,
     nodeProvider: targetPlatform,
     official: officialTraffic,
+    allowPassthrough: allowOfficialPassthrough,
   })
   if (gate?.error) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
@@ -594,6 +648,7 @@ export async function handleUserCountTokens(req, res, deps) {
       routing,
       nodeProvider: targetPlatform,
       official: officialTraffic,
+      allowPassthrough: allowOfficialPassthrough,
       account: scopeAccountFromVm(peeked.vm, findAccount(deps.accountQuota, peeked.vm)?.unified),
     })
     if (again?.error) {
@@ -618,7 +673,25 @@ export async function handleUserCountTokens(req, res, deps) {
       devices: deps.refusalDevices || getCachedRefusalDeviceBlocksRepo(),
     })
   }
-  const outboundBody = officialTraffic ? parsed.body : sanitizeThirdPartyCountTokensBody(parsed.body, { routing })
+  const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
+  const countTokensPromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, {
+    nodeProvider: targetPlatform,
+    isInternalCall: countTokensInternalCall,
+  })
+  const countTokensSlotPersona =
+    !countTokensPromptPolicy.applies && targetPlatform === 'anthropic'
+      ? resolveSlotPersonaPreset(peeked.vm, routing || {})
+      : null
+  const preserveCountTokensSystem =
+    countTokensPromptPolicy.isZeroInject === true ||
+    (countTokensPromptPolicy.applies && countTokensPromptPolicy.mode === 'passthrough') ||
+    (!countTokensPromptPolicy.applies && countTokensSlotPersona === 'zero')
+  const outboundBody = officialTraffic
+    ? parsed.body
+    : sanitizeThirdPartyCountTokensBody(parsed.body, {
+        routing,
+        preserveSystem: preserveCountTokensSystem,
+      })
   const caps = slotCapabilitiesForCountTokens(peeked, deps)
   if (caps.includes('count_tokens_v1')) {
     const kernelHeaders = {}
@@ -761,16 +834,61 @@ export function usagePlatformOf(req) {
   return platform ? { ok: true, platform } : { ok: false }
 }
 
-function usableUsageVm(vm, { ownerScope, keyScope }) {
-  return !!vm?.id && vmMatchesOwnerScope(vm, ownerScope) && keyAllowsVm(keyScope, vm)
-}
-
-function codexUsageVm(projectRoot, scope) {
-  if (!projectRoot) return null
-  // Readiness reads summary fields (has_token, expires_at), same as the Codex hop.
-  const summaries = listVms(projectRoot).filter((vm) => isCodexVm(vm) && usableUsageVm(vm, scope))
-  const id = pickCodexSlots(summaries).ids?.[0]
-  return id ? getVm(projectRoot, id) : null
+async function peekCodexUsageVm({
+  schedulerRuntime,
+  stickyRouter,
+  req,
+  ownerScope,
+  keyScope,
+  poolAccess = null,
+  projectRoot = null,
+} = {}) {
+  if (!projectRoot) return { ok: false, code: 'no_eligible_accounts' }
+  if (!schedulerRuntime || typeof schedulerRuntime.explainDispatch !== 'function') {
+    return { ok: false, code: 'scheduler_unavailable' }
+  }
+  const identity = resolveInboundIdentity({ inbound: {}, body: {}, headers: req?.headers || {} })
+  const stickyKey = stickyRouter?.extractPoolKey?.(req, {}, { platform: 'openai' }) || null
+  const originPoolId =
+    poolAccess?.originPool?.id || poolAccess?.effectivePool?.id || keyScope?.vm_pool_id || VIRTUAL_POOL_IDS.codex
+  const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
+  const allowedNodeKeys =
+    !isManagedPool && Array.isArray(keyScope?.allowed_vms) && keyScope.allowed_vms.length > 0
+      ? keyScope.allowed_vms.map((id) => formatNodeKey('codex_vm', id))
+      : undefined
+  let explainRes
+  try {
+    explainRes = await schedulerRuntime.explainDispatch({
+      requestId: `usage_codex_${crypto.randomBytes(6).toString('hex')}`,
+      originPoolId,
+      apiKeyRecord: req?.apiKeyRecord || null,
+      apiKeyKind: req?.apiKeyKind || null,
+      poolAccess,
+      ownerScope,
+      allowedNodeKeys,
+      nodeTypes: ['codex_vm'],
+      model: '',
+      modelFamily: 'openai',
+      protocol: 'openai.responses',
+      machineId: identity.machineId || null,
+      sessionId: identity.sessionId || (stickyKey ? String(stickyKey) : crypto.randomUUID()),
+      isEphemeralProbe: true,
+      noQueue: true,
+    })
+  } catch (err) {
+    if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+      return { ok: false, code: 'scheduler_unavailable' }
+    }
+    return { ok: false, code: formatSchedulerError(err).code || 'no_eligible_accounts' }
+  }
+  if (!explainRes?.ok || !explainRes.selected_node?.node_id) {
+    return { ok: false, code: explainRes?.error_code || 'no_eligible_accounts' }
+  }
+  const vm = getVm(projectRoot, explainRes.selected_node.node_id)
+  if (!vm || !isCodexVm(vm)) {
+    return { ok: false, code: 'no_eligible_accounts' }
+  }
+  return { ok: true, vm }
 }
 
 /** The account the scheduler would pick next. Claude first, then Codex; `platform` narrows to one. */
@@ -795,7 +913,58 @@ export async function handleUserUsage(req, res, deps) {
     return sendPoolFail(res, json, { code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type })
   }
   const poolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
-  const projectRoot = deps.projectRoot || poolScheduler?.projectRoot || null
+  const schedulerRuntime =
+    (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
+    poolScheduler?.schedulerRuntime ||
+    null
+  const projectRoot = deps.projectRoot || deps.cfg?.paths?.project || poolScheduler?.projectRoot || null
+  const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)
+
+  const keyRec = req?.apiKeyRecord || null
+  const requestedPoolId = requestedPoolIdFromHeaders(req?.headers || {})
+  const explicitPoolIntent = Boolean(
+    requestedPoolId ||
+      keyRec?.pool_binding_mode === 'strict_pool' ||
+      keyRec?.default_pool_id ||
+      (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0),
+  )
+  let poolAccess = null
+  if (deps.poolsRepo || isDbOpen() || explicitPoolIntent) {
+    let vms = Array.isArray(deps.vms) ? deps.vms : null
+    if (!vms && projectRoot) {
+      try {
+        const listed = listVms(projectRoot)
+        if (Array.isArray(listed)) vms = listed
+      } catch {}
+    }
+    poolAccess = resolvePoolAccessForKey({
+      key: keyRec,
+      apiKeyKind: req?.apiKeyKind || null,
+      requestedPoolId,
+      poolsRepo: deps.poolsRepo || null,
+      vms,
+      ownerScope,
+    })
+    if (!poolAccess.ok) {
+      const err = makeError({
+        type: ErrorType.PERMISSION,
+        code: poolAccess.code || 'pool_unavailable',
+        message: poolAccess.message || '分组池不可用',
+        status: poolAccess.status || 403,
+      })
+      return json(res, poolAccess.status || 403, err.body)
+    }
+  }
+  const effectivePool = poolAccess?.effectivePool || null
+  const poolKeyScopeOverride =
+    poolAccess && !poolAccess.legacy && effectivePool
+      ? {
+          ...keyScope,
+          vm_pool_id: effectivePool.id,
+          vm_pool_error: null,
+          allowed_vms: poolAccess.allowedVmIds || [],
+        }
+      : null
 
   let peeked = null
   if (wanted.platform !== 'openai') {
@@ -805,6 +974,9 @@ export async function handleUserUsage(req, res, deps) {
       req,
       inbound: {},
       usersRepo: deps.apiKeyStore?.users || null,
+      keyScopeOverride: poolKeyScopeOverride,
+      poolAccess,
+      schedulerRuntime,
     })
     if (peeked.ok && !isCodexVm(peeked.vm)) {
       if (!canOfficialUsage(credentialModeOfVm(peeked.vm))) {
@@ -823,15 +995,28 @@ export async function handleUserUsage(req, res, deps) {
       return json(res, 200, { ...buildUsageView(listed, source), platform: 'anthropic' })
     }
   }
+  let codexPeek = null
   if (wanted.platform !== 'anthropic') {
-    const vm = codexUsageVm(projectRoot, {
-      ownerScope: ownerScopeFromRequest(req, deps.apiKeyStore?.users || null),
+    codexPeek = await peekCodexUsageVm({
+      schedulerRuntime,
+      stickyRouter: deps.stickyRouter,
+      req,
+      ownerScope,
       keyScope,
+      poolAccess,
+      projectRoot,
     })
-    if (vm) {
-      const quota = summarizeCodexSlot(projectRoot, vm).usage?.quota || {}
+    if (codexPeek.ok) {
+      const quota = summarizeCodexSlot(projectRoot, codexPeek.vm).usage?.quota || {}
       return json(res, 200, { ...buildUsageView(quota, 'codex'), platform: 'openai' })
     }
   }
-  return sendPoolFail(res, json, peeked && !peeked.ok ? peeked : { code: 'no_eligible_accounts' })
+  if (wanted.platform === 'openai') {
+    return sendPoolFail(res, json, codexPeek || { code: 'no_eligible_accounts' })
+  }
+  const failReason = (peeked && !peeked.ok && peeked.code !== 'no_eligible_accounts' && peeked) ||
+    (codexPeek && !codexPeek.ok && codexPeek.code !== 'no_eligible_accounts' && codexPeek) ||
+    (peeked && !peeked.ok && peeked) ||
+    codexPeek || { code: 'no_eligible_accounts' }
+  return sendPoolFail(res, json, failReason)
 }

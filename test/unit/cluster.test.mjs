@@ -102,6 +102,20 @@ test('connectSsh pins the host key and classifies auth failures', async () => {
   }
 })
 
+// The console treats any 401 from /api/panel/* as an expired panel session and redirects to login,
+// so a wrong SSH password for the target host must not surface as 401.
+test('connectSsh reports a wrong SSH credential without the panel-session 401', async () => {
+  const { server, port } = await startServer()
+  try {
+    await assert.rejects(
+      connectSsh({ host: '127.0.0.1', port, username: 'u', authType: 'password', password: 'nope' }),
+      (err) => err.code === 'auth_failed' && err.status === 422,
+    )
+  } finally {
+    server.close()
+  }
+})
+
 test('auth plan never offers a method the server stopped allowing', () => {
   const tried = []
   const handler = createAuthHandler({ username: 'u', authType: 'password', password: 'pw' })

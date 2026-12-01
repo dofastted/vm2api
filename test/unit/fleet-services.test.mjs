@@ -947,7 +947,7 @@ test('maintainFleet reconciles DB inventory drift and clears stale circuits and 
   assert.deepEqual(resetApiCalls, ['vm-10'])
   assert.ok(new VmsRepo(db).get('vm-10'))
   const rtAfter = rtRepo.get('acc-10')
-  assert.equal(rtAfter.model_states.__circuit.state, 'closed')
+  assert.equal(rtAfter.model_states.__circuit, undefined)
   assert.equal(rtAfter.cooldown_until, null)
   assert.equal(rtAfter.cooldown_reason, null)
 })

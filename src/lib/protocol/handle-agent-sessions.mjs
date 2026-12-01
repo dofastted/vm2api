@@ -42,6 +42,13 @@ import { isNativeNodeVm } from '../cluster/placement.mjs'
 import { applySseSocketTuning, corsHeaders } from '../http/respond.mjs'
 import { requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
+import {
+  SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
+  formatNodeKey,
+  formatSchedulerError,
+  inferModelFamily,
+} from '../scheduler/scheduler-runtime.mjs'
 import { dispatchRustAgentSession, kernelFaults } from '../transport/rust-kernel-client.mjs'
 import { isNativeMultisessionSlot, resolveCragKernelVersion, resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
@@ -134,11 +141,13 @@ export function createHandleAgentSessions(deps = {}) {
     requireAuthAsync,
     cfg,
     requestLog,
-    stickyRouter,
     apiKeyStore,
     stats = { requests: 0, errors: 0 },
     getRoutingConfig = () => ({}),
     getPoolScheduler = () => null,
+    schedulerRuntime = null,
+    getSchedulerRuntime = null,
+    poolsRepo = null,
     admitCragInference = null,
     resyncCragLicense = null,
     licenseInvalidRetryDelayMs = undefined,
@@ -150,7 +159,12 @@ export function createHandleAgentSessions(deps = {}) {
     env = process.env,
   } = deps
 
-  let rrCursor = 0
+  const resolveSchedulerRuntime = () =>
+    (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) ||
+    (typeof getPoolScheduler === 'function'
+      ? getPoolScheduler()?.schedulerRuntime
+      : deps.poolScheduler?.schedulerRuntime) ||
+    null
 
   const getRouting = () => (typeof getRoutingConfig === 'function' ? getRoutingConfig() : deps.routingConfig) || {}
 
@@ -183,25 +197,6 @@ export function createHandleAgentSessions(deps = {}) {
     try {
       apiKeyStore.release?.(managedKey)
     } catch {}
-  }
-
-  function pickSlot(readySlots) {
-    const pool = typeof getPoolScheduler === 'function' ? getPoolScheduler() : deps.poolScheduler
-    const inflight = pool?.vmInflight
-    if (readySlots.length === 1) return readySlots[0]
-    let best = null
-    let bestLoad = Number.POSITIVE_INFINITY
-    const start = rrCursor % readySlots.length
-    rrCursor = (rrCursor + 1) % 0x7fffffff
-    for (let i = 0; i < readySlots.length; i += 1) {
-      const candidate = readySlots[(start + i) % readySlots.length]
-      const load = Number(inflight?.get?.(candidate.id) || 0)
-      if (load < bestLoad) {
-        bestLoad = load
-        best = candidate
-      }
-    }
-    return best || readySlots[0]
   }
 
   async function handleAgentSessions(req, res, pathName = '/v1/agent/sessions') {
@@ -349,6 +344,7 @@ export function createHandleAgentSessions(deps = {}) {
       requestedPoolId: requestedPoolIdFromHeaders(req.headers || {}),
       model: logBag.model,
       vms: allVms,
+      poolsRepo: poolsRepo || null,
       geminiOwnerMap: typeof geminiOwnerMap === 'function' ? geminiOwnerMap() : null,
       apiEndpoints: apiEndpointStore?.listRaw?.() || null,
       ownerScope,
@@ -369,13 +365,14 @@ export function createHandleAgentSessions(deps = {}) {
       !poolAccess.legacy && Array.isArray(poolAccess.allowedMembers)
         ? new Set(poolAccess.allowedMembers.filter((m) => m.node_type === 'claude_vm').map((m) => m.node_id))
         : null
+    const hasFallbackPool = Boolean(!poolAccess.legacy && poolAccess.effectivePool?.fallback_pool_id)
 
     const scopedCragSlots = allVms.filter((vm) => {
       if (!vm?.id || isCodexVm(vm) || isNativeNodeVm(vm)) return false
       if (resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) !== 'v2') return false
       if (!keyAllowsVm(scope, vm)) return false
       if (!vmMatchesOwnerScope(vm, ownerScope)) return false
-      if (poolAllowedVmSet && !poolAllowedVmSet.has(vm.id)) return false
+      if (poolAllowedVmSet && !hasFallbackPool && !poolAllowedVmSet.has(vm.id)) return false
       return true
     })
 
@@ -396,6 +393,12 @@ export function createHandleAgentSessions(deps = {}) {
         }).body,
       )
     }
+
+    const panelDiagnostics =
+      req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+    const pinVmId = panelDiagnostics
+      ? String(req.headers?.['x-kin-pin-vm'] || req.headers?.['x-kin-vm-id'] || '').trim() || null
+      : null
 
     const readySlots = authorizedSlots.filter((vm) => {
       if (vm.schedulable === false) return false
@@ -421,8 +424,6 @@ export function createHandleAgentSessions(deps = {}) {
         message: logBag.error_message,
         status: 503,
       })
-      const panelDiagnostics =
-        req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
       const out = rewriteClient503To429(rawErr, { panelDiagnostics })
       if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
       return json(res, out.status, out.body)
@@ -434,29 +435,24 @@ export function createHandleAgentSessions(deps = {}) {
     const sessionId = rawSessionId || crypto.randomUUID()
     logBag.session_id = sessionId
 
-    const keyScopeId = req.apiKeyRecord?.id || req.apiKeyKind || 'panel'
     const tenantPrincipal = resolveAgentTenantPrincipal(req)
     const kernelSessionId = deriveScopedKernelSessionId(tenantPrincipal, sessionId)
-    const stickyKey = `agent_sess:${keyScopeId}:${sessionId}`
-    let bound = null
-    if (stickyRouter) {
-      try {
-        bound =
-          typeof stickyRouter.resolveAsync === 'function'
-            ? await stickyRouter.resolveAsync(stickyKey)
-            : stickyRouter.resolve?.(stickyKey)
-      } catch {}
-    }
 
-    const selectedVm = (bound?.vmId && readySlots.find((vm) => vm.id === bound.vmId)) || pickSlot(readySlots)
-    const accountId = selectedVm.claude?.account_uuid || selectedVm.account_uuid || selectedVm.id
-    logBag.vm_id = selectedVm.id
-    logBag.account_id = accountId
-
-    if (stickyRouter?.bind) {
-      try {
-        stickyRouter.bind(stickyKey, { accountId, vmId: selectedVm.id, sessionId })
-      } catch {}
+    const rt = resolveSchedulerRuntime()
+    if (!rt || typeof rt.acquireNode !== 'function') {
+      stats.errors++
+      logBag.error_code = 'scheduler_unavailable'
+      logBag.error_message = 'Rust scheduler sidecar is unavailable'
+      logBag.final_state = 'scheduler_unavailable'
+      const rawErr = makeError({
+        type: ErrorType.API,
+        code: 'scheduler_unavailable',
+        message: logBag.error_message,
+        status: 503,
+      })
+      const out = rewriteClient503To429({ status: 503, retryAfterSec: 1, body: rawErr.body }, { panelDiagnostics })
+      if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
+      return json(res, out.status, out.body)
     }
 
     const managedKey = req.apiKeyRecord || null
@@ -478,6 +474,17 @@ export function createHandleAgentSessions(deps = {}) {
     }
 
     const clientAbort = bindClientAbort(req, res)
+    let activeLeaseId = null
+    let leaseCommitted = false
+    const releaseActiveLeaseNow = async (payload) => {
+      const lid = activeLeaseId
+      activeLeaseId = null
+      if (!lid) return
+      try {
+        await rt.releaseLease?.(lid, payload)
+      } catch {}
+    }
+
     let streamingHeadersSent = false
     let streamingContentType = ''
     const recordTerminalBilling = (terminalUsage) => {
@@ -503,6 +510,90 @@ export function createHandleAgentSessions(deps = {}) {
     }
 
     try {
+      let acquired
+      try {
+        acquired = await rt.acquireNode(
+          {
+            requestId: crypto.randomUUID(),
+            attemptNo: 1,
+            originPoolId:
+              poolAccess.originPool?.id || poolAccess.effectivePool?.id || scope.vm_pool_id || VIRTUAL_POOL_IDS.claude,
+            apiKeyRecord: req.apiKeyRecord || null,
+            apiKeyKind: req.apiKeyKind || null,
+            poolAccess,
+            ownerScope,
+            allowedNodeKeys: readySlots.map((vm) => formatNodeKey('claude_vm', vm.id)),
+            nodeTypes: ['claude_vm'],
+            model: logBag.model || '',
+            modelFamily: inferModelFamily(logBag.model || '', 'anthropic'),
+            protocol,
+            sessionId: kernelSessionId,
+            sessionIdSource: rawSessionId ? 'explicit' : 'generated',
+            isEphemeralProbe: false,
+            noQueue: false,
+            isAdminDiagnostic: panelDiagnostics,
+            ...(pinVmId ? { pinNodeKey: formatNodeKey('claude_vm', pinVmId) } : {}),
+          },
+          { signal: clientAbort.signal },
+        )
+      } catch (err) {
+        if (clientAbort.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+          logBag.final_state = 'cancelled'
+          clientAbort.settle()
+          return
+        }
+        if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
+          stats.errors++
+          logBag.error_code = 'scheduler_unavailable'
+          logBag.error_message = err?.message || 'Rust scheduler sidecar is unavailable'
+          logBag.final_state = 'scheduler_unavailable'
+          const rawErr = makeError({
+            type: ErrorType.API,
+            code: 'scheduler_unavailable',
+            message: logBag.error_message,
+            status: 503,
+          })
+          const out = rewriteClient503To429({ status: 503, retryAfterSec: 1, body: rawErr.body }, { panelDiagnostics })
+          if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
+          return json(res, out.status, out.body)
+        }
+        const formatted = formatSchedulerError(err)
+        const out = rewriteClient503To429(
+          { status: formatted.status, body: formatted.body, retryAfterSec: formatted.retryAfterSec },
+          { panelDiagnostics },
+        )
+        stats.errors++
+        logBag.error_code = formatted.code
+        logBag.error_message = formatted.body?.error?.message || err?.message || 'Scheduler rejected request'
+        logBag.final_state = formatted.status === 422 ? 'poison_abort' : 'error'
+        if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
+        return json(res, out.status, out.body)
+      }
+
+      activeLeaseId = acquired?.lease_id || null
+      if (acquired?.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
+
+      const selectedVm = readySlots.find((vm) => vm.id === acquired?.selected_node?.node_id) || null
+      if (!selectedVm) {
+        await releaseActiveLeaseNow({ outcome: 'error' })
+        stats.errors++
+        logBag.error_code = 'agent_session_slot_unavailable'
+        logBag.error_message = 'Selected native_multisession slot is unavailable'
+        logBag.final_state = 'error'
+        const rawErr = makeError({
+          type: ErrorType.OVERLOADED,
+          code: logBag.error_code,
+          message: logBag.error_message,
+          status: 503,
+        })
+        const out = rewriteClient503To429(rawErr, { panelDiagnostics })
+        if (out.retryAfterSec) res.setHeader?.('retry-after', String(out.retryAfterSec))
+        return json(res, out.status, out.body)
+      }
+      const accountId = selectedVm.claude?.account_uuid || selectedVm.account_uuid || selectedVm.id
+      logBag.vm_id = selectedVm.id
+      logBag.account_id = accountId
+
       const exec = slotExec(projectRoot, selectedVm)
       const { body: _nestedBody, ...sanitizedBody } = body
       const callAgentHop = () =>
@@ -520,6 +611,10 @@ export function createHandleAgentSessions(deps = {}) {
           maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
           admitCragInference,
           onHeaders: (status, upstreamHeaders) => {
+            if (!leaseCommitted && activeLeaseId) {
+              leaseCommitted = true
+              rt.commitLease?.(activeLeaseId).catch(() => {})
+            }
             if (streamingHeadersSent || responseClosed(res)) return
             streamingHeadersSent = true
             const contentType = upstreamHeaders?.['content-type'] || 'application/x-ndjson; charset=utf-8'
@@ -574,6 +669,7 @@ export function createHandleAgentSessions(deps = {}) {
       }
 
       if (result?.cancelled) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
         logBag.final_state = 'cancelled'
         clientAbort.settle()
         if (!responseClosed(res) && res.headersSent) res.end()
@@ -587,8 +683,13 @@ export function createHandleAgentSessions(deps = {}) {
         logBag.error_code =
           licenseCode || result?.body?.error?.code || result?.body?.error?.type || 'agent_session_incomplete'
         logBag.error_message = result?.body?.error?.message || 'Agent session ended without a terminal result'
-        const panelDiagnostics =
-          req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+        await releaseActiveLeaseNow({
+          outcome: clientAbort.signal.aborted ? 'aborted' : result?.timedOut ? 'timeout' : 'error',
+          http_status: Number(result?.status) || 502,
+          error_code: logBag.error_code,
+          error_signature: String(logBag.error_code || 'agent_session_incomplete').slice(0, 128),
+          error_message: String(logBag.error_message || '').slice(0, 300),
+        })
         const maskLicense = !panelDiagnostics && isCragLicenseInvalidResult(result)
         if (maskLicense) {
           console.warn(
@@ -632,6 +733,12 @@ export function createHandleAgentSessions(deps = {}) {
         return
       }
 
+      if (!leaseCommitted && activeLeaseId) {
+        leaseCommitted = true
+        await rt.commitLease?.(activeLeaseId).catch(() => {})
+      }
+      await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result.status) || 200 })
+
       logBag.final_state = result.terminalUsage?.isError ? 'error' : 'verified'
       clientAbort.settle()
       if (body.stream === false) {
@@ -640,6 +747,7 @@ export function createHandleAgentSessions(deps = {}) {
       }
       if (!responseClosed(res)) res.end()
     } finally {
+      await releaseActiveLeaseNow({ outcome: clientAbort.signal.aborted ? 'aborted' : 'error' })
       clientAbort.settle()
       releaseManagedKey(managedKey)
     }
