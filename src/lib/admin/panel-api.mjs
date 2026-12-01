@@ -119,7 +119,6 @@ import {
 } from '../protocol/tool-result-prune-cache.mjs'
 import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
-import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
@@ -2266,12 +2265,10 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const safety = Number(policy.limit_5h ?? policy.safety_ratio ?? 0.85)
   const weeklySafety = Number(policy.limit_7d ?? policy.weekly_safety_ratio ?? 0.8)
   const quotaGate = quotaGateOf(policy)
-  // Codex keeps its own conversation window (vm max_sessions); Claude rows report planner seats.
+  // Codex keeps its own conversation window (`max_sessions`); Rust kin-scheduler owns live admission.
+  const codexSessionCap = isCodex ? Number(openAIEffective?.max_sessions ?? codexMaxSessions(v)) : 0
   const codexSessions = isCodex
-    ? accountQuota?.sessions?.snapshot?.(acc?.account_id || v.account_uuid || v.id, {
-        max: openAIEffective.max_sessions,
-        idleMin: 5,
-      }) || { active: 0, max: codexMaxSessions(v), idle_min: 5 }
+    ? { active: 0, max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0, idle_min: 5 }
     : null
   const seatRow = isCodex ? null : extras.pool?.seats?.[v.id] || null
   const liveHardBlock = hardBlockOf(runtime)
@@ -2467,7 +2464,6 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       ? Math.max(
           Number(extras.codexRpmByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalRpm?.('codex', v.id)) || 0,
-          openAIRuntimeSignals(v.id).rpmCount,
         )
       : (acc?.rpm ?? 0),
     allowed_models: Array.isArray(v.allowed_models) ? v.allowed_models : null,
@@ -2587,7 +2583,6 @@ function enrichVm(v, accountQuota, active, extras = {}) {
           getCodexKernelInFlight(v.id),
           Number(extras.codexInflightByVmId?.get(v.id)) || 0,
           Number(getCacheRuntime()?.concurrency?.peekLocalConcurrency?.(`codex:${v.id}`)) || 0,
-          openAIRuntimeSignals(v.id).inFlight,
         )
       : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,

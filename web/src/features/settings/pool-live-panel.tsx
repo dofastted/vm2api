@@ -44,9 +44,7 @@ function headroomOf(vm: Vm): number | null {
 }
 
 /**
- * 按草稿策略复现 rankSeatCandidates 的顺序：调度等级降序 → 占用比例
- * （平衡升序 / 填充降序）→ 余量降序 → id。并发、RPM 和预算闸不在这里判，
- * 所以只是预估。
+ * 客户端仅按策略、占用比例与额度余量估算展示顺序（实际派发决策与并发租约完全在 Rust `kin-scheduler`）。
  */
 export function predictSeatOrder(vms: Vm[], strategy: string): SeatRow[] {
   const fill = strategy === 'fill'
