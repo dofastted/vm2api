@@ -902,11 +902,14 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
     await applyPgMigrations(pool)
 
     // Verify 011 + 012 dropped redundant indexes while preserving required indexes
+    // (015_pg_perf_indexes_notx.sql restores idx_usage_logs_session_created as a partial index WHERE session_id IS NOT NULL)
     const idxRes = await pool.query(
-      `SELECT tablename, indexname FROM pg_indexes WHERE schemaname = $1 AND tablename IN ('usage_logs', 'request_attempts', 'account_allocations')`,
+      `SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename IN ('usage_logs', 'request_attempts', 'account_allocations')`,
       [schema],
     )
-    const usageNames = new Set(idxRes.rows.filter((r) => r.tablename === 'usage_logs').map((r) => r.indexname))
+    const usageIdxMap = new Map(
+      idxRes.rows.filter((r) => r.tablename === 'usage_logs').map((r) => [r.indexname, String(r.indexdef || '')]),
+    )
     for (const gone of [
       'idx_reqlog_cost_ts',
       'idx_usage_logs_request_id',
@@ -917,10 +920,9 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
       'idx_usage_logs_inbound_device',
       'idx_usage_logs_api_key_status_created',
       'idx_usage_logs_model_created',
-      'idx_usage_logs_session_created',
       'idx_reqlog_account',
     ]) {
-      assert.equal(usageNames.has(gone), false, `expected ${gone} dropped`)
+      assert.equal(usageIdxMap.has(gone), false, `expected ${gone} dropped`)
     }
     for (const kept of [
       'usage_logs_pkey',
@@ -931,11 +933,17 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
       'idx_usage_logs_vm_owner',
       'idx_reqlog_vm',
       'idx_usage_logs_outbound_session_created',
+      'idx_usage_logs_session_created', // restored by 015_pg_perf_indexes_notx.sql as partial index
       'idx_usage_logs_upstream_400',
       'idx_usage_logs_pricing_null',
     ]) {
-      assert.equal(usageNames.has(kept), true, `expected ${kept} preserved`)
+      assert.equal(usageIdxMap.has(kept), true, `expected ${kept} preserved`)
     }
+    assert.match(
+      usageIdxMap.get('idx_usage_logs_session_created') || '',
+      /WHERE\s+\(session_id\s+IS\s+NOT\s+NULL\)/i,
+      'idx_usage_logs_session_created must be restored by 015 as a partial index',
+    )
     const attemptNames = new Set(idxRes.rows.filter((r) => r.tablename === 'request_attempts').map((r) => r.indexname))
     assert.equal(attemptNames.has('idx_request_attempt_request'), false)
     assert.equal(attemptNames.has('idx_request_attempt_unique'), true)
