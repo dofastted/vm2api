@@ -403,14 +403,42 @@ test('resolvePackagedBin and resolveProjectRoot prefer v1.5 /opt/vm2api paths an
   process.env.KIN_PANEL_WORKER_BIN = '/custom/bin/kin-worker'
   assert.equal(resolvePanelWorkerBin(projectA), '/custom/bin/kin-worker')
 
-  // 3. resolveProjectRoot prefers explicit -> env -> existing v1.5 dir -> existing legacy dir
+  // 3. Default roots must have the deployed source and state directories.
+  for (const root of [projectA, projectB]) {
+    for (const name of ['src', 'data', 'vms']) fs.mkdirSync(path.join(root, name))
+    fs.writeFileSync(path.join(root, 'src/server.mjs'), '')
+  }
   assert.equal(resolveProjectRoot('/explicit/root', { env: { KIN_PROJECT_ROOT: '/env/root' } }), '/explicit/root')
   assert.equal(resolveProjectRoot('', { env: { KIN_PROJECT_ROOT: '/env/root' } }), '/env/root')
   assert.equal(resolveProjectRoot('', { env: {}, candidates: [projectA, projectB] }), projectA)
   fs.rmSync(projectA, { recursive: true, force: true })
   assert.equal(resolveProjectRoot('', { env: {}, candidates: [projectA, projectB] }), projectB)
-  assert.equal(
-    resolveProjectRoot('', { env: {}, candidates: [path.join(dir, 'missing-a'), path.join(dir, 'missing-b')] }),
-    path.join(dir, 'missing-a'),
+  assert.throws(
+    () => resolveProjectRoot('', { env: {}, candidates: [path.join(dir, 'missing-a'), path.join(dir, 'missing-b')] }),
+    /Cannot confirm vm2api deployment root.*--root=PATH.*KIN_PROJECT_ROOT/,
   )
+})
+
+test('resolveProjectRoot skips empty v1.5 leftovers and refuses unconfirmed deployment roots', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-deploy-root-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const primary = path.join(dir, 'vm2api')
+  const legacy = path.join(dir, 'kin-gateway')
+  const options = { env: {}, candidates: [primary, legacy] }
+  fs.mkdirSync(primary)
+  for (const name of ['src', 'data', 'vms']) fs.mkdirSync(path.join(legacy, name), { recursive: true })
+  fs.writeFileSync(path.join(legacy, 'src/server.mjs'), '')
+  assert.equal(resolveProjectRoot('', options), legacy)
+  assert.deepEqual(fs.readdirSync(primary), [], 'root detection must not create an empty database or registry')
+
+  fs.writeFileSync(path.join(primary, 'VERSION'), '1.5.011')
+  assert.equal(resolveProjectRoot('', options), legacy, 'VERSION alone does not prove a stateful deployment')
+  fs.rmSync(path.join(legacy, 'vms'), { recursive: true })
+  assert.throws(() => resolveProjectRoot('', options), /Cannot confirm vm2api deployment root/)
+  fs.writeFileSync(path.join(legacy, 'vms'), '')
+  assert.throws(() => resolveProjectRoot('', options), /Cannot confirm vm2api deployment root/)
+  assert.throws(() => resolveProjectRoot('', { env: {}, candidates: [] }), /refusing to proceed/)
+
+  assert.equal(resolveProjectRoot('', { ...options, marker: 'src/server.mjs' }), legacy)
+  assert.throws(() => resolveProjectRoot('', { ...options, marker: 'data/kin.db' }), /refusing to proceed/)
 })

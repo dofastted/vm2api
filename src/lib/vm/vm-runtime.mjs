@@ -1324,7 +1324,12 @@ export function oauthAuthBinPath(projectRoot) {
  */
 export function syncSharedStoreGuestBins(
   projectRoot,
-  { sharedStoreHostDir = '', oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '', workerBin = '' } = {},
+  {
+    sharedStoreHostDir = '',
+    oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '',
+    workerBin = '',
+    includeSystemBins = true,
+  } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
   if (!storeHost || !fs.existsSync(storeHost)) {
@@ -1336,9 +1341,9 @@ export function syncSharedStoreGuestBins(
       envVars: ['KIN_WORKER_BIN'],
       projectRoot,
       includeRepoRoot: false,
-      includeSystemBins: !projectRoot,
+      includeSystemBins,
       verifyEnvExists: true,
-      fallback: !projectRoot && fs.existsSync(WORKER_BIN) ? WORKER_BIN : '',
+      fallback: includeSystemBins && fs.existsSync(WORKER_BIN) ? WORKER_BIN : '',
     })
   const candidates = [
     ['kin-oauth-auth', String(oauthAuthBin || '').trim()],

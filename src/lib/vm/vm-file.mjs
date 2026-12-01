@@ -323,8 +323,14 @@ export function resolveProjectRoot(
   if (direct) return direct
   for (const dir of candidates) {
     if (!dir) continue
-    const target = marker ? path.join(dir, marker) : dir
-    if (fs.existsSync(target)) return dir
+    // Empty leftovers must not supply an empty live set to maintenance scripts.
+    const deployed = marker
+      ? fs.statSync(path.join(dir, marker), { throwIfNoEntry: false })?.isFile()
+      : fs.statSync(path.join(dir, 'src/server.mjs'), { throwIfNoEntry: false })?.isFile() &&
+        ['data', 'vms'].every((name) => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isDirectory())
+    if (deployed) return dir
   }
-  return candidates[0] || '/opt/vm2api'
+  throw new Error(
+    'Cannot confirm vm2api deployment root; refusing to proceed. Check src/server.mjs, data/ and vms/, or specify --root=PATH / KIN_PROJECT_ROOT.',
+  )
 }
