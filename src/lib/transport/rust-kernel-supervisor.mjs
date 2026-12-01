@@ -139,7 +139,6 @@ function slotRunner(exec, run) {
 }
 const CONTAINER_KERNEL_BIN = '/home/kincli/.kin/kin-kernel'
 const CONTAINER_KERNEL_CONFIG = '/run/kin/kernel.json'
-export const CONTAINER_CLAUDE_BIN = CONTAINER_CLI_NODE_BIN
 
 function slotContainerKernelBin(vm) {
   return `${slotHome(vm)}/.kin/kin-kernel`

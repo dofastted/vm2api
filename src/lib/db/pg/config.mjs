@@ -14,6 +14,7 @@ const MAX_MAX_OPEN_CONNS = 200
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
+const DEFAULT_IDLE_TX_TIMEOUT_MS = 30_000
 
 function parseIntClamped(raw, fallback, min, max) {
   if (raw == null || raw === '') return fallback
@@ -94,11 +95,19 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     0,
     600_000,
   )
+  const idleInTransactionSessionTimeoutMs = parseIntClamped(
+    pgConfig?.idleInTransactionSessionTimeoutMs ?? env.VM2API_DB_IDLE_TX_TIMEOUT_MS,
+    DEFAULT_IDLE_TX_TIMEOUT_MS,
+    0,
+    600_000,
+  )
   const applicationName = String(pgConfig?.application_name || env.VM2API_DB_APP_NAME || 'vm2api').trim()
 
   // Split pool budget between main async pool and sync-compat worker pool.
-  const asyncPoolMax = Math.max(2, Math.floor(totalMax * 0.5))
-  const syncPoolMax = Math.max(2, totalMax - asyncPoolMax)
+  // Sync worker serves at most 1 main port + 4 reader ports, so keep syncPoolMax <= 6
+  // and at most ~1/3 of small budgets so the primary async pool always gets the majority.
+  const syncPoolMax = Math.min(6, Math.max(2, Math.floor(totalMax / 3)))
+  const asyncPoolMax = Math.max(2, totalMax - syncPoolMax)
 
   if (explicitUrl) {
     let parsedSslmode = null
@@ -115,6 +124,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
       idleTimeoutMillis,
       connectionTimeoutMillis,
       statementTimeoutMs,
+      idleInTransactionSessionTimeoutMs,
       application_name: applicationName,
       allowExitOnIdle: true,
     }
@@ -147,6 +157,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     idleTimeoutMillis,
     connectionTimeoutMillis,
     statementTimeoutMs,
+    idleInTransactionSessionTimeoutMs,
     application_name: applicationName,
     allowExitOnIdle: true,
   }
@@ -228,5 +239,6 @@ export function resolveCacheConfig(env = process.env) {
     billingTtlMs: parseIntClamped(env.VM2API_BILLING_CACHE_TTL_MS, 300_000, 5_000, 3_600_000),
     dashboardTtlMs: parseIntClamped(env.VM2API_DASHBOARD_CACHE_TTL_MS, 15_000, 1_000, 300_000),
     schedulerTtlMs: parseIntClamped(env.VM2API_SCHEDULER_CACHE_TTL_MS, 10_000, 1_000, 120_000),
+    liveListCacheTtlMs: parseIntClamped(env.VM2API_LIVE_LIST_CACHE_TTL_MS, 1_000, 0, 10_000),
   }
 }

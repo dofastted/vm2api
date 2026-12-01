@@ -4,6 +4,7 @@ import { OverviewPage } from './index'
 
 const overviewState = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
+  queryKeys: [] as Array<readonly unknown[]>,
 }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -12,12 +13,19 @@ vi.mock('@tanstack/react-router', () => ({
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
-  return { ...actual, useQuery: () => overviewState.current }
+  return {
+    ...actual,
+    useQuery: (options: { queryKey: readonly unknown[] }) => {
+      overviewState.queryKeys.push(options.queryKey)
+      return overviewState.current
+    },
+  }
 })
 
 function renderOverview(summary: Record<string, unknown>) {
+  overviewState.queryKeys = []
   overviewState.current = {
-    data: { summary, totals: {}, ops: {} },
+    data: { summary, ops: {} },
     isLoading: false,
     error: null,
   }
@@ -25,14 +33,18 @@ function renderOverview(summary: Record<string, unknown>) {
 }
 
 describe('overview cache wording', () => {
-  it('names the measured cache hit rate and token order', () => {
+  it('names the measured cache hit rate and token order without querying /usage', () => {
     const html = renderOverview({
       cache_hit_rate: 0.25,
       tokens_in: 10,
       tokens_out: 20,
+      requests: 7,
+      peak_5h: 0.42,
     })
     expect(html).toContain('请求 · 缓存命中率 25%')
     expect(html).toContain('输入 10 / 输出 20 Token')
+    expect(overviewState.queryKeys).toContainEqual(['panel', 'dashboard'])
+    expect(overviewState.queryKeys).not.toContainEqual(['panel', 'usage'])
   })
 
   it('keeps a dash when no cache rate can be calculated', () => {

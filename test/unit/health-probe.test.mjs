@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { isClientStream } from '../../src/lib/protocol/convert.mjs'
+import { setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import {
   normalizeHealthProbeConfig,
   isHealthShape,
@@ -936,4 +937,73 @@ test('runRealProbe supports single-model targeted reprobe', async () => {
   assert.equal(single.ok, true)
   assert.equal(single.model, 'claude-sonnet-4-6')
   monitor.stop()
+})
+
+test('selectHealthProbeTargets uses unified readVmTempPark and merged Codex runtime state (A13)', (t) => {
+  const now = Date.now()
+  t.after(() => setActiveCodexRuntimeStore(null))
+
+  // 1. Summary VM with top-level temp_unschedulable_* (no nested claude object) must be excluded on auth park.
+  // 2. VM with expired cooldown_until but active claude.temp_unschedulable_until must still be excluded.
+  const vms = [
+    {
+      id: 'vm-summary-parked',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      temp_unschedulable_until: now + 60_000,
+      temp_unschedulable_reason: 'authentication_failed_after_refresh',
+    },
+    {
+      id: 'vm-skewed-cool',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      cooldown_until: now - 10_000,
+      cooldown_reason: 'quota_5h_header',
+      claude: {
+        has_access: true,
+        temp_unschedulable_until: now + 60_000,
+        temp_unschedulable_reason: 'authentication_failed_after_refresh',
+      },
+    },
+    {
+      id: 'vm-healthy',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+    },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(vms, cfg, now, 'anthropic').map((v) => v.id),
+    ['vm-healthy'],
+  )
+
+  // 3. Raw Codex VM whose static vm.json looks healthy must honor live CodexRuntimeStore auth park / refresh error.
+  setActiveCodexRuntimeStore({
+    mergeVm(vm) {
+      if (vm.id === 'codex-live-parked') {
+        return {
+          ...vm,
+          temp_unschedulable_until: now + 60_000,
+          temp_unschedulable_reason: 'authentication_failed_after_refresh',
+        }
+      }
+      if (vm.id === 'codex-live-revoked') {
+        return { ...vm, refresh_error: 'oauth_revoked' }
+      }
+      return vm
+    },
+  })
+  const codexVms = [
+    { id: 'codex-live-parked', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+    { id: 'codex-live-revoked', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+    { id: 'codex-live-ok', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(codexVms, cfg, now, 'openai').map((v) => v.id),
+    ['codex-live-ok'],
+  )
 })

@@ -12,8 +12,10 @@ import {
   isWrapConnectionError,
   isUsagePolicyErrorMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
+  makePolicyBlockError,
+  makeDistillBlockError,
   makeRefusalGuardError,
+  POLICY_BLOCK_STATUS,
   isAssistantMessageBody,
   isCompleteAssistantMessage,
   isIncompleteAssistantMessage,
@@ -100,6 +102,37 @@ test('fable_requires_max remains a dedicated HTTP 429', () => {
   assert.equal(rewritten.body.error.type, 'rate_limit_error')
   assert.equal(rewritten.body.error.code, 'fable_requires_max')
   assert.equal(rewritten.body.error.message, 'Fable requires an available Max account')
+})
+
+test('daily_session_limit remains a dedicated HTTP 429 without upstream_* details', () => {
+  const rawBody = {
+    type: 'error',
+    error: {
+      type: 'rate_limit_error',
+      code: 'daily_session_limit',
+      message: 'Anthropic accounts have reached their daily new session limit; resets at 2026-12-02T00:00:00.000Z',
+    },
+  }
+  const mapped = mapUpstreamError(429, rawBody, { 'retry-after': '120' })
+  const rewritten = rewritePoolErrorForClient(mapped, rawBody)
+  assert.equal(rewritten.status, 429)
+  assert.equal(rewritten.retryAfterSec, 120)
+  assert.equal(rewritten.body.error.type, 'rate_limit_error')
+  assert.equal(rewritten.body.error.code, 'daily_session_limit')
+  assert.equal(rewritten.body.error.message, rawBody.error.message)
+  assert.equal(rewritten.body.error.details, undefined)
+
+  const withoutRetryAfter = mapUpstreamError(429, rawBody)
+  assert.equal(withoutRetryAfter.status, 429)
+  assert.equal(withoutRetryAfter.retryAfterSec, undefined)
+  assert.equal(withoutRetryAfter.body.error.code, 'daily_session_limit')
+  assert.equal(withoutRetryAfter.body.error.details, undefined)
+
+  const strict = passthroughUpstreamError(429, rawBody, { 'retry-after': '90' })
+  assert.equal(strict.status, 429)
+  assert.equal(strict.retryAfterSec, 90)
+  assert.equal(strict.body.error.code, 'daily_session_limit')
+  assert.equal(strict.body.error.details, undefined)
 })
 
 test('incomplete upstream stream maps to 502, not api_error 500', () => {
@@ -320,11 +353,10 @@ test('third-party extra-usage 400 and 503 are non-retryable third_party_client e
   const msg =
     'HTTP 400: Third-party apps now draw from your extra usage, not your plan limits. Claim it at claude.ai/settings/usage.'
   assert.equal(isUsagePolicyErrorMessage(msg), false)
-  assert.equal(isUnanswerablePromptMessage(msg), false)
   assert.equal(isThirdPartyClientMessage(msg), true)
   assert.equal(isThirdPartyClientMessage('400 no third-party apps allowed on subscription'), true)
   assert.equal(isThirdPartyClientMessage('Extra usage required for this model'), false)
-  assert.equal(isUnanswerablePromptMessage('Extra usage required for this model'), false)
+  assert.equal(isUsagePolicyErrorMessage('Extra usage required for this model'), false)
   for (const status of [400, 503]) {
     const mapped = mapUpstreamError(status, {
       type: 'error',
@@ -1257,7 +1289,31 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
   assert.match(detailedSlotBusy.rootCause, /Slot worker has no free concurrency seat/)
   assert.match(detailedSlotBusy.rootCause, /max_live_acp_sessions_per_account \(20\)/)
 
-  // 2. Gemini google.rpc.Status `details[0].metadata.{retryable,failoverable}` and `memory_pressure` mapping.
+  // Last-hop `slot_busy` stays pool capacity (`529 pool_overloaded`), while HTTP 529 `kernel_unavailable`
+  // (`memory_pressure`) maps to local `503 kernel_unavailable` rather than provider 529 overload.
+  const mapped529SlotBusy = mapUpstreamError(529, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'slot_busy',
+      message: 'account reached max_live_acp_sessions_per_account (20)',
+    },
+  })
+  assert.equal(mapped529SlotBusy.status, 529)
+  assert.equal(mapped529SlotBusy.body.error.code, 'pool_overloaded')
+
+  const mapped529KernelUnavail = mapUpstreamError(529, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'kernel_unavailable',
+      message: 'memory_pressure: rss above high watermark',
+    },
+  })
+  assert.equal(mapped529KernelUnavail.status, 503)
+  assert.equal(mapped529KernelUnavail.body.error.code, 'kernel_unavailable')
+
+  // 2. Gemini google.rpc.Status `details[0].metadata.{retryable,failoverable}`, Anthropic overloaded_error wrapper, and `memory_pressure`.
   const grpcQueueFull = mapCragWorkerError(503, {
     error: {
       code: 503,
@@ -1276,6 +1332,22 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
   assert.equal(grpcQueueFull.workerCode, 'queue_full')
   assert.equal(grpcQueueFull.retryable, false)
   assert.equal(grpcQueueFull.failoverable, true)
+  assert.equal(grpcQueueFull.tripCircuit, false)
+
+  const anthropicWrappedQueueFull = mapCragWorkerError(503, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'queue_full',
+      message: 'account concurrency pool busy and queue full',
+      details: [{ reason: 'queue_full', metadata: { retryable: 'false', failoverable: 'true' } }],
+    },
+  })
+  assert.equal(anthropicWrappedQueueFull.code, 'gemini_operation_busy')
+  assert.equal(anthropicWrappedQueueFull.status, 503)
+  assert.equal(anthropicWrappedQueueFull.upstreamStatus, 503, 'local queue_full must not be mislabeled as upstream 529')
+  assert.equal(anthropicWrappedQueueFull.retryable, false)
+  assert.equal(anthropicWrappedQueueFull.failoverable, true)
 
   const memPressure = mapCragWorkerError(503, {
     code: 'memory_pressure',
@@ -1452,4 +1524,34 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
       })
     }
   }
+})
+
+test('makePolicyBlockError and makeDistillBlockError share the non-retryable 400 policy_blocked SSOT contract', () => {
+  assert.equal(POLICY_BLOCK_STATUS, 400)
+  const policyErr = makePolicyBlockError({ requestId: 'req-pol', details: { reason: 'hard_regex:crack' } })
+  assert.equal(policyErr.status, 400)
+  assert.equal(policyErr.body.error.type, 'policy_blocked')
+  assert.equal(policyErr.body.error.code, 'policy_blocked')
+  assert.equal(policyErr.body.error.request_id, 'req-pol')
+  assert.deepEqual(policyErr.body.error.details, { reason: 'hard_regex:crack', retryable: false })
+
+  const distillDef = makeDistillBlockError({ requestId: 'req-dist-1', message: '不允许蒸馏' })
+  assert.equal(distillDef.status, 400)
+  assert.equal(distillDef.body.error.type, 'policy_blocked')
+  assert.equal(distillDef.body.error.code, 'distill_blocked')
+  assert.equal(distillDef.body.error.message, '不允许蒸馏')
+  assert.deepEqual(distillDef.body.error.details, { retryable: false })
+
+  const distillCustom = makeDistillBlockError({
+    requestId: 'req-dist-2',
+    status: 403,
+    type: 'permission_error',
+    code: 'custom_distill',
+    message: 'custom msg',
+  })
+  assert.equal(distillCustom.status, 403)
+  assert.equal(distillCustom.body.error.type, 'permission_error')
+  assert.equal(distillCustom.body.error.code, 'custom_distill')
+  assert.equal(distillCustom.body.error.message, 'custom msg')
+  assert.deepEqual(distillCustom.body.error.details, { retryable: false })
 })

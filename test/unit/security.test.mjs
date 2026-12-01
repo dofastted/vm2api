@@ -201,3 +201,49 @@ test('loadConfig distinguishes explicit KIN_RATE_CAP=0 from default rate limits'
     else process.env.KIN_RATE_REFILL = prevRefill
   }
 })
+
+test('extractPanelToken tolerates malformed percent-encoding in Cookie header', async () => {
+  const { extractPanelToken } = await import(`../../src/lib/core/security.mjs?badcookie=${Date.now()}`)
+  const token = extractPanelToken({
+    headers: { cookie: 'bad=%E0%A4%A; kin_panel_token=kin-panel-abc123; raw=100%' },
+  })
+  assert.equal(token, 'kin-panel-abc123')
+})
+
+test('createRateLimiter bounds bucket map size when rotating keys hit maxKeys', async () => {
+  const { createRateLimiter } = await import(`../../src/lib/core/security.mjs?bound=${Date.now()}`)
+  const allow = createRateLimiter({ capacity: 1, refillPerSec: 0.001, maxKeys: 3 })
+  assert.equal(allow('k1'), true)
+  assert.equal(allow('k1'), false)
+  assert.equal(allow('k2'), true)
+  assert.equal(allow('k3'), true)
+  // Adding k4 evicts oldest entry k1; k1 is treated as fresh again while k3 remains throttled.
+  assert.equal(allow('k4'), true)
+  assert.equal(allow('k3'), false)
+  assert.equal(allow('k1'), true)
+})
+
+test('applyIntercept blocks prototype pollution and avoids mutating nested input body', async () => {
+  const { applyIntercept } = await import('../../src/lib/core/intercept.mjs')
+  const original = { nested: { keep: 1 } }
+  const rules = [
+    {
+      id: 'sec',
+      enabled: true,
+      phase: 'before_upstream',
+      action: {
+        set_body_field: {
+          '__proto__.polluted': 'yes',
+          'constructor.prototype.polluted2': 'yes',
+          'nested.added': 2,
+        },
+      },
+    },
+  ]
+  const out = applyIntercept(rules, 'before_upstream', { body: original, headers: {} })
+  assert.equal({}.polluted, undefined)
+  assert.equal({}.polluted2, undefined)
+  assert.equal(out.body.nested.added, 2)
+  assert.equal(out.body.nested.keep, 1)
+  assert.equal(original.nested.added, undefined)
+})

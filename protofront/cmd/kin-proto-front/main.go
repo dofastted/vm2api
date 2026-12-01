@@ -25,12 +25,17 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(*socket), 0o770); err != nil {
 		log.Fatalf("socket dir: %v", err)
 	}
-	_ = os.Remove(*socket)
+	if err := os.Remove(*socket); err != nil && !os.IsNotExist(err) {
+		log.Fatalf("remove stale socket: %v", err)
+	}
 	ln, err := net.Listen("unix", *socket)
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
-	_ = os.Chmod(*socket, 0o660)
+	if err := os.Chmod(*socket, 0o660); err != nil {
+		_ = ln.Close()
+		log.Fatalf("chmod socket: %v", err)
+	}
 
 	srv := &http.Server{
 		Handler:           (&server.Server{Token: *token}).Handler(),
@@ -44,9 +49,12 @@ func main() {
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(ch)
 	<-ch
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
 	_ = os.Remove(*socket)
 }

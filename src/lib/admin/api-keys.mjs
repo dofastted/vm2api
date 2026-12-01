@@ -1564,24 +1564,32 @@ export class ApiKeyStore {
   }
 
   async _applyUsageBatchToPg(pgPool, entries, nowIsoStr) {
-    const params = [nowIsoStr]
-    const tuples = []
-    for (const entry of entries) {
-      const base = params.length + 1
-      params.push(
-        String(entry.keyId),
-        Math.round(Number(entry.requests) || 0),
-        Math.round(Number(entry.quota_requests_used) || 0),
-        Math.round(Number(entry.tokens_in) || 0),
-        Math.round(Number(entry.tokens_out) || 0),
-        Math.round(Number(entry.cache_read_tokens) || 0),
-        Math.round(Number(entry.cache_creation_tokens) || 0),
-        Number(entry.cost) || 0,
-        entry.last_used_at ? String(entry.last_used_at) : nowIsoStr,
-      )
-      tuples.push(
-        `($${base}::text, $${base + 1}::bigint, $${base + 2}::bigint, $${base + 3}::bigint, $${base + 4}::bigint, $${base + 5}::bigint, $${base + 6}::bigint, $${base + 7}::double precision, $${base + 8}::text)`,
-      )
+    if (!Array.isArray(entries) || entries.length === 0) return []
+    // Sort deterministically by primary key to prevent cross-instance 40P01 deadlocks.
+    const sorted = [...entries].sort((a, b) => {
+      const ka = String(a.keyId)
+      const kb = String(b.keyId)
+      return ka < kb ? -1 : ka > kb ? 1 : 0
+    })
+    const ids = []
+    const requests = []
+    const quotaRequestsUsed = []
+    const tokensIn = []
+    const tokensOut = []
+    const cacheReadTokens = []
+    const cacheCreationTokens = []
+    const costs = []
+    const lastUsedAts = []
+    for (const entry of sorted) {
+      ids.push(String(entry.keyId))
+      requests.push(Math.round(Number(entry.requests) || 0))
+      quotaRequestsUsed.push(Math.round(Number(entry.quota_requests_used) || 0))
+      tokensIn.push(Math.round(Number(entry.tokens_in) || 0))
+      tokensOut.push(Math.round(Number(entry.tokens_out) || 0))
+      cacheReadTokens.push(Math.round(Number(entry.cache_read_tokens) || 0))
+      cacheCreationTokens.push(Math.round(Number(entry.cache_creation_tokens) || 0))
+      costs.push(Number(entry.cost) || 0)
+      lastUsedAts.push(entry.last_used_at ? String(entry.last_used_at) : nowIsoStr)
     }
     const sql = `
       UPDATE api_keys AS k
@@ -1640,11 +1648,32 @@ export class ApiKeyStore {
           ELSE COALESCE(k.last_used_at, $1::text)
         END,
         updated_at = $1::text
-      FROM (VALUES ${tuples.join(', ')}) AS v(id, requests, quota_requests_used, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cost, last_used_at)
+      FROM UNNEST(
+        $2::text[],
+        $3::bigint[],
+        $4::bigint[],
+        $5::bigint[],
+        $6::bigint[],
+        $7::bigint[],
+        $8::bigint[],
+        $9::double precision[],
+        $10::text[]
+      ) AS v(id, requests, quota_requests_used, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cost, last_used_at)
       WHERE k.id = v.id AND k.deleted_at IS NULL
       RETURNING k.*
     `
-    const res = await pgPool.query(sql, params)
+    const res = await pgPool.query(sql, [
+      nowIsoStr,
+      ids,
+      requests,
+      quotaRequestsUsed,
+      tokensIn,
+      tokensOut,
+      cacheReadTokens,
+      cacheCreationTokens,
+      costs,
+      lastUsedAts,
+    ])
     return Array.isArray(res?.rows) ? res.rows : []
   }
 

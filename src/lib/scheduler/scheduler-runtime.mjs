@@ -56,15 +56,26 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
-import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import {
+  indexAccountModelCatalog,
+  resolveGeminiModelAlias,
+  resolveUpstreamModel,
+  stripAntigravityPrefix,
+} from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
-import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
+import {
+  getGeminiPolicyAliasMap,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from '../protocol/gemini-model-policy.mjs'
 import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
 import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { buildApiEndpointTelemetryUpdate, endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isLeftoverQuotaScheduleOff } from '../pool/availability.mjs'
 import { isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
+import { resolveAccountSessionKey, shouldGateSchedulerLease } from '../pool/daily-session-gate.mjs'
 import { normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { listQuotaFromHeaders } from '../pool/quota-window.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
@@ -379,21 +390,13 @@ function extractQuotaPctsForVm(vm, acct, now) {
   return { u5, u7 }
 }
 
-function parseTempUnschedulableUntilMs(vm) {
-  const raw = vm?.temp_unschedulable_until ?? vm?.claude?.temp_unschedulable_until
-  if (raw == null || raw === '') return null
-  const asNum = Number(raw)
-  if (Number.isFinite(asNum) && asNum > 0) return Math.floor(asNum)
-  const parsed = Date.parse(String(raw))
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
-}
-
 function tempUnschedulableState(vm, now = Date.now()) {
-  const untilMs = parseTempUnschedulableUntilMs(vm)
-  const reasonRaw = vm?.temp_unschedulable_reason ?? vm?.claude?.temp_unschedulable_reason ?? null
-  const reason = reasonRaw != null && String(reasonRaw).trim() ? String(reasonRaw).trim() : null
-  const active = untilMs != null && untilMs > now
-  return { active, untilMs: active ? untilMs : null, reason }
+  const park = readVmTempPark(vm, { now })
+  return {
+    active: park.active,
+    untilMs: park.active ? park.until : null,
+    reason: park.reason,
+  }
 }
 
 /** Telemetry wire values: cleared slots send `0` / `null` so Rust will not fall back to stale snapshot until. */
@@ -577,7 +580,10 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
       allowUnprefixedNonGemini: allowUnprefixedGemini3p,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(cleaned) ? resolveGeminiDefaultEffort(cleaned) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(cleaned, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     })
   ) {
     return true
@@ -1118,6 +1124,7 @@ export class SchedulerRuntime {
   #apiEndpointStore
   #accountQuota
   #codexRuntimeStore
+  #dailySessionGate
   #poolScheduler
   #geminiScheduler
   #geminiSlotPrefs
@@ -1163,6 +1170,8 @@ export class SchedulerRuntime {
   #geminiOwnersInflight = null
   #unsubAuxInvalidate = null
   #unsubLocalClearer = null
+  #dailySessionLeases = new Map()
+  #dailySessionHeartbeatTimer = null
 
   constructor(options = {}) {
     this.#cfg = options.cfg || {}
@@ -1195,6 +1204,7 @@ export class SchedulerRuntime {
     this.#apiEndpointStore = options.apiEndpointStore || null
     this.#accountQuota = options.accountQuota || null
     this.#codexRuntimeStore = options.codexRuntimeStore || null
+    this.#dailySessionGate = options.dailySessionGate || null
     this.#poolScheduler = options.poolScheduler || null
     this.#geminiScheduler = options.geminiScheduler || null
     this.#geminiSlotPrefs = options.geminiSlotPrefs || null
@@ -1342,6 +1352,8 @@ export class SchedulerRuntime {
       return {
         node_key: key,
         schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        permanent_unschedulable: Boolean(node.permanent_unschedulable),
+        permanent_reason: node.permanent_reason || null,
         unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
         in_cooldown: inCooldown,
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
@@ -1522,6 +1534,144 @@ export class SchedulerRuntime {
 
   #resolveCodexRuntimeStore() {
     return this.#codexRuntimeStore || getActiveCodexRuntimeStore() || null
+  }
+
+  #resolveDailySessionGate() {
+    return typeof this.#dailySessionGate === 'function' ? this.#dailySessionGate() : this.#dailySessionGate || null
+  }
+
+  #resolveClaudeVmById(vmId) {
+    const id = String(vmId || '').trim()
+    if (!id) return null
+    const live = (this.#getVms() || []).find((vm) => vm?.id === id && !isCodexVm(vm))
+    if (live) return live
+    const inv = this.#inventoryByKey.get(formatNodeKey('claude_vm', id))?.item
+    return inv && !isCodexVm(inv) ? inv : null
+  }
+
+  #ensureDailySessionHeartbeat() {
+    if (this.#dailySessionHeartbeatTimer || this.#dailySessionLeases.size === 0) return
+    this.#dailySessionHeartbeatTimer = setInterval(() => {
+      if (this.#dailySessionLeases.size === 0) {
+        this.#stopDailySessionHeartbeat()
+        return
+      }
+      const dailyGate = this.#resolveDailySessionGate()
+      try {
+        dailyGate?.heartbeatReservations?.(Date.now())
+      } catch {}
+    }, 60_000)
+    this.#dailySessionHeartbeatTimer.unref?.()
+  }
+
+  #stopDailySessionHeartbeat() {
+    if (this.#dailySessionHeartbeatTimer) {
+      clearInterval(this.#dailySessionHeartbeatTimer)
+      this.#dailySessionHeartbeatTimer = null
+    }
+  }
+
+  #isClaudeQuotaGuardBlocking(vm, now = Date.now()) {
+    if (!vm?.id || isCodexVm(vm)) return false
+    const cache = this.#resolveSnapshotCache()
+    const schedSnap =
+      cache?.getSchedulingSnapshotSync?.(() => this.#loadSchedulingSnapshotSync({ vmsHint: [vm] }), { now }) || null
+    const raw = schedSnap?.byVmId?.get?.(vm.id) || this.#rawVm(vm) || vm
+    const accountId =
+      schedSnap?.accountIdByVmId?.get?.(vm.id) || raw?.claude?.account_uuid || raw?.account_uuid || vm.id
+    const entry =
+      (accountId ? schedSnap?.byAccountId?.get?.(String(accountId)) : null) ||
+      schedSnap?.byAccountVmId?.get?.(vm.id) ||
+      null
+    const account = entry?.account || rawAccountForVm(this.#accountQuota, raw, accountId) || null
+    if (!account?.unified) return false
+    return this.#claudeQuotaGuardLevel({ raw, accountId, account, state: entry?.state || null }, now) === 'continuing'
+  }
+
+  #resolveClaudeSiblingVms(vm, fallbackNodeKey = '') {
+    const targets = new Map()
+    const targetAccountKey = vm ? resolveAccountSessionKey(vm) : ''
+    if (targetAccountKey) {
+      for (const candidate of this.#getVms() || []) {
+        if (!candidate?.id || isCodexVm(candidate)) continue
+        if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
+        targets.set(formatNodeKey('claude_vm', candidate.id), candidate)
+      }
+      for (const [key, rec] of this.#inventoryByKey.entries()) {
+        if (!key.startsWith('claude_vm:') || targets.has(key)) continue
+        const candidate = rec?.item
+        if (!candidate || isCodexVm(candidate)) continue
+        if (resolveAccountSessionKey(candidate) !== targetAccountKey) continue
+        targets.set(key, candidate)
+      }
+    }
+    if (fallbackNodeKey && !targets.has(fallbackNodeKey)) {
+      targets.set(fallbackNodeKey, vm || null)
+    }
+    return targets
+  }
+
+  #notifyDailySessionBlock(vm, nodeKey, blocked, now = Date.now()) {
+    if (!nodeKey || this.#client?.stopped) return
+    const dailyGate = this.#resolveDailySessionGate()
+    const targets = this.#resolveClaudeSiblingVms(vm, nodeKey)
+    const updates = []
+    for (const [targetKey, targetVm] of targets.entries()) {
+      const nextBlocked =
+        targetKey === nodeKey
+          ? Boolean(blocked)
+          : dailyGate && targetVm
+            ? Boolean(dailyGate.isVmNewSessionsBlocked(targetVm, now))
+            : Boolean(blocked)
+      if (!nextBlocked && targetVm && this.#isClaudeQuotaGuardBlocking(targetVm, now)) continue
+      updates.push({ node_key: targetKey, new_sessions_blocked: nextBlocked })
+    }
+    if (!updates.length) return
+    if (typeof this.#client?.enqueueTelemetry === 'function') {
+      try {
+        this.#client.enqueueTelemetry(updates)
+        return
+      } catch {}
+    }
+    if (typeof this.#client?.pushTelemetry === 'function') {
+      void this.#client.pushTelemetry(updates).catch(() => {})
+    }
+  }
+
+  async #releaseTrackedDailySessionLeaseAsync(leaseId, now = Date.now()) {
+    const id = String(leaseId || '').trim()
+    if (!id) return null
+    const entry = this.#dailySessionLeases.get(id)
+    if (!entry) return null
+    this.#dailySessionLeases.delete(id)
+    if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
+    const dailyGate = this.#resolveDailySessionGate()
+    if (dailyGate && (entry.tracked || entry.reserved)) {
+      const rel =
+        typeof dailyGate.releaseReservationAsync === 'function'
+          ? await dailyGate.releaseReservationAsync(id, now)
+          : dailyGate.releaseReservation(id, now)
+      if (rel?.uncapped) {
+        this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
+      }
+      return rel
+    }
+    return null
+  }
+
+  #clearTrackedDailySessionLeases(now = Date.now()) {
+    this.#stopDailySessionHeartbeat()
+    const dailyGate = this.#resolveDailySessionGate()
+    if (dailyGate && this.#dailySessionLeases.size) {
+      for (const [leaseId, entry] of this.#dailySessionLeases.entries()) {
+        if (entry?.tracked || entry?.reserved) {
+          try {
+            dailyGate.releaseReservation(leaseId, now)
+          } catch {}
+        }
+      }
+    }
+    this.#dailySessionLeases.clear()
   }
 
   #resolveCodexRuntime(vmId, snapshot = null) {
@@ -2537,6 +2687,13 @@ export class SchedulerRuntime {
       }
 
       if (schedulable && !codex) {
+        const dailyGate = this.#resolveDailySessionGate()
+        if (dailyGate?.hydrationError) {
+          dailyGate.maybeRetryHydration?.(now)
+        }
+        if (dailyGate?.isVmNewSessionsBlocked?.(vm, now)) {
+          newSessionsBlocked = true
+        }
         const reason = claudeQuotaGate({ vm, account: acct, routing, now })
         if (reason) {
           schedulable = false
@@ -2936,6 +3093,7 @@ export class SchedulerRuntime {
 
   async shutdown({ drain = true, stopProcess = true, timeoutMs = 2_000 } = {}) {
     this.#stopTelemetryLoop()
+    this.#clearTrackedDailySessionLeases()
     this.#started = false
     try {
       this.#unsubAuxInvalidate?.()
@@ -3303,7 +3461,10 @@ export class SchedulerRuntime {
       allowUnprefixedNonGemini: true,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     }) || { publicId: model, upstreamModel: model }
     return evaluateGeminiQuota(env.account, resolved)
   }
@@ -3402,8 +3563,9 @@ export class SchedulerRuntime {
 
   #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
     const model = String(params.model || '').trim()
+    const dispatchModel = resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() })
     const protocol = String(params.protocol || '').trim()
-    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(model, protocol)
+    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(dispatchModel, protocol)
     const nodeTypes = params.nodeTypes || params.node_types || null
     const poolAccess = params.poolAccess || params.pool_access || null
     const apiKeyRecord = params.apiKeyRecord || params.api_key_record || null
@@ -3508,7 +3670,7 @@ export class SchedulerRuntime {
       origin_pool_id: originPoolId,
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
-      model,
+      model: dispatchModel,
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),
@@ -3540,7 +3702,96 @@ export class SchedulerRuntime {
     return req
   }
 
-  #rethrowGated(err, req) {
+  #dailySessionLimitError(statuses = [], explain = null, now = Date.now()) {
+    let earliestMs = null
+    let earliestIso = null
+    for (const st of statuses || []) {
+      const ms = Number(st?.reset_at_ms)
+      if (!Number.isFinite(ms) || ms <= 0) continue
+      if (earliestMs == null || ms < earliestMs) {
+        earliestMs = ms
+        earliestIso = st?.reset_at || new Date(ms).toISOString()
+      }
+    }
+    const retryAfterSec = earliestMs != null ? Math.max(1, Math.ceil((earliestMs - now) / 1000)) : 60
+    const message = earliestIso
+      ? `Anthropic accounts have reached their daily new session limit; resets at ${earliestIso}`
+      : 'Anthropic accounts have reached their daily new session limit'
+    return new SchedulerApiError({
+      status: 429,
+      code: 'daily_session_limit',
+      message,
+      retryAfterSec,
+      ...(explain != null ? { explain } : {}),
+    })
+  }
+
+  #isDailySessionUnavailableOnly(statuses = []) {
+    if (!Array.isArray(statuses) || statuses.length === 0) return false
+    return statuses.every((st) => {
+      if (!st?.degraded && !st?.hydrating) return false
+      const limit = Number(st?.limit || 0)
+      const used = Number(st?.used || 0)
+      const pending = Number(st?.pending || 0)
+      return !(limit > 0 && used + pending >= limit)
+    })
+  }
+
+  #dailySessionUnavailableError(statuses = [], explain = null) {
+    const hydratingOnly = statuses.length > 0 && statuses.every((st) => st?.hydrating && !st?.degraded)
+    const code = hydratingOnly ? 'daily_session_gate_hydrating' : 'daily_session_gate_unavailable'
+    return new SchedulerApiError({
+      status: 503,
+      code,
+      message: hydratingOnly
+        ? 'Anthropic daily session gate is initializing'
+        : 'Anthropic daily session gate is temporarily unavailable',
+      retryAfterSec: 5,
+      ...(explain != null ? { explain } : {}),
+    })
+  }
+
+  #dailySessionBlockedStatusesFromExplain(explain, req, extraStatuses = [], now = Date.now()) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return []
+    if (req?.is_admin_diagnostic) {
+      return []
+    }
+    const statuses = [...(extraStatuses || [])]
+    const excluded = Array.isArray(explain?.excluded) ? explain.excluded : null
+    if (excluded) {
+      const hasOtherTempBlock = excluded.some((e) =>
+        ['node_cooldown', 'model_cooldown', 'capacity_full', 'rpm_exceeded', 'quota_exhausted'].includes(
+          String(e?.reason || ''),
+        ),
+      )
+      if (hasOtherTempBlock && statuses.length === 0) return []
+      for (const entry of excluded) {
+        if (entry?.reason !== 'new_session_blocked') continue
+        const nodeKey = String(entry?.node || entry?.node_key || '').trim()
+        if (!nodeKey.startsWith('claude_vm:')) continue
+        const vm = this.#resolveClaudeVmById(nodeKey.slice('claude_vm:'.length))
+        if (!vm) continue
+        const st = dailyGate.statusForVm(vm, now)
+        if (st?.blocked) statuses.push(st)
+      }
+      if (hasOtherTempBlock && statuses.length === extraStatuses.length) return []
+    }
+    return statuses
+  }
+
+  #dailySessionExhaustedError(err, req, extraStatuses = [], now = Date.now()) {
+    if (!(err instanceof SchedulerApiError)) return null
+    if (err.code !== 'pool_exhausted' && err.status !== 503) return null
+    const statuses = this.#dailySessionBlockedStatusesFromExplain(err.explain, req, extraStatuses, now)
+    if (!statuses.length) return null
+    if (this.#isDailySessionUnavailableOnly(statuses)) {
+      return this.#dailySessionUnavailableError(statuses, err.explain ?? null)
+    }
+    return this.#dailySessionLimitError(statuses, err.explain ?? null, now)
+  }
+
+  #rethrowGated(err, req, dailyRejectedStatuses = []) {
     if (err instanceof SchedulerApiError && err.code === 'pool_exhausted') {
       if (fableRequiresMaxFromExhausted(err.explain, req?.[JS_GATE])) {
         throw fableRequiresMaxError(err.explain)
@@ -3549,7 +3800,126 @@ export class SchedulerRuntime {
         throw quotaGuardTooLargeError(err.explain)
       }
     }
+    const dailyErr = this.#dailySessionExhaustedError(err, req, dailyRejectedStatuses)
+    if (dailyErr) throw dailyErr
     throw err
+  }
+
+  async #prepareDailySessionContinuingHints(req) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return
+    const cfg = dailyGate.getConfig?.()
+    if (!cfg?.enabled) return
+    if (typeof dailyGate.whenReady === 'function') {
+      await dailyGate.whenReady().catch(() => {})
+    }
+    if (req?.is_admin_diagnostic) return
+    const sid = String(req?.session_id || '').trim()
+    if (!sid || typeof dailyGate.findCommittedAccountsForSessionAsync !== 'function') return
+    const committedAccounts = await dailyGate.findCommittedAccountsForSessionAsync(sid)
+    if (!committedAccounts?.length) return
+    const accSet = new Set(committedAccounts)
+    const keys = new Set(Array.isArray(req.continuing_node_keys) ? req.continuing_node_keys : [])
+    for (const vm of this.#candidateClaudeVms()) {
+      if (accSet.has(resolveAccountSessionKey(vm))) {
+        keys.add(formatNodeKey('claude_vm', vm.id))
+      }
+    }
+    for (const vm of this.#getVms() || []) {
+      if (!vm?.id || isCodexVm(vm)) continue
+      if (accSet.has(resolveAccountSessionKey(vm))) {
+        keys.add(formatNodeKey('claude_vm', vm.id))
+      }
+    }
+    if (keys.size) {
+      req.continuing_node_keys = [...keys]
+    }
+  }
+
+  async #guardDailySessionLease(initialRes, req, callOpts, { requestedEffort } = {}) {
+    const dailyGate = this.#resolveDailySessionGate()
+    if (!dailyGate) return { res: initialRes, req }
+    let res = initialRes
+    let activeReq = req
+    const baseRequestId = String(req?.request_id || crypto.randomUUID())
+    const raceRejectedStatuses = []
+    const maxRetries = 16
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (!shouldGateSchedulerLease(activeReq, res)) {
+        return { res, req: activeReq }
+      }
+      const nodeId = String(res?.selected_node?.node_id || '').trim()
+      const nodeKey = String(res?.selected_node?.node_key || formatNodeKey('claude_vm', nodeId)).trim()
+      const vm = nodeId ? this.#resolveClaudeVmById(nodeId) : null
+      if (!vm) return { res, req: activeReq }
+      const now = Date.now()
+      const leaseId = res.lease_id
+      const reserveArgs = {
+        vm,
+        sessionId: activeReq.session_id,
+        leaseToken: leaseId,
+        now,
+        isActive: () => this.#dailySessionLeases.has(leaseId),
+      }
+      const reserve =
+        typeof dailyGate.tryReserveNewSessionAsync === 'function'
+          ? await dailyGate.tryReserveNewSessionAsync(reserveArgs)
+          : dailyGate.tryReserveNewSession(reserveArgs)
+      if (reserve.ok) {
+        if (reserve.tracked || reserve.reserved) {
+          this.#dailySessionLeases.set(leaseId, {
+            vm,
+            nodeKey,
+            sessionId: activeReq.session_id,
+            reserved: Boolean(reserve.reserved),
+            tracked: Boolean(reserve.tracked ?? reserve.reserved),
+            shouldTrack: true,
+          })
+          this.#ensureDailySessionHeartbeat()
+        }
+        if (reserve.newlyCapped) {
+          this.#notifyDailySessionBlock(vm, nodeKey, true, now)
+        }
+        return { res, req: activeReq }
+      }
+      await this.releaseLease(leaseId, 'aborted').catch(() => {})
+      if (reserve.reason === 'daily_session_gate_unavailable' || reserve.reason === 'daily_session_gate_hydrating') {
+        throw new SchedulerApiError({
+          status: 503,
+          code: reserve.reason,
+          message:
+            reserve.reason === 'daily_session_gate_hydrating'
+              ? 'Anthropic daily session gate is initializing'
+              : 'Anthropic daily session gate is temporarily unavailable',
+          retryAfterSec: 5,
+          ...(res?.explain != null ? { explain: res.explain } : {}),
+        })
+      }
+      raceRejectedStatuses.push(reserve.status)
+      this.#notifyDailySessionBlock(vm, nodeKey, true, now)
+      if (attempt >= maxRetries) {
+        throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, now)
+      }
+      const nextExclude = [...new Set([...(activeReq.exclude_nodes || []), nodeKey])]
+      // Fresh request_id avoids Rust's (request_id, attempt_no) idempotency cache returning the aborted lease.
+      activeReq = {
+        ...activeReq,
+        request_id: `${baseRequestId}:dsg:${attempt + 1}`,
+        exclude_nodes: nextExclude,
+      }
+      Object.defineProperty(activeReq, JS_GATE, { value: req?.[JS_GATE], enumerable: false })
+      try {
+        res = await this.#client.acquire(activeReq, callOpts)
+      } catch (err) {
+        this.#rethrowGated(err, activeReq, raceRejectedStatuses)
+      }
+      if (!(activeReq.is_admin_diagnostic && activeReq.pin_node_key)) {
+        const checked = await this.#ensureGeminiLeaseHasQuota(res, activeReq, requestedEffort, callOpts)
+        res = checked.res
+        activeReq = checked.req
+      }
+    }
+    throw this.#dailySessionLimitError(raceRejectedStatuses, res?.explain ?? null, Date.now())
   }
 
   #poolTimeoutsFor(poolId, opts = {}) {
@@ -3568,6 +3938,7 @@ export class SchedulerRuntime {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
     const req = this.#buildAcquireRequest(params, { snapshot })
+    await this.#prepareDailySessionContinuingHints(req)
     const callOpts = this.#poolTimeoutsFor(req.jev_downgrade_pool_id || req.origin_pool_id, opts)
     let res
     try {
@@ -3587,11 +3958,15 @@ export class SchedulerRuntime {
       res = checked.res
       finalReq = checked.req
     }
-    return { ...res, _request: finalReq }
+    const guarded = await this.#guardDailySessionLease(res, finalReq, callOpts, {
+      requestedEffort: params.requestedEffort ?? params.requested_effort,
+    })
+    return { ...guarded.res, _request: guarded.req }
   }
 
   async switchNode(params = {}, opts = {}) {
     const release_lease_id = String(params.releaseLeaseId ?? params.release_lease_id ?? '').trim()
+    await this.#releaseTrackedDailySessionLeaseAsync(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
     const error_class =
@@ -3625,6 +4000,7 @@ export class SchedulerRuntime {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(nextParams)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
     const next_attempt = this.#buildAcquireRequest(nextParams, { snapshot })
+    await this.#prepareDailySessionContinuingHints(next_attempt)
 
     const callOpts = this.#poolTimeoutsFor(next_attempt.jev_downgrade_pool_id || next_attempt.origin_pool_id, opts)
     let res
@@ -3645,7 +4021,10 @@ export class SchedulerRuntime {
       res = checked.res
       finalNextAttempt = checked.req
     }
-    return { ...res, _request: finalNextAttempt }
+    const guarded = await this.#guardDailySessionLease(res, finalNextAttempt, callOpts, {
+      requestedEffort: rawNext.requestedEffort ?? rawNext.requested_effort,
+    })
+    return { ...guarded.res, _request: guarded.req }
   }
 
   switchLease(params = {}, opts = {}) {
@@ -3656,7 +4035,58 @@ export class SchedulerRuntime {
     const id = typeof leaseId === 'string' ? leaseId.trim() : String(leaseId?.lease_id || '').trim()
     if (!id) return { ok: true, committed: false, already_committed: false, lease_found: false }
     this.invalidateLiveSnapshot()
-    return this.#client.commit(id, opts)
+    // Claim the daily-session reservation BEFORE awaiting IPC so a fast streaming
+    // finish cannot race releaseLease() ahead of commitReservationAsync().
+    const entry = this.#dailySessionLeases.get(id) || null
+    if (entry) {
+      this.#dailySessionLeases.delete(id)
+      if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
+    }
+    let commitRes
+    try {
+      commitRes = await this.#client.commit(id, opts)
+    } catch (err) {
+      if (entry && (entry.tracked || entry.reserved)) {
+        const dailyGate = this.#resolveDailySessionGate()
+        if (dailyGate) {
+          const now = Date.now()
+          try {
+            const rel =
+              typeof dailyGate.releaseReservationAsync === 'function'
+                ? await dailyGate.releaseReservationAsync(id, now)
+                : dailyGate.releaseReservation(id, now)
+            if (rel?.uncapped) {
+              this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
+            }
+          } catch {}
+        }
+      }
+      throw err
+    }
+    if (entry) {
+      const dailyGate = this.#resolveDailySessionGate()
+      if (dailyGate && entry.shouldTrack) {
+        const now = Date.now()
+        try {
+          const committed =
+            typeof dailyGate.commitReservationAsync === 'function'
+              ? await dailyGate.commitReservationAsync(id, {
+                  vm: entry.vm,
+                  sessionId: entry.sessionId,
+                  now,
+                })
+              : dailyGate.commitReservation(id, {
+                  vm: entry.vm,
+                  sessionId: entry.sessionId,
+                  now,
+                })
+          if (committed?.newlyCapped) {
+            this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, true, now)
+          }
+        } catch {}
+      }
+    }
+    return commitRes
   }
 
   async releaseLease(leaseIdOrPayload, outcomeOrPayload = {}, maybeOpts = {}) {
@@ -3700,8 +4130,10 @@ export class SchedulerRuntime {
     const retryAfter = raw.retry_after_sec ?? raw.retryAfterSec
     const ttftMs = raw.ttft_ms ?? raw.ttftMs
     const tokensUsed = raw.tokens_used ?? raw.tokensUsed
+    const leaseIdToRelease = String(raw.lease_id).trim()
+    await this.#releaseTrackedDailySessionLeaseAsync(leaseIdToRelease)
     const payload = {
-      lease_id: String(raw.lease_id).trim(),
+      lease_id: leaseIdToRelease,
       outcome,
       ...(parsedStatus != null ? { http_status: parsedStatus } : {}),
       ...(errorClass ? { error_class: errorClass } : {}),
@@ -3726,6 +4158,7 @@ export class SchedulerRuntime {
     const snapOrPromise = this.#getOrWarmSnapshotForRequest(params)
     const snapshot = snapOrPromise && typeof snapOrPromise.then === 'function' ? await snapOrPromise : snapOrPromise
     const req = this.#buildAcquireRequest(params, { snapshot })
+    await this.#prepareDailySessionContinuingHints(req)
     let res
     try {
       res = await this.#client.explain(req, opts)
@@ -3738,6 +4171,18 @@ export class SchedulerRuntime {
       }
       if (quotaGuardTooLargeFromExhausted(res.explain, req[JS_GATE])) {
         return { ...res, error_code: 'quota_guard_request_too_large' }
+      }
+      const dailyStatuses = this.#dailySessionBlockedStatusesFromExplain(res.explain, req)
+      if (dailyStatuses.length) {
+        const dailyErr = this.#isDailySessionUnavailableOnly(dailyStatuses)
+          ? this.#dailySessionUnavailableError(dailyStatuses, res.explain ?? null)
+          : this.#dailySessionLimitError(dailyStatuses, res.explain ?? null)
+        return {
+          ...res,
+          error_code: dailyErr.code,
+          retry_after_sec: dailyErr.retryAfterSec,
+          message: dailyErr.message,
+        }
       }
     }
     return res

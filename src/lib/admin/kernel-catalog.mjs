@@ -46,9 +46,24 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.02-crag-5.0.2',
+    label:
+      '5.0.2（推荐）合入零注入动态计费头（5.0.1）、三平台槽位机器画像、3 类内核泄漏隔离与 /internal/v1/slot/reset，密钥零轮换',
+    size: 166854868,
+    manifestSha256: '94a551052b112567286fadb78213a4c9ad86dbb5a63669b2c63c138ca46d2a20',
+    sha256: '0fc6b7ab1dfef5094afb9341d96f50d0d799e9425270fac27c373ae37bc3dd0b',
+  },
+  {
+    tag: 'payload-2026.12.01-crag-5.0.1',
+    label: '5.0.1（历史）bug fix',
+    size: 166709243,
+    manifestSha256: '26a35d0619124281a1c852c9e09c4a0971da4bf178703da9ffdfa40491d03a5f',
+    sha256: 'd70d6965320d4d790061454f6af0cb99277f12ff608f4992f187146ab8cb759c',
+  },
+  {
     tag: 'payload-2026.12.01-crag-5.0.0',
     label:
-      '5.0.0（推荐）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换',
+      '5.0.0（历史）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换',
     size: 166711241,
     manifestSha256: 'fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285',
     sha256: '0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632',

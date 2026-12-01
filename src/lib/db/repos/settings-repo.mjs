@@ -3,7 +3,27 @@
  * Used for: legacy_import_done, backup_schedule, proxy_pool_config, active_vm …
  */
 
-import { getDb } from '../database.mjs'
+import { DB_INSTANCE_ID, getDb, isDbOpen } from '../database.mjs'
+import { getCacheRuntime } from '../../cache/index.mjs'
+
+let lastPrimaryDbId = null
+
+function cloneSettingValue(value) {
+  if (value === null || typeof value !== 'object') return value
+  return structuredClone(value)
+}
+
+function isPrimaryDb(db) {
+  if (!isDbOpen() || db !== getDb()) return false
+  const dbId = db?.[DB_INSTANCE_ID] || null
+  if (dbId && lastPrimaryDbId && dbId !== lastPrimaryDbId) {
+    getCacheRuntime()
+      .entity.invalidateSettings()
+      .catch(() => {})
+  }
+  if (dbId) lastPrimaryDbId = dbId
+  return true
+}
 
 export class SettingsRepo {
   constructor(db = getDb()) {
@@ -17,18 +37,33 @@ export class SettingsRepo {
     this._all = db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key')
   }
 
-  get(key, fallback = null) {
+  _readParsedEntry(key) {
     const row = this._get.get(key)
-    if (!row) return fallback
+    if (!row) return { found: false, value: null }
     try {
-      return JSON.parse(row.value)
+      return { found: true, value: JSON.parse(row.value) }
     } catch {
-      return fallback
+      return { found: false, value: null }
     }
+  }
+
+  get(key, fallback = null) {
+    if (key != null && key !== '' && isPrimaryDb(this.db)) {
+      const entry = getCacheRuntime().entity.getSettingSync(String(key), () => this._readParsedEntry(key))
+      if (!entry || !entry.found) return fallback
+      return cloneSettingValue(entry.value)
+    }
+    const entry = this._readParsedEntry(key)
+    return entry.found ? entry.value : fallback
   }
 
   set(key, value) {
     this._set.run(key, JSON.stringify(value), new Date().toISOString())
+    if (isPrimaryDb(this.db)) {
+      getCacheRuntime()
+        .entity.invalidateSettings()
+        .catch(() => {})
+    }
     return value
   }
 
@@ -38,6 +73,11 @@ export class SettingsRepo {
 
   remove(key) {
     this._del.run(key)
+    if (isPrimaryDb(this.db)) {
+      getCacheRuntime()
+        .entity.invalidateSettings()
+        .catch(() => {})
+    }
   }
 
   all() {

@@ -457,13 +457,13 @@ export function createHandleAgentSessions(deps = {}) {
 
     const managedKey = req.apiKeyRecord || null
     if (managedKey) {
-      const gate = await acquireManagedKey(managedKey)
-      if (!gate.ok) {
+      const keyGate = await acquireManagedKey(managedKey)
+      if (!keyGate.ok) {
         stats.errors++
-        logBag.error_code = gate.code
-        logBag.error_message = gate.message
+        logBag.error_code = keyGate.code
+        logBag.error_message = keyGate.message
         logBag.final_state = 'rejected'
-        const err = makeApiKeyGateError(gate)
+        const err = makeApiKeyGateError(keyGate)
         if (err.headers) {
           for (const [k, v] of Object.entries(err.headers)) {
             if (v != null) res.setHeader?.(k, v)
@@ -476,7 +476,12 @@ export function createHandleAgentSessions(deps = {}) {
     const clientAbort = bindClientAbort(req, res)
     let activeLeaseId = null
     let leaseCommitted = false
+    let commitLeasePromise = null
     const releaseActiveLeaseNow = async (payload) => {
+      if (commitLeasePromise) {
+        await commitLeasePromise.catch(() => {})
+        commitLeasePromise = null
+      }
       const lid = activeLeaseId
       activeLeaseId = null
       if (!lid) return
@@ -611,9 +616,9 @@ export function createHandleAgentSessions(deps = {}) {
           maxRequestBytes: inboundBodyLimit(routing, cfg?.limits?.max_body_bytes),
           admitCragInference,
           onHeaders: (status, upstreamHeaders) => {
-            if (!leaseCommitted && activeLeaseId) {
+            if (!leaseCommitted && activeLeaseId && (status || 200) < 400) {
               leaseCommitted = true
-              rt.commitLease?.(activeLeaseId).catch(() => {})
+              commitLeasePromise = Promise.resolve(rt.commitLease?.(activeLeaseId)).catch(() => {})
             }
             if (streamingHeadersSent || responseClosed(res)) return
             streamingHeadersSent = true

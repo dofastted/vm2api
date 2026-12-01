@@ -450,6 +450,7 @@ function ContainerLogs({ base, id }: { base: string; id: string }) {
         `${base}/containers/${encodeURIComponent(id)}/logs?tail=300`
       ),
     refetchInterval: 5000,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: false,
   })

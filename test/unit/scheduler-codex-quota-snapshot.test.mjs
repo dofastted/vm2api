@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { OPENAI_QUOTA_DEFAULTS } from '../../src/lib/pool/openai-quota-policy.mjs'
+import { readVmTempPark } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 function makeRuntime(overrides = {}) {
@@ -198,4 +199,52 @@ test('SchedulerRuntime overlays byCodexRuntimeByVmId snapshot and enqueueCodexVm
   assert.equal(pushed.schedulable, false)
   assert.equal(enqueued.length, 1)
   assert.equal(enqueued[0].temp_unschedulable_until_ms, now + 60_000)
+})
+
+test('scheduler-runtime uses readVmTempPark SSOT on legacy skewed expired top-level + active claude park (m1)', () => {
+  const now = Date.now()
+  const activeClaudeUntil = now + 180_000
+  const skewedVm = {
+    id: 'claude-skewed',
+    platform: 'claude',
+    status: 'running',
+    schedulable: true,
+    temp_unschedulable_until: now - 60_000,
+    temp_unschedulable_reason: 'quota_5h',
+    claude: {
+      has_access: true,
+      has_refresh: true,
+      temp_unschedulable_until: activeClaudeUntil,
+      temp_unschedulable_reason: 'authentication_failed_after_refresh',
+    },
+  }
+  const ssot = readVmTempPark(skewedVm, { now })
+  assert.deepEqual(ssot, {
+    until: activeClaudeUntil,
+    reason: 'authentication_failed_after_refresh',
+    active: true,
+  })
+
+  const { runtime } = makeRuntime({ vms: [skewedVm] })
+  const snap = runtime.buildConfigSnapshot()
+  const nodeCfg = snap.nodes.find((n) => n.node_id === 'claude-skewed')
+  assert.ok(nodeCfg)
+  assert.equal(nodeCfg.temp_unschedulable_until_ms, activeClaudeUntil)
+  assert.equal(nodeCfg.temp_unschedulable_reason, 'authentication_failed_after_refresh')
+
+  const update = runtime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:claude-skewed')
+  assert.ok(update)
+  assert.equal(update.schedulable, false)
+  assert.equal(update.unschedulable_reason, 'authentication_failed_after_refresh')
+  assert.equal(update.temp_unschedulable_until_ms, activeClaudeUntil)
+  assert.equal(update.temp_unschedulable_reason, 'authentication_failed_after_refresh')
+
+  // Once both mirrors expire, telemetry still emits explicit 0 / null for Rust double_option clear semantics
+  const afterExpiry = runtime
+    .buildTelemetryBatch({ now: activeClaudeUntil + 1_000 })
+    .find((u) => u.node_key === 'claude_vm:claude-skewed')
+  assert.ok(afterExpiry)
+  assert.equal(afterExpiry.schedulable, true)
+  assert.equal(afterExpiry.temp_unschedulable_until_ms, 0)
+  assert.equal(afterExpiry.temp_unschedulable_reason, null)
 })

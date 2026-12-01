@@ -13,7 +13,7 @@ function renderPanel(data?: { total: number; sessions: unknown[] }) {
     defaultOptions: { queries: { retry: false } },
   })
   if (data) {
-    client.setQueryData(['panel', 'usage-logs-active-sessions', 5, 12], data)
+    client.setQueryData(['panel', 'usage-logs', 'active-sessions'], data)
   }
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>

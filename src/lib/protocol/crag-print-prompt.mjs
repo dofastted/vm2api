@@ -737,7 +737,7 @@ export function prepareCragPrintBody(
         if (cleanedZeroSystem === undefined) delete out.system
         else out.system = cleanedZeroSystem
         out.crag_persona_preset = 'zero'
-        out.crag_prompt_version = CLI_IDENTITY
+        out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
         attachPromptSpec(spec)
         return out
       }
@@ -756,7 +756,7 @@ export function prepareCragPrintBody(
         }
         // CRAG 3.1.26+ runtime requires zero persona so the official template is not prepended.
         out.crag_persona_preset = 'zero'
-        out.crag_prompt_version = CLI_IDENTITY
+        out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
         attachPromptSpec({ ...spec, custom_blocks: toSpecCustomBlocks('replace', normalizedBlocks) })
         return out
       }
@@ -898,7 +898,7 @@ export function prepareCragPrintBody(
       if (cleanedZeroSystem === undefined) delete out.system
       else out.system = cleanedZeroSystem
       out.crag_persona_preset = 'zero'
-      out.crag_prompt_version = CLI_IDENTITY
+      out.crag_prompt_version = spec?.identity?.text || CLI_IDENTITY
       attachPromptSpec(spec)
       return out
     }

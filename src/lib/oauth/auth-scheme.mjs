@@ -5,7 +5,7 @@
  * Defaults: OAuth / official setup-token → Bearer (Claude Console accepts
  * sk-ant-oat01-… this way). Console API key → x-api-key.
  */
-import { credentialModeOfVm, normalizeCredentialMode } from './credential-mode.mjs'
+import { normalizeCredentialMode } from './credential-mode.mjs'
 
 export const AUTH_SCHEME_X_API_KEY = 'x_api_key'
 export const AUTH_SCHEME_BEARER = 'authorization_bearer'
@@ -40,11 +40,4 @@ export function resolveAuthScheme({ mode, auth_scheme, authScheme, extra } = {})
     auth_scheme || authScheme || extra?.anthropic_apikey_auth_scheme || extra?.auth_scheme,
   )
   return explicit || defaultAuthScheme(mode)
-}
-
-export function authSchemeOfVm(vm = {}) {
-  return resolveAuthScheme({
-    mode: credentialModeOfVm(vm),
-    auth_scheme: vm.auth_scheme || vm.claude?.auth_scheme,
-  })
 }

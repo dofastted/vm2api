@@ -304,6 +304,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             model_gated_node_keys: vec![],
             skip_session_gate: false,
             session_affinity_first: true,
+            continuing_node_keys: vec![],
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();

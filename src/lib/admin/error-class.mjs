@@ -3,7 +3,7 @@
  * Derived from status / error_code / message so historical rows classify without a migration.
  */
 
-import { isThirdPartyClientMessage, isUnanswerablePromptMessage } from '../core/errors.mjs'
+import { isThirdPartyClientMessage, isUsagePolicyErrorMessage } from '../core/errors.mjs'
 
 export const ERROR_CLASSES = {
   auth: { id: 'auth', owner: 'client', label: '认证' },
@@ -65,6 +65,7 @@ const CODE_MAP = {
   pool_overload_cooldown: 'overloaded',
   pool_rate_limited: 'rate_limit',
   fable_requires_max: 'rate_limit',
+  daily_session_limit: 'rate_limit',
   user_concurrency_limit: 'quota',
   account_pool_exhausted: 'unavailable',
   api_pool_exhausted: 'unavailable',
@@ -180,6 +181,7 @@ export const SLA_OK_ERROR_CODES = new Set([
   'quota_5h_safety',
   'quota_7d_safety',
   'quota_guard_request_too_large',
+  'daily_session_limit',
   'api_key_quota_exhausted',
   'concurrency_limit',
   'api_key_concurrency_limit',
@@ -331,7 +333,7 @@ export function classifyRequestError(row = {}) {
     if (
       id !== 'auth' &&
       id !== 'credential' &&
-      isUnanswerablePromptMessage(row?.error_message) &&
+      isUsagePolicyErrorMessage(row?.error_message) &&
       !isOauthCredentialFailure(row, text, code)
     ) {
       id = 'refusal'

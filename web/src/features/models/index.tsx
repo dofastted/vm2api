@@ -221,6 +221,13 @@ export function ModelsPage() {
           effort === 'max'
             ? effort
             : ''
+        if (catalogPlatform === 'google') {
+          rec.params.default_effort_pinned = true
+        }
+        return
+      }
+      if (key === 'default_effort_pinned') {
+        rec.params.default_effort_pinned = Boolean(value)
         return
       }
       rec.params[key] = Number(value) || 0
@@ -308,7 +315,7 @@ export function ModelsPage() {
     ? 'Claude 号池。同一会话只占一个 VM session 窗口，不和 GPT 混调度。'
     : openaiPool
       ? 'GPT 号池。粘性独立，不占用 Claude 原生 session 槽。'
-      : 'Gemini 号池。此处配置的模型仅供 Gemini 系列模型与 Gemini 系列槽位使用；请求未携带思考等级时默认补齐缺省值（默认 medium）。'
+      : 'Gemini 号池。Google 模型已统一抽象为基础模型，按 Anthropic 同款支持思考等级参数与能力加载；请求未携带思考等级时默认补齐 low 或该模型最低可用档（仅供 Gemini 系列槽位使用）。'
 
   return (
     <PageHeader

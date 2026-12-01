@@ -36,7 +36,7 @@ import {
 import { StatusMark } from '@/components/status-mark'
 import { keyStatusTone, maskApiKeyItem } from '@/features/keys/key-format'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
-import { SCHEDULER_POOLS_KEY } from './queries'
+import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
 function keyAllowedPoolIds(item: ApiKeyItem): string[] {
   const set = new Set<string>(item.allowed_pool_ids || [])
@@ -114,7 +114,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
     await Promise.all([
       qc.invalidateQueries({ queryKey: apiKeysQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
-      qc.invalidateQueries({ queryKey: ['panel', 'scheduler-pools', pool.id] }),
+      qc.invalidateQueries({ queryKey: schedulerPoolDetailKey(pool.id) }),
     ])
   }
 

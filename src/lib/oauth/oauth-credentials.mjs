@@ -1148,7 +1148,7 @@ export function persistOauthToVm(
   vm.claude.refresh_error = null
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
-  clearClaudeAuthCooldown(vm.claude)
+  clearClaudeAuthCooldown(vm)
   restoreScheduleAfterLiveCredential(vm, { operatorImport })
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
@@ -1159,28 +1159,137 @@ export function isQuotaParkReason(reason) {
   return /^quota_\d+[mhd]|account_quota_exhausted|^rate_limited$/i.test(String(reason || ''))
 }
 
-function clearClaudeAuthCooldown(claude = {}) {
-  delete claude.temp_unschedulable_until
-  delete claude.temp_unschedulable_reason
-  delete claude.oauth_401_generation
-  return claude
+function parseTempParkUntilMs(raw) {
+  if (raw == null || raw === '') return 0
+  const n = Number(raw)
+  if (Number.isFinite(n) && n > 0) return Math.floor(n)
+  if (typeof raw === 'string') {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
+  }
+  return 0
+}
+
+/**
+ * SSOT reader for temporary unschedulable / cooldown park fields on a VM record or summary.
+ * Prefers an active future deadline over an expired/stale mirror so legacy skewed records
+ * never mask a live park.
+ */
+export function readVmTempPark(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return { until: null, reason: null, active: false }
+  const claudeUntil = parseTempParkUntilMs(vm.claude?.temp_unschedulable_until)
+  const topUntil = parseTempParkUntilMs(vm.temp_unschedulable_until)
+  const claudeReason = String(vm.claude?.temp_unschedulable_reason || '').trim() || null
+  const topReason = String(vm.temp_unschedulable_reason || '').trim() || null
+
+  let until = 0
+  let reason = null
+  if (claudeUntil > now && topUntil > now) {
+    if (claudeUntil >= topUntil) {
+      until = claudeUntil
+      reason = claudeReason || topReason
+    } else {
+      until = topUntil
+      reason = topReason || claudeReason
+    }
+  } else if (claudeUntil > now) {
+    until = claudeUntil
+    reason = claudeReason || topReason
+  } else if (topUntil > now) {
+    until = topUntil
+    reason = topReason || claudeReason
+  } else {
+    until = claudeUntil || topUntil
+    reason = claudeReason || topReason
+  }
+  return {
+    until: until > 0 ? until : null,
+    reason,
+    active: until > now,
+  }
+}
+
+/**
+ * SSOT writer for temporary unschedulable / cooldown park fields.
+ * Always keeps `vm.claude.temp_unschedulable_*` and top-level `vm.temp_unschedulable_*`
+ * identical, and deletes both `until` fields whenever `until <= now`.
+ */
+export function setVmTempPark(vm, { until = null, reason = null, now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  vm.claude = { ...(vm.claude || {}) }
+  const untilMs = parseTempParkUntilMs(until)
+  if (untilMs > now) {
+    vm.claude.temp_unschedulable_until = untilMs
+    vm.temp_unschedulable_until = untilMs
+  } else {
+    delete vm.claude.temp_unschedulable_until
+    delete vm.temp_unschedulable_until
+  }
+  const why = reason != null ? String(reason).trim() : ''
+  if (why) {
+    vm.claude.temp_unschedulable_reason = why
+    vm.temp_unschedulable_reason = why
+  } else {
+    delete vm.claude.temp_unschedulable_reason
+    delete vm.temp_unschedulable_reason
+  }
+  return vm
+}
+
+/** SSOT clearer for temporary unschedulable / cooldown park fields across both mirrors. */
+export function clearVmTempPark(vm, { clearGeneration = false } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  if (vm.claude && typeof vm.claude === 'object') {
+    vm.claude = { ...vm.claude }
+    delete vm.claude.temp_unschedulable_until
+    delete vm.claude.temp_unschedulable_reason
+    if (clearGeneration) delete vm.claude.oauth_401_generation
+  }
+  delete vm.temp_unschedulable_until
+  delete vm.temp_unschedulable_reason
+  return vm
+}
+
+function findPreservedQuotaPark(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return null
+  const topUntil = parseTempParkUntilMs(vm.temp_unschedulable_until)
+  const claudeUntil = parseTempParkUntilMs(vm.claude?.temp_unschedulable_until)
+  const topReason = String(vm.temp_unschedulable_reason || '').trim() || null
+  const claudeReason = String(vm.claude?.temp_unschedulable_reason || '').trim() || null
+
+  const topIsQuota = isQuotaParkReason(topReason) && (topUntil > now || topUntil === 0)
+  const claudeIsQuota = isQuotaParkReason(claudeReason) && (claudeUntil > now || claudeUntil === 0)
+  if (topIsQuota && claudeIsQuota) {
+    return topUntil >= claudeUntil
+      ? { until: topUntil || null, reason: topReason }
+      : { until: claudeUntil || null, reason: claudeReason }
+  }
+  if (topIsQuota) return { until: topUntil || null, reason: topReason }
+  if (claudeIsQuota) return { until: claudeUntil || null, reason: claudeReason }
+  return null
+}
+
+function clearClaudeAuthCooldown(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  const preservedQuota = findPreservedQuotaPark(vm, { now })
+  if (preservedQuota) {
+    setVmTempPark(vm, { until: preservedQuota.until, reason: preservedQuota.reason, now })
+    if (vm.claude && typeof vm.claude === 'object') {
+      vm.claude = { ...vm.claude }
+      delete vm.claude.oauth_401_generation
+    }
+    return vm
+  }
+  return clearVmTempPark(vm, { clearGeneration: true })
 }
 
 /** Quota / 429 / account cooldown: same temp_unschedulable_* store as auth park. */
 export function markVmRestriction(vmPath, { until, reason } = {}) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  vm.claude = { ...(vm.claude || {}) }
-  const untilMs = Number(until) || 0
-  if (untilMs > Date.now()) {
-    vm.claude.temp_unschedulable_until = untilMs
-    vm.temp_unschedulable_until = untilMs
-  }
-  const why = reason || 'restricted'
-  vm.claude.temp_unschedulable_reason = why
-  vm.temp_unschedulable_reason = why
+  setVmTempPark(vm, { until, reason: reason || 'restricted' })
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
@@ -1188,15 +1297,11 @@ export function markVmRestriction(vmPath, { until, reason } = {}) {
 export function clearVmQuotaRestriction(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  const reason = vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
-  if (!isQuotaParkReason(reason)) return vm
-  vm.claude = { ...(vm.claude || {}) }
-  delete vm.claude.temp_unschedulable_until
-  delete vm.claude.temp_unschedulable_reason
-  delete vm.temp_unschedulable_until
-  delete vm.temp_unschedulable_reason
+  const park = readVmTempPark(vm)
+  if (!isQuotaParkReason(park.reason)) return vm
+  clearVmTempPark(vm)
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
@@ -1217,19 +1322,15 @@ function isRecoverableCooldownReason(reason) {
 export function clearRecoverableVmCooldown(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  const reason = vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
-  if (!isRecoverableCooldownReason(reason)) return vm
-  vm.claude = { ...(vm.claude || {}) }
-  delete vm.claude.temp_unschedulable_until
-  delete vm.claude.temp_unschedulable_reason
-  delete vm.temp_unschedulable_until
-  delete vm.temp_unschedulable_reason
+  const park = readVmTempPark(vm)
+  if (!isRecoverableCooldownReason(park.reason)) return vm
+  clearVmTempPark(vm)
   if (vm.codex?.extra?.codex_limited_until) {
     vm.codex = { ...vm.codex, extra: { ...vm.codex.extra } }
     delete vm.codex.extra.codex_limited_until
   }
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
@@ -1241,9 +1342,7 @@ export function markVmAuthCooldown(
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
-  const untilMs = Number(until) || 0
-  if (untilMs > Date.now()) vm.claude.temp_unschedulable_until = untilMs
-  vm.claude.temp_unschedulable_reason = reason || 'authentication_failed_after_refresh'
+  setVmTempPark(vm, { until, reason: reason || 'authentication_failed_after_refresh' })
   if (generation != null && generation !== '') vm.claude.oauth_401_generation = generation
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
@@ -1254,13 +1353,23 @@ export function markVmAuthCooldown(
 export function clearVmAuthCooldown(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  if (!vm.claude) return vm
-  if (isQuotaParkReason(vm.claude.temp_unschedulable_reason || vm.temp_unschedulable_reason)) return vm
+  const park = readVmTempPark(vm)
+  const hasSkewedAuthPark =
+    (vm.claude?.temp_unschedulable_reason && !isQuotaParkReason(vm.claude.temp_unschedulable_reason)) ||
+    (vm.temp_unschedulable_reason && !isQuotaParkReason(vm.temp_unschedulable_reason)) ||
+    Boolean(vm.claude?.oauth_401_generation)
+  if (isQuotaParkReason(park.reason) && !hasSkewedAuthPark) return vm
   const had =
-    vm.claude.temp_unschedulable_until || vm.claude.temp_unschedulable_reason || vm.claude.oauth_401_generation
+    park.until ||
+    park.reason ||
+    vm.claude?.temp_unschedulable_until ||
+    vm.claude?.temp_unschedulable_reason ||
+    vm.temp_unschedulable_until ||
+    vm.temp_unschedulable_reason ||
+    vm.claude?.oauth_401_generation
   if (!had) return vm
-  vm.claude = stripCredentialSecrets({ ...vm.claude })
-  clearClaudeAuthCooldown(vm.claude)
+  if (vm.claude && typeof vm.claude === 'object') vm.claude = stripCredentialSecrets({ ...vm.claude })
+  clearClaudeAuthCooldown(vm)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
