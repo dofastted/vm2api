@@ -569,6 +569,13 @@ function mergeStreamProviderResult(previous, next) {
   return merged
 }
 
+function providerModelFromResult(result) {
+  for (const value of [result?.model, result?.reported_model, result?.model_version]) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return null
+}
+
 function assertStreamCompleted({ protocolEnded, protocolInvalid = false, providerResult, localStop, timing, usage }) {
   if (
     !protocolInvalid &&
@@ -930,6 +937,8 @@ async function consumePassthroughStreamResponse(
       ? headerProviderResult.response_id.trim()
       : null
   let reportedModel = null
+  // Formatted protocol frames echo the requested model even for local tool drains.
+  let providerModelVersion = providerModelFromResult(headerProviderResult)
   let stopReason = 'stop'
   let finishReason = ''
   let sawFinish = false
@@ -1179,6 +1188,7 @@ async function consumePassthroughStreamResponse(
       const parsed = parseNativePayload(dataText)
       if (!parsed) return
       providerResult = mergeStreamProviderResult(providerResult, parsed)
+      providerModelVersion = providerModelFromResult(parsed) || providerModelVersion
       if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
         providerResponseId = parsed.response_id.trim()
       }
@@ -2219,7 +2229,10 @@ async function consumePassthroughStreamResponse(
       }
     }
     if (typeof chunk.responseId === 'string' && chunk.responseId) geminiResponseId = chunk.responseId
-    if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) reportedModel = chunk.modelVersion.trim()
+    if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) {
+      reportedModel = chunk.modelVersion.trim()
+      providerModelVersion = reportedModel
+    }
     const rawUsage = chunk.usageMetadata ?? chunk.usage_metadata
     if (rawUsage && typeof rawUsage === 'object') {
       sawGeminiUsage = true
@@ -2843,6 +2856,7 @@ async function consumePassthroughStreamResponse(
     ...(wireProtocol === 'openai-responses' || providerResponseId ? { responseId: finalResponsesId } : {}),
     model: reportedModel || model,
     reportedModel,
+    providerModelVersion,
     text: collectedText,
     thinking: hideThinking ? '' : collectedThinking,
     toolCalls,
@@ -2998,6 +3012,7 @@ async function consumeStreamResponse(
   }
   const result = collector.result()
   const effectiveProviderResult = streamProviderResult
+  result.providerModelVersion = result.reportedModel || providerModelFromResult(effectiveProviderResult)
   if (effectiveProviderResult && !result.meta) {
     result.meta = {
       conversationId:
@@ -4871,7 +4886,7 @@ export function createGeminiScheduler({
               Array.isArray(collected.toolCalls) &&
               collected.toolCalls.length > 0 &&
               totalUsedTokens === 0 &&
-              !reportedModel
+              !collected.providerModelVersion
             const effectiveParentRequestId = isLocalToolDrain
               ? continuationBinding.parentRequestId || null
               : requestId || null
