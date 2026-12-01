@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.007 — 2026-12-01 · Gemini 原生 Responses 流：空的结束帧用已转发的正文补齐，客户端不再把回复清成空串
+
+- **`response.content_part.done` / `response.output_item.done` 带空文本时，用网关已转发的文字补齐（#2400，Refs #2392；作者 dofastted，我实现；署名 @25373025863）**：
+  - **问题**（报告者在 v1.4.317 + CRAGGemini 0.5.8 上遇到，并用 v1.5.003 / v1.5.004 的官方源码离线回放；我在 `origin/dev` 上用用例复现）：Gemini 原生 Responses 直通流里，上游先发了 `response.output_text.delta` 正文，随后的 `response.content_part.done` 没有 `part`、`response.output_item.done` 的 `item.content` 是 `[]`，完整正文只在 `response.completed.response.output` 里。网关原样转发；DSH 使用的 pi-ai 在 `output_item.done` 用 `item.content` 覆盖已累计的文字，最终回复变成空串，而 HTTP 200、工具调用、`final_state` 都正常，丢正文没有任何信号。
+  - **改动**（读自合并后的 `src/lib/gemini/scheduler.mjs`）：`openai-responses` 分支按 `(output_index, content_index)` 记录实际转发出去的可见文字（取本地裁剪之后的 delta，`output_text.done` 的非空文本则以它为准）。`content_part.done` 缺 `part`、或 `part` 是文本类型但文字为空、且该位置已有转发文字时，补成 `{type:'output_text', text, annotations:[]}`；`output_item.done` 的 message 在对应位置缺失或文字为空时，用该 `output_index` 自己的文字补齐 `content`。
+  - **没有改**：上游给了非空文字的 done 帧一律原样转发（不被流式拼出的文字覆盖，有用例）；没有已转发文字的位置不伪造；工具 / 拒绝 / 思考 / 错误 / incomplete 终态原语义不变；不插入缺失的 `response.output_text.done`；不为断流伪造 `response.completed`；`response.completed` 的处理不变；本地输出上限的裁剪不受影响（补进去的是裁剪后实际发出的文字，有用例）。
+  - **验证**：Node 22 容器 + 真实 `kin-scheduler`：`gemini-native-tool-contract` 155/155（新增 5 个用例，并入既有文件）；`npm run test:ci` 13 个文件 239/239；48 个相关测试文件整批 703 个用例，失败的 9 个文件里 `bench-20k` 在 `dev` 基线同样失败，另 8 个缺 `python3`（本机重跑通过）。换回合并前源码后 5 个新用例里 3 个变红；六处手破（两处补全各自关掉、记录未裁剪文字、去掉按 `output_index` 隔离、两处覆盖上游非空文字）各被拦下。
+  - **已知边界**：
+    - 我没有核对 CRAGGemini 载荷本身是否会生成这种畸形帧（报告者也没有在 0.5.11 上验证）；这个改动是网关侧的兜底，不改变载荷。
+    - 非流式 Responses 路径不在这次改动里；`refusal` 等非文本 part 的 done 帧不改写，这一条没有专门用例。
+    - 没有真实 pi-ai / DSH 回放（报告者已做并在 issue 里贴了结果），没有真机 Gemini 推理验证，没有 `ph24`。
+- 部署说明：仅控制面（Node）源码与测试变更；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.006 — 2026-12-01 · 默认钉选 CRAGGemini 0.6.1；会话准入 / Key 并发失败在错误日志里归为平台侧
 
 这一版包含两个合并：#2396 在我动手验收之前已由另一个会话合入 `dev`（所以这一版是 2 合 1，没能拆成一个功能一个 release），我是合入后做的独立核对。
