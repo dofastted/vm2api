@@ -4048,13 +4048,32 @@ export class SchedulerRuntime {
       this.#dailySessionLeases.delete(id)
       if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
     }
+    let commitRes
     try {
-      return await this.#client.commit(id, opts)
-    } finally {
-      if (entry) {
+      commitRes = await this.#client.commit(id, opts)
+    } catch (err) {
+      if (entry && (entry.tracked || entry.reserved)) {
         const dailyGate = this.#resolveDailySessionGate()
-        if (dailyGate && entry.shouldTrack) {
+        if (dailyGate) {
           const now = Date.now()
+          try {
+            const rel =
+              typeof dailyGate.releaseReservationAsync === 'function'
+                ? await dailyGate.releaseReservationAsync(id, now)
+                : dailyGate.releaseReservation(id, now)
+            if (rel?.uncapped) {
+              this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
+            }
+          } catch {}
+        }
+      }
+      throw err
+    }
+    if (entry) {
+      const dailyGate = this.#resolveDailySessionGate()
+      if (dailyGate && entry.shouldTrack) {
+        const now = Date.now()
+        try {
           const committed =
             typeof dailyGate.commitReservationAsync === 'function'
               ? await dailyGate.commitReservationAsync(id, {
@@ -4070,9 +4089,10 @@ export class SchedulerRuntime {
           if (committed?.newlyCapped) {
             this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, true, now)
           }
-        }
+        } catch {}
       }
     }
+    return commitRes
   }
 
   async releaseLease(leaseIdOrPayload, outcomeOrPayload = {}, maybeOpts = {}) {

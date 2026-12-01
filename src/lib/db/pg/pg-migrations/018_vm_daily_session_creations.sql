@@ -1,7 +1,7 @@
--- 015_vm_daily_session_creations.sql
+-- 018_vm_daily_session_creations.sql
 -- Persistent per-account daily new session creation ledger and shared in-flight
 -- reservation lease table for daily session creation gate.
--- Mirrors SQLite migration 076_vm_daily_session_creations.sql.
+-- Mirrors SQLite migration 077_vm_daily_session_creations.sql.
 
 CREATE TABLE IF NOT EXISTS vm_daily_session_creations (
   platform TEXT NOT NULL,
