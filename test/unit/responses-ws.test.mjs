@@ -10,6 +10,7 @@ import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
@@ -229,6 +230,11 @@ async function listenWithHandleProtocol(
     codexOps,
     requestLog,
     apiKeyStore,
+    stickyRouter = {
+      extractPoolKey: () => 'ws-real',
+      collectPoolKeys: () => ['ws-real'],
+      resolve: () => null,
+    },
     routing = {
       websocket: { enabled: true },
       pool: { fallback_wait_timeout_ms: 3000 },
@@ -282,11 +288,7 @@ async function listenWithHandleProtocol(
       paths: { data: root, project: root },
     },
     requestLog,
-    stickyRouter: {
-      extractPoolKey: () => 'ws-real',
-      collectPoolKeys: () => ['ws-real'],
-      resolve: () => null,
-    },
+    stickyRouter,
     accountQuota: { sessions: null, ingestHeaders: () => {} },
     apiKeyStore,
     apiScheduler: {},
@@ -1611,5 +1613,376 @@ test('responses-ws pre-dispatch resolves zeroInject via pool SSOT and unified gl
     ])
   } finally {
     await live.close()
+  }
+})
+
+test('createSseJsonBridge retains streamed output_item.done items when terminal output is empty', () => {
+  const bridge = createSseJsonBridge()
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] }
+  const fnCall = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_fc_1',
+    name: 'lookup',
+    arguments: '{"q":"ok"}',
+    status: 'completed',
+  }
+  const customCall = {
+    type: 'custom_tool_call',
+    id: 'ctc_1',
+    call_id: 'call_ctc_1',
+    name: 'exec',
+    input: 'pwd',
+    status: 'completed',
+  }
+  const msg = {
+    type: 'message',
+    id: 'msg_1',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'done' }],
+  }
+
+  // Feed out-of-order output_index and an unfinished output_item.added stub;
+  // terminal response.completed carries output: [] (upstream WS behavior).
+  bridge.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_empty_term', output: [] } })}\n\n`,
+  )
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.output_item.added',
+      output_index: 3,
+      item: { type: 'message', id: 'msg_stub', role: 'assistant', status: 'in_progress', content: [] },
+    })}\n\n`,
+  )
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 2, item: customCall })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: reasoning })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 1, item: fnCall })}\n\n`)
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.completed',
+      response: { id: 'resp_empty_term', status: 'completed', output: [] },
+    })}\n\n`,
+  )
+  bridge.finish()
+
+  const snap = bridge.snapshot()
+  assert.equal(bridge.terminal, 'completed')
+  assert.equal(snap.id, 'resp_empty_term')
+  assert.deepEqual(snap.output, [reasoning, fnCall, customCall])
+
+  // Interrupted response.incomplete with empty output also retains streamed done items.
+  const interrupted = createSseJsonBridge()
+  interrupted.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_int_empty', output: [] } })}\n\n`,
+  )
+  interrupted.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: msg })}\n\n`)
+  interrupted.push(
+    `data: ${JSON.stringify({
+      type: 'response.incomplete',
+      response: {
+        id: 'resp_int_empty',
+        status: 'incomplete',
+        incomplete_details: { reason: 'interrupted' },
+        output: [],
+      },
+    })}\n\n`,
+  )
+  interrupted.finish()
+  assert.equal(interrupted.terminal, 'incomplete')
+  assert.deepEqual(interrupted.snapshot().output, [msg])
+})
+
+test('previous_response_id replay preserves streamed tool calls when response.completed output is empty', async () => {
+  const hops = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      hops.push(body)
+      const turn = hops.length
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (turn === 1) {
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_tc_1', output: [] } })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              type: 'function_call',
+              id: 'fc_1',
+              call_id: 'call_fn_1',
+              name: 'read_file',
+              arguments: '{"path":"a.txt"}',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 1,
+            item: {
+              type: 'custom_tool_call',
+              id: 'ctc_1',
+              call_id: 'call_custom_1',
+              name: 'exec',
+              input: 'ls',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: { id: 'resp_tc_1', status: 'completed', output: [] },
+          })}\n\n`,
+        )
+        res.end()
+        return
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_tc_2',
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'run tools' }))
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_tc_1',
+        input: [
+          { type: 'function_call_output', call_id: 'call_fn_1', output: 'hello' },
+          { type: 'custom_tool_call_output', call_id: 'call_custom_1', output: 'world' },
+        ],
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_2')
+
+    assert.equal(hops.length, 2)
+    assert.equal(hops[1].previous_response_id, undefined)
+    assert.deepEqual(
+      hops[1].input.map((item) => ({ type: item.type, call_id: item.call_id || null })),
+      [
+        { type: 'message', call_id: null },
+        { type: 'function_call', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call', call_id: 'call_custom_1' },
+        { type: 'function_call_output', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call_output', call_id: 'call_custom_1' },
+      ],
+    )
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('multiplexed WS frame prompt_cache_key isolates mismatched handshake session headers across follow-ups', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      const n = seen.length + 1
+      seen.push({ headers: { ...req.headers }, body })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_iso_${n}`,
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `r${n}` }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-upgrade-a',
+      'x-session-id': 'sess-upgrade-a',
+      'x-codex-turn-state': 'turn-state-a',
+      'x-codex-turn-metadata': '{"session_id":"sess-upgrade-a"}',
+      'x-codex-parent-thread-id': 'parent-a',
+      'x-client-request-id': 'creq-upgrade',
+      'user-agent': 'Codex Desktop/test',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    // 1. Frame with different prompt_cache_key strips mismatched upgrade session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-frame-b',
+        input: 'hello b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_1')
+
+    // 2. Follow-up via previous_response_id without repeating prompt_cache_key retains sess-frame-b isolation.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_iso_1',
+        input: 'follow-up b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_2')
+
+    // 3. Frame with matching prompt_cache_key keeps handshake session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-upgrade-a',
+        input: 'hello a',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_3')
+
+    // 4. Frame with no body session key keeps handshake headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        input: 'hello default',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_4')
+
+    for (const item of seen) assert.equal(item.headers['x-client-request-id'], undefined)
+    for (const idx of [0, 1]) {
+      assert.equal(seen[idx].headers.session_id, undefined)
+      assert.equal(seen[idx].headers['x-session-id'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-state'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-metadata'], undefined)
+      assert.equal(seen[idx].headers['x-codex-parent-thread-id'], undefined)
+      assert.equal(seen[idx].headers['user-agent'], 'Codex Desktop/test')
+      assert.equal(seen[idx].body.prompt_cache_key, 'sess-frame-b')
+    }
+    for (const idx of [2, 3]) {
+      assert.equal(seen[idx].headers.session_id, 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-session-id'], 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-codex-turn-state'], 'turn-state-a')
+    }
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-pool-iso-'))
+  writeGptVm(root, 'vm-gpt-a')
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  const outboundCalls = []
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: 'ws-iso', t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ body, envelope, onEvent }) => {
+        const idx = outboundCalls.length + 1
+        outboundCalls.push({
+          promptCacheKey: body?.prompt_cache_key,
+          outboundSessionId: envelope?.session?.session_id,
+          headerSessionId: envelope?.headers?.['session-id'],
+        })
+        await onEvent(`data: {"type":"response.created","response":{"id":"resp_pool_${idx}","output":[]}}\n\n`)
+        await onEvent(
+          `data: {"type":"response.completed","response":{"id":"resp_pool_${idx}","status":"completed","output":[]}}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-pool-owner',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-1',
+        input: 'turn 1 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-2',
+        input: 'turn 1 conv 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_2')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_pool_1',
+        input: 'turn 2 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_3')
+
+    assert.equal(outboundCalls.length, 3)
+    assert.ok(outboundCalls[0].outboundSessionId)
+    assert.ok(outboundCalls[1].outboundSessionId)
+    assert.notEqual(outboundCalls[0].outboundSessionId, outboundCalls[1].outboundSessionId)
+    assert.equal(outboundCalls[2].outboundSessionId, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[0].promptCacheKey, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[1].promptCacheKey, outboundCalls[1].outboundSessionId)
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
