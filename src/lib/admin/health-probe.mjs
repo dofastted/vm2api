@@ -10,7 +10,8 @@
  */
 import crypto from 'node:crypto'
 import { verifyDirectClaudeCodeHeaders, verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
-import { vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { mergeVmRuntime, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { slotAllowsModel } from '../pool/slot-model-gate.mjs'
@@ -1047,32 +1048,35 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
 }
 
 const HARD_UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
+const AUTH_PARK_REASON_RE = /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i
 
 function isHealthProbeTarget(vm, now = Date.now()) {
   if (!vm) return false
-  if (vm.schedulable === false) return false
-  const status = String(vm.status || '').toLowerCase()
+  const effective = mergeVmRuntime(vm)
+  if (effective.schedulable === false) return false
+  const status = String(effective.status || '').toLowerCase()
   if (HARD_UNAVAILABLE.has(status)) return false
-  const grantErr = String(vm.claude?.refresh_error || vm.refresh_error || vm.schedule_disabled_reason || '')
+  const grantErr = String(
+    effective.claude?.refresh_error || effective.refresh_error || effective.schedule_disabled_reason || '',
+  )
   if (
     /invalid_grant|refresh token not found|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token/i.test(
       grantErr,
     )
   )
     return false
-  const coolUntil = Number(vm.cooldown_until || vm.claude?.temp_unschedulable_until) || 0
-  if (
-    coolUntil > now &&
-    /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i.test(
-      String(vm.cooldown_reason || vm.claude?.temp_unschedulable_reason || ''),
-    )
-  ) {
+  const park = readVmTempPark(effective, { now })
+  const accountCoolUntil = Number(effective.cooldown_until) || 0
+  if (accountCoolUntil > now && AUTH_PARK_REASON_RE.test(String(effective.cooldown_reason || park.reason || ''))) {
+    return false
+  }
+  if (park.active && AUTH_PARK_REASON_RE.test(String(park.reason || effective.cooldown_reason || ''))) {
     return false
   }
   // Off-shift slots take no real traffic, probes included (a probe is a pinned real chat).
-  if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
-  if (vm.claude) return vmHasClaudeCredential(vm)
-  return !!(vm.has_token || vm.has_refresh)
+  if (!evaluateActiveHours(activeHoursOf(effective), now, effective.timezone).active) return false
+  if (effective.claude) return vmHasClaudeCredential(effective)
+  return !!(effective.has_token || effective.has_refresh)
 }
 
 export function selectHealthProbeTargets(vms = [], cfg = DEFAULT_HEALTH_PROBE, now = Date.now(), platform = null) {
