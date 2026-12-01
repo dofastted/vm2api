@@ -54,6 +54,30 @@ function render(over: Partial<Vm> = {}) {
   )
 }
 
+/** 「次要信息常显」开着（列表开关存在 localStorage）时渲染。 */
+const PINNED = { 'kin.vm.list-pin-sec': '1' }
+function withStorage<T>(entries: Record<string, string>, run: () => T): T {
+  const store = new Map(Object.entries(entries))
+  const fake = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+    removeItem: (k: string) => void store.delete(k),
+  }
+  const prev = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: fake,
+  })
+  try {
+    return run()
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prev,
+    })
+  }
+}
+
 describe('VM scheduling priority', () => {
   it('groups the three Claude seat PATCH fields under one VM type check', () => {
     const source = readFileSync(
@@ -524,6 +548,11 @@ describe('VM account column kernel label', () => {
     }
     const html = render(vm)
     expect(html).toContain('aria-label="anthropic"')
+    // 不常显：槽位格不再放（也不透明占位）邮箱和运行方式，整串在槽位名的悬停提示里。
+    expect(html).not.toMatch(/>accou\.\.\.@examp</)
+    expect(html).toContain('account@example.com · kvm · oauth · 测试集群')
+    // 常显：邮箱和运行方式在单独的「账号」列里。
+    const pinned = withStorage(PINNED, () => render(vm))
     for (const label of [
       'vm-01',
       'accou...@examp',
@@ -532,31 +561,35 @@ describe('VM account column kernel label', () => {
       'oauth',
       '测试集群',
     ]) {
-      expect(html).toMatch(new RegExp(`>${label}</(?:span|div)>`))
+      expect(pinned).toMatch(new RegExp(`>${label}</(?:span|div)>`))
     }
-    expect(html).toContain('title="account@example.com"')
+    expect(pinned).toContain('title="account@example.com"')
     expect(html).not.toContain('订阅 未知')
     expect(html).not.toContain('01·account')
     expect(
-      render({
-        ...vm,
-        credential_mode: 'setup-token',
-        oauth_registration: 'oauth',
-      })
+      withStorage(PINNED, () =>
+        render({
+          ...vm,
+          credential_mode: 'setup-token',
+          oauth_registration: 'oauth',
+        })
+      )
     ).toContain('>oauth</span>')
     expect(
-      render({
-        ...vm,
-        credential_mode: 'setup-token',
-        oauth_registration: 'console',
-      })
+      withStorage(PINNED, () =>
+        render({
+          ...vm,
+          credential_mode: 'setup-token',
+          oauth_registration: 'console',
+        })
+      )
     ).toContain('>console</span>')
     expect(render({ platform: 'openai', has_token: true })).toContain(
       'aria-label="openai"'
     )
-    expect(render({ platform: 'openai', has_token: true })).toContain(
-      '>local</span>'
-    )
+    expect(
+      withStorage(PINNED, () => render({ platform: 'openai', has_token: true }))
+    ).toContain('>local</span>')
   })
 })
 
@@ -779,7 +812,9 @@ describe('Gemini VM page full UI alignment', () => {
       { ...gemini, id: 'gem-e1', email: sampleEmail },
     ]
     for (const slot of allSlots) {
-      const tableHtml = renderNode(<VmTable vms={[slot]} />)
+      const tableHtml = withStorage(PINNED, () =>
+        renderNode(<VmTable vms={[slot]} />)
+      )
       if (slot.gemini) {
         expect(tableHtml).toContain(`>${sampleEmail}</span>`)
       } else {
@@ -1017,9 +1052,13 @@ describe('VM table first-column resize and Gemini presentation', () => {
 
     expect(buildVmTableGridTemplate(false, 360)).toMatch(/^34px 360px /)
     expect(buildVmTableGridTemplate(true, 360)).toMatch(/^34px 34px 360px /)
-    // 尾部默认宽（今日请求数 76/执行位在途 80）放宽后基数 +62。
-    expect(buildVmTableMinWidth(false, 360)).toBe(1704)
-    expect(buildVmTableMinWidth(true, 360)).toBe(1738)
+    expect(buildVmTableMinWidth(false, 360)).toBe(1624)
+    expect(buildVmTableMinWidth(true, 360)).toBe(1658)
+    // 常显时多出「账号」「出口」两列，第 3 参 colWidths 与第 4 参 accountCol 互不冲突。
+    expect(buildVmTableGridTemplate(false, 360, {}, true)).toMatch(
+      /^34px 360px minmax\(96px,auto\) minmax\(96px,auto\) /
+    )
+    expect(buildVmTableMinWidth(false, 360, {}, true)).toBe(1816)
 
     // Verify VmTable reads persisted localStorage width and renders reset button + aligned sticky offsets
     const prevStorage = globalThis.localStorage
@@ -1041,7 +1080,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
       )
       expect(customHtml).toContain('data-first-col-mode="custom"')
       expect(customHtml).toContain('grid-template-columns:34px 34px 360px')
-      expect(customHtml).toContain('min-width:1738px')
+      expect(customHtml).toContain('min-width:max(100%, 1658px)')
       expect(customHtml).toContain('left-[68px]')
       expect(customHtml).toContain('还原首列宽度')
     } finally {
@@ -1383,27 +1422,34 @@ describe('VM table tail data-column resize', () => {
   })
 
   it('applies per-column overrides to the tail tracks and keeps selection alignment independent of the first column', () => {
+    const mid =
+      'minmax(170px,auto) minmax(190px,auto) minmax(104px,auto) minmax(104px,auto) minmax(104px,auto)'
     // 默认模板：尾部按 DATA_COL_DEFAULTS 展开；中段三根配额列（5H/7D/Fable）
     // 轨道必须保留，否则 16 个表头单元格会溢出到隐式轨道错位。
     expect(buildVmTableGridTemplate(false, null)).toBe(
-      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) ${DATA_COL_DEFAULTS.join(' ')}`
+      `34px minmax(240px,max-content) ${mid} ${DATA_COL_DEFAULTS.join(' ')}`
     )
-    // 覆盖 today/seats 两列，其余保持默认。
+    // 覆盖 today/seats 两列，其余保持默认按内容定宽。
     expect(
       buildVmTableGridTemplate(false, null, { today: 96, seats: 120 })
     ).toBe(
-      `34px minmax(240px,max-content) minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 120px 40px 40px 80px 60px 62px 64px 56px`
+      `34px minmax(240px,max-content) ${mid} 96px 120px minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
     )
     // 勾选形态头部多一根 34px，数据列键位不受影响（对齐契约）。
-    expect(
-      buildVmTableGridTemplate(true, 360, { today: 96 })
-    ).toBe(
-      `34px 34px 360px minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) 96px 80px 40px 40px 80px 60px 62px 64px 56px`
+    expect(buildVmTableGridTemplate(true, 360, { today: 96 })).toBe(
+      `34px 34px 360px ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
+    )
+    // 常显账号/出口列与尾部自定义列宽同时启用时，轨道与最小宽度均准确对齐。
+    expect(buildVmTableGridTemplate(true, 360, { today: 96 }, true)).toBe(
+      `34px 34px 360px minmax(96px,auto) minmax(96px,auto) ${mid} 96px minmax(80px,auto) minmax(40px,auto) minmax(40px,auto) minmax(80px,auto) minmax(60px,auto) minmax(62px,auto) minmax(64px,auto) 56px`
     )
     // 最小宽度随覆盖同步增长。
     expect(buildVmTableMinWidth(false, null, { today: 96, seats: 120 })).toBe(
       buildVmTableMinWidth(false, null) + (96 - 76) + (120 - 80)
     )
+    expect(
+      buildVmTableMinWidth(false, null, { today: 96, seats: 120 }, true)
+    ).toBe(buildVmTableMinWidth(false, null, {}, true) + (96 - 76) + (120 - 80))
     // 键序与默认轨道一一对应（位置唯一映射表的契约）。
     expect(DATA_COL_KEYS).toHaveLength(DATA_COL_DEFAULTS.length)
   })
@@ -1426,14 +1472,17 @@ describe('VM table tail data-column resize', () => {
         <VmTable vms={[{ id: 'vm-1', name: '01', has_token: true }]} />
       )
       // 八个数据列各有一个把手（不含操作列与首列的 first 把手）。
-      const grips =
-        html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
+      const grips = html.match(/data-col-resizer="(?!first")[^"]+"/g) ?? []
       expect(grips).toHaveLength(8)
       expect(html).toContain('data-col-resizer="today"')
-      expect(html).toContain('aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"')
+      expect(html).toContain(
+        'aria-label="拖拽调整该列宽度，双击或按 Home 键恢复默认"'
+      )
       // 持久化宽度渲染为固定轨道。
-      expect(html).toContain('grid-template-columns:34px minmax(240px,max-content)')
-      expect(html).toMatch(/96px 80px 40px/)
+      expect(html).toContain(
+        'grid-template-columns:34px minmax(240px,max-content)'
+      )
+      expect(html).toMatch(/96px minmax\(80px,auto\) minmax\(40px,auto\)/)
       // 键盘步进与 Home 重置。
       expect(nextDataColWidthForKey('ArrowRight', 96, 76)).toEqual({
         handled: true,
@@ -1454,5 +1503,69 @@ describe('VM table tail data-column resize', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('VM list secondary info columns', () => {
+  const vm: Partial<Vm> = {
+    has_token: true,
+    subscription_type: 'pro',
+    runtime_type: 'kvm',
+    name: 'slot-alpha',
+    proxy: {
+      id: 'px-us-01',
+      label: 'US-East-01',
+      host: '198.51.100.11',
+      port: 1080,
+      status: 'ok',
+      enabled: true,
+      latency_ms: 42,
+    },
+  }
+
+  it('unpinned: hides inline email placeholders while keeping a zero-width hover exit chip and exit tooltip', () => {
+    const off = render(vm)
+    expect(off).not.toMatch(/role="columnheader"[^>]*>账号</)
+    expect(off).not.toMatch(/role="columnheader"[^>]*>出口</)
+    expect(off).not.toContain('title="account@example.com"')
+    expect(off).toContain('slot-alpha · vm-01\naccount@example.com · kvm')
+    expect(off).toContain('出口 · US-East-01 · 198.51.100.11:1080 · 42ms')
+    // 不常显时出口芯片以绝对定位悬浮层保留，不挤占槽位名宽度，悬停仍可查看并点击探测。
+    const overlayMatch = off.match(
+      /<span data-unpinned-exit-overlay="true"[^>]*>[\s\S]*?<\/span><\/div>/
+    )
+    expect(overlayMatch).not.toBeNull()
+    expect(overlayMatch![0]).toContain('absolute')
+    expect(overlayMatch![0]).toContain('pointer-events-none')
+    expect(overlayMatch![0]).toContain('group-hover:pointer-events-auto')
+    expect(overlayMatch![0]).toContain('US-East-01')
+    expect(overlayMatch![0]).toContain('42ms')
+  })
+
+  it('pinned: renders dedicated account and exit columns with actual ProxyChip content and no duplicate overlay', () => {
+    const on = withStorage(PINNED, () => render(vm))
+    expect(on).toMatch(/role="columnheader"[^>]*>账号</)
+    expect(on).toMatch(/role="columnheader"[^>]*>出口</)
+    expect(on).toContain('title="account@example.com"')
+    expect(on).toContain('minmax(96px,auto) minmax(96px,auto)')
+    // 常显时不再在槽位格里重复渲染悬浮出口层。
+    expect(on).not.toContain('data-unpinned-exit-overlay')
+    // 出口单元格内真实渲染 ProxyChip 内容，而不只是表头。
+    const exitCellMatch = on.match(
+      /<div role="cell" data-exit-cell="true"[^>]*>([\s\S]*?)<\/div><div role="cell"/
+    )
+    expect(exitCellMatch).not.toBeNull()
+    expect(exitCellMatch![1]).toContain('US-East-01')
+    expect(exitCellMatch![1]).toContain('42ms')
+    expect(exitCellMatch![1]).toContain(
+      'US-East-01 · 198.51.100.11:1080 · 42ms'
+    )
+  })
+
+  it('a quota window the slot does not have shows a faint dash instead of 不适用', () => {
+    // 没凭证的槽没有 Fable 窗口。
+    const html = render({ ...vm, has_token: false })
+    expect(html).not.toContain('不适用')
+    expect(html).toContain('title="这个档位没有这项额度"')
   })
 })
