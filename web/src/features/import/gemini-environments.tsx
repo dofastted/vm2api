@@ -241,6 +241,10 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   updated_at: string | null
   models: string[]
   models_discovered?: boolean
+  model_efforts?: Record<
+    string,
+    { supported_efforts: string[]; default_effort: string }
+  >
   last_inference?: GeminiInferenceStatus | null
   crag_license?: GeminiCragLicense | null
   account: {

@@ -1117,17 +1117,19 @@ test('Gemini public ports support /v1 native generateContent, single-model GET, 
   const resMetaBeta = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1beta/models/gemini-4-neon-low' }), resMetaBeta)
   assert.equal(resMetaBeta.statusCode, 200)
-  assert.deepEqual(resMetaBeta.jsonBody(), {
-    name: 'models/gemini-4-neon-low',
-    baseModelId: 'gemini-4-neon-low',
-    displayName: 'gemini-4-neon-low',
-    supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
-  })
+  const metaBetaBody = resMetaBeta.jsonBody()
+  assert.equal(metaBetaBody.name, 'models/gemini-4-neon')
+  assert.equal(metaBetaBody.baseModelId, 'gemini-4-neon')
+  assert.equal(metaBetaBody.displayName, 'Gemini 4 Neon')
+  assert.deepEqual(metaBetaBody.supportedGenerationMethods, ['generateContent', 'streamGenerateContent'])
+  assert.equal(metaBetaBody.thinking, true)
+  assert.deepEqual(metaBetaBody.supportedThinkingLevels, ['low'])
+  assert.equal(metaBetaBody.defaultThinkingLevel, 'low')
 
   const resMetaV1 = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1/models/gemini-4-neon-low' }), resMetaV1)
   assert.equal(resMetaV1.statusCode, 200)
-  assert.equal(resMetaV1.jsonBody().id, 'gemini-4-neon-low')
+  assert.equal(resMetaV1.jsonBody().id, 'gemini-4-neon')
 
   const resMissing = makeRes()
   await handler(makeReq({ method: 'GET', url: '/v1beta/models/no-such-model' }), resMissing)
@@ -1373,7 +1375,14 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
     assert.equal(res.statusCode, 200, `[${proto}] HTTP 200`)
     assert.equal(extractText(res.jsonBody()), '{"city":"Tokyo","temp":22}', `[${proto}] JSON fence unwrapped`)
     const lastSent = inferCalls[inferCalls.length - 1].body
-    assert.equal('generationConfig' in lastSent, false, `[${proto}] non-image generationConfig stripped`)
+    assert.equal('temperature' in (lastSent.generationConfig || {}), false, `[${proto}] temperature stripped`)
+    assert.equal('maxOutputTokens' in (lastSent.generationConfig || {}), false, `[${proto}] maxOutputTokens stripped`)
+    assert.equal('responseMimeType' in (lastSent.generationConfig || {}), false, `[${proto}] responseMimeType stripped`)
+    assert.deepEqual(
+      Object.keys(lastSent.generationConfig || {}),
+      ['thinkingConfig'],
+      `[${proto}] only default thinkingConfig retained on generationConfig`,
+    )
     assert.equal('safetySettings' in lastSent, false, `[${proto}] safetySettings stripped`)
   }
 
@@ -2606,7 +2615,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         messages: [{ role: 'user', content: 'Check carbon high' }],
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.equal(out.choices[0].message.reasoning_content, 'Detailed agy thinking trace.')
         assert.equal(out.choices[0].message.content, 'Verified answer.')
         assert.equal(out.usage.completion_tokens_details.reasoning_tokens, 8)
@@ -2621,7 +2630,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         input: 'Check carbon high',
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.equal(out.output[0].type, 'reasoning')
         assert.equal(out.output[0].summary[0].text, 'Detailed agy thinking trace.')
         assert.equal(out.output[0].encrypted_content, 'sig_carbon_high_1')
@@ -2637,7 +2646,7 @@ test('CRAGGemini gemini-4-carbon-high forwards high thinkingConfig and returns d
         messages: [{ role: 'user', content: 'Check carbon high' }],
       },
       verify: (out) => {
-        assert.equal(out.model, 'gemini-4-carbon-high')
+        assert.equal(out.model, 'gemini-4-carbon')
         assert.deepEqual(out.content[0], {
           type: 'thinking',
           thinking: 'Detailed agy thinking trace.',

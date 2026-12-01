@@ -1484,6 +1484,9 @@ export function mapUpstreamError(status, body, headers = {}) {
 
   const sub503 =
     status === 503 ||
+    inboundCode === ErrorCode.KERNEL_UNAVAILABLE ||
+    inboundCode === ErrorCode.RUNTIME_QUEUE_FULL ||
+    inboundCode === ErrorCode.RUNTIME_QUEUE_TIMEOUT ||
     inboundCode === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     upType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     inboundCode === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||
