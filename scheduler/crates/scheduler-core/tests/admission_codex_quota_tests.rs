@@ -207,6 +207,40 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
 }
 
 #[test]
+fn gemini_nodes_ignore_node_wide_quota_util_so_other_model_groups_stay_schedulable() {
+    let mut node = codex_node("g1", None, None);
+    node.node_key = NodeKey::from("gemini_env:g1".to_string());
+    node.node_type = NodeType::GeminiEnv;
+    node.provider = Provider::Google;
+    node.protocol = Some(CompactString::const_new("google.gemini"));
+    let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+        config_version: 1,
+        pools: vec![pool_with(node.clone())],
+        nodes: vec![node.clone()],
+        ..Default::default()
+    });
+    let req = make_req("ag-claude-sonnet-4-6-high", ModelFamily::Claude);
+    let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            ..Default::default()
+        },
+    );
+    let (admitted, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 5_000);
+    assert_eq!(
+        admitted.len(),
+        1,
+        "a depleted Gemini window must not exclude the whole account"
+    );
+    assert!(excluded.is_empty());
+}
+
+#[test]
 fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
     let node = claude_node("v1");
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
