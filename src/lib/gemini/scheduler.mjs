@@ -676,6 +676,25 @@ function toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed 
       },
     }
   }
+  if (
+    code === 'gemini_operation_busy' ||
+    code === 'gemini_native_worker_unavailable' ||
+    code === 'gemini_native_bridge_timeout' ||
+    code === 'gemini_inference_start_failed'
+  ) {
+    return {
+      ok: false,
+      status: 503,
+      committed,
+      firstByteAt,
+      body: {
+        error: {
+          code: code === 'gemini_operation_busy' ? 'slot_busy' : ErrorCode.KERNEL_UNAVAILABLE,
+          message,
+        },
+      },
+    }
+  }
   if (code === 'gemini_upstream_unavailable' || attemptUpstreamStatus === 503 || attemptUpstreamStatus === 529) {
     return {
       ok: false,
@@ -699,25 +718,6 @@ function toAnthropicResultForPolicy(failure, attemptUpstreamStatus, { committed 
       committed,
       firstByteAt,
       body: { error: { code: ErrorCode.UPSTREAM_TIMEOUT, message: message || 'upstream timeout' } },
-    }
-  }
-  if (
-    code === 'gemini_operation_busy' ||
-    code === 'gemini_native_worker_unavailable' ||
-    code === 'gemini_native_bridge_timeout' ||
-    code === 'gemini_inference_start_failed'
-  ) {
-    return {
-      ok: false,
-      status: 503,
-      committed,
-      firstByteAt,
-      body: {
-        error: {
-          code: code === 'gemini_operation_busy' ? 'slot_busy' : ErrorCode.KERNEL_UNAVAILABLE,
-          message,
-        },
-      },
     }
   }
   if (code === 'gemini_quota_exhausted' || attemptUpstreamStatus === 429) {

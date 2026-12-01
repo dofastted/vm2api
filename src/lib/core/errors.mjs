@@ -815,7 +815,7 @@ export function classify503Subcategory({
   if (errCode === 'slot_busy' || reason === 'slot_busy' || /no free slot|slot_busy/i.test(hay)) {
     return {
       subCategory: ErrorCode.SLOT_BUSY,
-      rootCause: 'Slot worker has no free concurrency seat',
+      rootCause: appendSafeDetail('Slot worker has no free concurrency seat', combinedMsg),
       source: 'local_slot_worker',
       scope: 'worker',
       circuit: false,
