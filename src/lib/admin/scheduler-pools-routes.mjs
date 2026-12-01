@@ -18,7 +18,9 @@ import {
   normalizeProviderScope,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
+import { StickyRepo } from '../db/repos/sticky-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
+import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -1982,7 +1984,7 @@ export function createSchedulerPoolsHandler({
           if (Array.isArray(rows)) matchedBindings.push(...rows)
         } catch {}
 
-        const purgeGatewayStickyAndSlotState = () => {
+        const purgeGatewayStickyAndSlotState = async () => {
           const sessionIds = new Set()
           const machineIds = new Set()
           const vmIds = new Set()
@@ -2020,18 +2022,43 @@ export function createSchedulerPoolsHandler({
             }
           }
 
-          const sr = resolveStickyRouter()
+          const ledgerPurged = outboundSlotPurifyLedger.purgeByFilter(filter)
+          let routerDeleted = 0
+          const schedObj = typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler
+          const sr = resolveStickyRouter() || schedObj?.stickyRouter || null
           if (sr) {
             try {
               const activeSessions = sr.stats?.({ includeSessions: true })?.sessions || {}
               if (filter.allowAll) {
-                for (const [key, ent] of Object.entries(activeSessions)) {
+                for (const [, ent] of Object.entries(activeSessions)) {
                   if (ent?.session_id) sessionIds.add(String(ent.session_id).trim())
                   if (ent?.vm_id) {
                     vmIds.add(String(ent.vm_id).trim())
                     claudeVmIds.add(String(ent.vm_id).trim())
                   }
+                }
+              } else {
+                for (const [, ent] of Object.entries(activeSessions)) {
+                  if (!ent || typeof ent !== 'object') continue
+                  const hitSession = ent.session_id && sessionIds.has(String(ent.session_id).trim())
+                  const hitDevice = ent.device_id && machineIds.has(String(ent.device_id).trim())
+                  const hitVm =
+                    !filter.session_id && !filter.machine_id && ent.vm_id && vmIds.has(String(ent.vm_id).trim())
+                  if (hitSession || hitDevice || hitVm) {
+                    if (ent.session_id) sessionIds.add(String(ent.session_id).trim())
+                    if (ent.vm_id) {
+                      vmIds.add(String(ent.vm_id).trim())
+                      claudeVmIds.add(String(ent.vm_id).trim())
+                    }
+                  }
+                }
+              }
+              if (typeof sr.deleteByFilter === 'function') {
+                routerDeleted = Number(await sr.deleteByFilter(filter)) || 0
+              } else if (filter.allowAll) {
+                for (const key of Object.keys(activeSessions)) {
                   sr.unbind?.(key)
+                  routerDeleted += 1
                 }
               } else {
                 for (const vmId of vmIds) {
@@ -2054,16 +2081,32 @@ export function createSchedulerPoolsHandler({
                   const hitVm =
                     !filter.session_id && !filter.machine_id && ent.vm_id && vmIds.has(String(ent.vm_id).trim())
                   if (hitSession || hitDevice || hitVm) {
-                    if (ent.session_id) sessionIds.add(String(ent.session_id).trim())
-                    if (ent.vm_id) {
-                      vmIds.add(String(ent.vm_id).trim())
-                      claudeVmIds.add(String(ent.vm_id).trim())
-                    }
                     sr.unbind?.(key)
+                    routerDeleted += 1
                   }
                 }
               }
-            } catch {}
+            } catch {
+              routerDeleted = 0
+            }
+          } else if (db && db.engine !== 'postgres') {
+            try {
+              const removed = new StickyRepo(db).removeByFilter({
+                sessionId: filter.session_id,
+                machineId: filter.machine_id,
+                identityId: filter.identity_id,
+                scopeKind: filter.scope_kind,
+                nodeId:
+                  filter.node_id ||
+                  (filter.node_key && String(filter.node_key).includes(':')
+                    ? String(filter.node_key).slice(String(filter.node_key).indexOf(':') + 1)
+                    : null),
+                allowAll: filter.allowAll,
+              })
+              routerDeleted = Number(removed?.deleted) || 0
+            } catch {
+              routerDeleted = 0
+            }
           }
 
           const projectRoot = cfg?.paths?.project || null
@@ -2103,19 +2146,22 @@ export function createSchedulerPoolsHandler({
               } catch {}
             }
           }
+
+          return Math.max(ledgerPurged, routerDeleted)
         }
 
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
-            const deleted = Number(result?.deleted) || 0
-            purgeGatewayStickyAndSlotState()
+            const nodeDeleted = await purgeGatewayStickyAndSlotState()
+            const deleted = Math.max(Number(result?.deleted) || 0, nodeDeleted)
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
               deleted,
               rust_deleted: result?.rust_deleted ?? 0,
               db_deleted: result?.db_deleted ?? 0,
+              node_sticky_deleted: nodeDeleted,
               data: { deleted },
             })
           } catch (err) {
@@ -2123,10 +2169,11 @@ export function createSchedulerPoolsHandler({
           }
         }
         try {
-          const deleted = repo.deleteStickyBindings(filter)
-          purgeGatewayStickyAndSlotState()
+          const dbDeleted = repo.deleteStickyBindings(filter)
+          const nodeDeleted = await purgeGatewayStickyAndSlotState()
+          const deleted = Math.max(dbDeleted, nodeDeleted)
           invalidatePoolsCache(['scheduler_sticky_bindings'])
-          return json(res, 200, { ok: true, deleted, data: { deleted } })
+          return json(res, 200, { ok: true, deleted, node_sticky_deleted: nodeDeleted, data: { deleted } })
         } catch (e) {
           return json(res, httpStatusForPoolError(e), {
             ok: false,

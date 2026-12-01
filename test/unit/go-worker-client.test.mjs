@@ -2654,6 +2654,40 @@ test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller h
     'x-client-request-id': 'creq-ok',
     'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
   })
+
+  // Slot-switched hop purifies x-claude-code-session-id, parent-session-id, prompt-id, and client-request-id
+  const purifiedOfficial = await workerEnvelope({
+    body: {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'continue after failover' }],
+    },
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+      'x-app': 'cli-bg',
+      'x-client-request-id': 'creq-old-slot1',
+      'x-claude-code-prompt-id': 'prompt-old-slot1',
+      'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      'x-claude-code-parent-session-id': '22222222-2222-4222-8222-222222222222',
+    },
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+    slotSwitched: true,
+    sessionPurified: true,
+  })
+  assert.equal(purifiedOfficial.envelope.headers['x-claude-code-session-id'], '99999999-9999-4999-8999-999999999999')
+  assert.notEqual(
+    purifiedOfficial.envelope.headers['x-claude-code-parent-session-id'],
+    '22222222-2222-4222-8222-222222222222',
+  )
+  assert.notEqual(purifiedOfficial.envelope.headers['x-claude-code-prompt-id'], 'prompt-old-slot1')
+  assert.notEqual(purifiedOfficial.envelope.headers['x-client-request-id'], 'creq-old-slot1')
 })
 
 test('slot machine_profile isolates x-claude-code-session-id per account/slot/epoch and gates /internal/v1/slot/reset on capability', async () => {

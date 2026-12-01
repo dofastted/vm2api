@@ -359,7 +359,20 @@ export function createIssuedToolReplay({
     }
     return removed
   }
-  const api = { remember, restore, clearScopes, stats }
+  function clearByFilter({ sessionId = null, allowAll = false } = {}) {
+    if (allowAll) return clearScopes(() => true)
+    const sid = String(sessionId || '').trim()
+    if (!sid) return 0
+    return clearScopes((scope) => {
+      try {
+        const parsed = JSON.parse(scope)
+        return Array.isArray(parsed) && parsed[1] === sid
+      } catch {
+        return scope.includes(sid)
+      }
+    })
+  }
+  const api = { remember, restore, clearScopes, clearByFilter, stats }
   if (typeof WeakRef === 'function') {
     activeReplayBooks.add(new WeakRef(api))
   }

@@ -24,6 +24,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
+import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import {
   keyAllowsEndpoint,
   keyAllowsGeminiEnv,
@@ -4047,6 +4048,7 @@ export class SchedulerRuntime {
     }
 
     this.#pruneStickyCache(filter)
+    outboundSlotPurifyLedger.purgeByFilter(filter)
 
     return {
       ok: true,

@@ -23,6 +23,7 @@ import {
   KERNEL_FAILURE_STATUS,
 } from '../core/errors.mjs'
 import { extractProviderCorrelation } from '../protocol/log-fields.mjs'
+import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
@@ -1471,6 +1472,12 @@ export class FailoverRunner {
           const knownSearchRepair = hint && hint.expiresAt > Date.now() && hint.fingerprint === fingerprint()
           const attemptBody = knownSearchRepair ? flattenSearchResultHistory(requestBody) : requestBody
 
+          const purifySessionKey = resolvedSessionId || stickyKey || ''
+          const slotPurifySnap =
+            purifySessionKey && selected?.stickyBorrowed !== true
+              ? outboundSlotPurifyLedger.inspectBeforeHop(purifySessionKey)
+              : { explicitReset: false, prior: null }
+          const effectiveFreshSlot = freshSlot || slotPurifySnap.explicitReset
           const retireKey = `${stickyKey || resolvedSessionId || ''}:${selected.vmId || ''}`
           const retireGen = this.outboundSessionRetireGen.get(retireKey) || 0
           const baseEpoch = `${selected?.stoodIn ? 'standin' : 'vm'}:${selected.vmId || attemptNo}`
@@ -1486,7 +1493,8 @@ export class FailoverRunner {
                     ...(repairPolicy ? [repairPolicy] : []),
                   ],
                   attemptStartedAt: attemptStarted,
-                  freshSlot,
+                  freshSlot: effectiveFreshSlot,
+                  priorSlot: slotPurifySnap.prior,
                   outboundEpoch,
                 })
               : clone(attemptBody)
@@ -1503,6 +1511,16 @@ export class FailoverRunner {
             Object.prototype.hasOwnProperty.call(prepared, 'meta')
           const body = wrappedAttempt ? prepared.body : prepared
           const attemptMeta = wrappedAttempt ? prepared.meta : null
+
+          if (purifySessionKey && selected?.stickyBorrowed !== true && attemptMeta?.sessionId) {
+            outboundSlotPurifyLedger.commitSlotHop(purifySessionKey, {
+              vmId: selected.vmId,
+              accountId: selected.accountId,
+              sessionId: String(attemptMeta.sessionId),
+              slotSwitched: attemptMeta.slotSwitched === true,
+              sessionPurified: attemptMeta.sessionPurified === true,
+            })
+          }
 
           result = await callAttempt({
             candidate: selected,

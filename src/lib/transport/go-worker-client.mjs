@@ -16,6 +16,7 @@ import { modelDirectiveForCrag } from '../protocol/model-policy.mjs'
 import { capOutboundBody } from '../protocol/outbound-snapshot.mjs'
 import { cacheTtlFromRouting } from '../protocol/cache-ttl.mjs'
 import { ccEntrypointFromRouting, stripSubagentBilling } from '../identity/crs-persona.mjs'
+import { derivePurifiedParentSessionId } from '../identity/identity-rewrite.mjs'
 import { isPromptSpecV1Caps, sanitizePromptSpec } from '../identity/system-prompt-spec.mjs'
 import { deriveAccountSlotSessionId } from '../identity/tool-id-mapping.mjs'
 import { getSlotSessionEpoch } from '../protocol/issued-tool-replay.mjs'
@@ -582,6 +583,52 @@ function headerValueCaseInsensitive(headers, targetLower) {
   return null
 }
 
+export function purifyCragCallerHeaders(
+  headers,
+  {
+    outboundSessionId = '',
+    slotSwitched = false,
+    sessionPurified = false,
+    sessionDerivedBySlot = false,
+    accountId = '',
+    vmId = '',
+  } = {},
+) {
+  if (!headers || typeof headers !== 'object') return headers
+  if (!slotSwitched && !sessionPurified) return headers
+  const cleanSid = sanitizeCallerHeaderValue(outboundSessionId, 256)
+  const out = { ...headers }
+  let changed = false
+  if (!sessionDerivedBySlot) {
+    if (cleanSid && Object.hasOwn(out, 'x-claude-code-session-id') && out['x-claude-code-session-id'] !== cleanSid) {
+      out['x-claude-code-session-id'] = cleanSid
+      changed = true
+    }
+    if (Object.hasOwn(out, 'x-claude-code-parent-session-id') && out['x-claude-code-parent-session-id']) {
+      const purifiedParent = derivePurifiedParentSessionId(out['x-claude-code-parent-session-id'], {
+        accountId,
+        vmId,
+        outboundSessionId: cleanSid || out['x-claude-code-session-id'] || '',
+      })
+      if (purifiedParent && purifiedParent !== out['x-claude-code-parent-session-id']) {
+        out['x-claude-code-parent-session-id'] = purifiedParent
+        changed = true
+      }
+    }
+  }
+  if (slotSwitched) {
+    if (Object.hasOwn(out, 'x-claude-code-prompt-id')) {
+      out['x-claude-code-prompt-id'] = randomUUID()
+      changed = true
+    }
+    if (Object.hasOwn(out, 'x-client-request-id')) {
+      out['x-client-request-id'] = randomUUID()
+      changed = true
+    }
+  }
+  return changed ? out : headers
+}
+
 function resolveCancelSessionId(cancelSessionId, reqHeaders, envelopeHeaders) {
   for (const candidate of [
     headerValueCaseInsensitive(envelopeHeaders, 'x-claude-code-session-id'),
@@ -972,6 +1019,9 @@ export function prepareWorkerPayload({
   officialPassthrough = null,
   officialTraffic = null,
   safeguardsSanitized = false,
+  outboundSessionId = '',
+  slotSwitched = false,
+  sessionPurified = false,
   slotEpoch = null,
 } = {}) {
   const health = exec?.workerStatus
@@ -1016,7 +1066,7 @@ export function prepareWorkerPayload({
       : slotSessionSeed
         ? getSlotSessionEpoch({ vmId: slotVmId || '', sessionId: String(rawCallerSessionHeader).trim() })
         : 0
-  const callerHeaders =
+  const rawCallerHeaders =
     print && verifiedOfficial
       ? extractCragCallerHeaders(reqHeaders, {
           includeUserAgent: headlessBridge,
@@ -1025,6 +1075,16 @@ export function prepareWorkerPayload({
           slotEpoch: resolvedSlotEpoch,
         })
       : undefined
+  const callerHeaders = rawCallerHeaders
+    ? purifyCragCallerHeaders(rawCallerHeaders, {
+        outboundSessionId,
+        slotSwitched,
+        sessionPurified,
+        sessionDerivedBySlot: Boolean(slotSessionSeed),
+        accountId: exec?.vm?.claude?.accountUuid || exec?.vm?.claude?.account_id || identity?.accountUuid || '',
+        vmId: exec?.vmId || exec?.vm?.id || identity?.vmId || '',
+      })
+    : undefined
   const nativeOwnsHeaders =
     cliHop &&
     cragPrint === true &&
@@ -1156,6 +1216,9 @@ export async function workerEnvelope({
   officialPassthrough = null,
   officialTraffic = null,
   safeguardsSanitized = false,
+  outboundSessionId = '',
+  slotSwitched = false,
+  sessionPurified = false,
   redactionPrincipal = '',
   redactionSession = '',
   slotEpoch = null,
@@ -1176,6 +1239,9 @@ export async function workerEnvelope({
     officialPassthrough,
     officialTraffic,
     safeguardsSanitized,
+    outboundSessionId,
+    slotSwitched,
+    sessionPurified,
     slotEpoch,
   })
   const redaction = await redactionContext({ routing, exec, redactionPrincipal, redactionSession })
@@ -1395,6 +1461,9 @@ async function callGoWorkerRaw({
   officialPassthrough = null,
   officialTraffic = null,
   safeguardsSanitized = false,
+  outboundSessionId = '',
+  slotSwitched = false,
+  sessionPurified = false,
   onEnvelope = null,
   redactionPrincipal = '',
   redactionSession = '',
@@ -1425,6 +1494,9 @@ async function callGoWorkerRaw({
       officialPassthrough,
       officialTraffic,
       safeguardsSanitized,
+      outboundSessionId,
+      slotSwitched,
+      sessionPurified,
       slotEpoch,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
@@ -1501,6 +1573,9 @@ async function callGoWorkerRaw({
           officialPassthrough,
           officialTraffic,
           safeguardsSanitized,
+          outboundSessionId,
+          slotSwitched,
+          sessionPurified,
           redactionPrincipal,
           redactionSession,
           slotEpoch,
@@ -1696,6 +1771,9 @@ async function streamGoWorkerRaw({
   officialPassthrough = null,
   officialTraffic = null,
   safeguardsSanitized = false,
+  outboundSessionId = '',
+  slotSwitched = false,
+  sessionPurified = false,
   onEnvelope = null,
   onOutboundHeaders = null,
   redactionPrincipal = '',
@@ -1728,6 +1806,9 @@ async function streamGoWorkerRaw({
       officialPassthrough,
       officialTraffic,
       safeguardsSanitized,
+      outboundSessionId,
+      slotSwitched,
+      sessionPurified,
       slotEpoch,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
@@ -1875,6 +1956,9 @@ async function streamGoWorkerRaw({
           officialPassthrough,
           officialTraffic,
           safeguardsSanitized,
+          outboundSessionId,
+          slotSwitched,
+          sessionPurified,
           redactionPrincipal,
           redactionSession,
           slotEpoch,

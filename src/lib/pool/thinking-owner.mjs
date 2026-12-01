@@ -682,12 +682,18 @@ function isPureToolResultTurn(message) {
  * - Without a reachable database the body goes unchanged.
  * @returns {{ body: object, kept: number, unknownKept: number, dropped: number, droppedTurns: number, openLoop: boolean, thinkingOff: boolean, bailed: string|null }}
  */
-export function dropForeignThinkingForCrag(body, accountId, store = thinkingOwners, { mode = 'all' } = {}) {
+export function dropForeignThinkingForCrag(
+  body,
+  accountId,
+  store = thinkingOwners,
+  { mode = 'all', purifyPrefill = false } = {},
+) {
   const foreignOnly = mode === 'foreign_only'
   const counts = {
     kept: 0,
     unknownKept: 0,
     foreign: 0,
+    knownForeign: 0,
     dropped: 0,
     droppedTurns: 0,
     openLoop: false,
@@ -703,7 +709,10 @@ export function dropForeignThinkingForCrag(body, accountId, store = thinkingOwne
   try {
     owners = store.ownersOf([...new Set(keys)])
   } catch {}
-  if (!owners) return { body, ...counts, bailed: 'no_db' }
+  if (!owners) {
+    if (!purifyPrefill || foreignOnly) return { body, ...counts, bailed: 'no_db' }
+    owners = new Map()
+  }
 
   let loopStart = 0
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -725,6 +734,7 @@ export function dropForeignThinkingForCrag(body, accountId, store = thinkingOwne
         return
       }
       counts.foreign += 1
+      if (owner != null) counts.knownForeign += 1
       // foreign_only: no record is not proof of another account. Keep it and
       // let the upstream 400 (plus the signature repair) handle the rare miss,
       // rather than dropping the caller's own thinking on an incomplete table.
@@ -740,7 +750,7 @@ export function dropForeignThinkingForCrag(body, accountId, store = thinkingOwne
   })
   if (!any) return { body, ...counts }
   const last = messages.length - 1
-  if (messages[last]?.role === 'assistant' && foreignAt[last]?.size) {
+  if (!purifyPrefill && messages[last]?.role === 'assistant' && foreignAt[last]?.size) {
     return { body, ...counts, openLoop: false, bailed: 'prefill' }
   }
 

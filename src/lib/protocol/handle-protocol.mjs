@@ -270,6 +270,13 @@ import {
   rewriteResponseToolIds,
   unmapToolUseIdFromAccount,
 } from '../identity/tool-id-mapping.mjs'
+import {
+  createToolIdOwnerTracker,
+  deriveAccountToolIdKey,
+  purifySessionPayloadForSlot,
+  restoreToolIdsInMessage,
+  restoreToolIdsInSSELine,
+} from '../identity/session-switch-purify.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { createRequestBodyContext, shallowCopyBody } from './request-body-context.mjs'
 import { jevInterceptSessionCache } from './jev-intercept.mjs'
@@ -789,6 +796,7 @@ export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities =
 
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
+  const toolIdOwners = createToolIdOwnerTracker()
   const json = (...args) => deps.json(...args)
   const writeSSEHeaders = (...args) => deps.writeSSEHeaders(...args)
   const readBody = (...args) => deps.readBody(...args)
@@ -1605,6 +1613,7 @@ export function createHandleProtocol(deps) {
     signal,
     deliveryMode,
     toolNames = {},
+    toolIdKey = null,
     want1m = false,
     preserveCacheBreakpoints = false,
     cliHop = false,
@@ -1618,6 +1627,9 @@ export function createHandleProtocol(deps) {
     officialPassthrough = false,
     officialTraffic = false,
     safeguardsSanitized = false,
+    outboundSessionId = '',
+    slotSwitched = false,
+    sessionPurified = false,
     requestContext = null,
     routing = {},
     noGoFallback = false,
@@ -1663,6 +1675,9 @@ export function createHandleProtocol(deps) {
       officialPassthrough,
       officialTraffic,
       safeguardsSanitized,
+      outboundSessionId,
+      slotSwitched,
+      sessionPurified,
       requestContext,
       slotWaitMs: candidate.slotWaitMs,
       slotWaitDeadlineMs: candidate.slotWaitDeadlineMs,
@@ -1683,10 +1698,16 @@ export function createHandleProtocol(deps) {
     })
     Object.assign(workerResult, mergeAssembledAssistantHop(workerResult, assembler.message))
     if (workerResult?.body) {
-      workerResult.body = restoreToolNames(workerResult.body, toolNames)
+      let restoredBody = restoreToolNames(workerResult.body, toolNames)
       if (slotRewrite) {
-        workerResult.body = rewriteOutboundSlotMessage(workerResult.body, slotRewrite)
+        restoredBody = rewriteOutboundSlotMessage(restoredBody, slotRewrite)
+        if (candidate?.accountId) toolIdOwners.recordMessage(restoredBody, candidate.accountId)
+      } else if (toolIdKey) {
+        restoredBody = restoreToolIdsInMessage(restoredBody, toolIdKey)
+      } else if (candidate?.accountId) {
+        toolIdOwners.recordMessage(restoredBody, candidate.accountId)
       }
+      workerResult.body = restoredBody
     }
     return acceptAssistantHop(workerResult)
   }
@@ -4147,23 +4168,39 @@ export function createHandleProtocol(deps) {
             return owned.body
           }
           const attemptStartedAt = extra.attemptStartedAt ?? Date.now()
-          const attemptEpoch =
-            extra.outboundEpoch ||
-            (extra.freshSlot
-              ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
-              : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
-          const attemptBound = extra.stickyBound
-          const keptAccount = extra.freshSlot ? '' : attemptBound?.accountId || ''
-          const keptVm = extra.freshSlot ? '' : attemptBound?.vmId || ''
-          const sessionSwitchedAccount = Boolean(
-            selected.stoodIn ||
-              (Number(extra.attemptNo) > 1 && extra.freshSlot) ||
-              (keptAccount && selected.accountId && keptAccount !== selected.accountId) ||
-              (keptVm &&
-                selected.vmId &&
-                keptVm !== selected.vmId &&
-                (!keptAccount || keptAccount !== selected.accountId)),
+          const attemptBound = extra.priorSlot || extra.stickyBound || null
+          const boundVmChanged = Boolean(attemptBound?.vmId && selected.vmId && attemptBound.vmId !== selected.vmId)
+          const boundAccountChanged = Boolean(
+            attemptBound?.accountId && selected.accountId && attemptBound.accountId !== selected.accountId,
           )
+          const sameBoundSlot = Boolean(
+            !extra.freshSlot &&
+              attemptBound &&
+              (attemptBound.vmId || attemptBound.accountId) &&
+              !boundVmChanged &&
+              !boundAccountChanged,
+          )
+          const stickyPurifiedGen = sameBoundSlot && Number(attemptBound?.generation) > 1
+          const hasForeignTools = Boolean(
+            !requestContext &&
+              !stickyPurifiedGen &&
+              selected.accountId &&
+              toolIdOwners.hasForeignToolIds(body, selected.accountId),
+          )
+          let slotSwitched = Boolean(
+            extra.freshSlot || selected.stoodIn || boundVmChanged || boundAccountChanged || hasForeignTools,
+          )
+          const keptSession = slotSwitched ? '' : attemptBound?.sessionId || ''
+          const keptAccount = slotSwitched ? '' : attemptBound?.accountId || ''
+          const keptVm = slotSwitched ? '' : attemptBound?.vmId || ''
+          const mintSlotEpoch = () =>
+            `slot:${selected.accountId || ''}:${selected.vmId || ''}:${selected.slotIndex ?? 'x'}:${attemptStartedAt}:${extra.attemptNo || 1}`
+          const attemptEpoch = slotSwitched
+            ? mintSlotEpoch()
+            : extra.outboundEpoch ||
+              (extra.freshSlot
+                ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
+                : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
           const hasSlotAccountProfile = Boolean(
             selected?.vm &&
               !isCodexVm(selected.vm) &&
@@ -4211,7 +4248,7 @@ export function createHandleProtocol(deps) {
           if (attemptReplayScope) {
             body = issuedTools.restore(attemptReplayScope, body)
           }
-          const attemptSessionId =
+          let attemptSessionId =
             slotProfile?.session_id_seed && executionSession
               ? deriveAccountSlotSessionId({
                   sessionIdSeed: slotProfile.session_id_seed,
@@ -4222,11 +4259,31 @@ export function createHandleProtocol(deps) {
               : resolveOutboundSessionId(executionSession, {
                   ...sessionContext,
                   accountId: selected.accountId,
+                  boundSessionId: keptSession,
+                  boundAccountId: keptAccount,
+                  boundVmId: keptVm,
                   vmId: selected.vmId,
+                  slotSwitched,
+                  sessionPurified: slotSwitched || stickyPurifiedGen,
                   epoch: attemptEpoch,
                 })
           const identity = loadVmIdentity(selected.exec)
           if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
+          const hasSlotToolMapping = Boolean(slotProfile?.tool_id_seed)
+          const targetToolKeySource =
+            selected.vm?.claude?.accountUuid ||
+            selected.vm?.claude?.account_uuid ||
+            identity?.accountUuid ||
+            selected.accountId ||
+            selected.vmId ||
+            ''
+          const accountToolKey = hasSlotToolMapping
+            ? null
+            : deriveAccountToolIdKey(targetToolKeySource, cfg?.security?.dbSecret || '')
+          const summaryToolEncoder = hasSlotToolMapping
+            ? (id) => mapToolUseIdForAccount(slotProfile.tool_id_seed, id)
+            : null
+          const targetSlotEmail = selected.vm?.claude?.email || selected.vm?.email || ''
           const credMode = credentialModeFromOauth(selected.vm?.claude || {})
           const modeOverride = slotPersonaModeOverride(selected.vm)
           let routingNow = getRouting()
@@ -4415,20 +4472,30 @@ export function createHandleProtocol(deps) {
               // Default to 'foreign_only' unless explicitly disabled (false), and
               // always enforce foreign signature stripping when switching accounts/slots.
               const rawForeignSetting = routingNow?.compatibility?.crag_drop_foreign_thinking
-              const cragForeignMode =
-                rawForeignSetting === true
+              const cragForeignMode = cragForeignThinkingMode(rawForeignSetting)
+              const effectiveCragForeignMode =
+                slotSwitched || stickyPurifiedGen
                   ? 'all'
-                  : rawForeignSetting === false && !sessionSwitchedAccount
-                    ? 'off'
-                    : cragForeignThinkingMode(rawForeignSetting ?? 'foreign_only')
+                  : rawForeignSetting === true
+                    ? 'all'
+                    : rawForeignSetting === false
+                      ? !strictPassthrough
+                        ? 'foreign_only'
+                        : 'off'
+                      : cragForeignMode !== 'off'
+                        ? cragForeignMode
+                        : !strictPassthrough
+                          ? 'foreign_only'
+                          : 'off'
               let cragOwned = { body: source, foreign: 0 }
-              let foreignThinking = sessionSwitchedAccount
-              if (cragForeignMode !== 'off') {
+              let foreignThinking = slotSwitched
+              if (effectiveCragForeignMode !== 'off') {
                 cragOwned = dropForeignThinkingForCrag(source, selected.accountId, thinkingOwnerStore, {
-                  mode: cragForeignMode,
+                  mode: effectiveCragForeignMode,
+                  purifyPrefill: slotSwitched || stickyPurifiedGen,
                 })
                 source = cragOwned.body
-                if (sessionSwitchedAccount && cragOwned.bailed === 'no_db') {
+                if (slotSwitched && cragOwned.bailed === 'no_db') {
                   const fallbackStripped = stripCrossSlotSignaturesFallback(source)
                   if (fallbackStripped.dropped > 0) {
                     source = fallbackStripped.body
@@ -4440,15 +4507,31 @@ export function createHandleProtocol(deps) {
                     }
                   }
                 }
-                foreignThinking =
-                  sessionSwitchedAccount || (!strictPassthrough && cragOwned.foreign > 0) || cragOwned.dropped > 0
+                foreignThinking = slotSwitched || (!strictPassthrough && cragOwned.foreign > 0) || cragOwned.dropped > 0
+                if (!slotSwitched && !stickyPurifiedGen && cragOwned.knownForeign > 0) {
+                  slotSwitched = true
+                  if (!slotProfile?.session_id_seed || !executionSession) {
+                    attemptSessionId = resolveOutboundSessionId(executionSession, {
+                      ...sessionContext,
+                      accountId: selected.accountId,
+                      boundSessionId: '',
+                      boundAccountId: '',
+                      boundVmId: '',
+                      vmId: selected.vmId,
+                      slotSwitched: true,
+                      sessionPurified: true,
+                      epoch: mintSlotEpoch(),
+                    })
+                    if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
+                  }
+                }
                 if (cragOwned.dropped || cragOwned.bailed) {
                   const { kept, unknownKept, dropped, droppedTurns, openLoop, thinkingOff, bailed } = cragOwned
                   logBag.hop_meta = {
                     ...logBag.hop_meta,
                     thinking_owner_crag: {
                       account_id: selected.accountId,
-                      mode: cragForeignMode,
+                      mode: effectiveCragForeignMode,
                       kept,
                       unknown_kept: unknownKept,
                       dropped,
@@ -4461,7 +4544,7 @@ export function createHandleProtocol(deps) {
                 }
               } else if (!strictPassthrough) {
                 const inspected = inspectForeignThinking(source, selected.accountId, thinkingOwnerStore)
-                foreignThinking = sessionSwitchedAccount || inspected.foreign > 0
+                foreignThinking = slotSwitched || inspected.foreign > 0
                 if (inspected.kept || inspected.foreign) {
                   logBag.hop_meta = {
                     ...logBag.hop_meta,
@@ -4475,6 +4558,18 @@ export function createHandleProtocol(deps) {
                     },
                   }
                 }
+              }
+              const sessionPurified = Boolean(!requestContext && (slotSwitched || stickyPurifiedGen))
+              if (sessionPurified) {
+                source = purifySessionPayloadForSlot(source, {
+                  toolKey: accountToolKey,
+                  purifyTools: Boolean(accountToolKey),
+                  encodeSummaryToolId: summaryToolEncoder,
+                  slotSwitched,
+                  sessionPurified: true,
+                  targetAccountId: selected.accountId,
+                  targetEmail: targetSlotEmail,
+                })
               }
               if (!strictPassthrough) {
                 for (const policy of extra.repairs || []) source = repairAnthropicRequest(source, policy)
@@ -4574,7 +4669,10 @@ export function createHandleProtocol(deps) {
                 body: hopBody,
                 meta: {
                   toolNames,
+                  toolIdKey: sessionPurified ? accountToolKey : null,
                   sessionId: attemptSessionId,
+                  slotSwitched,
+                  sessionPurified,
                   slotEpoch,
                   replayScope: attemptReplayScope,
                   slotRewrite: cragSlotForward.slotRewrite,
@@ -4691,6 +4789,18 @@ export function createHandleProtocol(deps) {
             if (attemptReplayScope) {
               hopBody = issuedTools.restore(attemptReplayScope, hopBody)
             }
+            const cliSessionPurified = Boolean(!requestContext && (slotSwitched || stickyPurifiedGen))
+            if (cliSessionPurified) {
+              hopBody = purifySessionPayloadForSlot(hopBody, {
+                toolKey: accountToolKey,
+                purifyTools: Boolean(accountToolKey),
+                encodeSummaryToolId: summaryToolEncoder,
+                slotSwitched,
+                sessionPurified: true,
+                targetAccountId: selected.accountId,
+                targetEmail: targetSlotEmail,
+              })
+            }
             const cliSlotForward = applySlotForwardPipeline(hopBody, {
               profile: slotProfile,
               callerCwd: callerEnvironment?.cwd,
@@ -4779,7 +4889,10 @@ export function createHandleProtocol(deps) {
               body: hopBody,
               meta: {
                 toolNames: composeToolNames(inboundToolReverse, clientToolNames),
+                toolIdKey: cliSessionPurified ? accountToolKey : null,
                 sessionId: attemptSessionId,
+                slotSwitched,
+                sessionPurified: cliSessionPurified,
                 slotEpoch,
                 replayScope: attemptReplayScope,
                 slotRewrite: cliSlotForward.slotRewrite,
@@ -4872,6 +4985,18 @@ export function createHandleProtocol(deps) {
           if (attemptReplayScope) {
             hopBody = issuedTools.restore(attemptReplayScope, hopBody)
           }
+          const httpSessionPurified = Boolean(!requestContext && (slotSwitched || stickyPurifiedGen))
+          if (httpSessionPurified) {
+            hopBody = purifySessionPayloadForSlot(hopBody, {
+              toolKey: accountToolKey,
+              purifyTools: Boolean(accountToolKey),
+              encodeSummaryToolId: summaryToolEncoder,
+              slotSwitched,
+              sessionPurified: true,
+              targetAccountId: selected.accountId,
+              targetEmail: targetSlotEmail,
+            })
+          }
           const httpSlotForward = applySlotForwardPipeline(hopBody, {
             profile: slotProfile,
             callerCwd: callerEnvironment?.cwd,
@@ -4934,7 +5059,10 @@ export function createHandleProtocol(deps) {
             body: outbound,
             meta: {
               toolNames: composeToolNames(inboundToolReverse, prepared.toolNames),
+              toolIdKey: httpSessionPurified ? accountToolKey : null,
               sessionId: attemptSessionId,
+              slotSwitched,
+              sessionPurified: httpSessionPurified,
               slotEpoch,
               replayScope: attemptReplayScope,
               slotRewrite: httpSlotForward.slotRewrite,
@@ -4969,6 +5097,7 @@ export function createHandleProtocol(deps) {
               signal,
               deliveryMode: attemptDelivery,
               toolNames: attemptMeta?.toolNames || {},
+              toolIdKey: attemptMeta?.toolIdKey || null,
               cacheTtl,
               preserveCacheBreakpoints,
               cliHop: attemptMeta?.cliHop === true,
@@ -4982,6 +5111,9 @@ export function createHandleProtocol(deps) {
               officialPassthrough: attemptMeta?.officialPassthrough ?? officialPassthrough === true,
               officialTraffic: attemptMeta?.officialTraffic ?? officialTraffic === true,
               safeguardsSanitized: attemptMeta?.safeguardsSanitized === true,
+              outboundSessionId: attemptMeta?.sessionId || '',
+              slotSwitched: attemptMeta?.slotSwitched === true,
+              sessionPurified: attemptMeta?.sessionPurified === true,
               requestContext: attemptMeta?.requestContext || requestContext,
               want1m,
               routing: attemptMeta?.transportRouting ?? getRouting(),
@@ -5081,6 +5213,9 @@ export function createHandleProtocol(deps) {
               officialPassthrough: attemptMeta?.officialPassthrough ?? officialPassthrough === true,
               officialTraffic: attemptMeta?.officialTraffic ?? officialTraffic === true,
               safeguardsSanitized: attemptMeta?.safeguardsSanitized === true,
+              outboundSessionId: attemptMeta?.sessionId || '',
+              slotSwitched: attemptMeta?.slotSwitched === true,
+              sessionPurified: attemptMeta?.sessionPurified === true,
               requestContext: attemptMeta?.requestContext || requestContext,
               body,
               reqHeaders: attemptReqHeaders,
@@ -5112,7 +5247,12 @@ export function createHandleProtocol(deps) {
                 if (skipResponseHeaders(rawLine)) return
                 const restoredLine = restoreToolNamesInSSELine(rawLine, attemptMeta?.toolNames || {})
                 const transformedLines = slotSseRewriter ? slotSseRewriter.transformLine(restoredLine) : [restoredLine]
-                for (const line of transformedLines) {
+                for (let line of transformedLines) {
+                  if (!slotSseRewriter && attemptMeta?.toolIdKey) {
+                    line = restoreToolIdsInSSELine(line, attemptMeta.toolIdKey)
+                  } else if (candidate?.accountId) {
+                    toolIdOwners.recordSSELine(line, candidate.accountId)
+                  }
                   emitTransformedSseLine(line)
                 }
               },
