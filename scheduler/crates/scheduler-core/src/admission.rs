@@ -438,7 +438,11 @@ fn quota_soft_exhausted(
     // Claude window validity and global/VM/tier quota policy are resolved by
     // control-plane telemetry. A second fixed 95% gate would override disabled
     // or higher configured limits; schedulable carries the resolved decision.
-    if node.node_type == NodeType::ClaudeVm {
+    // Gemini quota is per model group (a depleted Gemini window must not take
+    // third-party `ag-claude-*` traffic off the same account), so the node-wide
+    // `quota_util_5h_pct` is display/ranking only; the control plane applies the
+    // model-aware group gate before dispatch.
+    if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
         return false;
     }
     let (lim5, lim7) = effective_quota_thresholds_pct(node, policy);
