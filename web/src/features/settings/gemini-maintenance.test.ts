@@ -61,4 +61,8 @@ describe('maintenanceQueryOptions', () => {
     controller.abort()
     await expect(result).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('does not poll maintenance status in background tabs', () => {
+    expect(maintenanceQueryOptions.refetchIntervalInBackground).toBe(false)
+  })
 })

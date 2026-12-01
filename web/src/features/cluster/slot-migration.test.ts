@@ -1,4 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import {
+  clusterLocalQueryOptions,
+  clusterNodesQueryOptions,
+  dockerContainersQueryOptions,
+  slotImageJobQueryOptions,
+} from './queries'
 import { migrationMemoryOptions, migrationPhase } from './slot-migration'
 
 describe('slot migration controls', () => {
@@ -10,5 +16,25 @@ describe('slot migration controls', () => {
     expect(migrationPhase('copying')).toContain('校验')
     expect(migrationPhase('rolled_back')).toContain('已回滚')
     expect(migrationPhase('rollback_failed')).toContain('管理员')
+  })
+})
+
+describe('cluster query polling hygiene', () => {
+  it('defaults clusterNodesQueryOptions to no polling and disables background polling across cluster queries', () => {
+    const defaultNodes = clusterNodesQueryOptions()
+    expect(defaultNodes.refetchInterval).toBe(false)
+    expect(defaultNodes.refetchIntervalInBackground).toBe(false)
+
+    const liveNodes = clusterNodesQueryOptions(5000)
+    expect(liveNodes.refetchInterval).toBe(5000)
+    expect(liveNodes.refetchIntervalInBackground).toBe(false)
+
+    expect(clusterLocalQueryOptions().refetchIntervalInBackground).toBe(false)
+    expect(
+      dockerContainersQueryOptions('n1', true).refetchIntervalInBackground
+    ).toBe(false)
+    expect(
+      slotImageJobQueryOptions('n1', 'crag', true).refetchIntervalInBackground
+    ).toBe(false)
   })
 })
