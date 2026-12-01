@@ -43,9 +43,9 @@ Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CL
 
 激活内核后，用 Gemini API Key 或通过官方 CLI 完成 Google OAuth，再在账号「详情 → 测试」拉取模型并试聊。用账号文件导入的短期凭据只能查看已验证的账号数据，不能调度推理；需完成官方 CLI OAuth 后再拉取模型。
 
-管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。
+管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `low`（若模型无 `low` 档则取其支持的最低档；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
 
-公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
+公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
 
 OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 
@@ -58,8 +58,8 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 | `PUT /concurrency`          | `{max_concurrency}`，`1–64` 整数                     | 环境视图，含更新后的 `max_concurrency`                                  |
 | `POST /proxy/probe`         | 无                                                   | `ok`、`latency_ms`，失败附 `code`                                       |
 | `PUT /proxy`                | `{proxy_id}`                                         | 环境视图                                                                |
-| `POST /models`              | 无                                                   | 环境视图，含 `models` 和 `models_discovered`                            |
-| `POST /test-chat`           | `{model,prompt}`，限现拉模型和 4096 UTF-8 字节提示词 | `{run_id}`                                                              |
+| `POST /models`              | 无                                                                | 环境视图，含 `models`、`models_discovered` 及可选 `model_efforts`       |
+| `POST /test-chat`           | `{model,prompt,effort?}`，限现拉模型和 4096 UTF-8 字节提示词；`effort` 可选 | `{run_id}`                                                              |
 | `GET /test-chat/:run_id`    | 无                                                   | `{state,text,usage?,error?}`，状态为 `running`、`completed` 或 `failed` |
 | `DELETE /test-chat/:run_id` | 无                                                   | `{cancelled:true}`                                                      |
 

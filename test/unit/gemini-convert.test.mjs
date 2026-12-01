@@ -1,11 +1,13 @@
 import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
 import { normalizeGeminiOutboundPrompt } from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
+import { DEFAULT_GEMINI_EFFORT } from '../../src/lib/protocol/gemini-model-policy.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   SKIP_THOUGHT_SIGNATURE,
   buildGeminiRequest,
+  buildThinkingConfig,
   classifyGeminiCapabilities,
   createGeminiCollector,
   createGeminiEventDecoder,
@@ -2189,10 +2191,11 @@ test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh 
     assert.equal(envelope.body.generationConfig.thinkingConfig.thinkingLevel, c.thinkingLevel)
   }
 
-  // Untiered catalog preserves gemini-4-neon-xhigh while still clamping non-xhigh families (e.g. carbon).
+  // Untiered catalog resolves canonical publicId while preserving resolvedEffort (and clamping non-xhigh families).
   const untieredNeon = resolveUpstreamModel('gemini-4-neon-xhigh[1m]', ['gemini-4-neon'])
   assert.equal(untieredNeon.upstreamModel, 'gemini-4-neon')
-  assert.equal(untieredNeon.publicId, 'gemini-4-neon-xhigh')
+  assert.equal(untieredNeon.publicId, 'gemini-4-neon')
+  assert.equal(untieredNeon.resolvedEffort, 'xhigh')
 
   const untieredNeonBare = resolveUpstreamModel('gemini-4-neon', ['gemini-4-neon'], { requestedEffort: 'xhigh' })
   assert.equal(untieredNeonBare.upstreamModel, 'gemini-4-neon')
@@ -2214,7 +2217,8 @@ test('gemini-4-neon preserves xhigh thinkingLevel alongside gemini-4-neon-xhigh 
 
   const untieredCarbon = resolveUpstreamModel('gemini-4-carbon-xhigh[1m]', ['gemini-4-carbon'])
   assert.equal(untieredCarbon.upstreamModel, 'gemini-4-carbon')
-  assert.equal(untieredCarbon.publicId, 'gemini-4-carbon-high')
+  assert.equal(untieredCarbon.publicId, 'gemini-4-carbon')
+  assert.equal(untieredCarbon.resolvedEffort, 'xhigh')
 
   const carbonIr = parseInboundToGemini('anthropic', {
     model: 'gemini-4-carbon',
@@ -2497,4 +2501,142 @@ test('Step 2 metering: normalizeGeminiUsage, provider_result decoder, and toAnth
   assert.equal(usageEv.usage.cache_read_input_tokens, 40)
   assert.equal(usageEv.usage.cache_creation_input_tokens, 15)
   assert.equal(usageEv.usage.total_tokens, 180)
+})
+
+test('adaptive thinking omits hardcoded medium effort and respects injected defaultEffort & thinkingDisabled across protocols', () => {
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+
+  // 1. Anthropic `thinking: { type: 'adaptive' }` without `output_config.effort` leaves `effort: ''` so runtime default takes effect.
+  const adaptiveNoEffort = parseInboundToGemini('anthropic', {
+    model: 'gemini-3-flash',
+    max_tokens: 1024,
+    thinking: { type: 'adaptive' },
+    messages: [{ role: 'user', content: 'Explain concisely' }],
+  })
+  assert.equal(adaptiveNoEffort.thinking?.enabled, true)
+  assert.equal(adaptiveNoEffort.thinking?.disabled, false)
+  assert.equal(adaptiveNoEffort.thinking?.effort, '')
+  assert.equal(adaptiveNoEffort.thinkingDisabled, false)
+  assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash'), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+  assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash', { defaultEffort: 'minimal' }), {
+    includeThoughts: true,
+    thinkingLevel: 'minimal',
+  })
+  assert.deepEqual(
+    buildGeminiRequest(adaptiveNoEffort, { target: 'antigravity', includeThinkingConfig: true }).generationConfig
+      .thinkingConfig,
+    { includeThoughts: true, thinkingLevel: 'low' },
+  )
+
+  // Explicit `output_config.effort` still takes precedence over runtime default.
+  const adaptiveHigh = parseInboundToGemini('anthropic', {
+    model: 'gemini-3-flash',
+    max_tokens: 1024,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'Explain deeply' }],
+  })
+  assert.equal(adaptiveHigh.thinking?.effort, 'high')
+  assert.deepEqual(buildThinkingConfig(adaptiveHigh, 'gemini-3-flash', { defaultEffort: 'low' }), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+
+  // 2. OpenAI Chat `thinking: { type: 'adaptive' }` without effort leaves `effort: ''`.
+  const chatAdaptive = parseInboundToGemini('openai-chat', {
+    model: 'gemini-3-flash',
+    thinking: { type: 'adaptive' },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(chatAdaptive.thinking?.enabled, true)
+  assert.equal(chatAdaptive.thinking?.effort, '')
+  assert.equal(chatAdaptive.thinkingDisabled, false)
+  assert.deepEqual(buildThinkingConfig(chatAdaptive, 'gemini-3-flash', { defaultEffort: 'low' }), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+
+  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to `low`.
+  const bareIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-3-flash',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'off' }), null)
+  assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'auto' }), {
+    includeThoughts: true,
+    thinkingLevel: 'low',
+  })
+  assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'high' }), {
+    includeThoughts: true,
+    thinkingLevel: 'high',
+  })
+  assert.equal(buildThinkingConfig(bareIr, 'gemini-3.1-flash-image', { defaultEffort: 'low' }), null)
+
+  // 4. `thinkingDisabled: true` accuracy across all disabled inputs.
+  const disabledCases = [
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        thinking: { type: 'disabled' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        output_config: { effort: 'none' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        output_config: { effort: 'off' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    [
+      'anthropic',
+      {
+        model: 'gemini-3-flash',
+        max_tokens: 64,
+        thinking: { type: 'adaptive' },
+        output_config: { effort: 'none' },
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    ],
+    ['openai-chat', { model: 'gemini-3-flash', reasoning_effort: 'none', messages: [{ role: 'user', content: 'hi' }] }],
+    [
+      'openai-chat',
+      { model: 'gemini-3-flash', thinking: { type: 'disabled' }, messages: [{ role: 'user', content: 'hi' }] },
+    ],
+    ['openai-responses', { model: 'gemini-3-flash', reasoning: { effort: 'none' }, input: 'hi' }],
+    [
+      'gemini',
+      {
+        model: 'gemini-3-flash',
+        contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+        generationConfig: { thinkingConfig: { thinkingBudget: 0 } },
+      },
+    ],
+  ]
+  for (const [proto, payload] of disabledCases) {
+    const parsed = parseInboundToGemini(proto, payload)
+    assert.equal(parsed.thinkingDisabled, true, `${proto} disabled thinking`)
+    assert.equal(parsed.thinking?.disabled, true, `${proto} ir.thinking.disabled`)
+    assert.equal(parsed.thinking?.enabled, false, `${proto} ir.thinking.enabled`)
+    assert.deepEqual(buildThinkingConfig(parsed, 'gemini-3-flash', { defaultEffort: 'high' }), {
+      thinkingLevel: 'low',
+      includeThoughts: false,
+    })
+  }
 })

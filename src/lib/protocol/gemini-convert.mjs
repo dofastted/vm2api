@@ -24,7 +24,12 @@ import {
   stripVendorBillingLines,
 } from '../gemini/prompt-normalizer.mjs'
 import { isClientStream } from './convert.mjs'
-import { extractImpliedModelEffort, isGeminiSeriesId, resolveGeminiDefaultEffort } from './gemini-model-policy.mjs'
+import {
+  DEFAULT_GEMINI_EFFORT,
+  extractImpliedModelEffort,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from './gemini-model-policy.mjs'
 import { parseUserId } from '../identity/identity-rewrite.mjs'
 import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
@@ -1649,7 +1654,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         hideThinking = true
       }
       thinking = {
-        enabled: effort !== 'none' && (Boolean(effort) || tc.includeThoughts === true),
+        enabled: effort !== 'none' && tc.thinkingBudget !== 0 && (Boolean(effort) || tc.includeThoughts === true),
         disabled: effort === 'none' || tc.thinkingBudget === 0,
         effort: effort && effort !== 'none' ? effort : '',
         budgetTokens: typeof tc.thinkingBudget === 'number' ? tc.thinkingBudget : undefined,
@@ -2067,12 +2072,13 @@ function parseOpenAIChatInbound(body, { headers }) {
   } else if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
     const budget = Number(body.thinking.budget_tokens ?? body.thinking.budgetTokens)
-    if (type === 'disabled') hideThinking = true
+    const isDisabled = type === 'disabled'
+    if (isDisabled) hideThinking = true
     thinking = {
-      enabled: type === 'enabled' || type === 'adaptive',
-      disabled: type === 'disabled',
-      effort: Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : type === 'adaptive' ? 'medium' : '',
-      budgetTokens: Number.isFinite(budget) ? budget : undefined,
+      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      disabled: isDisabled,
+      effort: !isDisabled && Number.isFinite(budget) && budget > 0 ? effortFromBudget(budget) : '',
+      budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
       includeThoughts: !hideThinking,
     }
   }
@@ -3176,24 +3182,23 @@ function parseAnthropicInbound(body, { headers }) {
   if (isPlainObject(body.thinking)) {
     const type = String(body.thinking.type || '').toLowerCase()
     const budget = Number(body.thinking.budget_tokens)
-    if (type === 'disabled') {
+    const isDisabled = type === 'disabled' || effort === 'none'
+    if (isDisabled) {
       hideThinking = true
     } else if (body.thinking.display === 'omitted') {
       hideThinking = true
       thinkingDisplay = 'omitted'
     }
     thinking = {
-      enabled: type === 'enabled' || type === 'adaptive',
-      disabled: type === 'disabled',
+      enabled: !isDisabled && (type === 'enabled' || type === 'adaptive'),
+      disabled: isDisabled,
       effort:
-        effort && effort !== 'none'
+        !isDisabled && effort && effort !== 'none'
           ? effort
-          : Number.isFinite(budget) && budget > 0
+          : !isDisabled && Number.isFinite(budget) && budget > 0
             ? effortFromBudget(budget)
-            : type === 'adaptive'
-              ? 'medium'
-              : '',
-      budgetTokens: Number.isFinite(budget) && budget > 0 ? budget : undefined,
+            : '',
+      budgetTokens: !isDisabled && Number.isFinite(budget) && budget > 0 ? budget : undefined,
       includeThoughts: !hideThinking,
     }
   } else if (effort) {
@@ -3512,7 +3517,9 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
 
   const ir = finalizeToolsAndRestoreContext(protocol, rawIr)
   const capabilities = classifyGeminiCapabilities(ir)
-  return { ...ir, ...capabilities }
+  const thinkingDisabled =
+    Boolean(ir.thinking?.disabled) || (!ir.thinking && extractImpliedModelEffort(ir.model) === 'none')
+  return { ...ir, ...capabilities, thinkingDisabled }
 }
 
 export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = 190_000
@@ -3704,7 +3711,7 @@ function modelSupportsGeminiDefaultThinking(model) {
   const lower = String(model || '')
     .trim()
     .toLowerCase()
-  if (/(?:^|[-_/])(embedding|imagen|veo|aqa|tts)(?:$|[-_])/.test(lower)) return false
+  if (/(?:^|[-_/])(embedding|imagen|image|veo|aqa|tts)(?:$|[-_])/.test(lower)) return false
   if (/gemini-1[.-]/.test(lower)) return false
   if (/gemini-2\.0(?![0-9])/.test(lower) && !lower.includes('thinking')) return false
   const gen = geminiGeneration(lower)
@@ -3725,21 +3732,28 @@ function mapGemini3ThinkingLevel(effort, model) {
   return 'high'
 }
 
-function buildThinkingConfig(ir, model, { defaultEffort = null } = {}) {
+export function buildThinkingConfig(ir, model, { defaultEffort = null } = {}) {
   const gen = geminiGeneration(model)
   const explicit = ir.thinking
   const modelImplied =
     extractImpliedModelEffort(ir.requestedModel || '') ||
     extractImpliedModelEffort(model) ||
     extractImpliedModelEffort(ir.model)
-  if (explicit?.disabled || (!explicit && modelImplied === 'none')) {
+  if (explicit?.disabled || ir.thinkingDisabled || (!explicit && modelImplied === 'none')) {
     if (gen >= 3) return { thinkingLevel: 'low', includeThoughts: false }
     return { thinkingBudget: 0 }
   }
   const hasExplicit = Boolean(explicit && (explicit.enabled || explicit.effort || explicit.budgetTokens != null))
+  const resolvedDefault =
+    defaultEffort === 'off'
+      ? null
+      : defaultEffort === 'auto'
+        ? DEFAULT_GEMINI_EFFORT
+        : defaultEffort
+          ? normalizeEffort(defaultEffort) || DEFAULT_GEMINI_EFFORT
+          : null
   const fallbackEffort =
-    (modelImplied && modelImplied !== 'none' ? normalizeEffort(modelImplied) : '') ||
-    (defaultEffort && defaultEffort !== 'off' ? normalizeEffort(defaultEffort) || 'medium' : null)
+    (modelImplied && modelImplied !== 'none' ? normalizeEffort(modelImplied) : '') || resolvedDefault
   if (!hasExplicit) {
     const supportsThinking = modelSupportsGeminiDefaultThinking(model) || Boolean(modelImplied)
     if (!fallbackEffort || fallbackEffort === 'none' || !supportsThinking) {
@@ -3754,7 +3768,7 @@ function buildThinkingConfig(ir, model, { defaultEffort = null } = {}) {
     return tc
   }
   const tc = { includeThoughts: explicit.includeThoughts !== false }
-  const effort = explicit.effort || fallbackEffort || 'medium'
+  const effort = explicit.effort || fallbackEffort || DEFAULT_GEMINI_EFFORT
   if (gen >= 3) {
     tc.thinkingLevel = mapGemini3ThinkingLevel(effort, model)
     return tc

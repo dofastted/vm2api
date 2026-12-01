@@ -324,7 +324,7 @@ describe('Gemini account presentation', () => {
         'gemini-4-neon-high',
         'gemini-3.8-flash-high',
       ])
-    ).toBe('gemini-4-neon-high')
+    ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-high',
@@ -334,21 +334,21 @@ describe('Gemini account presentation', () => {
     ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel(['gemini-3-flash', 'gemini-4-neon-medium'])
-    ).toBe('gemini-4-neon-medium')
+    ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-disabled',
         'tab_flash_lite_preview',
         'gemini-3.8-flash-medium',
       ])
-    ).toBe('gemini-3.8-flash-medium')
+    ).toBe('gemini-3.8-flash')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-disabled',
         'gemini-4-hydrogen-tiered-high',
         'gemini-4-hydrogen-high',
       ])
-    ).toBe('gemini-4-hydrogen-high')
+    ).toBe('gemini-4-hydrogen')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )

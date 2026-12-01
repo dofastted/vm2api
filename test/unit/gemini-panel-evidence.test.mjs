@@ -97,7 +97,7 @@ test('panel quota summary uses model-specific admission and only enabled candida
   assert.equal(summarizeGeminiQuota(account, ['gemini-4-neon-high'], now).state, 'exhausted')
   const partial = summarizeGeminiQuota(account, ['gemini-4-neon-high', 'claude-sonnet-4-6'], now)
   assert.equal(partial.state, 'partial')
-  assert.deepEqual(partial.exhausted_models, ['gemini-4-neon-high'])
+  assert.deepEqual(partial.exhausted_models, ['gemini-4-neon'])
   assert.equal(partial.reset_at, reset)
   assert.equal(summarizeGeminiQuota(account, [], now).state, 'unknown')
   assert.equal(summarizeGeminiQuota({}, ['gemini-4-neon-high'], now).state, 'unknown')

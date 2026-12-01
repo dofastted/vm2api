@@ -1,22 +1,30 @@
 /**
- * Google / Gemini model catalog and default thinking policy (SSOT).
+ * Google / Gemini model catalog and default thinking policy (SSOT, Policy v3).
  * Persisted in settings key "gemini_model_policy" — isolated from Claude
  * `model_policy` and OpenAI `gpt_model_policy`.
  *
  * Scope: ONLY Google Gemini series models (`gemini-*`) and Gemini slots.
- * Default thinking effort is always `medium` unless overridden per model.
+ * Stored policy entries are strictly abstracted to clean base model IDs;
+ * default thinking effort is `low` (or lowest discovered tier) unless pinned/overridden.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import {
+  abstractGeminiModelId,
+  isGoogleGeminiBase,
+  lowestEffortFromTiers,
+  sortEfforts,
+} from '../gemini/model-catalog.mjs'
+import { buildAnthropicParityModelEntry, formatAnthropicParityCapabilities } from './models.mjs'
 
 const SETTINGS_KEY = 'gemini_model_policy'
 
-export const GEMINI_SEED_VERSION = 2
-export const DEFAULT_GEMINI_EFFORT = 'medium'
+export const GEMINI_SEED_VERSION = 3
+export const DEFAULT_GEMINI_EFFORT = 'low'
 export const GEMINI_EFFORT_VALUES = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const GEMINI_EFFORT_SET = new Set(GEMINI_EFFORT_VALUES)
 
 const GEMINI_MODEL_RE = /^gemini-[a-z0-9][a-z0-9._-]{0,95}$/i
-const GEMINI_NON_CHAT_RE = /(?:^|[-_])(embedding|aqa|tts|live|audio|robotics|computer-use)(?:$|[-_])/i
+const GEMINI_NON_CHAT_RE = /(?:^|[-_])(embedding|aqa|tts|live|audio|robotics|computer-use|imagen|veo)(?:$|[-_])/i
 const GEMINI_BLOCKED_UPSTREAM_RE = /(?:^tab_|(?:-disabled)$)/i
 const GEMINI_DEFAULT_SUPPORTED_4_RE = /^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?$/i
 const GEMINI_DEFAULT_SUPPORTED_38_RE = /^gemini-3\.8-flash(?:-(?:low|medium|high))?$/i
@@ -72,6 +80,7 @@ const CAP_GEMINI = Object.freeze({
   context_window: 1_000_000,
   supports_1m: true,
   thinking_mode: 'level',
+  supports_thinking: true,
   supports_adaptive: false,
   requires_adaptive: false,
   supports_interleaved: false,
@@ -127,6 +136,18 @@ export function normalizeGeminiDefaultEffort(value, fallback = DEFAULT_GEMINI_EF
   return GEMINI_EFFORT_SET.has(s) ? s : fallback
 }
 
+function supportsGeminiModelThinking(modelId) {
+  const lower = String(modelId || '')
+    .trim()
+    .toLowerCase()
+  if (!lower) return false
+  if (GEMINI_NON_CHAT_RE.test(lower)) return false
+  if (/-image(?:$|-)/i.test(lower)) return false
+  if (/gemini-1[.-]/.test(lower)) return false
+  if (/gemini-2\.0(?![0-9])/.test(lower) && !lower.includes('thinking')) return false
+  return true
+}
+
 function stripVariantSuffixes(id) {
   let cur = String(id || '').trim()
   for (let i = 0; i < 3; i += 1) {
@@ -137,44 +158,172 @@ function stripVariantSuffixes(id) {
   return cur
 }
 
-function entry(id, extra = {}) {
-  const caps = {
-    ...CAP_GEMINI,
-    ...(extra.capabilities && typeof extra.capabilities === 'object' ? extra.capabilities : {}),
+function cleanAliases(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    const s = typeof item === 'string' ? item.trim() : ''
+    if (!s) continue
+    const lower = s.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    out.push(s)
   }
+  return out
+}
+
+function entry(id, extra = {}) {
+  const rawCaps = extra.capabilities && typeof extra.capabilities === 'object' ? extra.capabilities : {}
   const rawParams = extra.params && typeof extra.params === 'object' ? extra.params : {}
+  const supportsThinking =
+    rawCaps.supports_thinking !== false && rawCaps.thinking_mode !== 'none' && supportsGeminiModelThinking(id)
+  const supportsEffort = supportsThinking && rawCaps.supports_effort !== false
+  const supportedEfforts = supportsThinking ? sortEfforts(rawCaps.supported_efforts || []) : []
+  const minEffort = supportsThinking ? lowestEffortFromTiers(supportedEfforts) : ''
+
+  const defaultEffort =
+    !supportsThinking || !supportsEffort
+      ? 'off'
+      : normalizeGeminiDefaultEffort(rawParams.default_effort, minEffort || DEFAULT_GEMINI_EFFORT)
+  const pinned = rawParams.default_effort_pinned === true || extra.default_effort_pinned === true
+  const maxTokensDefault =
+    Number(rawParams.max_tokens_default ?? rawParams.default_max_tokens ?? extra.default_max_tokens) || 16384
+  const maxTokensCap = Number(rawParams.max_tokens_cap ?? extra.max_tokens_cap) || 65536
+
+  const baseCaps = {
+    ...CAP_GEMINI,
+    ...rawCaps,
+    supports_thinking: supportsThinking,
+    supports_effort: supportsEffort,
+    thinking_mode: supportsThinking ? rawCaps.thinking_mode || 'level' : 'none',
+    supported_efforts: supportedEfforts,
+    min_effort: minEffort,
+  }
+  const capabilities = formatAnthropicParityCapabilities(baseCaps, {
+    supportedEfforts,
+    defaultEffort,
+    thinkingTypes: { adaptive: supportsThinking, enabled: supportsThinking },
+  })
+
   return {
     id,
     display_name: extra.display_name || extra.label || id,
     family: 'gemini',
     enabled: extra.enabled !== false,
     sort: Number.isFinite(Number(extra.sort)) ? Number(extra.sort) : 80,
-    capabilities: caps,
+    capabilities,
     params: {
-      max_tokens_default: Number(rawParams.max_tokens_default) || 16384,
-      max_tokens_cap: Number(rawParams.max_tokens_cap) || 65536,
-      default_effort: normalizeGeminiDefaultEffort(rawParams.default_effort, DEFAULT_GEMINI_EFFORT),
+      max_tokens_default: maxTokensDefault,
+      max_tokens_cap: maxTokensCap,
+      default_effort: defaultEffort,
+      ...(pinned ? { default_effort_pinned: true } : {}),
     },
-    aliases: Array.isArray(extra.aliases) ? extra.aliases.filter((a) => typeof a === 'string' && a.trim()) : [],
+    aliases: cleanAliases(extra.aliases),
   }
 }
 
 export function seedGeminiPolicy() {
   const models = {}
   for (const [id, extra] of [
-    ['gemini-4-neon', { display_name: 'Gemini 4 Neon', sort: 10 }],
-    ['gemini-4-argon', { display_name: 'Gemini 4 Argon', sort: 12 }],
-    ['gemini-4-hydrogen', { display_name: 'Gemini 4 Hydrogen', sort: 14 }],
-    ['gemini-4-carbon', { display_name: 'Gemini 4 Carbon', sort: 15 }],
-    ['gemini-3.8-flash', { display_name: 'Gemini 3.8 Flash', sort: 20 }],
+    [
+      'gemini-4-neon',
+      {
+        display_name: 'Gemini 4 Neon',
+        sort: 10,
+        capabilities: { supported_efforts: ['low', 'medium', 'high', 'xhigh'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-4-argon',
+      {
+        display_name: 'Gemini 4 Argon',
+        sort: 12,
+        capabilities: { supported_efforts: ['low', 'medium', 'high'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-4-hydrogen',
+      {
+        display_name: 'Gemini 4 Hydrogen',
+        sort: 14,
+        capabilities: { supported_efforts: ['low', 'medium', 'high', 'xhigh'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-4-carbon',
+      {
+        display_name: 'Gemini 4 Carbon',
+        sort: 15,
+        capabilities: { supported_efforts: ['low', 'medium', 'high'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-3.8-flash',
+      {
+        display_name: 'Gemini 3.8 Flash',
+        sort: 20,
+        capabilities: { supported_efforts: ['low', 'medium', 'high'] },
+        params: { default_effort: 'low' },
+      },
+    ],
     [
       'gemini-3.1-flash-image',
       {
         display_name: 'Nano Banana 2',
         sort: 30,
         aliases: ['nano-banana-2'],
-        capabilities: { supports_effort: false, thinking_mode: 'none' },
+        capabilities: {
+          supports_thinking: false,
+          supports_effort: false,
+          thinking_mode: 'none',
+          supported_efforts: [],
+        },
         params: { default_effort: 'off' },
+      },
+    ],
+    [
+      'gemini-3.1-pro',
+      {
+        display_name: 'Gemini 3.1 Pro',
+        sort: 40,
+        enabled: false,
+        capabilities: { supported_efforts: ['low', 'medium', 'high'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-2.5-pro',
+      {
+        display_name: 'Gemini 2.5 Pro',
+        sort: 50,
+        enabled: false,
+        capabilities: { thinking_mode: 'budget', supported_efforts: ['low', 'medium', 'high'] },
+        params: { default_effort: 'low' },
+      },
+    ],
+    [
+      'gemini-2.5-flash',
+      {
+        display_name: 'Gemini 2.5 Flash',
+        sort: 52,
+        enabled: false,
+        capabilities: { thinking_mode: 'budget', supported_efforts: ['minimal', 'low', 'medium', 'high'] },
+        params: { default_effort: 'minimal' },
+      },
+    ],
+    [
+      'gemini-2.5-flash-lite',
+      {
+        display_name: 'Gemini 2.5 Flash Lite',
+        sort: 54,
+        enabled: false,
+        capabilities: { thinking_mode: 'budget', supported_efforts: ['minimal', 'low', 'medium', 'high'] },
+        params: { default_effort: 'minimal' },
       },
     ],
   ]) {
@@ -214,7 +363,13 @@ function persist() {
   }
 }
 
-function normalizeStoredModels(rawModels, { mergeSeed = true } = {}) {
+function stripStaleNestedCaps(rawCaps) {
+  if (!rawCaps || typeof rawCaps !== 'object') return {}
+  const { thinking: _t, effort: _e, ...rest } = rawCaps
+  return rest
+}
+
+function normalizeStoredModels(rawModels, { mergeSeed = true, migrateMediumToLowest = false } = {}) {
   const seed = seedGeminiPolicy().models
   const out = {}
   if (mergeSeed) {
@@ -222,35 +377,117 @@ function normalizeStoredModels(rawModels, { mergeSeed = true } = {}) {
       out[id] = entry(id, row)
     }
   }
-  if (rawModels && typeof rawModels === 'object') {
-    for (const [rawId, row] of Object.entries(rawModels)) {
-      const id = bareModelId(rawId)
-      if (!isGeminiSeriesId(id) || isBlockedUpstreamId(id) || !row || typeof row !== 'object') continue
-      const base = out[id] || seed[id] || null
-      const merged = entry(id, {
-        ...(base || {}),
-        ...row,
-        capabilities: { ...(base?.capabilities || {}), ...(row.capabilities || {}) },
-        params: { ...(base?.params || {}), ...(row.params || {}) },
-        aliases: Array.isArray(row.aliases) && row.aliases.length ? row.aliases : base?.aliases || [],
-      })
-      if (row.catalog && typeof row.catalog === 'object') merged.catalog = row.catalog
-      out[id] = merged
+  if (!rawModels || typeof rawModels !== 'object') return out
+
+  const grouped = new Map()
+  for (const [rawId, row] of Object.entries(rawModels)) {
+    if (!row || typeof row !== 'object') continue
+    const bare = bareModelId(rawId)
+    if (!bare || isBlockedUpstreamId(rawId) || isBlockedUpstreamId(bare)) continue
+    const abs = isGoogleGeminiBase(bare) ? abstractGeminiModelId(bare, 'google') : null
+    const baseId = abs ? abs.baseId : bare
+    if (!isGeminiSeriesId(baseId) || isBlockedUpstreamId(baseId)) continue
+    const key = baseId.toLowerCase()
+    let group = grouped.get(key)
+    if (!group) {
+      group = {
+        id: out[baseId]?.id || seed[baseId]?.id || baseId,
+        baseRow: null,
+        tieredRows: [],
+        efforts: [],
+      }
+      grouped.set(key, group)
     }
+    if (abs?.isTiered && abs.effort) {
+      group.efforts.push(abs.effort)
+      group.tieredRows.push(row)
+    } else if (!group.baseRow) {
+      group.baseRow = row
+    }
+    if (Array.isArray(row.capabilities?.supported_efforts)) {
+      group.efforts.push(...row.capabilities.supported_efforts)
+    }
+  }
+
+  for (const group of grouped.values()) {
+    const id = group.id
+    const seedRow = seed[id] || seed[id.toLowerCase()] || null
+    const base = out[id] || seedRow || null
+    const primary = group.baseRow || group.tieredRows[0] || {}
+    const anyEnabled = group.baseRow
+      ? group.baseRow.enabled !== false
+      : group.tieredRows.some((r) => r.enabled !== false)
+
+    const mergedEfforts = sortEfforts([...(base?.capabilities?.supported_efforts || []), ...group.efforts])
+    const baseCaps = stripStaleNestedCaps(base?.capabilities)
+    const primaryCaps = stripStaleNestedCaps(primary.capabilities)
+    const mergedParams = {
+      ...(base?.params || {}),
+      ...(primary.params || {}),
+    }
+    const pinned =
+      primary.params?.default_effort_pinned === true ||
+      primary.default_effort_pinned === true ||
+      base?.params?.default_effort_pinned === true
+    if (pinned) mergedParams.default_effort_pinned = true
+
+    if (
+      migrateMediumToLowest &&
+      !pinned &&
+      normalizeGeminiDefaultEffort(mergedParams.default_effort, '') === 'medium'
+    ) {
+      mergedParams.default_effort = lowestEffortFromTiers(mergedEfforts) || DEFAULT_GEMINI_EFFORT
+    }
+
+    const displayName =
+      group.baseRow?.display_name || seedRow?.display_name || primary.display_name || base?.display_name || id
+
+    const aliases =
+      Array.isArray(group.baseRow?.aliases) && group.baseRow.aliases.length
+        ? group.baseRow.aliases
+        : Array.isArray(primary.aliases) && primary.aliases.length
+          ? primary.aliases
+          : base?.aliases || []
+
+    const merged = entry(id, {
+      ...(base || {}),
+      ...primary,
+      id,
+      display_name: displayName,
+      enabled: anyEnabled,
+      capabilities: {
+        ...baseCaps,
+        ...primaryCaps,
+        ...(mergedEfforts.length ? { supported_efforts: mergedEfforts } : {}),
+      },
+      params: mergedParams,
+      aliases,
+    })
+    if (primary.catalog && typeof primary.catalog === 'object') {
+      merged.catalog = primary.catalog
+    } else if (base?.catalog && typeof base.catalog === 'object') {
+      merged.catalog = base.catalog
+    }
+    out[id] = merged
   }
   return out
 }
 
 export function loadGeminiModelPolicy({ force = false } = {}) {
-  if (loaded && !force) return policy
+  if (loaded && !force) return structuredClone(policy)
   try {
     const stored = settingsRepo().get(SETTINGS_KEY, null)
     if (stored && typeof stored === 'object' && stored.models && typeof stored.models === 'object') {
       const storedSeedVersion = Number(stored.seed_version) || 0
-      const shouldMigrateDefaults = storedSeedVersion < GEMINI_SEED_VERSION && stored.source !== 'panel'
+      const needsMigration = storedSeedVersion < GEMINI_SEED_VERSION
+      const isPanelSource = stored.source === 'panel'
+      const shouldMigrateDefaults = needsMigration && !isPanelSource
       if (shouldMigrateDefaults) {
         const seed = seedGeminiPolicy()
-        const normalized = normalizeStoredModels(stored.models, { mergeSeed: true })
+        const normalized = normalizeStoredModels(stored.models, {
+          mergeSeed: true,
+          migrateMediumToLowest: true,
+        })
         for (const [id, row] of Object.entries(normalized)) {
           row.enabled = isDefaultSupportedGeminiModel(id)
           const seedRow = seed.models[id]
@@ -260,8 +497,14 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
             }
             if (id === 'gemini-3.1-flash-image') {
               row.display_name = row.display_name || seedRow.display_name
-              row.capabilities = { ...row.capabilities, ...seedRow.capabilities }
-              row.params = { ...row.params, default_effort: seedRow.params.default_effort }
+              normalized[id] = entry(id, {
+                ...row,
+                capabilities: {
+                  ...stripStaleNestedCaps(row.capabilities),
+                  ...stripStaleNestedCaps(seedRow.capabilities),
+                },
+                params: { ...row.params, default_effort: seedRow.params.default_effort },
+              })
             }
           }
         }
@@ -276,6 +519,22 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
         }
         policy.source = policy.source || 'settings'
         persist()
+      } else if (needsMigration && isPanelSource) {
+        const normalized = normalizeStoredModels(stored.models, {
+          mergeSeed: false,
+          migrateMediumToLowest: true,
+        })
+        policy = {
+          ...seedGeminiPolicy(),
+          ...stored,
+          platform: 'google',
+          seed_version: GEMINI_SEED_VERSION,
+          allow_third_party_models: stored.allow_third_party_models === true,
+          models: normalized,
+          updated_at: new Date().toISOString(),
+        }
+        policy.source = 'panel'
+        persist()
       } else {
         const live = (stored.source === 'google' || stored.source === 'panel') && Object.keys(stored.models).length > 0
         policy = {
@@ -284,7 +543,10 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           platform: 'google',
           seed_version: GEMINI_SEED_VERSION,
           allow_third_party_models: stored.allow_third_party_models === true,
-          models: normalizeStoredModels(stored.models, { mergeSeed: !live }),
+          models: normalizeStoredModels(stored.models, {
+            mergeSeed: !live,
+            migrateMediumToLowest: false,
+          }),
         }
         policy.source = policy.source || 'settings'
       }
@@ -296,12 +558,16 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
     policy = seedGeminiPolicy()
   }
   loaded = true
+  return structuredClone(policy)
+}
+
+function ensureLoadedPolicy() {
+  if (!loaded) loadGeminiModelPolicy()
   return policy
 }
 
 export function getGeminiModelPolicy() {
-  if (!loaded) loadGeminiModelPolicy()
-  return policy
+  return structuredClone(ensureLoadedPolicy())
 }
 
 export function saveGeminiModelPolicy(next) {
@@ -310,19 +576,97 @@ export function saveGeminiModelPolicy(next) {
   const models = {}
   const incoming = next?.models && typeof next.models === 'object' ? next.models : {}
   const baseSource = Object.keys(incoming).length ? incoming : seed.models
+
+  const grouped = new Map()
   for (const [rawId, row] of Object.entries(baseSource)) {
-    const id = bareModelId(rawId)
-    if (!isGeminiSeriesId(id) || isBlockedUpstreamId(id) || !row || typeof row !== 'object') continue
+    if (!row || typeof row !== 'object') continue
+    const bare = bareModelId(rawId)
+    if (!bare || isBlockedUpstreamId(rawId) || isBlockedUpstreamId(bare)) continue
+    const abs = isGoogleGeminiBase(bare) ? abstractGeminiModelId(bare, 'google') : null
+    const id = abs ? abs.baseId : bare
+    if (!isGeminiSeriesId(id) || isBlockedUpstreamId(id)) continue
+    const key = id.toLowerCase()
+    let group = grouped.get(key)
+    if (!group) {
+      group = { id, baseRow: null, tieredRows: [], efforts: [] }
+      grouped.set(key, group)
+    }
+    if (abs?.isTiered && abs.effort) {
+      group.efforts.push(abs.effort)
+      group.tieredRows.push(row)
+    } else if (!group.baseRow) {
+      group.baseRow = row
+    }
+    if (Array.isArray(row.capabilities?.supported_efforts)) {
+      group.efforts.push(...row.capabilities.supported_efforts)
+    }
+  }
+
+  for (const group of grouped.values()) {
+    const id = group.id
+    const row = group.baseRow || group.tieredRows[0] || {}
     const { catalog: _drop, ...edits } = row
     const prev = policy.models?.[id] || seed.models[id] || null
+    const prevCaps = stripStaleNestedCaps(prev?.capabilities)
+    const editCaps = stripStaleNestedCaps(edits.capabilities)
+    const mergedEfforts = sortEfforts([
+      ...(prevCaps.supported_efforts || []),
+      ...(editCaps.supported_efforts || []),
+      ...group.efforts,
+    ])
+    const editParams = edits.params && typeof edits.params === 'object' ? { ...edits.params } : {}
+    const prevMaxDefault = prev?.params?.max_tokens_default
+    const aliasMaxDefault = editParams.default_max_tokens ?? edits.default_max_tokens
+    if (
+      aliasMaxDefault !== undefined &&
+      (editParams.max_tokens_default === undefined || editParams.max_tokens_default === prevMaxDefault)
+    ) {
+      editParams.max_tokens_default = aliasMaxDefault
+    }
+    delete editParams.default_max_tokens
+    if (edits.max_tokens_cap !== undefined && editParams.max_tokens_cap === undefined) {
+      editParams.max_tokens_cap = edits.max_tokens_cap
+    }
+
+    let pinned
+    if (Object.hasOwn(editParams, 'default_effort_pinned')) {
+      pinned = editParams.default_effort_pinned === true
+    } else if (typeof edits.default_effort_pinned === 'boolean') {
+      pinned = edits.default_effort_pinned
+    } else if (
+      Object.hasOwn(editParams, 'default_effort') &&
+      prev &&
+      normalizeGeminiDefaultEffort(editParams.default_effort) !==
+        normalizeGeminiDefaultEffort(prev.params?.default_effort)
+    ) {
+      pinned = true
+    } else {
+      pinned = prev?.params?.default_effort_pinned === true
+    }
+
+    const mergedParams = {
+      ...(prev?.params || {}),
+      ...editParams,
+      default_effort_pinned: pinned,
+    }
+    if (!pinned) delete mergedParams.default_effort_pinned
+
+    const mergedAliases = Array.isArray(edits.aliases) ? edits.aliases : prev?.aliases || []
     models[id] = entry(id, {
       ...(prev || {}),
       ...edits,
-      capabilities: { ...(prev?.capabilities || {}), ...(edits.capabilities || {}) },
-      params: { ...(prev?.params || {}), ...(edits.params || {}) },
+      id,
+      capabilities: {
+        ...prevCaps,
+        ...editCaps,
+        ...(mergedEfforts.length ? { supported_efforts: mergedEfforts } : {}),
+      },
+      params: mergedParams,
+      aliases: mergedAliases,
     })
     if (prev?.catalog) models[id].catalog = prev.catalog
   }
+
   const allowThirdParty =
     next && typeof next === 'object' && Object.hasOwn(next, 'allow_third_party_models')
       ? next.allow_third_party_models === true
@@ -339,33 +683,33 @@ export function saveGeminiModelPolicy(next) {
   }
   loaded = true
   persist()
-  return policy
+  return structuredClone(policy)
 }
 
 export function resetGeminiModelPolicy() {
   policy = seedGeminiPolicy()
   loaded = true
   persist()
-  return policy
+  return structuredClone(policy)
 }
 
 export function listGeminiPolicyModels() {
-  if (!loaded) loadGeminiModelPolicy()
-  return Object.entries(policy.models || {})
+  const active = ensureLoadedPolicy()
+  return Object.entries(active.models || {})
     .filter(([id, cfg]) => isGeminiSeriesId(id) && !isBlockedUpstreamId(id) && cfg?.enabled !== false)
-    .map(([id, cfg]) => ({ id, ...cfg, family: 'gemini' }))
+    .map(([id, cfg]) => ({ id, ...structuredClone(cfg), family: 'gemini' }))
     .sort((a, b) => (a.sort ?? 80) - (b.sort ?? 80) || String(a.id).localeCompare(String(b.id)))
 }
 
 export function getGeminiPolicyCatalogIds({ enabledOnly = false } = {}) {
-  if (!loaded) loadGeminiModelPolicy()
-  return Object.entries(policy.models || {})
+  const active = ensureLoadedPolicy()
+  return Object.entries(active.models || {})
     .filter(([id, cfg]) => isGeminiSeriesId(id) && !isBlockedUpstreamId(id) && (!enabledOnly || cfg?.enabled !== false))
     .map(([id]) => id)
 }
 
 function findPolicyRow(modelId, activePolicy = null) {
-  const targetPolicy = activePolicy && typeof activePolicy === 'object' ? activePolicy : getGeminiModelPolicy()
+  const targetPolicy = activePolicy && typeof activePolicy === 'object' ? activePolicy : ensureLoadedPolicy()
   const bare = bareModelId(modelId)
   if (!bare || isBlockedUpstreamId(bare)) return null
   const lower = bare.toLowerCase()
@@ -373,6 +717,16 @@ function findPolicyRow(modelId, activePolicy = null) {
   if (models[bare]) return models[bare]
   for (const [id, row] of Object.entries(models)) {
     if (id.toLowerCase() === lower) return row
+  }
+  if (isGoogleGeminiBase(bare)) {
+    const absBase = abstractGeminiModelId(bare, 'google').baseId
+    if (absBase && absBase.toLowerCase() !== lower) {
+      if (models[absBase]) return models[absBase]
+      const absLower = absBase.toLowerCase()
+      for (const [id, row] of Object.entries(models)) {
+        if (id.toLowerCase() === absLower) return row
+      }
+    }
   }
   for (const row of Object.values(models)) {
     if (!Array.isArray(row?.aliases)) continue
@@ -406,8 +760,8 @@ export function resolveGeminiPolicyEntry(modelId) {
  * Accepts either `(modelId)` or `(policyObj, modelId)`.
  *
  * - Always rejects blocked upstream placeholders (`*-disabled`, `tab_*`).
- * - Google Gemini models & configured aliases (`nano-banana-2` -> `gemini-3.1-flash-image`)
- *   must be explicitly enabled in policy (unlisted legacy models fail closed).
+ * - Google Gemini models (abstracted to base ID) & configured aliases
+ *   (`nano-banana-2` -> `gemini-3.1-flash-image`) must be explicitly enabled in policy.
  * - Non-Google Antigravity 3P models (`ag-*`, `claude-*`, `gpt-*`) are rejected unless
  *   `policy.allow_third_party_models === true` and not explicitly disabled.
  */
@@ -418,10 +772,10 @@ export function isGeminiModelEnabled(policyOrModelId, maybeModelId) {
     activePolicy =
       policyOrModelId && typeof policyOrModelId === 'object' && policyOrModelId.models
         ? policyOrModelId
-        : getGeminiModelPolicy()
+        : ensureLoadedPolicy()
     rawModelId = maybeModelId
   } else {
-    activePolicy = getGeminiModelPolicy()
+    activePolicy = ensureLoadedPolicy()
     rawModelId = policyOrModelId
   }
   const bare = bareModelId(rawModelId)
@@ -446,56 +800,197 @@ export function isGeminiModelEnabled(policyOrModelId, maybeModelId) {
 
 /**
  * Resolve default thinking effort for a Gemini series model.
- * Returns `null` for non-Gemini models; otherwise returns the model's configured
- * `params.default_effort` (`'off'` disables injection), defaulting to `'medium'`.
+ * Returns `null` for non-Gemini models; otherwise resolves `params.default_effort`
+ * (`'off'` disables injection), aligning to `availableTiers` when provided.
  */
-export function resolveGeminiDefaultEffort(modelId) {
+export function resolveGeminiDefaultEffort(modelId, { policy: customPolicy = null, availableTiers = null } = {}) {
   const bare = bareModelId(modelId)
   if (!bare || isBlockedUpstreamId(bare)) return null
-  const row = findPolicyRow(bare)
-  if (row) {
-    return normalizeGeminiDefaultEffort(row?.params?.default_effort, DEFAULT_GEMINI_EFFORT)
+  const activePolicy = customPolicy && typeof customPolicy === 'object' && customPolicy.models ? customPolicy : null
+  const row = findPolicyRow(bare, activePolicy)
+  if (!row && !isGeminiSeriesId(bare)) return null
+  if (
+    row?.capabilities?.supports_thinking === false ||
+    row?.capabilities?.supports_effort === false ||
+    row?.capabilities?.thinking_mode === 'none' ||
+    !supportsGeminiModelThinking(bare)
+  ) {
+    return 'off'
   }
-  if (!isGeminiSeriesId(bare)) return null
-  return DEFAULT_GEMINI_EFFORT
+  const rawConfigured = row?.params?.default_effort
+  const configured =
+    rawConfigured != null
+      ? normalizeGeminiDefaultEffort(rawConfigured, DEFAULT_GEMINI_EFFORT)
+      : lowestEffortFromTiers(row?.capabilities?.supported_efforts) || DEFAULT_GEMINI_EFFORT
+  if (configured === 'off') return 'off'
+
+  const tiers = Array.isArray(availableTiers) ? sortEfforts(availableTiers) : []
+  if (tiers.length > 0) {
+    const normalizedConfigured = configured === 'max' ? 'xhigh' : configured
+    if (tiers.includes(normalizedConfigured)) return normalizedConfigured
+    return lowestEffortFromTiers(tiers) || DEFAULT_GEMINI_EFFORT
+  }
+
+  return configured || DEFAULT_GEMINI_EFFORT
+}
+
+/**
+ * Build an Anthropic-2026-aligned `/v1/models` entry for a Google base model or 3P `ag-*` model.
+ */
+export function buildGeminiPublicModelEntry(
+  baseId,
+  { policy: customPolicy = null, ownedBy = null, supportedEfforts = null, defaultEffort = null } = {},
+) {
+  const raw = String(baseId || '').trim()
+  if (!raw) return null
+  const activePolicy =
+    customPolicy && typeof customPolicy === 'object' && customPolicy.models ? customPolicy : ensureLoadedPolicy()
+
+  const lowerRaw = raw.toLowerCase()
+  const isGoogle =
+    isGoogleGeminiBase(raw) ||
+    (!lowerRaw.startsWith('ag-') && (isGeminiSeriesId(raw) || GEMINI_NANO_BANANA_2_IDS.has(lowerRaw)))
+
+  if (isGoogle) {
+    const abs = isGoogleGeminiBase(raw) ? abstractGeminiModelId(raw, 'google') : null
+    const id = abs ? abs.baseId : lowerRaw === 'nano-banana-2' ? 'gemini-3.1-flash-image' : raw
+    const row = findPolicyRow(id, activePolicy) || seedGeminiPolicy().models[id] || null
+    const supportsThinking = row
+      ? row.capabilities?.supports_thinking !== false && row.capabilities?.thinking_mode !== 'none'
+      : supportsGeminiModelThinking(id)
+    const callerEfforts = Array.isArray(supportedEfforts) ? sortEfforts(supportedEfforts) : []
+    const policyEfforts = sortEfforts(row?.capabilities?.supported_efforts || [])
+    const efforts = supportsThinking ? (callerEfforts.length ? callerEfforts : policyEfforts) : []
+    const resolvedDefault =
+      defaultEffort !== null && defaultEffort !== undefined
+        ? defaultEffort
+        : resolveGeminiDefaultEffort(id, { policy: activePolicy, availableTiers: efforts })
+    const rawCaps = stripStaleNestedCaps(row?.capabilities || CAP_GEMINI)
+    const supportsEffort = supportsThinking && efforts.length > 0
+
+    return buildAnthropicParityModelEntry({
+      id,
+      display_name: row?.display_name || id,
+      owned_by: ownedBy || 'google',
+      family: 'gemini',
+      capabilities: {
+        ...rawCaps,
+        supports_thinking: supportsThinking,
+        supports_effort: supportsEffort,
+        thinking_mode: supportsThinking ? rawCaps.thinking_mode || 'level' : 'none',
+        supported_efforts: efforts,
+        min_effort: lowestEffortFromTiers(efforts),
+      },
+      params: {
+        ...(row?.params || {}),
+        default_effort: resolvedDefault || row?.params?.default_effort || DEFAULT_GEMINI_EFFORT,
+      },
+      supportedEfforts: efforts,
+      defaultEffort: resolvedDefault,
+      thinkingTypes: { adaptive: supportsThinking, enabled: supportsThinking },
+    })
+  }
+
+  const resolvedOwnedBy =
+    ownedBy ||
+    (lowerRaw.startsWith('ag-claude-') || lowerRaw.startsWith('claude-')
+      ? 'anthropic'
+      : lowerRaw.startsWith('ag-gpt-') ||
+          lowerRaw.startsWith('ag-o') ||
+          lowerRaw.startsWith('ag-chatgpt') ||
+          lowerRaw.startsWith('ag-codex-') ||
+          /^(gpt-|o[1-9]|chatgpt|codex-)/.test(lowerRaw)
+        ? 'openai'
+        : 'google')
+  const family = resolvedOwnedBy === 'anthropic' ? 'claude' : resolvedOwnedBy === 'openai' ? 'openai' : 'gemini'
+  const efforts = Array.isArray(supportedEfforts) ? sortEfforts(supportedEfforts) : []
+  return buildAnthropicParityModelEntry({
+    id: raw,
+    display_name: raw,
+    owned_by: resolvedOwnedBy,
+    family,
+    capabilities: {
+      context_window: 200_000,
+      supports_1m: false,
+      thinking_mode: 'enabled_only',
+      supports_thinking: true,
+      supports_adaptive: resolvedOwnedBy === 'anthropic',
+      supports_effort: efforts.length > 0,
+      supported_efforts: efforts,
+      min_effort: lowestEffortFromTiers(efforts),
+    },
+    params: { max_tokens_default: 16384, max_tokens_cap: 65536 },
+    supportedEfforts: efforts,
+    defaultEffort: defaultEffort || '',
+    thinkingTypes: { adaptive: resolvedOwnedBy === 'anthropic', enabled: true },
+  })
 }
 
 /**
  * Merge newly discovered Google Gemini models into `gemini_model_policy`.
- * Existing rows keep their operator edits (`enabled`, `default_effort`, etc.);
- * newly discovered models outside `isDefaultSupportedGeminiModel` are added disabled by default.
+ * Tiered slugs are collapsed to canonical base IDs with merged `capabilities.supported_efforts`
+ * and `capabilities.min_effort`. Unpinned `default_effort` aligns to the lowest discovered tier
+ * or `DEFAULT_GEMINI_EFFORT` (`'low'`).
  */
 export function syncGeminiIdsIntoPolicy(
   items = [],
   { displayNameOf = null, contextOf = null, source = 'google' } = {},
 ) {
   if (!loaded) loadGeminiModelPolicy()
-  const incoming = []
-  const seen = new Set()
+  const grouped = new Map()
   for (const raw of items || []) {
-    const id = bareModelId(typeof raw === 'string' ? raw : raw?.id)
-    if (!isSyncableGeminiCatalogId(id) || seen.has(id.toLowerCase())) continue
-    seen.add(id.toLowerCase())
-    incoming.push({
-      id,
-      display_name: String((typeof raw === 'object' && raw?.display_name) || '').trim(),
-      context:
-        typeof raw === 'object' && Number.isFinite(Number(raw?.context)) && Number(raw.context) > 0
-          ? Number(raw.context)
-          : null,
-      catalog: typeof raw === 'object' && raw?.catalog && typeof raw.catalog === 'object' ? raw.catalog : null,
-    })
+    const rawId = typeof raw === 'string' ? raw : raw?.id
+    const bare = bareModelId(rawId)
+    if (!bare || isBlockedUpstreamId(rawId) || isBlockedUpstreamId(bare)) continue
+    const abs = isGoogleGeminiBase(bare) ? abstractGeminiModelId(bare, 'google') : null
+    const id = abs ? abs.baseId : bare
+    if (!isSyncableGeminiCatalogId(id)) continue
+
+    const key = id.toLowerCase()
+    let group = grouped.get(key)
+    if (!group) {
+      group = {
+        id,
+        display_name: '',
+        context: null,
+        catalog: null,
+        efforts: [],
+        supportsThinking: null,
+      }
+      grouped.set(key, group)
+    }
+    if (abs?.isTiered && abs.effort) {
+      group.efforts.push(abs.effort)
+    }
+    if (typeof raw === 'object' && raw) {
+      if (Array.isArray(raw.supported_efforts)) group.efforts.push(...raw.supported_efforts)
+      if (Array.isArray(raw.capabilities?.supported_efforts)) group.efforts.push(...raw.capabilities.supported_efforts)
+      if (typeof raw.capabilities?.supports_thinking === 'boolean') {
+        group.supportsThinking = raw.capabilities.supports_thinking
+      } else if (typeof raw.supports_thinking === 'boolean') {
+        group.supportsThinking = raw.supports_thinking
+      }
+      const dn = String(raw.display_name || '').trim()
+      if (dn && (!abs?.isTiered || !group.display_name)) {
+        group.display_name = dn
+      }
+      if (Number.isFinite(Number(raw.context)) && Number(raw.context) > 0) {
+        group.context = Math.max(group.context || 0, Number(raw.context))
+      }
+      if (raw.catalog && typeof raw.catalog === 'object') {
+        group.catalog = raw.catalog
+      }
+    }
   }
+  const incoming = [...grouped.values()]
   if (!incoming.length) {
     return { ok: true, synced: 0, added: [], ids: listGeminiPolicyModels().map((m) => m.id) }
   }
   const seed = seedGeminiPolicy().models
-  const next = {}
-  // Keep existing entries first so operator toggles / custom models are never lost when a partial source syncs.
-  for (const [id, row] of Object.entries(policy.models || {})) {
-    if (isGeminiSeriesId(id) && !isBlockedUpstreamId(id)) next[id] = entry(id, row)
-    if (row?.catalog && next[id]) next[id].catalog = row.catalog
-  }
+  const next = normalizeStoredModels(policy.models || {}, {
+    mergeSeed: false,
+    migrateMediumToLowest: false,
+  })
   const added = []
   const nowIso = new Date().toISOString()
   for (const row of incoming) {
@@ -510,18 +1005,49 @@ export function syncGeminiIdsIntoPolicy(
       : seedRow
         ? seedRow.enabled !== false
         : isDefaultSupportedGeminiModel(row.id)
+
+    const supportsThinking =
+      row.supportsThinking === false ||
+      prev?.capabilities?.supports_thinking === false ||
+      prev?.capabilities?.thinking_mode === 'none'
+        ? false
+        : supportsGeminiModelThinking(row.id)
+    const discoveredEfforts = sortEfforts(row.efforts)
+    const prevEfforts = sortEfforts(prev?.capabilities?.supported_efforts || [])
+    const supportedEfforts = !supportsThinking ? [] : discoveredEfforts.length > 0 ? discoveredEfforts : prevEfforts
+    const minEffort = supportsThinking ? lowestEffortFromTiers(supportedEfforts) : ''
+    const pinned = prev?.params?.default_effort_pinned === true
+    let defaultEffort
+    if (!supportsThinking) {
+      defaultEffort = 'off'
+    } else if (pinned) {
+      defaultEffort = normalizeGeminiDefaultEffort(prev?.params?.default_effort, minEffort || DEFAULT_GEMINI_EFFORT)
+    } else if (prev?.params?.default_effort === 'off') {
+      defaultEffort = 'off'
+    } else {
+      defaultEffort = minEffort || DEFAULT_GEMINI_EFFORT
+    }
+
+    const prevCaps = stripStaleNestedCaps(prev?.capabilities || CAP_GEMINI)
+    const prevDisplay = prev?.display_name && prev.display_name !== key ? prev.display_name : ''
     next[key] = entry(key, {
       ...(prev || {}),
-      display_name: row.display_name || prev?.display_name || displayNameOf?.(row.id) || key,
+      display_name: prevDisplay || row.display_name || displayNameOf?.(row.id) || prev?.display_name || key,
       enabled,
       capabilities: {
-        ...(prev?.capabilities || CAP_GEMINI),
+        ...prevCaps,
         context_window: ctxWin,
         supports_1m: ctxWin >= 1_000_000,
+        supports_thinking: supportsThinking,
+        supports_effort: supportsThinking && prevCaps.supports_effort !== false,
+        thinking_mode: supportsThinking ? prevCaps.thinking_mode || 'level' : 'none',
+        supported_efforts: supportedEfforts,
+        min_effort: minEffort,
       },
       params: {
         ...(prev?.params || {}),
-        default_effort: normalizeGeminiDefaultEffort(prev?.params?.default_effort, DEFAULT_GEMINI_EFFORT),
+        default_effort: defaultEffort,
+        ...(pinned ? { default_effort_pinned: true } : {}),
       },
       aliases: prev?.aliases?.length ? prev.aliases : seedRow?.aliases || [],
     })

@@ -127,7 +127,12 @@ test('explicit effort reaches M3 compatibility admission on an account with only
   const lease = await runtime.acquireNode(params({ requestedEffort: 'high', noQueue: true }))
   assert.equal(lease.selected_node.node_id, 'one')
   await runtime.releaseLease(lease.lease_id, 'ok')
-  await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
+  const fallbackLease = await runtime.acquireNode(params({ noQueue: true }))
+  assert.equal(fallbackLease.selected_node.node_id, 'one')
+  await runtime.releaseLease(fallbackLease.lease_id, 'ok')
+  await assert.rejects(runtime.acquireNode(params({ model: 'gemini-4-neon', noQueue: true })), {
+    code: 'pool_exhausted',
+  })
 })
 
 for (const operation of ['acquire', 'switch', 'stream']) {
