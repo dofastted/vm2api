@@ -132,7 +132,13 @@ function emptyEnvironmentSections() {
 
 function resolveLocaleValue(slot, identity) {
   const raw = String(
-    slot?.locale || slot?.fingerprint?.locale || identity?.locale || identity?.fingerprint?.locale || '',
+    slot?.locale ||
+      slot?.fingerprint?.locale ||
+      slot?.machine_profile?.locale ||
+      identity?.locale ||
+      identity?.fingerprint?.locale ||
+      identity?.machine_profile?.locale ||
+      '',
   ).trim()
   return raw || null
 }
@@ -141,8 +147,10 @@ function resolveTimezoneValue(slot, identity) {
   for (const candidate of [
     slot?.timezone,
     slot?.fingerprint?.timezone,
+    slot?.machine_profile?.timezone,
     identity?.timezone,
     identity?.fingerprint?.timezone,
+    identity?.machine_profile?.timezone,
   ]) {
     const valid = validTimezone(candidate)
     if (valid) return valid

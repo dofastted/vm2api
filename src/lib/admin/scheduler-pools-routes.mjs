@@ -19,6 +19,7 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -1962,10 +1963,21 @@ export function createSchedulerPoolsHandler({
             error: { message: '删除粘性绑定至少需要一个过滤条件', code: 'sticky_filter_required' },
           })
         }
+        // Only clear the targeted session's in-memory replay/epoch state when a
+        // specific session_id is deleted; never trigger global resets or disk wipes
+        // from ordinary scheduler sticky deletion.
+        const purgeTargetedSessionState = () => {
+          const targetSession = typeof filter.session_id === 'string' ? filter.session_id.trim() : ''
+          if (targetSession) {
+            resetSlotSessionState({ sessionId: targetSession })
+          }
+        }
+
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
             const deleted = Number(result?.deleted) || 0
+            purgeTargetedSessionState()
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
@@ -1980,6 +1992,7 @@ export function createSchedulerPoolsHandler({
         }
         try {
           const deleted = repo.deleteStickyBindings(filter)
+          purgeTargetedSessionState()
           invalidatePoolsCache(['scheduler_sticky_bindings'])
           return json(res, 200, { ok: true, deleted, data: { deleted } })
         } catch (e) {

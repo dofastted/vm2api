@@ -15,9 +15,11 @@ import { buildKinSeedJson } from '../identity/workstation-profile.mjs'
 import { OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
 import crypto from 'node:crypto'
 import { readRoutingConfigFile } from '../core/config.mjs'
-import { runtimeFileOwner } from '../oauth/oauth-credentials.mjs'
+import { runtimeFileOwner, syncSlotClaudeProfileJson } from '../oauth/oauth-credentials.mjs'
 import { telemetryDisableNonessentialTraffic } from './native-telemetry.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
+import { slotHome } from './slot-identity.mjs'
+import { isCodexVm } from './vm-kind.mjs'
 import { withVmLock } from './vm-file.mjs'
 
 function resolveDisableNonessential(projectRoot, routing, override) {
@@ -196,6 +198,14 @@ export function writeSlotSeedFiles(
     },
     vm,
   )
+  if (!isCodexVm(vm) && vm?.machine_profile?.device_id) {
+    try {
+      syncSlotClaudeProfileJson(homeDir, vm, {
+        workDir: '/run/kin/work',
+        containerHome: slotHome(vm),
+      })
+    } catch {}
+  }
   return {
     wrote: true,
     homeDir,

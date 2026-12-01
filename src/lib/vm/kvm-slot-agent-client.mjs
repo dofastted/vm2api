@@ -23,7 +23,7 @@ const SHA256_RE = /^[a-f0-9]{64}$/
 const SAFE_PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/
 const SAFE_REL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const RESERVED_PUBLISH_NAMES = new Set(['sync-pending', 'managed', 'lock'])
-const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset'])
+const SYNC_TARGETS = new Set(['credentials', 'kernel_config', 'worker_config', 'managed_preset', 'claude_profile'])
 const DEFAULT_SLOT_SYNC_TARGETS = Object.freeze(['kernel_config', 'worker_config', 'credentials', 'managed_preset'])
 const PUBLISH_SCOPES = new Set(['license', 'host'])
 const MUTATE_SCOPES = new Set(['license', 'host', 'all'])
@@ -350,6 +350,10 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
       return invoke('restart_crag', {}, opts)
     },
 
+    clearSlotState(opts = {}) {
+      return invoke('clear_slot_state', {}, opts)
+    },
+
     coreCheck({ expectedSha256 } = {}, opts = {}) {
       const params = {}
       if (expectedSha256 != null && expectedSha256 !== '') {
@@ -486,6 +490,26 @@ export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
       }
       continue
     }
+    if (target === 'claude_profile') {
+      const content = homeDir
+        ? readRegularFileBytes(path.join(homeDir, '.claude', '.claude.json')) ||
+          readRegularFileBytes(path.join(homeDir, '.claude.json'))
+        : null
+      if (content && content.length > 0) {
+        const res = await agent.syncFile({ target: 'claude_profile', content }, rpcOpts)
+        if (!res.ok) return { ok: false, target, error: res.error, message: res.message, synced }
+        synced.push('claude_profile')
+      } else if (required.has(target)) {
+        return {
+          ok: false,
+          target,
+          error: `${target}_missing`,
+          message: 'Required host .claude.json is missing or empty',
+          synced,
+        }
+      }
+      continue
+    }
     if (target === 'managed_preset') {
       const presetDir = computerDir ? path.join(computerDir, 'system', 'etc', 'claude-code', 'managed-settings.d') : ''
       let names = []
@@ -521,4 +545,83 @@ export async function syncCustomKvmSlotFiles(projectRoot, vm, opts = {}) {
   }
 
   return { ok: true, synced }
+}
+
+/**
+ * Best-effort push of `.claude/.claude.json` (and mirror `home/.claude.json`) to a
+ * custom-erofs KVM guest via `kin-slot-agent`. Older guest agents lacking the
+ * `claude_profile` sync_file target return `{ ok: true, skipped: true }`.
+ */
+export async function pushCustomKvmClaudeProfile(projectRoot, vm, opts = {}) {
+  const vmId = String(vm?.id || vm?.vmId || '').trim()
+  const slotBase = projectRoot && vmId ? path.join(projectRoot, 'vms', vmId) : ''
+  const homeDir = opts.homeDir || (slotBase ? path.join(slotBase, 'cli-home') : '')
+  const content = homeDir
+    ? readRegularFileBytes(path.join(homeDir, '.claude', '.claude.json')) ||
+      readRegularFileBytes(path.join(homeDir, '.claude.json'))
+    : null
+  if (!content || content.length === 0) {
+    return { ok: true, skipped: true, reason: 'local_missing' }
+  }
+
+  let agent = opts.client || null
+  if (!agent) {
+    const conn = resolveSlotAgentConnection(projectRoot, vm, opts)
+    if (!conn.socketPath || !fs.existsSync(conn.socketPath) || !TOKEN_RE.test(conn.token)) {
+      return { ok: true, skipped: true, reason: 'agent_unavailable' }
+    }
+    agent = createKvmSlotAgentClient({
+      socketPath: conn.socketPath,
+      token: conn.token,
+      timeoutMs: opts.timeoutMs ?? AGENT_DEFAULT_TIMEOUT_MS,
+    })
+  }
+
+  const res = await agent.syncFile(
+    { target: 'claude_profile', content },
+    opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {},
+  )
+  if (res?.ok) {
+    return { ok: true, pushed: true, result: res.result }
+  }
+  if (res?.error === 'invalid_params' || res?.error === 'unknown_op') {
+    return { ok: true, skipped: true, reason: 'agent_unsupported', error: res.error, message: res.message }
+  }
+  if (res?.error === 'agent_unreachable') {
+    return { ok: true, skipped: true, reason: 'agent_unreachable', error: res.error, message: res.message }
+  }
+  return { ok: false, skipped: false, error: res?.error || 'claude_profile_sync_failed', message: res?.message || '' }
+}
+
+/**
+ * Best-effort wipe of guest account/session/telemetry state on custom-erofs KVM
+ * (`credentials.json`, `.credentials.json`, `.claude.json`, `.claude/.claude.json`,
+ * `crag-v3-continuations`, `telemetry`, `/run/kin/work/.crag-sessions`).
+ * Older guest agents lacking `clear_slot_state` degrade cleanly with `{ ok: true, skipped: true }`.
+ */
+export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
+  let agent = opts.client || null
+  if (!agent) {
+    const conn = resolveSlotAgentConnection(projectRoot, vm, opts)
+    if (!conn.socketPath || !fs.existsSync(conn.socketPath) || !TOKEN_RE.test(conn.token)) {
+      return { ok: true, skipped: true, reason: 'agent_unavailable' }
+    }
+    agent = createKvmSlotAgentClient({
+      socketPath: conn.socketPath,
+      token: conn.token,
+      timeoutMs: opts.timeoutMs ?? AGENT_DEFAULT_TIMEOUT_MS,
+    })
+  }
+
+  const res = await agent.clearSlotState(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {})
+  if (res?.ok) {
+    return { ok: true, cleared: Array.isArray(res.result?.cleared) ? res.result.cleared : [], result: res.result }
+  }
+  if (res?.error === 'unknown_op' || res?.error === 'invalid_params') {
+    return { ok: true, skipped: true, reason: 'agent_unsupported', error: res.error, message: res.message }
+  }
+  if (res?.error === 'agent_unreachable') {
+    return { ok: true, skipped: true, reason: 'agent_unreachable', error: res.error, message: res.message }
+  }
+  return { ok: false, skipped: false, error: res?.error || 'clear_slot_state_failed', message: res?.message || '' }
 }

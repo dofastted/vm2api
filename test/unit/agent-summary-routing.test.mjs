@@ -622,3 +622,429 @@ for (const setting of [false, true, 'foreign_only']) {
     }
   })
 }
+
+test('4-module single-slot pipeline rewrites CWD, gitStatus, toolu_*, and session_id per hop, reverses chunk-split SSE preserving empty partial_json & thinking, and isolates cross-slot failover', async () => {
+  const http = await import('node:http')
+  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { createGitPersonaRewriter } = await import('../../src/lib/identity/git-persona.mjs')
+  const { mapToolUseIdForAccount } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { createFailoverMockSchedulerRuntime } = await import('../helpers/mock-scheduler-runtime.mjs')
+  const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
+  const { writeWorkerCredentialFile } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-4mod-e2e-'))
+  seedEncryptedPackage(root)
+  const prevKernelBin = process.env.KIN_KERNEL_BIN
+  process.env.KIN_KERNEL_BIN = '/bin/true'
+  const servers = []
+
+  try {
+    const routing = {
+      compatibility: { crag_drop_foreign_thinking: 'foreign_only', slot_persona_rewrite: true },
+      failover: { max_same_account_retries: 0, max_account_switches: 2 },
+      sticky: { enabled: true, outbound_session: 'rebuild' },
+    }
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+    // Slot 1: Windows profile (`win32`), Slot 2: Linux profile (`linux`)
+    const makeSlot = async (id, acct, email, osFamily, handlerFn) => {
+      const slotDir = path.join(root, 'vms', id)
+      const homeDir = path.join(slotDir, 'cli-home')
+      const runDir = path.join(slotDir, 'run')
+      fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+      fs.mkdirSync(runDir, { recursive: true })
+      const sock = path.join(runDir, 'kernel.sock')
+      const tok = path.join(runDir, 'internal.token')
+      fs.writeFileSync(tok, `tok-${id}\n`)
+      const mp = deriveSlotMachineProfile({ accountUuid: acct, email, osFamily })
+      const vm = {
+        id,
+        status: 'running',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        timezone: mp.timezone,
+        locale: mp.locale,
+        machine_profile: mp,
+        fingerprint: { username: 'kincli' },
+        claude: { account_uuid: acct, email, has_access: true, account_tier: 'max' },
+        runtime: { type: 'docker', kernel_socket: sock, worker_run_dir: runDir, worker_token_file: tok },
+      }
+      ensureVmSlotMachineProfile(vm, { accountUuid: acct, email })
+      writeWorkerCredentialFile(homeDir, {
+        type: 'oauth',
+        access_token: `sk-ant-oat01-${id}`,
+        refresh_token: `sk-ant-ort01-${id}`,
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: acct,
+        machineProfile: mp,
+      })
+      fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
+      activateFixture(root, vm)
+      const healthPayload = {
+        ok: true,
+        engine: 'rust',
+        runtime_variant: 'crag-v2',
+        ready_slots: 2,
+        capabilities: [
+          'caller_cwd',
+          'generation_controls_v3',
+          'headless_claude_bridge_v1',
+          'request_safeguards',
+          'slot_machine_profile_v1',
+        ],
+      }
+      rememberRustHealth({ vmId: id }, { ok: true, health: healthPayload })
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/internal/health') {
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify(healthPayload))
+          return
+        }
+        return handlerFn(req, res, vm)
+      })
+      await new Promise((resolve) => srv.listen(sock, resolve))
+      servers.push(srv)
+      return vm
+    }
+
+    const slot1Envelopes = []
+    const slot2Envelopes = []
+    let failSlot1 = true
+    const callerToolId = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
+    const serverIssuedRawToolId = 'toolu_01ZzYyXxWwVvUuTtSsRrQqPp'
+    const callerCommitSha = 'a1b2c3d'
+
+    const vm1 = await makeSlot('vm-s1', 'acct-slot-1', 'dev1@alpha.dev', 'win32', async (req, res) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      slot1Envelopes.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if (failSlot1) {
+        res.writeHead(529, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'overloaded' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end()
+    })
+
+    const vm2 = await makeSlot('vm-s2', 'acct-slot-2', 'dev2@beta.org', 'linux', async (req, res, vm) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      slot2Envelopes.push(env)
+
+      const slot2MappedServerToolId = mapToolUseIdForAccount(vm.machine_profile.tool_id_seed, serverIssuedRawToolId)
+      const gitRew = createGitPersonaRewriter(vm.machine_profile)
+      const virtualProj = `${vm.machine_profile.work_root}/my-app`
+      const mappedSha = gitRew.mapCommitSha(callerCommitSha)
+
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const frames = [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_s2',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-opus-4-6',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 12, output_tokens: 0 },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: `Keep ${virtualProj} raw in thinking` } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_exact_untouched_999' } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })}\n\n`,
+        // Split virtual path across tiny deltas to exercise streaming holdback + content_block_stop flush
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: `Checked ${virtualProj.slice(0, 8)}` } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: `${virtualProj.slice(8)}/src/index.ts at ${mappedSha}` } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: slot2MappedServerToolId, name: 'Read', input: {} } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: `{"file_path":"${virtualProj.slice(0, 6)}` } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: `${virtualProj.slice(6)}/README.md"}` } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 2 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 25 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ]
+      const joined = frames.join('')
+      for (let i = 0; i < joined.length; i += 17) {
+        res.write(joined.slice(i, i + 17))
+      }
+      res.end()
+    })
+
+    let pickIdx = 0
+    const order = [vm1, vm2]
+    const scheduler = {
+      async selectAndReserve() {
+        if (pickIdx >= order.length) return { ok: false, reason: 'exhausted' }
+        const chosen = order[pickIdx++]
+        return {
+          ok: true,
+          vmId: chosen.id,
+          accountId: chosen.claude.account_uuid,
+          vm: chosen,
+          exec: {
+            vmId: chosen.id,
+            vm: chosen,
+            homeDir: path.join(root, 'vms', chosen.id, 'cli-home'),
+            projectRoot: root,
+            workerStatus: {
+              runtime_variant: 'crag-v2',
+              capabilities: [
+                'caller_cwd',
+                'generation_controls_v3',
+                'headless_claude_bridge_v1',
+                'request_safeguards',
+                'slot_machine_profile_v1',
+              ],
+            },
+          },
+          release() {},
+        }
+      },
+      markSuccess() {},
+      markCooldown() {},
+      releaseAccountSessions() {},
+    }
+    const sticky = new StickyRouter({ dataDir: root, config: routing })
+    const thinkingDb = new DatabaseSync(':memory:')
+    const thinkingOwners = new ThinkingOwnerStore({ db: thinkingDb })
+    const { thinkingSignatureKey } = await import('../../src/lib/pool/thinking-owner.mjs')
+    // Record foreign thinking signature against Slot 1 so failover to Slot 2 drops it under foreign_only
+    thinkingOwners.record(
+      [thinkingSignatureKey({ type: 'thinking', signature: 'sig_slot1_foreign_secret_signature' })],
+      'acct-slot-1',
+    )
+
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+      stickyRouter: sticky,
+      config: routing.failover,
+    })
+
+    const sseChunks = []
+    const resObj = {
+      headersSent: false,
+      statusCode: 200,
+      on() {},
+      once() {},
+      off() {},
+      write(chunk) {
+        sseChunks.push(String(chunk))
+        return true
+      },
+      end(chunk) {
+        if (chunk) sseChunks.push(String(chunk))
+      },
+    }
+
+    const inboundBody = {
+      model: 'claude-opus-4-6',
+      max_tokens: 1024,
+      stream: true,
+      system: [
+        { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+        {
+          type: 'text',
+          text: [
+            '<cwd>\n/Users/alice/work/my-app\n</cwd>',
+            '# Environment',
+            ' - Primary working directory: /Users/alice/work/my-app',
+            ' - Platform: darwin',
+            '# gitStatus',
+            'Current branch: main',
+            'Author: Alice Real <alice.real@corp.internal>',
+            'user.name=Alice Real',
+            'user.email=alice.real@corp.internal',
+            'Recent commits:',
+            `${callerCommitSha} feat: initial setup`,
+          ].join('\n'),
+        },
+      ],
+      tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } }],
+      safeguards: [
+        {
+          type: 'dangerous_tool_use',
+          classifier_context: { prior_turn_context: [{ tool_use_ids: [callerToolId] }] },
+        },
+      ],
+      messages: [
+        { role: 'user', content: 'Inspect /Users/alice/work/my-app/package.json' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Slot 1 thought', signature: 'sig_slot1_foreign_secret_signature' },
+            {
+              type: 'tool_use',
+              id: callerToolId,
+              name: 'Read',
+              input: { file_path: '/Users/alice/work/my-app/package.json' },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: callerToolId, content: 'name: my-app' }],
+        },
+      ],
+      metadata: {
+        user_id: JSON.stringify({
+          device_id: OFFICIAL_AGENT_DEVICE,
+          account_uuid: '',
+          session_id: OFFICIAL_AGENT_SESSION,
+        }),
+      },
+    }
+
+    const handler = createHandleProtocol({
+      json(_res, status, body) {
+        resObj.statusCode = status
+        resObj.body = body
+        resObj.headersSent = true
+      },
+      writeSSEHeaders(res) {
+        res.headersSent = true
+      },
+      readBody: async () => structuredClone(inboundBody),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: { start: () => ({ request_id: 'req-4mod-e2e', mode: 'normal', t0: Date.now() }), finish() {} },
+      stickyRouter: sticky,
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+      apiScheduler: {},
+      apiEndpointStore: {},
+      settings: { get: (_k, fb) => fb },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: routing,
+      groupsRepo: { rateMultiplier: () => 1 },
+      thinkingOwners,
+      failoverRunner: runner,
+    })
+
+    const req = new EventEmitter()
+    Object.assign(req, {
+      id: 'req-4mod-e2e',
+      method: 'POST',
+      url: '/v1/messages',
+      headers: {
+        authorization: 'Bearer sk-test',
+        'user-agent': 'claude-cli/2.1.321 (external, cli)',
+        'x-app': 'cli',
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'x-claude-code-session-id': OFFICIAL_AGENT_SESSION,
+        'x-stainless-lang': 'js',
+        'x-stainless-package-version': '0.128.0',
+        'x-stainless-os': 'MacOS',
+        'x-stainless-arch': 'arm64',
+        'x-stainless-runtime': 'node',
+        'x-stainless-runtime-version': 'v24.3.0',
+        'x-stainless-retry-count': '0',
+        'x-stainless-timeout': '600',
+      },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k-test' },
+    })
+
+    await handler.handleProtocol(req, resObj, 'anthropic.messages', '/v1/messages')
+    assert.equal(resObj.statusCode, 200, JSON.stringify(resObj.body))
+    assert.equal(slot1Envelopes.length, 1, 'Attempt 1 hit Slot 1 (win32)')
+    assert.equal(slot2Envelopes.length, 1, 'Attempt 2 failed over cleanly to Slot 2 (linux)')
+
+    const env1 = slot1Envelopes[0]
+    const env2 = slot2Envelopes[0]
+
+    // 1. Slot 1 (win32) vs Slot 2 (linux) received clean per-slot forward rewrites with zero Slot 1 contamination in Slot 2!
+    const raw1 = JSON.stringify(env1)
+    const raw2 = JSON.stringify(env2)
+    assert.doesNotMatch(raw1, /\/Users\/alice|alice\.real@corp\.internal|Alice Real/)
+    assert.doesNotMatch(raw2, /\/Users\/alice|alice\.real@corp\.internal|Alice Real/)
+    assert.ok(!raw2.includes('C:\\\\Users\\\\'), 'Slot 2 (linux) must never inherit Slot 1 (win32) paths')
+    assert.equal(env2.caller_cwd, `${vm2.machine_profile.work_root}/my-app`)
+    assert.notEqual(
+      env1.headers['x-claude-code-session-id'],
+      env2.headers['x-claude-code-session-id'],
+      'Outbound session IDs are isolated per slot',
+    )
+    assert.notEqual(env2.headers['x-claude-code-session-id'], OFFICIAL_AGENT_SESSION)
+
+    const s1ToolId = env1.body.messages[1].content.find((b) => b.type === 'tool_use').id
+    const s2ToolId = env2.body.messages[1].content.find((b) => b.type === 'tool_use').id
+    assert.notEqual(s1ToolId, callerToolId)
+    assert.notEqual(s2ToolId, callerToolId)
+    assert.notEqual(s1ToolId, s2ToolId, 'Feistel toolu_* IDs are isolated per account')
+    assert.deepEqual(env2.body.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids, [s2ToolId])
+
+    // Foreign thinking signature from Slot 1 must be stripped before reaching Slot 2
+    const s2AssistantTypes = env2.body.messages[1].content.map((b) => b.type)
+    assert.equal(s2AssistantTypes.includes('thinking'), false, 'Slot 1 foreign thinking block stripped on Slot 2 hop')
+
+    // 2. Live SSE output reversed back to canonical caller CWD, commit SHA, and toolu_* ID while preserving "" partial_json & thinking!
+    const dataEvents = sseChunks
+      .join('')
+      .split('\n')
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => JSON.parse(l.slice(5).trim()))
+
+    const thinkingText = dataEvents
+      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'thinking_delta')
+      .map((e) => e.delta.thinking)
+      .join('')
+    assert.equal(
+      thinkingText,
+      `Keep ${vm2.machine_profile.work_root}/my-app raw in thinking`,
+      'thinking_delta must NEVER be modified',
+    )
+    const sigText = dataEvents
+      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'signature_delta')
+      .map((e) => e.delta.signature)
+      .join('')
+    assert.equal(sigText, 'sig_exact_untouched_999', 'signature_delta must NEVER be modified')
+
+    const textOut = dataEvents
+      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'text_delta')
+      .map((e) => e.delta.text)
+      .join('')
+    assert.equal(textOut, `Checked /Users/alice/work/my-app/src/index.ts at ${callerCommitSha}`)
+
+    const toolStart = dataEvents.find((e) => e.type === 'content_block_start' && e.content_block?.type === 'tool_use')
+    assert.equal(
+      toolStart.content_block.id,
+      serverIssuedRawToolId,
+      'Outbound tool_use.id decrypted back to canonical ID',
+    )
+
+    const jsonDeltas = dataEvents
+      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta')
+      .map((e) => e.delta.partial_json)
+    assert.equal(jsonDeltas[0], '', 'Empty partial_json: "" frame must be preserved verbatim')
+    assert.deepEqual(JSON.parse(jsonDeltas.join('')), { file_path: '/Users/alice/work/my-app/README.md' })
+
+    thinkingDb.close()
+    sticky.db?.close?.()
+  } finally {
+    clearRustHealthCache()
+    for (const s of servers) await new Promise((resolve) => s.close(resolve))
+    if (prevKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = prevKernelBin
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

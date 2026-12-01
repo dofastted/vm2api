@@ -87,7 +87,16 @@ import {
   credentialModeOfVm,
   liveOauthToSetupToken,
 } from '../oauth/credential-mode.mjs'
-import { persistSlotAuthScheme, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
+import {
+  persistSlotAuthScheme,
+  readWorkerCredentialFile,
+  syncSlotClaudeProfileJson,
+  wipeSlotSessionAndTelemetryState,
+  writeWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
+import { notifyRustKernelSlotReset, triggerRustKernelSlotReset } from '../transport/rust-kernel-client.mjs'
 import {
   isSub2apiAccountExport,
   sub2apiAccountToOauth,
@@ -311,7 +320,8 @@ import {
   discardSlotContainer,
   STANDARD_LOCALE,
 } from '../vm/vm-runtime.mjs'
-import { isCragDebian13Kernel } from '../vm/custom-os-runtime.mjs'
+import { isCragDebian13Kernel, isCustomKvmMode } from '../vm/custom-os-runtime.mjs'
+import { syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
 import {
   startSlotReady,
   reloadSlotReady,
@@ -334,6 +344,7 @@ import { normalizeVmConfig, resolveMachineSpec, validateVmConfigPatch } from '..
 import { raiseDockerSlotMemory } from '../vm/docker-slot-memory.mjs'
 import { isKvmRuntime, RUNTIME_KVM } from '../vm/runtime-kind.mjs'
 import { hostProxyUrlForVm, slotHost } from '../vm/slot-host.mjs'
+import { slotHome } from '../vm/slot-identity.mjs'
 import { syncIpv6ProxyEgress } from '../vm/proxy-policy-runtime.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { initializeSlotSeedFiles, writeSlotSeedFiles } from '../vm/slot-seed.mjs'
@@ -992,6 +1003,7 @@ export function createPanelHandler(ctx) {
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     schedulerRuntime: resolveSchedulerRuntime,
+    stickyRouter: () => ctx.stickyRouter,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
     readBody,
@@ -6263,11 +6275,21 @@ export function createPanelHandler(ctx) {
         return await withVmLock(vmPath, async () => {
           if (!fs.existsSync(vmPath)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const gone = await teardownSlot(prev, mode === 'traits' ? ctx.cragSubscription : null)
           if (!gone.ok) {
             return json(res, 500, { ok: false, error: { message: gone.error || 'destroy failed', code: gone.code } })
           }
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
+          if (mode !== 'keep') {
+            try {
+              await resolveSchedulerRuntime()?.deleteSticky?.({
+                node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
+                node_id: id,
+              })
+            } catch {}
+            resetSlotSessionState({ vmId: id, accountId: prevAccountId, vmEpoch: vm?.slot_epoch })
+          }
           try {
             invalidateLiveCredentialCache()
           } catch {}
@@ -6355,7 +6377,13 @@ export function createPanelHandler(ctx) {
           }
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           prev.id = prev.id || id
+          const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
+          try {
+            await slotHost(prev).clearSlotState?.(prev, slotDir)
+          } catch (err) {
+            console.warn(`[credential/clear] vm=${id} clearSlotState failed: ${err?.message || err}`)
+          }
           const removed = []
           for (const file of [
             path.join(slotDir, 'codex-credentials.json'),
@@ -6370,6 +6398,25 @@ export function createPanelHandler(ctx) {
               }
             } catch {}
           }
+          const wipedState = wipeSlotSessionAndTelemetryState(slotDir)
+          for (const rel of wipedState.removed) {
+            removed.push(path.relative(cfg.paths.project, path.join(slotDir, rel)))
+          }
+          for (const claudeJsonPath of [
+            path.join(slotDir, 'cli-home', '.claude.json'),
+            path.join(slotDir, 'cli-home', '.claude', '.claude.json'),
+          ]) {
+            try {
+              if (!fs.existsSync(claudeJsonPath)) continue
+              const parsed = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8'))
+              if (parsed && typeof parsed === 'object') {
+                delete parsed.oauthAccount
+                delete parsed.userID
+                delete parsed.machineID
+                atomicWriteJson(claudeJsonPath, parsed, { mode: 0o600 })
+              }
+            } catch {}
+          }
           const vm =
             patchVmRecord(cfg.paths.project, id, (record) => {
               record.email = null
@@ -6378,6 +6425,8 @@ export function createPanelHandler(ctx) {
               record.expires_at = null
               record.codex = {}
               record.claude = {}
+              delete record.machine_profile
+              record.slot_epoch = (Number(record.slot_epoch) || 0) + 1
               record.worker_credential = null
               record.refresh_status = null
               record.refresh_error = null
@@ -6387,6 +6436,26 @@ export function createPanelHandler(ctx) {
               applyUnschedulable(record, 'no_credential')
               return record
             }) || prev
+          try {
+            await resolveSchedulerRuntime()?.deleteSticky?.({
+              node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
+              node_id: id,
+            })
+          } catch {}
+          resetSlotSessionState({ vmId: id, accountId: prevAccountId, vmEpoch: vm?.slot_epoch })
+          if (!isCodexVm(vm) && !slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
+            try {
+              writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
+              if (!vm.node_id && isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+                await syncCustomKvmSlotFiles(cfg.paths.project, vm, {
+                  homeDir: path.join(slotDir, 'cli-home'),
+                  runDir: path.join(slotDir, 'run'),
+                  targets: ['kernel_config'],
+                  timeoutMs: 3000,
+                }).catch(() => null)
+              }
+            } catch {}
+          }
           try {
             invalidateLiveCredentialCache()
           } catch {}
@@ -6401,6 +6470,17 @@ export function createPanelHandler(ctx) {
               })
               kernel.restarted = !!started?.ok
               if (!started?.ok) kernel.error = started?.reason || 'codex_kernel_start_failed'
+            } else if (!slotHost(vm).native && process.env.KIN_CRS_MOCK !== '1') {
+              const exec = slotExec(cfg.paths.project, getVm(cfg.paths.project, id) || vm)
+              await notifyRustKernelSlotReset(exec, { wipeDisk: true }).catch(() => null)
+              const restarted = await restartRustKernel(exec, { routing: ctx.routingConfig, timeoutMs: 15_000 })
+              kernel.restarted = !!restarted?.ok
+              if (!restarted?.ok) {
+                kernel.error = restarted?.error || restarted?.reason || 'rust_kernel_restart_failed'
+                console.warn(`[credential/clear] vm=${id} restartRustKernel failed: ${kernel.error}`)
+              }
+            } else {
+              triggerRustKernelSlotReset(prev, slotDir, { wipeDisk: true })
             }
           } catch (e) {
             kernel.error = String(e?.message || e).slice(0, 160)
@@ -6430,18 +6510,100 @@ export function createPanelHandler(ctx) {
             return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           }
           let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const prevPhysicalMachineId = String(vm.fingerprint?.guest_machine_id || '').trim()
           const generated = assignComputerFingerprint(cfg.paths.project, vm, {
             taken: takenFingerprintKeys(listVms(cfg.paths.project), { exceptId: id }),
           })
+          const physicalMachineId = String(generated.guest_machine_id || prevPhysicalMachineId || '').trim()
           vm.timezone = generated.timezone
           vm.locale = generated.locale
           vm.fingerprint = applyGeneratedFingerprint({}, generated)
+          if (physicalMachineId) vm.fingerprint.guest_machine_id = physicalMachineId
           vm.updated_at = generated.reset_at
+          const slotDir = path.join(cfg.paths.project, 'vms', id)
+          const homeDir = path.join(slotDir, 'cli-home')
+          if (!isCodexVm(vm) && (vm.claude?.account_uuid || vm.claude?.email || vm.machine_profile)) {
+            vm.slot_epoch = (Number(vm.slot_epoch) || 0) + 1
+            vm.profile_generation = (Number(vm.profile_generation) || 0) + 1
+            const ensured = ensureVmSlotMachineProfile(
+              vm,
+              {
+                accountUuid: vm.claude?.account_uuid || vm.account_uuid || null,
+                email: vm.claude?.email || vm.email || null,
+                orgUuid: vm.claude?.org_uuid || vm.org_uuid || null,
+                timezoneHint: vm.timezone,
+              },
+              { forceReseed: true },
+            )
+            if (ensured.profile?.reseed_nonce) {
+              vm.profile_reseed_nonce = ensured.profile.reseed_nonce
+            }
+            if (physicalMachineId && vm.fingerprint && typeof vm.fingerprint === 'object') {
+              vm.fingerprint.guest_machine_id = physicalMachineId
+            }
+            try {
+              syncSlotClaudeProfileJson(homeDir, vm, {
+                workDir: '/run/kin/work',
+                containerHome: slotHome(vm),
+                wipeAccountState: false,
+              })
+            } catch {}
+            try {
+              const liveCred = readWorkerCredentialFile(homeDir)
+              if (liveCred && ensured.profile) {
+                writeWorkerCredentialFile(homeDir, {
+                  ...liveCred,
+                  machineProfile: toPublicSlotMachineProfile(ensured.profile),
+                })
+              }
+            } catch {}
+            resetSlotSessionState({
+              vmId: id,
+              accountId: vm.claude?.account_uuid || vm.account_uuid || null,
+              vmEpoch: vm.slot_epoch,
+            })
+          }
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
-          writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
-          applyOfficialFingerprintToVm(vmPath, path.join(cfg.paths.project, 'vms', id, 'cli-home'))
+          if (physicalMachineId) writeGuestMachineIdFile(cfg.paths.project, id, physicalMachineId)
+          applyOfficialFingerprintToVm(vmPath, homeDir)
           try {
             vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+            if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
+              const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
+                timezone: vm.timezone,
+                locale: vm.locale,
+              })
+              if (tzSync?.ok && vm.status === 'running' && vm.runtime?.type === 'kvm') {
+                await pushLiveSlotTimezoneSync(cfg.paths.project, vm, tzSync).catch(() => null)
+              }
+            }
+            if (!isCodexVm(vm) && !slotHost(vm).native) {
+              if (fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
+                writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
+              }
+              const host = slotHost(vm)
+              await host.syncCredentials?.(vm, slotDir)?.catch?.((err) => {
+                console.warn(`[reset-fingerprint] vm=${id} syncCredentials failed: ${err?.message || err}`)
+              })
+              await host.syncClaudeProfile?.(vm, slotDir)?.catch?.((err) => {
+                console.warn(`[reset-fingerprint] vm=${id} syncClaudeProfile failed: ${err?.message || err}`)
+              })
+              if (!vm.node_id && isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+                await syncCustomKvmSlotFiles(cfg.paths.project, vm, {
+                  homeDir,
+                  runDir: path.join(slotDir, 'run'),
+                  targets: ['credentials', 'kernel_config', 'managed_preset'],
+                  timeoutMs: 3000,
+                }).catch(() => null)
+              }
+              if (process.env.KIN_CRS_MOCK !== '1') {
+                const exec = slotExec(cfg.paths.project, vm)
+                await notifyRustKernelSlotReset(exec, { wipeDisk: true }).catch(() => null)
+                await restartRustKernel(exec, { routing: ctx.routingConfig, timeoutMs: 15_000 }).catch((err) => {
+                  console.warn(`[reset-fingerprint] vm=${id} restartRustKernel failed: ${err?.message || err}`)
+                })
+              }
+            }
           } catch {}
           return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
         })
@@ -6614,8 +6776,17 @@ export function createPanelHandler(ctx) {
               latest.timezone = timezone
               latest.timezone_source = hasTimezone ? 'manual' : 'proxy_geo'
               if (latest.fingerprint && typeof latest.fingerprint === 'object') latest.fingerprint.timezone = timezone
+              if (latest.machine_profile && typeof latest.machine_profile === 'object') {
+                latest.machine_profile = { ...latest.machine_profile, timezone }
+              }
             }
-            if (locale) latest.locale = locale
+            if (locale) {
+              latest.locale = locale
+              if (latest.fingerprint && typeof latest.fingerprint === 'object') latest.fingerprint.locale = locale
+              if (latest.machine_profile && typeof latest.machine_profile === 'object') {
+                latest.machine_profile = { ...latest.machine_profile, locale }
+              }
+            }
             latest.seed_policy = nextPolicy
             latest.updated_at = new Date().toISOString()
             atomicWriteJson(vmPath, latest, { mode: 0o600 })
@@ -6630,6 +6801,27 @@ export function createPanelHandler(ctx) {
           }
           vm = persisted.vm
           const { next, unsupported } = persisted
+          if ((timezone || locale) && !isCodexVm(vm) && vm.machine_profile && typeof vm.machine_profile === 'object') {
+            const slotDir = path.join(cfg.paths.project, 'vms', id)
+            const homeDir = path.join(slotDir, 'cli-home')
+            try {
+              const liveCred = readWorkerCredentialFile(homeDir)
+              if (liveCred) {
+                writeWorkerCredentialFile(homeDir, {
+                  ...liveCred,
+                  machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
+                })
+                await slotHost(vm)
+                  .syncCredentials?.(vm, slotDir)
+                  ?.catch?.(() => null)
+              }
+            } catch {}
+            if (!slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
+              try {
+                writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
+              } catch {}
+            }
+          }
           if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
             try {
               const tzSync = syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
@@ -7236,6 +7428,7 @@ export function createPanelHandler(ctx) {
             inflight: 0,
           },
           claude: {},
+          ...(!codexCreate ? { machine_profile_opt_in: true } : {}),
           fingerprint: applyGeneratedFingerprint({}, generated),
           stats: {},
           created_at: new Date().toISOString(),
@@ -7382,6 +7575,31 @@ export function createPanelHandler(ctx) {
           vm.timezone = zoned.timezone
           vm.timezone_source = 'proxy_geo'
           if (vm.fingerprint && typeof vm.fingerprint === 'object') vm.fingerprint.timezone = zoned.timezone
+          if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+            vm.machine_profile = { ...vm.machine_profile, timezone: zoned.timezone }
+            try {
+              const slotDir = path.join(cfg.paths.project, 'vms', id)
+              const homeDir = path.join(slotDir, 'cli-home')
+              const liveCred = readWorkerCredentialFile(homeDir)
+              if (liveCred) {
+                writeWorkerCredentialFile(homeDir, {
+                  ...liveCred,
+                  machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
+                })
+              }
+              if (!slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
+                writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
+              }
+            } catch {}
+          }
+          if (fs.existsSync(fingerprintDir(cfg.paths.project, id))) {
+            try {
+              syncSlotIdentityTimezoneAndPreset(cfg.paths.project, vm, {
+                timezone: vm.timezone,
+                locale: vm.locale,
+              })
+            } catch {}
+          }
         }
         let startError = null
         try {

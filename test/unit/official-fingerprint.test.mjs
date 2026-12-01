@@ -102,3 +102,59 @@ test('discardLeftoverClaudeJson is a no-op when missing', () => {
   assert.deepEqual(discardLeftoverClaudeJson(root), { removed: false, conflict: false })
   fs.rmSync(root, { recursive: true, force: true })
 })
+
+test('applyOfficialFingerprintToVm preserves 3-OS machine_profile device_id and machine_id (F1)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-fp-mp-'))
+  const home = path.join(root, 'cli-home')
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true })
+  const mpDeviceId = '11'.repeat(32)
+  const mpMachineId = '22'.repeat(32)
+  const physicalGuestMachineId = '33'.repeat(16)
+  fs.writeFileSync(
+    path.join(home, '.claude.json'),
+    JSON.stringify({
+      userID: mpDeviceId,
+      machineID: mpMachineId,
+      oauthAccount: { accountUuid: 'acc-mp-1' },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(home, '.claude', 'kin-identity.json'),
+    JSON.stringify({
+      device_id: mpMachineId,
+      account_uuid: 'acc-mp-1',
+    }),
+  )
+  const vmPath = path.join(root, 'vm-mp.json')
+  fs.writeFileSync(
+    vmPath,
+    JSON.stringify({
+      id: 'vm-mp',
+      machine_profile: {
+        schema: 'slot-machine-profile/1',
+        os_family: 'darwin',
+        device_id: mpDeviceId,
+        machine_id: mpMachineId,
+      },
+      fingerprint: {
+        device_id: mpDeviceId,
+        machine_id: mpMachineId,
+        guest_machine_id: physicalGuestMachineId,
+        official_machine_id: mpMachineId,
+      },
+    }),
+  )
+  try {
+    const res = applyOfficialFingerprintToVm(vmPath, home)
+    assert.equal(res.wrote, true)
+    const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(vm.fingerprint.device_id, mpDeviceId)
+    assert.equal(vm.fingerprint.machine_id, mpMachineId)
+    assert.equal(vm.fingerprint.guest_machine_id, physicalGuestMachineId)
+    assert.equal(vm.fingerprint.official_machine_id, undefined)
+    const ident = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'kin-identity.json'), 'utf8'))
+    assert.equal(ident.device_id, mpDeviceId)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -18,6 +18,8 @@ import {
   setVmTempPark,
   expiresAtToMs,
   ensureSlotSubscriptionType,
+  replaceSlotOwnedFile,
+  sealWorkerCredentialFile,
 } from '../oauth/oauth-credentials.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -38,6 +40,7 @@ import { activeHoursOf, parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { rollWindowHistory } from '../pool/window-history.mjs'
 import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
+import { toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
@@ -209,6 +212,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     claude_code_version: vm.claude_code_version || null,
     stats: vm.stats || {},
     fingerprint: vm.fingerprint || null,
+    ...(kind.kind !== 'codex' && vm.machine_profile
+      ? { machine_profile: toPublicSlotMachineProfile(vm.machine_profile) }
+      : {}),
     schedulable: vm.schedulable !== false,
     schedule_manual: vm.schedule_manual === true,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
@@ -1028,18 +1034,100 @@ export function repairSlotSmbios(projectRoot) {
  * The fingerprint carries its own copy of the zone — leaving that stale would
  * make the workstation identity disagree with the container clock.
  */
-export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual' } = {}) {
+export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual', locale } = {}) {
   const zone = validTimezone(timezone)
   if (!zone) return null
+  const cleanLocale = typeof locale === 'string' && locale.trim() ? locale.trim() : null
   const vm = patchVmRecord(projectRoot, id, (rec) => {
     rec.timezone = zone
     rec.timezone_source = source
-    if (rec.fingerprint && typeof rec.fingerprint === 'object') rec.fingerprint.timezone = zone
+    if (cleanLocale) rec.locale = cleanLocale
+    if (rec.fingerprint && typeof rec.fingerprint === 'object') {
+      rec.fingerprint.timezone = zone
+      if (cleanLocale) rec.fingerprint.locale = cleanLocale
+    }
+    if (rec.machine_profile && typeof rec.machine_profile === 'object') {
+      rec.machine_profile.timezone = zone
+      if (rec.locale) rec.machine_profile.locale = rec.locale
+    }
   })
   if (!vm) return null
   if (fs.existsSync(fingerprintDir(projectRoot, id))) {
     try {
       syncSlotIdentityTimezoneAndPreset(projectRoot, vm, { timezone: zone, locale: vm.locale })
+    } catch {}
+  }
+  const slotDir = path.join(projectRoot, 'vms', id)
+  const homeDir = path.join(slotDir, 'cli-home')
+  const credPath = path.join(homeDir, '.claude', 'credentials.json')
+  if (fs.existsSync(credPath)) {
+    try {
+      let prevCredStat = null
+      try {
+        prevCredStat = fs.statSync(credPath)
+      } catch {}
+      const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+      if (cred && typeof cred === 'object' && !Array.isArray(cred)) {
+        let credChanged = false
+        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+          cred.machineProfile = toPublicSlotMachineProfile(vm.machine_profile)
+          credChanged = true
+        } else if (cred.machineProfile && typeof cred.machineProfile === 'object') {
+          cred.machineProfile = {
+            ...cred.machineProfile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+          credChanged = true
+        }
+        if (credChanged) {
+          replaceSlotOwnedFile(credPath, `${JSON.stringify(cred, null, 2)}\n`, vm)
+          sealWorkerCredentialFile(homeDir)
+          if (prevCredStat && typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(credPath, prevCredStat.uid, prevCredStat.gid)
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+  const runDir = vm.runtime?.worker_run_dir || path.join(slotDir, 'run')
+  const kernelPath = path.join(runDir, 'kernel.json')
+  if (fs.existsSync(kernelPath)) {
+    try {
+      let prevKernelStat = null
+      try {
+        prevKernelStat = fs.statSync(kernelPath)
+      } catch {}
+      const kcfg = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
+      if (kcfg && typeof kcfg === 'object' && !Array.isArray(kcfg)) {
+        kcfg.timezone = zone
+        if (vm.locale) kcfg.locale = vm.locale
+        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+          kcfg.machine_profile = toPublicSlotMachineProfile(vm.machine_profile)
+        } else if (kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
+          kcfg.machine_profile = {
+            ...kcfg.machine_profile,
+            timezone: zone,
+            ...(vm.locale ? { locale: vm.locale } : {}),
+          }
+        }
+        replaceSlotOwnedFile(kernelPath, `${JSON.stringify(kcfg, null, 2)}\n`, vm)
+        if (prevKernelStat) {
+          const prevMode = prevKernelStat.mode & 0o777
+          if (prevMode) {
+            try {
+              fs.chmodSync(kernelPath, prevMode)
+            } catch {}
+          }
+          if (typeof process.getuid === 'function' && process.getuid() === 0) {
+            try {
+              fs.chownSync(kernelPath, prevKernelStat.uid, prevKernelStat.gid)
+            } catch {}
+          }
+        }
+      }
     } catch {}
   }
   return summarizeVm(vm)
