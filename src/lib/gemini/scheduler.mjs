@@ -1343,6 +1343,10 @@ async function consumePassthroughStreamResponse(
   const responsesSeenToolKeys = new Set()
   const responsesSuppressedOutputIndices = new Set()
   const responsesToolNamesByIdx = new Map()
+  // Visible text actually forwarded per output/content index, used to complete done frames that arrive empty.
+  const responsesSentText = new Map()
+  const responsesTextKey = (outIdx, contentIdx) =>
+    `${Number.isInteger(outIdx) ? outIdx : 0}:${Number.isInteger(contentIdx) ? contentIdx : 0}`
   const responsesOutputItems = []
   const responsesOutputCollector = createResponsesOutputCollector()
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
@@ -1983,6 +1987,8 @@ async function consumePassthroughStreamResponse(
         const delta = clipVisiblePiece(rawDelta)
         if (!delta) return
         collectedText += delta
+        const textKey = responsesTextKey(payload?.output_index, payload?.content_index)
+        responsesSentText.set(textKey, (responsesSentText.get(textKey) || '') + delta)
         trackResponsesOutput(() => responsesOutputCollector.text(payload, delta))
         const substantive = delta.trim().length > 0
         if (substantive) {
@@ -1996,6 +2002,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.output_text.done') {
         const rawDone = typeof payload?.text === 'string' ? payload.text : ''
         const doneText = contentTruncated ? collectedText : rawDone
+        if (doneText) responsesSentText.set(responsesTextKey(payload?.output_index, payload?.content_index), doneText)
         trackResponsesOutput(() => responsesOutputCollector.text(payload, doneText, true))
         if (doneText.trim()) {
           sawVisibleText = true
@@ -2004,6 +2011,26 @@ async function consumePassthroughStreamResponse(
         }
         const frameToSend = doneText !== rawDone ? formatRespFrame(evType, { ...payload, text: doneText }) : wireFrame
         pushDownstreamFrame(frameToSend, { substantive: doneText.trim().length > 0 })
+        return
+      }
+      if (evType === 'response.content_part.done') {
+        // A done frame that carries no text for a part we already streamed would make clients that
+        // trust it overwrite the visible reply with an empty string.
+        const sentText = responsesSentText.get(responsesTextKey(payload?.output_index, payload?.content_index))
+        const part = payload?.part
+        const partIsText =
+          part == null || (typeof part === 'object' && (part.type == null || part.type === 'output_text'))
+        if (sentText && partIsText && !(typeof part?.text === 'string' && part.text !== '')) {
+          const filled = {
+            annotations: [],
+            ...(part && typeof part === 'object' ? part : {}),
+            type: 'output_text',
+            text: sentText,
+          }
+          pushDownstreamFrame(formatRespFrame(evType, { ...payload, part: filled }))
+          return
+        }
+        pushDownstreamFrame(wireFrame)
         return
       }
       if (
@@ -2086,6 +2113,27 @@ async function consumePassthroughStreamResponse(
             ...item,
             content: item.content.map((p) => (typeof p?.text === 'string' ? { ...p, text: collectedText } : p)),
           }
+        }
+        if (item?.type === 'message' && outIdx != null) {
+          const content = Array.isArray(item.content) ? item.content : []
+          let nextContent = content
+          for (const [key, sentText] of responsesSentText) {
+            const [keyOut, keyContent] = key.split(':').map(Number)
+            if (keyOut !== outIdx || !sentText) continue
+            const existing = nextContent[keyContent]
+            const existingIsText =
+              existing == null ||
+              (typeof existing === 'object' && (existing.type == null || existing.type === 'output_text'))
+            if (!existingIsText || (typeof existing?.text === 'string' && existing.text !== '')) continue
+            if (nextContent === content) nextContent = content.slice()
+            while (nextContent.length < keyContent) nextContent.push(undefined)
+            nextContent[keyContent] = { annotations: [], ...(existing || {}), type: 'output_text', text: sentText }
+          }
+          if (nextContent !== content)
+            item = {
+              ...item,
+              content: nextContent.map((part) => part ?? { type: 'output_text', text: '', annotations: [] }),
+            }
         }
         if (
           item &&
