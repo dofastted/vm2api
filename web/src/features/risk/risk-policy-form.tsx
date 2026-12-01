@@ -26,8 +26,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
-import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
 import { modelsQueryOptions } from '@/features/models/queries'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { Group, ToggleItem, ToggleList } from './blocks'
 import {
   endpointOptions,
@@ -80,7 +80,10 @@ export function RiskPolicyForm({
 }) {
   const [draft, setDraft] = useState(value)
   const isRouting = section === 'jev'
-  const pools = useQuery({ ...vmPoolsQueryOptions(), enabled: isRouting })
+  const pools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: isRouting,
+  })
   const endpoints = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isRouting,
@@ -141,12 +144,12 @@ export function RiskPolicyForm({
           {isRouting ? (
             <Group
               title='降级目标'
-              hint='账号池用于 OAuth 槽位，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
+              hint='分组池用于 OAuth 槽位与统一调度成员，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
             >
               <div className='grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-3'>
                 <PolicyPicker
-                  label='降级账号池（分组）'
-                  options={poolOptions(pools.data?.pools ?? [])}
+                  label='降级分组池'
+                  options={poolOptions(pools.data ?? [])}
                   value={draft.downgrade_pool}
                   onChange={(next) => change('downgrade_pool', next)}
                   loading={pools.isPending}

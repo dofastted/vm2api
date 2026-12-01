@@ -1177,9 +1177,9 @@ function validateRiskPolicy(policy) {
   }
   if (
     typeof policy.downgrade_pool !== 'string' ||
-    (policy.downgrade_pool && !/^pool_[a-f0-9]{8}$/.test(policy.downgrade_pool))
+    (policy.downgrade_pool && !/^[\w.:-]{1,120}$/.test(policy.downgrade_pool))
   ) {
-    problems.push('降级账号池 ID 不正确')
+    problems.push('降级分组池 ID 不正确')
   }
   for (const key of ['downgrade_endpoint', 'downgrade_model']) {
     if (typeof policy[key] !== 'string' || !/^[\w.:[\]+/-]{0,120}$/.test(policy[key])) problems.push(`${key} 不正确`)
