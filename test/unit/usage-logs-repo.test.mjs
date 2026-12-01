@@ -838,8 +838,9 @@ test('windowStats orders minute buckets ascending and repriceRangeAsync uses com
       },
       async connect() {
         return {
-          async query() {
-            return { rows: [{ locked: false }] }
+          async query(sql, params = []) {
+            pgQueries.push({ sql: String(sql), params })
+            return { rows: [{ locked: false }], rowCount: 1 }
           },
           release() {},
         }
