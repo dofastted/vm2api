@@ -49,12 +49,16 @@ const LEGACY_STRICT_USER_ID_RE = /^user_([0-9a-f]{64})_account_([0-9a-f-]{0,36})
 const USER_ID_MAX_BYTES = 512
 
 const INVISIBLE_UNICODE_RE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFEFF]/g
-const META_WRAPPER_BLOCK_RE =
-  /<system-reminder>[\s\S]*?<\/system-reminder>|<local-command-caveat>[\s\S]*?<\/local-command-caveat>/gi
-const LEADING_META_WRAPPERS_RE =
-  /^(?:\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>|<local-command-caveat>[\s\S]*?<\/local-command-caveat>)\s*)+/i
-const LOCAL_COMMAND_TRANSCRIPT_BLOCK_RE =
-  /<command-name>[\s\S]*?<\/command-name>|<command-message>[\s\S]*?<\/command-message>|<command-args>[\s\S]*?<\/command-args>|<local-command-stdout>[\s\S]*?<\/local-command-stdout>|<local-command-stderr>[\s\S]*?<\/local-command-stderr>/gi
+const META_WRAPPER_TAGS = Object.freeze([
+  ['<system-reminder>', '</system-reminder>'],
+  ['<local-command-caveat>', '</local-command-caveat>'],
+])
+const META_WRAPPER_TAG_TOKENS = Object.freeze([
+  '<system-reminder>',
+  '</system-reminder>',
+  '<local-command-caveat>',
+  '</local-command-caveat>',
+])
 
 /** Strict case-sensitive PascalCase built-in tool allowlist for CC 2.1.321–2.1.332. */
 export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
@@ -575,21 +579,93 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
   return null
 }
 
-function isMetaWrapperOnly(text) {
-  const t = String(text ?? '').trim()
-  return t !== '' && t.replace(META_WRAPPER_BLOCK_RE, '').trim() === ''
+function trimLeftAscii(text) {
+  let i = 0
+  while (i < text.length) {
+    const c = text.charCodeAt(i)
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i++
+    else break
+  }
+  return i === 0 ? text : text.slice(i)
 }
 
-function isLocalCommandTranscriptOnly(text) {
-  const t = String(text ?? '').trim()
+function trimAscii(text) {
+  let start = 0
+  let end = text.length
+  while (start < end) {
+    const c = text.charCodeAt(start)
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) start++
+    else break
+  }
+  while (end > start) {
+    const c = text.charCodeAt(end - 1)
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) end--
+    else break
+  }
+  return start === 0 && end === text.length ? text : text.slice(start, end)
+}
+
+function containsAnyMetaWrapperTag(text) {
+  const lower = text.toLowerCase()
+  for (const token of META_WRAPPER_TAG_TOKENS) {
+    if (lower.includes(token)) return true
+  }
+  return false
+}
+
+/**
+ * Consume canonical lowercase leading meta wrapper blocks (<system-reminder> or
+ * at most one <local-command-caveat>) separated only by ASCII whitespace ([ \t\r\n]).
+ * Stops and marks invalid on any unclosed, nested, or overlapping wrapper tag so
+ * malformed input is never partially stripped.
+ */
+function consumeLeadingMetaWrappers(raw) {
+  const text = String(raw ?? '')
+  let rest = text
+  let count = 0
+  let caveatCount = 0
+  while (true) {
+    const trimmed = trimLeftAscii(rest)
+    let matchedTag = null
+    for (const pair of META_WRAPPER_TAGS) {
+      if (trimmed.startsWith(pair[0])) {
+        matchedTag = pair
+        break
+      }
+    }
+    if (!matchedTag) {
+      return { stripped: count > 0 ? trimmed : text, count, valid: true }
+    }
+    const [openTag, closeTag] = matchedTag
+    if (openTag === '<local-command-caveat>' && caveatCount >= 1) {
+      return { stripped: text, count: 0, valid: false }
+    }
+    const closeIdx = trimmed.indexOf(closeTag, openTag.length)
+    if (closeIdx < 0) {
+      return { stripped: text, count: 0, valid: false }
+    }
+    const inner = trimmed.slice(openTag.length, closeIdx)
+    if (containsAnyMetaWrapperTag(inner)) {
+      return { stripped: text, count: 0, valid: false }
+    }
+    rest = trimmed.slice(closeIdx + closeTag.length)
+    count++
+    if (openTag === '<local-command-caveat>') caveatCount++
+  }
+}
+
+function isMetaWrapperOnly(text) {
+  const t = trimAscii(String(text ?? ''))
   if (t === '') return false
-  return t.replace(META_WRAPPER_BLOCK_RE, '').replace(LOCAL_COMMAND_TRANSCRIPT_BLOCK_RE, '').trim() === ''
+  const parsed = consumeLeadingMetaWrappers(t)
+  return parsed.valid && parsed.count > 0 && parsed.stripped === ''
 }
 
 function stripLeadingMetaWrappers(text) {
-  return String(text ?? '')
-    .replace(LEADING_META_WRAPPERS_RE, '')
-    .trimStart()
+  const s = String(text ?? '')
+  const parsed = consumeLeadingMetaWrappers(s)
+  if (!parsed.valid || parsed.count === 0) return s
+  return parsed.stripped
 }
 
 function firstTextFromMessage(msg) {
@@ -618,14 +694,17 @@ function candidateFirstUserTexts(messages) {
   }
 
   let sawFirstUser = false
+  let sawNonMeta = false
   for (const msg of messages) {
     if (msg?.role !== 'user') continue
     const content = msg.content
     if (!sawFirstUser) {
       sawFirstUser = true
-      addCand(firstTextFromMessage(msg))
-      if (Array.isArray(content)) {
-        let sawNonMetaBlock = false
+      const rawFirst = firstTextFromMessage(msg)
+      addCand(rawFirst)
+      if (rawFirst && !isMetaWrapperOnly(rawFirst)) {
+        sawNonMeta = true
+      } else if (Array.isArray(content)) {
         for (const block of content) {
           const text =
             typeof block === 'string'
@@ -633,25 +712,20 @@ function candidateFirstUserTexts(messages) {
               : block?.type === 'text' && typeof block.text === 'string'
                 ? block.text
                 : ''
-          if (!text) continue
-          if (isMetaWrapperOnly(text)) continue
-          if (!sawNonMetaBlock) {
-            sawNonMetaBlock = true
-            addCand(text)
-            if (!isLocalCommandTranscriptOnly(text)) break
-            continue
-          }
-          if (!isLocalCommandTranscriptOnly(text)) {
-            addCand(text)
-            break
-          }
+          if (!text || isMetaWrapperOnly(text)) continue
+          addCand(text)
+          sawNonMeta = true
+          break
         }
       }
+      if (sawNonMeta) break
+      continue
     }
-    // Also check first non-isMeta / non-reminder user message
+    // Also check first non-isMeta / non-reminder user message when messages[0] was meta-only
     const first = firstTextFromMessage(msg)
     if (first && !isMetaWrapperOnly(first)) {
       addCand(first)
+      sawNonMeta = true
       break
     }
   }

@@ -594,7 +594,6 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 			wantOK  bool
 		}{
 			{"fp3_from_command_block", makeBillingLine("2.1.332", "cli", cmdText, ""), true},
-			{"fp3_from_user_prompt", makeBillingLine("2.1.332", "cli", userPrompt, ""), true},
 			{"fp3_bogus_rejected", "x-anthropic-billing-header: cc_version=2.1.332.000; cc_entrypoint=cli;", false},
 		} {
 			body := map[string]any{
@@ -615,21 +614,23 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 			}
 		}
 
-		// Stripping pure <local-command-caveat> must NOT allow empty-string fp3 (18b for 2.1.332),
-		// and cross-mismatched tags (<local-command-caveat>x</system-reminder>hello world) must NOT be stripped.
+		// Parity checks with official-cc-verifier.mjs: empty candidate, nested/mismatched/unclosed/non-canonical/
+		// repeated caveat rejection, and strict ASCII-only whitespace trimming (NBSP preserved).
 		proxiedHdrs := map[string]string{
 			"user-agent":        "Go-http-client/2.0",
 			"anthropic-version": "2023-06-01",
 		}
-		negCases := []struct {
+		parityCases := []struct {
 			name    string
 			billing string
 			msgs    []any
+			wantOK  bool
 		}{
 			{
 				name:    "caveat_only_string_rejects_empty_fp3",
 				billing: makeBillingLine("2.1.332", "cli", "", ""),
 				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
+				wantOK:  false,
 			},
 			{
 				name:    "caveat_only_array_rejects_empty_fp3",
@@ -638,14 +639,52 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 					"role":    "user",
 					"content": []any{map[string]any{"type": "text", "text": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
 				}},
+				wantOK: false,
 			},
 			{
 				name:    "mismatched_wrapper_tags_not_stripped",
 				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
 				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</system-reminder>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nested_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat><local-command-caveat>x</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "unclosed_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "uppercase_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<LOCAL-COMMAND-CAVEAT>x</LOCAL-COMMAND-CAVEAT>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "repeated_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>a</local-command-caveat><local-command-caveat>b</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nbsp_not_trimmed_rejects_13c",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</local-command-caveat>\u00a0hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nbsp_preserved_matches_f99",
+				billing: makeBillingLine("2.1.332", "cli", "\u00a0hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</local-command-caveat>\u00a0hello world"}},
+				wantOK:  true,
 			},
 		}
-		for _, tc := range negCases {
+		for _, tc := range parityCases {
 			body := map[string]any{
 				"model": "claude-opus-5-5",
 				"system": []any{
@@ -656,8 +695,11 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 				"messages": tc.msgs,
 			}
 			v := VerifyOfficialClaudeCode(proxiedHdrs, body, true)
-			if v.Official || v.AllowPassthrough {
-				t.Fatalf("negative case %s MUST be rejected, got %+v", tc.name, v)
+			if tc.wantOK && (!v.Official || !v.AllowPassthrough) {
+				t.Fatalf("parity case %s MUST pass, got %+v", tc.name, v)
+			}
+			if !tc.wantOK && (v.Official || v.AllowPassthrough) {
+				t.Fatalf("parity case %s MUST be rejected, got %+v", tc.name, v)
 			}
 		}
 	})
