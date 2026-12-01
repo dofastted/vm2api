@@ -104,9 +104,9 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
   const applicationName = String(pgConfig?.application_name || env.VM2API_DB_APP_NAME || 'vm2api').trim()
 
   // Split pool budget between main async pool and sync-compat worker pool.
-  // Sync worker serves at most 1 main port + 4 reader ports, so cap syncPoolMax at 6
-  // and allocate the remaining connections to the primary async pool.
-  const syncPoolMax = Math.min(Math.max(2, totalMax - 2), 6)
+  // Sync worker serves at most 1 main port + 4 reader ports, so keep syncPoolMax <= 6
+  // and at most ~1/3 of small budgets so the primary async pool always gets the majority.
+  const syncPoolMax = Math.min(6, Math.max(2, Math.floor(totalMax / 3)))
   const asyncPoolMax = Math.max(2, totalMax - syncPoolMax)
 
   if (explicitUrl) {

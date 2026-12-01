@@ -162,10 +162,10 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
     }
   })
 
-  it('sends best-effort rollback with destroyClient when an in-transaction query times out', async () => {
+  it('poisons transaction scope after in-tx timeout and blocks writes/COMMIT until ROLLBACK', async () => {
     const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
       if (!globalThis.__events) globalThis.__events = []
-      globalThis.__events.push({ op: msg.op, destroyClient: Boolean(msg.destroyClient) })
+      globalThis.__events.push({ op: msg.op, sql: msg.sql || '', destroyClient: Boolean(msg.destroyClient) })
       if (msg.op === 'begin') {
         reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
         return
@@ -179,25 +179,44 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
         reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
         return
       }
+      if (msg.op === 'run') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { changes: 1, lastInsertRowid: 0 } })
+        return
+      }
       reply(msg.sab, { id: msg.id, ok: true, result: { events: [...globalThis.__events] } })
     }`)
     const db = new PgSyncDb({ worker, port, ownsWorker: true, rpcTimeoutMs: 70 })
     try {
-      db.exec('BEGIN')
-      assert.equal(db.isTransaction, true)
+      // 1. Inside db.transaction(), catching a timeout and continuing to write or COMMIT must fail the tx
+      let secondInsertErr = null
       assert.throws(
-        () => db.prepare('SLOW_IN_TX').get(),
-        (err) => err?.code === 'PG_SYNC_TIMEOUT',
+        () =>
+          db.transaction(() => {
+            db.prepare('INSERT_A').run()
+            try {
+              db.prepare('SLOW_IN_TX').get()
+            } catch {}
+            try {
+              db.prepare('INSERT_B').run()
+            } catch (err) {
+              secondInsertErr = err
+            }
+            // Even if INSERT_B error is also swallowed, outer COMMIT must reject the poisoned tx.
+          })(),
+        (err) => err?.code === 'PG_SYNC_TX_ABORTED',
       )
-      assert.equal(db.isTransaction, false, 'in-transaction timeout must clear local tx flag')
+      assert.equal(secondInsertErr?.code, 'PG_SYNC_TX_ABORTED', 'write after in-tx timeout must fail locally')
+      assert.equal(db.isTransaction, false, 'transaction() catch block must clean up poisoned tx scope')
 
+      // 2. Subsequent independent query succeeds and worker never received INSERT_B or commit
       db._rpcTimeoutMs = 2_000
       const res = db.prepare('SELECT 1').get()
       assert.deepEqual(res.events, [
-        { op: 'begin', destroyClient: false },
-        { op: 'get', destroyClient: false },
-        { op: 'rollback', destroyClient: true },
-        { op: 'get', destroyClient: false },
+        { op: 'begin', sql: '', destroyClient: false },
+        { op: 'run', sql: 'INSERT_A', destroyClient: false },
+        { op: 'get', sql: 'SLOW_IN_TX', destroyClient: false },
+        { op: 'rollback', sql: '', destroyClient: true },
+        { op: 'get', sql: 'SELECT 1', destroyClient: false },
       ])
     } finally {
       db.close()

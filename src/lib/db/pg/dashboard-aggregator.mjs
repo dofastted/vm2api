@@ -46,25 +46,51 @@ export async function resetWatermarkBefore(pool, sinceIso = null) {
         : typeof sinceIso === 'number'
           ? sinceIso
           : Date.parse(String(sinceIso))
-    if (Number.isFinite(ms)) {
-      targetIso = new Date(ms).toISOString()
+    if (!Number.isFinite(ms)) {
+      return { reset: false, watermark: '' }
     }
+    targetIso = new Date(ms).toISOString()
   }
-  if (!targetIso) {
-    const res = await pool.query(
+
+  const runUpdate = async (executor) => {
+    if (!targetIso) {
+      const res = await executor.query(
+        `UPDATE usage_dashboard_aggregation_watermark
+         SET last_aggregated_at = '', last_aggregated_id = '', updated_at = NOW()
+         WHERE id = 1 AND last_aggregated_at <> ''`,
+      )
+      return { reset: (res.rowCount || 0) > 0, watermark: '' }
+    }
+    const res = await executor.query(
       `UPDATE usage_dashboard_aggregation_watermark
-       SET last_aggregated_at = '', last_aggregated_id = '', updated_at = NOW()
-       WHERE id = 1 AND last_aggregated_at <> ''`,
+       SET last_aggregated_at = $1, last_aggregated_id = '', updated_at = NOW()
+       WHERE id = 1 AND last_aggregated_at <> '' AND last_aggregated_at > $1`,
+      [targetIso],
     )
-    return { reset: (res.rowCount || 0) > 0, watermark: '' }
+    return { reset: (res.rowCount || 0) > 0, watermark: targetIso }
   }
-  const res = await pool.query(
-    `UPDATE usage_dashboard_aggregation_watermark
-     SET last_aggregated_at = $1, last_aggregated_id = '', updated_at = NOW()
-     WHERE id = 1 AND last_aggregated_at <> '' AND last_aggregated_at > $1`,
-    [targetIso],
-  )
-  return { reset: (res.rowCount || 0) > 0, watermark: targetIso }
+
+  if (typeof pool.connect !== 'function') {
+    return runUpdate(pool)
+  }
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    try {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [AGG_LOCK_KEY])
+      const out = await runUpdate(client)
+      await client.query('COMMIT')
+      return out
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {}
+      throw err
+    }
+  } finally {
+    client.release()
+  }
 }
 
 /**
@@ -95,7 +121,9 @@ export async function runDashboardAggregation(pool, { fullBackfill = false, cach
       const wmRes = await client.query(
         'SELECT last_aggregated_at, last_aggregated_id FROM usage_dashboard_aggregation_watermark WHERE id = 1',
       )
-      const prevAt = fullBackfill ? '' : String(wmRes.rows?.[0]?.last_aggregated_at || '')
+      const rawPrevAt = String(wmRes.rows?.[0]?.last_aggregated_at || '')
+      const rawPrevId = String(wmRes.rows?.[0]?.last_aggregated_id || '')
+      const prevAt = fullBackfill ? '' : rawPrevAt
 
       // Look back 2 hours from watermark, then floor to whole UTC hour / UTC day
       // `.000Z` ISO-8601 constants so `u.created_at >= $1` hits idx_usage_logs_created_id
@@ -309,14 +337,17 @@ export async function runDashboardAggregation(pool, { fullBackfill = false, cach
           hourlyParams,
         )
 
-        // 6. Advance watermark
+        // 6. Advance watermark conditionally (CAS) so an external rewind (e.g. migration 016
+        // or direct SQL reset while this pass ran) can never be overwritten.
         await client.query(
           `
         UPDATE usage_dashboard_aggregation_watermark
         SET last_aggregated_at = $1, last_aggregated_id = $2, updated_at = NOW()
         WHERE id = 1
+          AND last_aggregated_at = $3
+          AND last_aggregated_id = $4
         `,
-          [String(latestRow.created_at), String(latestRow.id)],
+          [String(latestRow.created_at), String(latestRow.id), rawPrevAt, rawPrevId],
         )
 
         await client.query('COMMIT')

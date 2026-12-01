@@ -1262,15 +1262,35 @@ test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affec
   assert.match(modelInsert.sql, /total_duration_ms/)
   assert.match(modelInsert.sql, /duration_count/)
 
-  // resetWatermarkBefore rewinds watermark only when current watermark is later
+  // Step 6 watermark advance must use CAS matching the pre-read watermark so concurrent external resets are never clobbered
+  const wmUpdate = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(wmUpdate, 'aggregator must advance watermark')
+  assert.match(wmUpdate.sql, /AND last_aggregated_at = \$3\s+AND last_aggregated_id = \$4/)
+  assert.deepEqual(wmUpdate.params, ['2026-06-15T15:02:00.001Z', 'log-2', '2026-06-15T14:37:12.456Z', 'log-1'])
+
+  // resetWatermarkBefore acquires pg_advisory_xact_lock and rewinds watermark only when current watermark is later
   executed.length = 0
   const rw1 = await resetWatermarkBefore(fakePool, '2026-06-10T05:30:00.000Z')
   assert.deepEqual(rw1, { reset: true, watermark: '2026-06-10T05:30:00.000Z' })
-  assert.match(executed[0].sql, /last_aggregated_at > \$1/)
-  assert.deepEqual(executed[0].params, ['2026-06-10T05:30:00.000Z'])
+  assert.ok(
+    executed.some((q) => /pg_advisory_xact_lock/.test(q.sql)),
+    'resetWatermarkBefore must serialize via pg_advisory_xact_lock',
+  )
+  const rw1Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw1Update)
+  assert.match(rw1Update.sql, /last_aggregated_at > \$1/)
+  assert.deepEqual(rw1Update.params, ['2026-06-10T05:30:00.000Z'])
+
+  // Invalid non-empty timestamp must NOT fall through to clearing the watermark
+  executed.length = 0
+  const rwInvalid = await resetWatermarkBefore(fakePool, 'not-a-date')
+  assert.deepEqual(rwInvalid, { reset: false, watermark: '' })
+  assert.equal(executed.length, 0, 'invalid date input must not touch watermark table')
 
   executed.length = 0
   const rw2 = await resetWatermarkBefore(fakePool, null)
   assert.deepEqual(rw2, { reset: true, watermark: '' })
-  assert.match(executed[0].sql, /SET last_aggregated_at = ''/)
+  const rw2Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw2Update)
+  assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
 })
