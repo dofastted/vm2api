@@ -23,7 +23,7 @@ import {
 import { SCHED_REV_KEY, SCHED_SNAPSHOT_KEY, SchedulerSnapshotCache } from '../../src/lib/cache/scheduler-cache.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
-import { isRoutineApiKeyUsageUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { isRoutineApiKeyUsageUpdate, isRoutineRefusalHitUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
 
 /**
  * Deterministic in-memory mock Redis supporting pipelines, MULTI/EXEC, TTL/PTTL,
@@ -983,11 +983,61 @@ test('isRoutineApiKeyUsageUpdate and onDbTablesMutated prevent L1 invalidation s
     // Risk ban tables invalidate risk:bans:session: and risk:bans:device: caches
     await rt.client.set('risk:bans:session:s1', { blocked: true }, { ttlMs: 15_000 })
     await rt.client.set('risk:bans:device:d1', { blocked: true }, { ttlMs: 15_000 })
+    await rt.client.set('risk:guards:g1', { blocked: true }, { ttlMs: 15_000 })
+
+    // Routine hit_count updates emit `<table>:hit` and MUST NOT nuke risk:bans:* or risk:guards:*
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE device_id = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE session_id = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_guards SET hit_count = hit_count + 1, last_seen_at = ? WHERE fingerprint = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET expires_at = NULL, last_seen_at = ? WHERE device_id = ?',
+      ),
+      false,
+    )
+    assert.equal(isRoutineRefusalHitUpdate('DELETE FROM refusal_device_blocks WHERE device_id = ?'), false)
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1 WHERE device_id = ?; DELETE FROM refusal_device_blocks',
+      ),
+      false,
+    )
+
+    notifyDbTablesMutated(['refusal_device_blocks:hit', 'refusal_session_blocks:hit', 'refusal_guards:hit'])
+    assert.equal(
+      (await rt.client.get('risk:bans:session:s1')).hit,
+      true,
+      'session hit_count must not nuke risk:bans:session:',
+    )
+    assert.equal(
+      (await rt.client.get('risk:bans:device:d1')).hit,
+      true,
+      'device hit_count must not nuke risk:bans:device:',
+    )
+    assert.equal((await rt.client.get('risk:guards:g1')).hit, true, 'guard hit_count must not nuke risk:guards:')
+
     notifyDbTablesMutated(['refusal_session_blocks'])
     assert.equal((await rt.client.get('risk:bans:session:s1')).hit, false)
     assert.equal((await rt.client.get('risk:bans:device:d1')).hit, true)
     notifyDbTablesMutated(['refusal_device_blocks'])
     assert.equal((await rt.client.get('risk:bans:device:d1')).hit, false)
+    notifyDbTablesMutated(['refusal_guards'])
+    assert.equal((await rt.client.get('risk:guards:g1')).hit, false)
   } finally {
     await closeCacheRuntime()
   }

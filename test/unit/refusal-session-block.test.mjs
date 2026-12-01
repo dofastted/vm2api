@@ -8,6 +8,7 @@ import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/da
 import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import {
@@ -1468,4 +1469,115 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
     await closeCacheRuntime()
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('blockSession SQL atomically protects permanent bans, recordViolation avoids 23503 alias FK crash, and recordHit uses lightweight/async path', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const guards = new RefusalGuardsRepo(db)
+    const start = Date.parse('2026-12-01T10:00:00.000Z')
+    const permId = { principal: 'user:perm-sql', deviceId: 'dev-perm-sql', sessionId: 'sess-perm-sql' }
+
+    // 1. Permanent session ban created by recordViolation must never be downgraded by blockSession
+    devices.recordViolation(permId, {
+      requestId: 'req-perm-1',
+      reason: 'jev:usage_policy',
+      steps: [10, 60, 0],
+      now: start,
+    })
+    const permBefore = devices.findBan(permId, start)
+    assert.equal(permBefore.subject_kind, 'session')
+    assert.equal(permBefore.expires_at, null)
+
+    const afterTemp = devices.blockSession(permId, {
+      requestId: 'req-temp-400',
+      reason: 'upstream_400:unknown',
+      ttlMs: 10 * 60_000,
+      now: start + 5_000,
+    })
+    assert.equal(afterTemp.expires_at, null)
+    assert.equal(afterTemp.reason, 'jev:usage_policy')
+    assert.equal(afterTemp.source_request_id, 'req-perm-1')
+    assert.equal(afterTemp.last_seen_at, permBefore.last_seen_at)
+
+    // 2. Concurrent admin remove(deviceKey) before alias insert must NOT fail with FK error (23503)
+    const raceId = { principal: 'user:fk', deviceId: 'dev-fk-1', machineId: 'mach-fk-1', sessionId: 'sess-fk-1' }
+    const created = devices.recordViolation(
+      { principal: 'user:fk', deviceId: 'dev-fk-1' },
+      { steps: [10, 60, 0], now: start },
+    )
+    // Simulate concurrent admin remove right before _bindAlias runs inside recordViolation
+    const origBindRun = devices._bindAlias.run.bind(devices._bindAlias)
+    let bindCalls = 0
+    devices._bindAlias.run = (...args) => {
+      bindCalls += 1
+      db.prepare('DELETE FROM refusal_device_blocks WHERE device_id = ?').run(created.device_id)
+      return origBindRun(...args)
+    }
+    try {
+      const res = devices.recordViolation(raceId, { steps: [10, 60, 0], now: start + 1_000 })
+      assert.ok(res)
+      assert.equal(bindCalls, 1)
+      // Session ban still committed cleanly despite parent device row being concurrently removed
+      assert.ok(devices.findBan({ principal: 'user:fk', sessionId: 'sess-fk-1' }, start + 1_000))
+    } finally {
+      devices._bindAlias.run = origBindRun
+    }
+
+    // 3. Lightweight SQLite recordHit executes UPDATE without trailing get()
+    sessions.block({ sessionId: SESSION })
+    guards.remember({ fingerprint: 'fp-hit-test', model: 'claude-opus-5', preview: 'hit' })
+    let devGetCalls = 0
+    let sessGetCalls = 0
+    let guardGetCalls = 0
+    const origDevGet = devices.get.bind(devices)
+    const origSessGet = sessions.get.bind(sessions)
+    const origGuardGet = guards.get.bind(guards)
+    devices.get = (...a) => {
+      devGetCalls += 1
+      return origDevGet(...a)
+    }
+    sessions.get = (...a) => {
+      sessGetCalls += 1
+      return origSessGet(...a)
+    }
+    guards.get = (...a) => {
+      guardGetCalls += 1
+      return origGuardGet(...a)
+    }
+    commitProtocolBlock({ action: 'block', kind: 'device', deviceId: permBefore.device_id }, { devices })
+    commitProtocolBlock({ action: 'block', kind: 'session', sessionId: SESSION }, { sessions })
+    commitProtocolBlock({ action: 'block', kind: 'exact', fingerprint: 'fp-hit-test' }, { repo: guards })
+    assert.equal(devGetCalls, 0, 'commitProtocolBlock device recordHit must not run trailing get()')
+    assert.equal(sessGetCalls, 0, 'commitProtocolBlock session recordHit must not run trailing get()')
+    assert.equal(guardGetCalls, 0, 'commitProtocolBlock guard recordHit must not run trailing get()')
+    assert.equal(origDevGet(permBefore.device_id).hit_count, 1)
+    assert.equal(origSessGet(SESSION).hit_count, 1)
+    assert.equal(origGuardGet('fp-hit-test').hit_count, 1)
+
+    // 4. Async pgPool recordHit offloads hit_count updates off the sync path
+    const asyncHits = []
+    const pgDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'pgPool') {
+          return {
+            async query(sql, params) {
+              asyncHits.push({ sql, params })
+              return { rowCount: 1 }
+            },
+          }
+        }
+        const v = Reflect.get(target, prop)
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    })
+    new RefusalDeviceBlocksRepo(pgDb).recordHit('dev-async-1')
+    new RefusalSessionBlocksRepo(pgDb).recordHit('sess-async-1')
+    new RefusalGuardsRepo(pgDb).recordHit('fp-async-1')
+    assert.equal(asyncHits.length, 3)
+    assert.match(asyncHits[0].sql, /UPDATE refusal_device_blocks SET hit_count = hit_count \+ 1/)
+    assert.match(asyncHits[1].sql, /UPDATE refusal_session_blocks SET hit_count = hit_count \+ 1/)
+    assert.match(asyncHits[2].sql, /UPDATE refusal_guards SET hit_count = hit_count \+ 1/)
+  })
 })

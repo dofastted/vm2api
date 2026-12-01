@@ -39,6 +39,13 @@ const ROUTINE_API_KEY_USAGE_COLUMNS = new Set([
   'updated_at',
 ])
 
+/**
+ * Risk/refusal tables whose routine hit-counter updates (`hit_count`, `last_seen_at`)
+ * must NOT trigger cluster-wide `risk:bans:*` / `risk:guards:*` L1+L2 invalidation storms.
+ */
+const ROUTINE_REFUSAL_HIT_TABLES = new Set(['refusal_device_blocks', 'refusal_session_blocks', 'refusal_guards'])
+const ROUTINE_REFUSAL_HIT_COLUMNS = new Set(['hit_count', 'last_seen_at'])
+
 /** Extract the SET clause body of a single UPDATE statement, stopping at top-level WHERE/FROM/RETURNING. */
 function extractUpdateSetClause(sql, startIdx) {
   let i = startIdx
@@ -165,27 +172,27 @@ function splitTopLevelAssignments(setBody) {
   return parts.map((s) => s.trim()).filter(Boolean)
 }
 
-/**
- * Returns true iff `sql` is a single `UPDATE api_keys SET ...` that modifies
- * ONLY routine usage counter / spend window / `last_used_at` columns.
- */
-export function isRoutineApiKeyUsageUpdate(sql) {
-  if (typeof sql !== 'string') return false
+function matchRoutineSingleTableUpdate(sql, allowedTables, allowedColumns) {
+  if (typeof sql !== 'string') return null
   const trimmed = sql.trim().replace(/;+\s*$/, '')
   // Reject multi-statement scripts conservatively
-  if (!/^UPDATE\s+/i.test(trimmed)) return false
-  const header = trimmed.match(/^UPDATE\s+["`]?api_keys["`]?(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s+SET\s+/i)
-  if (!header) return false
+  if (!/^UPDATE\s+/i.test(trimmed)) return null
+  const header = trimmed.match(
+    /^UPDATE\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s+SET\s+/i,
+  )
+  if (!header) return null
+  const table = header[1].toLowerCase()
+  if (!allowedTables.has(table)) return null
   // Reject if another DML keyword appears after a semicolon
-  if (/;\s*(?:INSERT|UPDATE|DELETE)\b/i.test(trimmed)) return false
+  if (/;\s*(?:INSERT|UPDATE|DELETE)\b/i.test(trimmed)) return null
 
   const setBody = extractUpdateSetClause(trimmed, header[0].length)
   const assignments = splitTopLevelAssignments(setBody)
-  if (!assignments.length) return false
+  if (!assignments.length) return null
 
   for (const item of assignments) {
     const eqIdx = item.indexOf('=')
-    if (eqIdx <= 0) return false
+    if (eqIdx <= 0) return null
     const lhs = item.slice(0, eqIdx).trim()
     // Strip optional alias (e.g. `k.quota_used`) and quotes
     const rawCol = lhs.includes('.') ? lhs.slice(lhs.lastIndexOf('.') + 1) : lhs
@@ -193,9 +200,28 @@ export function isRoutineApiKeyUsageUpdate(sql) {
       .replace(/^["`]|["`]$/g, '')
       .trim()
       .toLowerCase()
-    if (!col || !ROUTINE_API_KEY_USAGE_COLUMNS.has(col)) return false
+    if (!col || !allowedColumns.has(col)) return null
   }
-  return true
+  return table
+}
+
+const API_KEYS_TABLE_SET = new Set(['api_keys'])
+
+/**
+ * Returns true iff `sql` is a single `UPDATE api_keys SET ...` that modifies
+ * ONLY routine usage counter / spend window / `last_used_at` columns.
+ */
+export function isRoutineApiKeyUsageUpdate(sql) {
+  return matchRoutineSingleTableUpdate(sql, API_KEYS_TABLE_SET, ROUTINE_API_KEY_USAGE_COLUMNS) === 'api_keys'
+}
+
+/**
+ * Returns true iff `sql` is a single `UPDATE <refusal_table> SET ...` that
+ * modifies ONLY `hit_count` / `last_seen_at` on `refusal_device_blocks`,
+ * `refusal_session_blocks`, or `refusal_guards`.
+ */
+export function isRoutineRefusalHitUpdate(sql) {
+  return matchRoutineSingleTableUpdate(sql, ROUTINE_REFUSAL_HIT_TABLES, ROUTINE_REFUSAL_HIT_COLUMNS) !== null
 }
 
 function reconstructError(info) {
@@ -341,8 +367,14 @@ export class PgSyncDb {
     if (!this._onMutation) return
     const tables = detectMutatedTables(sql)
     if (!tables.length) return
-    const normalized =
-      tables.length === 1 && tables[0] === 'api_keys' && isRoutineApiKeyUsageUpdate(sql) ? ['api_keys:usage'] : tables
+    let normalized = tables
+    if (tables.length === 1) {
+      if (tables[0] === 'api_keys' && isRoutineApiKeyUsageUpdate(sql)) {
+        normalized = ['api_keys:usage']
+      } else if (ROUTINE_REFUSAL_HIT_TABLES.has(tables[0]) && isRoutineRefusalHitUpdate(sql)) {
+        normalized = [`${tables[0]}:hit`]
+      }
+    }
     if (this._inTransaction) {
       for (const t of normalized) this._txMutatedTables.add(t)
     } else {

@@ -2,7 +2,7 @@
  * Permanent block of an inbound caller session after an upstream refusal.
  * Keyed by the root caller session id; empty ids are never stored.
  */
-import { getDb } from '../database.mjs'
+import { getDb, getPgPool } from '../database.mjs'
 
 function rowToRec(row) {
   if (!row) return null
@@ -75,11 +75,40 @@ export class RefusalSessionBlocksRepo {
     return this.get(id)
   }
 
+  _resolvePgPool() {
+    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
+    if (this.db?.engine === 'postgres') {
+      const pool = getPgPool()
+      if (pool && typeof pool.query === 'function') return pool
+    }
+    return null
+  }
+
   hit(sessionId) {
     const id = String(sessionId || '').trim()
     if (!id) return null
     this._hit.run(new Date().toISOString(), id)
     return this.get(id)
+  }
+
+  /** Lightweight fire-and-forget hit counter (async PG pool when available, single UPDATE on SQLite). */
+  recordHit(sessionId) {
+    const id = String(sessionId || '').trim()
+    if (!id) return
+    const nowIso = new Date().toISOString()
+    const pool = this._resolvePgPool()
+    if (pool) {
+      pool
+        .query('UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = $1 WHERE session_id = $2', [
+          nowIso,
+          id,
+        ])
+        .catch((err) => {
+          console.warn('[refusal-session] async hit update failed:', err?.message || err)
+        })
+      return
+    }
+    this._hit.run(nowIso, id)
   }
 
   list(limit = 200) {

@@ -1,6 +1,7 @@
 import { detectDistill, distillBlockError, isOpenaiPlatformModel } from '../core/distill-detect.mjs'
 import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
+import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
 import {
   ErrorType,
@@ -374,9 +375,69 @@ const RISK_SESSION_PREFIX = 'risk:bans:session:'
 const RISK_DEVICE_PREFIX = 'risk:bans:device:'
 const RISK_BAN_L1_TTL_MS = 10_000
 const RISK_BAN_L2_TTL_MS = 15_000
+const RISK_BAN_NEG_L1_TTL_MS = 3_000
+const RISK_BAN_NEG_MAX_ITEMS = 4_096
 
 const wrappedBanRepos = new WeakSet()
 const wrappedBanProtos = new WeakSet()
+const clientNegCaches = new WeakMap() // MultiTierCacheClient -> BoundedLruCache
+
+function clearNegCacheByPrefixes(neg, prefixes) {
+  if (!neg || !Array.isArray(prefixes) || !prefixes.length) return
+  for (const p of prefixes) {
+    if (!p) continue
+    if (p === RISK_BAN_PREFIX || RISK_BAN_PREFIX.startsWith(p)) {
+      neg.clear()
+      return
+    }
+    if (p.startsWith(RISK_BAN_PREFIX)) {
+      neg.deleteByPrefix(p)
+    }
+  }
+}
+
+function getRiskNegCache(client) {
+  let neg = clientNegCaches.get(client)
+  if (!neg) {
+    neg = new BoundedLruCache(RISK_BAN_NEG_MAX_ITEMS)
+    clientNegCaches.set(client, neg)
+    if (typeof client.onInvalidate === 'function') {
+      client.onInvalidate((payload) => {
+        if (!payload) return
+        if (Array.isArray(payload.keys)) {
+          for (const k of payload.keys) {
+            if (typeof k === 'string' && k.startsWith(RISK_BAN_PREFIX)) neg.delete(k)
+          }
+        }
+        clearNegCacheByPrefixes(neg, payload.prefixes)
+      })
+    }
+  }
+  return neg
+}
+
+registerLocalCacheClearer(({ prefixes = null } = {}) => {
+  const client = getCacheRuntime()?.client
+  const neg = client ? clientNegCaches.get(client) : null
+  if (!neg) return
+  if (Array.isArray(prefixes) && prefixes.length > 0) {
+    clearNegCacheByPrefixes(neg, prefixes)
+  } else {
+    neg.clear()
+  }
+})
+
+function hasAutomaticDbInvalidation(db) {
+  return Boolean(db && db.engine === 'postgres' && typeof db._onMutation === 'function' && isDbOpen() && db === getDb())
+}
+
+function maybeInvalidateBanCacheAfterWrite(repo, kind) {
+  if (!repo) return
+  if (hasAutomaticDbInvalidation(repo.db)) return
+  const proto = Object.getPrototypeOf(repo)
+  if ((proto && wrappedBanProtos.has(proto)) || wrappedBanRepos.has(repo)) return
+  invalidateRiskBanCache({ kind, db: repo.db || null })
+}
 
 function riskScopePrefix(db) {
   if (!db) return 'mock:'
@@ -400,6 +461,8 @@ export function invalidateRiskBanCache(opts = {}) {
       : kind === 'device'
         ? `${RISK_DEVICE_PREFIX}${db ? riskScopePrefix(db) : ''}`
         : `${RISK_BAN_PREFIX}`
+  const neg = clientNegCaches.get(client)
+  if (neg) clearNegCacheByPrefixes(neg, [prefix])
   return client.invalidate({ prefixes: [prefix] }).catch(() => {})
 }
 
@@ -416,7 +479,9 @@ function attachBanRepoInvalidationHooks(repo, kind) {
       if (typeof orig !== 'function') continue
       proto[name] = function wrappedRiskBanWrite(...args) {
         const out = orig.apply(this, args)
-        if (this?.db) invalidateRiskBanCache({ kind, db: this.db })
+        if (this?.db && !hasAutomaticDbInvalidation(this.db)) {
+          invalidateRiskBanCache({ kind, db: this.db })
+        }
         return out
       }
     }
@@ -429,13 +494,15 @@ function attachBanRepoInvalidationHooks(repo, kind) {
     const orig = repo[name].bind(repo)
     repo[name] = (...args) => {
       const out = orig(...args)
-      invalidateRiskBanCache({ kind, db: repo.db })
+      if (!hasAutomaticDbInvalidation(repo.db)) {
+        invalidateRiskBanCache({ kind, db: repo.db })
+      }
       return out
     }
   }
 }
 
-function deviceBanCacheKey(db, identity, policy) {
+export function deviceBanCacheKey(db, identity, policy) {
   const scope = riskScopePrefix(db)
   const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}`
   const parts = [
@@ -449,7 +516,8 @@ function deviceBanCacheKey(db, identity, policy) {
 
 async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
   if (!sessions) return null
-  const useCache = Boolean(sessions.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(sessions.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   if (!useCache) {
     return matchRefusalSession({ inbound, body, headers, sessions })
   }
@@ -458,42 +526,41 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   if (!sessionId) return null
   const scope = riskScopePrefix(sessions.db)
   const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'session', db: sessions.db })
-      return null
-    }
-    return cached
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const matched = matchRefusalSession({ inbound, body, headers, sessions })
+      if (!matched) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: matched }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'session', db: sessions.db })
+    return null
   }
-  const matched = matchRefusalSession({ inbound, body, headers, sessions })
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: matched || null },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: matched || null }, RISK_BAN_L1_TTL_MS)
-  }
-  return matched
+  return cached
 }
 
 async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   if (!devices?.findBan) return null
-  const useCache = Boolean(devices.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(devices.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   const accepts = (row) => enforcesBan(policy, row)
   if (!useCache) {
     return devices.findBan(identity, now, accepts)
@@ -501,37 +568,35 @@ async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   attachBanRepoInvalidationHooks(devices, 'device')
   const scope = riskScopePrefix(devices.db)
   const key = deviceBanCacheKey(devices.db, identity, policy)
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'device', db: devices.db })
-    } else {
-      return cached
-    }
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const found = devices.findBan(identity, now, accepts) || null
+      if (!found) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: found }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'device', db: devices.db })
+    return devices.findBan(identity, now, accepts) || null
   }
-  const found = devices.findBan(identity, now, accepts) || null
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: found },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: found }, RISK_BAN_L1_TTL_MS)
-  }
-  return found
+  return cached
 }
 
 function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
@@ -553,12 +618,12 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
           now,
           accepts: (row) => enforcesBan(policy, row),
         }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
     if (identity.deviceId) {
       const ban = store?.block?.({ ...evidence, deviceId: identity.deviceId }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
   } catch {
@@ -680,7 +745,7 @@ export function recordUpstream400SessionBlock({
         ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
         now,
       }) || null
-    if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
+    if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
@@ -904,7 +969,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   if (!decision || decision.action !== 'block') return
   if (decision.kind === 'session') {
     try {
-      sessions?.hit?.(decision.sessionId)
+      if (typeof sessions?.recordHit === 'function') sessions.recordHit(decision.sessionId)
+      else sessions?.hit?.(decision.sessionId)
     } catch {
       /* counter is best-effort */
     }
@@ -912,7 +978,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if (decision.kind === 'device') {
     try {
-      devices?.hit?.(decision.deviceId)
+      if (typeof devices?.recordHit === 'function') devices.recordHit(decision.deviceId)
+      else devices?.hit?.(decision.deviceId)
     } catch {
       console.warn('[risk-audit] failed to record ban hit')
     }
@@ -920,7 +987,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if ((decision.kind === 'exact' || decision.kind === 'similar') && decision.fingerprint) {
     try {
-      repo?.hit?.(decision.fingerprint)
+      if (typeof repo?.recordHit === 'function') repo.recordHit(decision.fingerprint)
+      else repo?.hit?.(decision.fingerprint)
     } catch {
       console.warn('[risk-audit] failed to record refusal cache hit')
     }
@@ -937,7 +1005,7 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
             ttlMs: Number(decision.sessionBlockMs),
             now,
           }) || null
-        if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
       } catch {
         console.warn('[risk-audit] failed to persist session block')
       }
