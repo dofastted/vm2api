@@ -1164,7 +1164,7 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
     resControl,
   )
   assert.equal(resControl.statusCode, 200)
-  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen-high')
+  assert.equal(resControl.jsonBody().modelVersion, 'gemini-4-hydrogen')
 
   assert.deepEqual(dispatched, [
     'gemini-4-hydrogen-high',
@@ -1182,12 +1182,13 @@ test('Gemini OAuth preserves upstream-reported modelVersion in logs, model_misma
 
   // Streaming, non-streaming, and late-chunk mismatch all record Neon + model_mismatch = 1, while preserving effort from dispatched Hydrogen-high.
   for (const row of rows.slice(0, 3)) {
-    assert.equal(row.model, 'gemini-4-hydrogen-high')
+    assert.equal(row.model, 'gemini-4-hydrogen')
     assert.equal(row.requested_model, 'gemini-4-hydrogen-high')
     assert.equal(row.upstream_model, 'gemini-4-neon')
     assert.equal(row.model_mismatch, 1)
     assert.equal(row.reasoning_effort, 'high')
   }
+  assert.equal(rows[3].model, 'gemini-4-hydrogen')
   assert.equal(rows[3].requested_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].upstream_model, 'gemini-4-hydrogen-high')
   assert.equal(rows[3].model_mismatch, 0)

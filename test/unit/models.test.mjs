@@ -1,9 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  buildAnthropicParityModelEntry,
   canonicalizeDottedClaudeId,
+  formatAnthropicParityCapabilities,
   isCatalogModelId,
   latestIdForFamily,
+  listOfficialModels,
   resolveCatalogModel,
   setModelCatalog,
   ingestWorkerModels,
@@ -229,4 +232,116 @@ test('enabled GPT image models are listed for openai and all keys, never for ant
     loadGptModelPolicy({ force: true })
     clearModelsCache()
   }
+})
+
+test('formatAnthropicParityCapabilities preserves flat fields and adds Anthropic 2026 thinking/effort schema', () => {
+  const haikuCaps = formatAnthropicParityCapabilities({
+    context_window: 200_000,
+    supports_1m: false,
+    thinking_mode: 'enabled_only',
+    supports_adaptive: false,
+    requires_adaptive: false,
+    supports_interleaved: false,
+    supports_effort: false,
+  })
+  assert.equal(haikuCaps.context_window, 200_000)
+  assert.equal(haikuCaps.thinking_mode, 'enabled_only')
+  assert.deepEqual(haikuCaps.thinking, {
+    supported: true,
+    types: { adaptive: { supported: false }, enabled: { supported: true } },
+  })
+  assert.deepEqual(haikuCaps.effort, {
+    supported: false,
+    low: { supported: false },
+    medium: { supported: false },
+    high: { supported: false },
+    xhigh: { supported: false },
+    max: { supported: false },
+  })
+  assert.equal('minimal' in haikuCaps.effort, false)
+
+  const adaptiveOnlyCaps = formatAnthropicParityCapabilities({
+    context_window: 1_000_000,
+    supports_1m: true,
+    thinking_mode: 'adaptive_only',
+    supports_adaptive: true,
+    requires_adaptive: true,
+    supports_effort: true,
+  })
+  assert.deepEqual(adaptiveOnlyCaps.thinking, {
+    supported: true,
+    types: { adaptive: { supported: true }, enabled: { supported: false } },
+  })
+  assert.equal(adaptiveOnlyCaps.effort.supported, true)
+  assert.equal(adaptiveOnlyCaps.effort.xhigh.supported, true)
+  assert.equal(adaptiveOnlyCaps.effort.max.supported, true)
+
+  const withMinimal = formatAnthropicParityCapabilities(
+    { context_window: 1_000_000, thinking_mode: 'level', supports_effort: true },
+    { supportedEfforts: ['minimal', 'low', 'medium', 'high'], thinkingTypes: { adaptive: true, enabled: true } },
+  )
+  assert.deepEqual(withMinimal.effort, {
+    supported: true,
+    minimal: { supported: true },
+    low: { supported: true },
+    medium: { supported: true },
+    high: { supported: true },
+    xhigh: { supported: false },
+    max: { supported: false },
+  })
+
+  const nonThinking = formatAnthropicParityCapabilities(
+    { context_window: 1_000_000, supports_thinking: false, supports_effort: false, thinking_mode: 'none' },
+    { supportedEfforts: [] },
+  )
+  assert.deepEqual(nonThinking.thinking, {
+    supported: false,
+    types: { adaptive: { supported: false }, enabled: { supported: false } },
+  })
+  assert.equal(nonThinking.effort.supported, false)
+})
+
+test('buildAnthropicParityModelEntry and listOfficialModels emit Anthropic 2026 /v1/models fields', () => {
+  const custom = buildAnthropicParityModelEntry({
+    id: 'claude-sonnet-4-6',
+    display_name: 'Sonnet 4.6',
+    owned_by: 'anthropic',
+    family: 'sonnet',
+    capabilities: {
+      context_window: 1_000_000,
+      supports_1m: true,
+      thinking_mode: 'adaptive_or_enabled',
+      supports_adaptive: true,
+      supports_effort: true,
+    },
+    params: { max_tokens_default: 16384, max_tokens_cap: 64000 },
+  })
+  assert.equal(custom.type, 'model')
+  assert.equal(custom.max_input_tokens, 1_000_000)
+  assert.equal(custom.max_tokens, 64000)
+  assert.equal(custom.capabilities.thinking.supported, true)
+  assert.equal(custom.capabilities.thinking.types.adaptive.supported, true)
+  assert.equal(custom.capabilities.thinking.types.enabled.supported, true)
+  assert.equal(custom.capabilities.effort.supported, true)
+
+  clearModelsCache()
+  gatewayModelCatalog()
+  const official = listOfficialModels()
+  const sonnet46 = official.find((m) => m.id === 'claude-sonnet-4-6')
+  assert.ok(sonnet46)
+  assert.equal(sonnet46.type, 'model')
+  assert.equal(sonnet46.max_input_tokens, 1_000_000)
+  assert.equal(sonnet46.max_tokens, 64000)
+  assert.equal(sonnet46.capabilities.supports_1m, true)
+  assert.equal(sonnet46.capabilities.thinking.types.adaptive.supported, true)
+  assert.equal(sonnet46.capabilities.effort.high.supported, true)
+
+  const haiku45 = official.find((m) => m.id === 'claude-haiku-4-5-20251001')
+  assert.ok(haiku45)
+  assert.equal(haiku45.max_input_tokens, 200_000)
+  assert.equal(haiku45.max_tokens, 64000)
+  assert.equal(haiku45.capabilities.thinking.types.enabled.supported, true)
+  assert.equal(haiku45.capabilities.thinking.types.adaptive.supported, false)
+  assert.equal(haiku45.capabilities.effort.supported, false)
+  clearModelsCache()
 })
