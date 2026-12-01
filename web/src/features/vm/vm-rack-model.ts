@@ -24,7 +24,7 @@ export type VmZone =
   | 'dead'
 export type VmZoneFilter = VmZone | 'all'
 
-export type ZoneDef = {
+type ZoneDef = {
   key: VmZone
   label: string
   hint: string
@@ -103,7 +103,7 @@ export const ZONES: readonly ZoneDef[] = [
   },
 ]
 
-export function zoneOfGroup(group: FleetGroup): VmZone {
+function zoneOfGroup(group: FleetGroup): VmZone {
   return group === 'bad' || group === 'revoke' || group === 'unschedulable'
     ? 'dead'
     : group
@@ -263,7 +263,7 @@ export function bladeState(vm: Vm): BladeState {
 
 // ---------- 机架 ----------
 
-export type RackZone = { zone: ZoneDef; vms: Vm[] }
+type RackZone = { zone: ZoneDef; vms: Vm[] }
 
 export type Rack = {
   /** 节点 id；本机为 null。 */
@@ -310,7 +310,7 @@ export function buildRacks(vms: Vm[], filter: VmZoneFilter = 'all'): Rack[] {
   )
 }
 
-export type RackTotals = {
+type RackTotals = {
   groups: Record<FleetGroup, number>
   seatsUsed: number
   seatsMax: number

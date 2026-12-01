@@ -99,10 +99,6 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   return { ...vm, ...next }
 }
 
-export function mergeSeatSnapshot(items: Vm[], snap: PoolSeatSnapshot): Vm[] {
-  return items.map((vm) => mergeSeatVm(vm, snap))
-}
-
 const PROXY_FIELDS = [
   'status',
   'enabled',

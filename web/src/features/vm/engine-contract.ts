@@ -23,16 +23,6 @@ export function inferenceEnginePatchValue(value: InferenceEngine) {
   return value === 'auto' ? '' : 'rust'
 }
 
-/** 公开仓全局引擎固定 rust。历史 go 取值一并收掉。 */
-export function normalizeGlobalClaudeEngine(_value: unknown): 'rust' {
-  return 'rust'
-}
-
-/** 公开仓不再回落 Go。 */
-export function isFallbackToGo(_value: unknown): boolean {
-  return false
-}
-
 export function inferenceEngineLabel(
   value: InferenceEngine | null | undefined
 ) {
