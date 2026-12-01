@@ -11,8 +11,6 @@
  * `schedule_manual` are derived on every write so older readers keep working.
  */
 
-export const SCHEDULE_STATES = Object.freeze(['on', 'off', 'unschedulable', 'restricted'])
-
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',

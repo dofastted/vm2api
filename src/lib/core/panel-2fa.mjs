@@ -28,9 +28,6 @@ const RECOVERY_GROUP = 5
 const MAX_ATTEMPTS = 5
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000
 
-/** Sign-in codes accept a TOTP code or one of the single-use recovery codes. */
-export const TOTP_DIGITS = DEFAULT_OPTIONS.digits
-
 export class TwoFactorError extends Error {
   constructor(message, code, status = 400) {
     super(message)
