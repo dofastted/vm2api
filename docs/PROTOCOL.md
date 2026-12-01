@@ -1,6 +1,6 @@
 # 协议行为
 
-对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。v1.5 基线（CRAG `5.0.0`，`VERSION=1.5.001`）。
+对齐 `src/lib/protocol/*`、`src/lib/identity/crs-persona.mjs`、`src/server.mjs` 的 `handleProtocol`。v1.5 基线（CRAG `5.0.0`，`VERSION=1.5.006`）。
 
 进槽前的封控拦截不在本文，见 [RISK.md](RISK.md)。
 

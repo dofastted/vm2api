@@ -94,7 +94,7 @@ sudo bash /opt/vm2api/deploy/install.sh check
 sudo bash /opt/vm2api/deploy/install.sh changelog
 ```
 
-保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.001`。槽位重建可选「保留原数据」或「重建新特征」。
+保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
 在 Ubuntu 24.04 等使用 apt 的 Linux amd64 宿主上，一键安装和升级会补齐缺少的 Gemini 宿主依赖，并自动准备 [Gemini 默认组件](gemini-host.md)。管理员在「导入 → Gemini」输入兑换码激活；已有 Gemini 载荷不会被替换。`--no-start` 不安装依赖，也不下载或启动 Gemini。
 
@@ -303,7 +303,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 
 # 指定 tag
-sudo bash /opt/vm2api/deploy/install.sh upgrade --version v1.5.001
+sudo bash /opt/vm2api/deploy/install.sh upgrade --version v1.5.006
 
 # 只检查
 sudo bash /opt/vm2api/deploy/install.sh check
