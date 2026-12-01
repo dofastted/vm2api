@@ -81,6 +81,13 @@ const CODE_MAP = {
   runtime_queue_full: 'overloaded',
   runtime_queue_timeout: 'overloaded',
   slot_busy: 'overloaded',
+  // Session admission happens locally, before an upstream attempt. In particular,
+  // session_busy can carry a session_queue_timeout message; do not infer provider timeout.
+  session_busy: 'other',
+  session_in_flight: 'other',
+  session_queue_full: 'other',
+  session_queue_timeout: 'other',
+  session_node_busy: 'other',
   // Kernel / slot local storage / worker exit: platform side, not provider overload or rate limit.
   continuation_storage_error: 'other',
   tool_grant_storage_error: 'other',
