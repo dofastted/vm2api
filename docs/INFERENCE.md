@@ -9,7 +9,7 @@ Node 只做控制面（鉴权、协议、人设、调度、面板）。**不直�
 
 `engine=rust`：envelope → Claude kernel → patched Claude Code `native_messages`（预开 20 slot）→ CLI TLS → 本机 HTTP CONNECT → 槽 SOCKS5 → Console / Anthropic。
 
-`dataplane=crag` 的原生 V2 走同一 rust cli-hop 和 Unix socket，按需启动或复用独立的官方 Claude Code 进程，不使用 wrap 预开的 native slot。
+`dataplane=crag` 的原生 CRAG（v1.5 默认 `5.0.0`，支持 V5.1 `native_shm` 与 V4 Headless Bridge）走同一 rust cli-hop 和 Unix socket，按需启动或复用独立的官方 Claude Code 进程，不使用 wrap 预开的 native slot。
 
 ```
 client ──nginx──► Node :8787
@@ -26,7 +26,7 @@ client ──nginx──► Node :8787
 - `resolveOfficialCcInference`：engine=rust 时 **强制** `cli-hop`。
 - `writeKernelConfig`：`provider: local_cli`。
 - 历史 `go` / `fallback_to_go` 写入一律收成 rust / false。
-- Go hop 服务端已删除。`kin-worker` 只剩 `telemetry` 子命令。
+- Go hop 服务端已删除。`kin-worker` 仅保留 OAuth 换票/刷新与探测等非推理子命令（槽内遥测由 Rust `kin-kernel` 监督的 `cli-node` 承担）。
 
 ## 面板最终输入契约
 
@@ -60,7 +60,7 @@ Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 `gateway_policy` 包含剩余 `queue_wait_ms`、`first_byte_timeout_ms`、`stream_idle_timeout_ms` 和 `session_idle_ttl_seconds`。
 租户隔离来自已认证身份，通过内部 HTTP 头传递，不接受公共请求 body 的同名字段。
 
-| 最终 body | cli-node / wrap | 原生 CRAG V2 |
+| 最终 body | cli-node / wrap | 原生 CRAG（v1.5: 5.0.0） |
 |---|---|---|
 | 消息 | Anthropic 内容块，交给 `native_messages` | 同样保留完整历史；内核决定冷启动导入、热续接或 MCP 工具结果 |
 | system | 保留面板选定的人设、布局和缓存断点 | 普通请求由 `prepareCragPrintBody` 投影成能力允许的 `crag_prompt: {mode, text}`；不重复下发官方 system |
@@ -90,8 +90,8 @@ Codex `/internal/v1/codex/responses` 不套用 Messages 校验。
 
 仅当受管 CRAG 的认证 health 在 `capabilities` 中声明 `native_handoff_v1`，面板才在内部
 `gateway_policy` 中设置布尔值 `native_handoff_v1: true`。分类器继续使用独立的
-`request_context` 契约，不冒充普通推理。配套发行包为 CRAG 2.8.17，但仍不能仅凭版本号推断支持；
-CRAG 2.8.16 没有该能力，旧槽保留 legacy 路径，不能将只更新 Node 宣称为两项故障已修复。
+`request_context` 契约，不冒充普通推理。该能力自 CRAG `2.8.17` 起引入（当前 v1.5 默认钉选 CRAG `5.0.0`，同样保留该能力），但仍不能仅凭版本号推断支持；
+CRAG `2.8.16` 及更早版本没有该能力，旧槽保留 legacy 路径，不能将只更新 Node 宣称为两项故障已修复。
 
 职责分工：
 
@@ -147,9 +147,9 @@ CRAG 2.8.16 没有该能力，旧槽保留 legacy 路径，不能将只更新 No
 
 | 名字 | 是不是推理 |
 |---|---|
-| 官方 Claude Code **初装**（wipe → hello → /stats） | **不是**。换票后用槽内 cli-node 跑一次（不再另装官方 CLI）。推理不跑初装的常驻 CLI。 |
+| 官方 Claude Code **初装**（wipe → hello → /stats） | **不是**。换票后用槽内 CRAG 包内原生 Claude Code 跑一次（见 [OAUTH.md](OAUTH.md#官方-claude-code-初装)）。推理不跑初装的常驻 CLI。 |
 | kernel `HopClient` / `provider=anthropic_api` | **退役的 rust HTTP hop**。不要再当现网。 |
-| `worker/` 凭证客户端 | 换票 / ensure 仍可能用到，**不**再做 `/v1/messages` hop。 |
+| `kin-worker` 凭证客户端 | 换票 / ensure / 额度探测仍由控制面调用，**不**再做 `/v1/messages` hop。 |
 
 ## 槽位约束
 
@@ -157,7 +157,7 @@ CRAG 2.8.16 没有该能力，旧槽保留 legacy 路径，不能将只更新 No
 - wrap 预开 20 native slot；面板「并行」只改 Node inflight，不重启 kernel。
 - Extra 5h 以 Messages **headers** 为准。wrap 必须把 `anthropic-ratelimit-unified-5h-*` 从 CLI → kernel trailer → Node `ingestHeaders`。
 
-## vm2api 托管原生 CRAG V2
+## vm2api 托管原生 CRAG（v1.5: 5.0.0）
 
 仅当通过 readiness 的原生 worker 健康报告明确带 `gateway_policy_v1: true`，vm2api 才在经内部 token 认证的 `/internal/v1/messages` envelope 下发 `gateway_policy`。旧 worker 不收到该字段，继续使用原来的处理方式。
 

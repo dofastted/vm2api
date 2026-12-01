@@ -605,7 +605,3 @@ export function resetVmDbSyncState() {
   _pgPendingActive = undefined
   _pgFlushScheduled = false
 }
-
-export function getVmSyncProjectRoot() {
-  return _projectRoot
-}

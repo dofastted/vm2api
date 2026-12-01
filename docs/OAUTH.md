@@ -114,7 +114,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 - 原生客户端的 `.credentials.json` 链接到面板管理的 `credentials.json`。显式导入、控制面刷新和手动同步均以面板凭证为准，单向投影到槽位并修复原生客户端软链接，不让槽内旧文件覆盖面板账号。
 - 运维终端在连接时及打开后每 60 秒检查凭证链接，临期时通过控制面现有刷新链路换票并单向投影到槽位。`/sync` 可手动将面板凭证同步到槽位并修复链接，不触发重新授权、不输出 token。若已打开的 CC 仍持有旧凭证，请退出后重开。
 - 终端中的 `claude` / `cc` 始终使用包内原生 CC。本地 Docker / KVM 槽使用 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 Docker 槽使用 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`。本地缺少程序时从已校验发布包暂存原生客户端；缺包或不可执行会报错。
-- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 cli-node，cc 使用 cc-node，CRAG v2 启动包内原生 CC。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 入口始终使用原生 CC，与推理内核选择无关。
+- 推理使用当前所选内核对应的客户端：标准内核（wrap）启动 `cli-node`，CRAG（`5.0.0`）启动包内原生 CC（历史遗留 `cc` / `cc-node` 已退役，不再用于新部署）。切换时更新 `kernel.json` 的 `claude_bin`；旧的 `KIN_CLAUDE_BIN` 环境变量不覆盖这个选择。OAuth 入口始终使用原生 CC，与推理内核选择无关。
 - `/usage`、`/probe`、`/wrap`、`/reload`、`/sync`、`/help`、`/clear` 在 shell 提示符处可用，也支持粘贴后按回车。原生 CC 或其它前台程序运行时，斜杠输入直接交给该程序。
 - `login: true` 票据只打开专用登录终端，不能用于运维 shell。运维终端中的 `claude auth login` / `claude setup-token` 提示回到账号面板。
 
@@ -137,7 +137,7 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 
 1. wipe 初装文件  
 2. 物化 `~/.claude/.credentials.json`，且必须是指向 `credentials.json` 的相对软链接  
-3. 凭证必须仍在有效期内（access + refresh，未过期）。然后槽内执行 CRAG 包内原生 Claude Code（本地 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`）跑 `hello`。不使用 `cli-node` / `cc-node`，不注入 `CLAUDE_CODE_VERSION` 或 system prompt。缺原生程序或软链接未建立则报错，不执行  
+3. 凭证必须仍在有效期内（access + refresh，未过期）。然后槽内执行 CRAG 包内原生 Claude Code（本地 `/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude`，集群 `/opt/kin-live/crag-v2/claude-code-2.1.321/claude`）跑 `hello`。不使用 `cli-node`（或已退役的 `cc-node`），不注入 `CLAUDE_CODE_VERSION` 或 system prompt。缺原生程序或软链接未建立则报错，不执行  
 4. 槽内官方 usage 端点写 5h/7d/Fable 刻度。账号等级只用成功且完整的官方 usage 判定 Pro/Max  
 5. 后置播种（含强制 env：`DISABLE_TELEMETRY` 等按 seed_policy）  
 6. `~/.claude.json` 的 userID/machineID 写入槽位指纹；清 leftover `.claude/.claude.json`  
