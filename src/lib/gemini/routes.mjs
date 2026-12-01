@@ -193,6 +193,7 @@ const RUN_ERRORS = {
   license_binding_mismatch: [403, GEMINI_LICENSE_MESSAGES.license_binding_mismatch],
   license_payload_key_mismatch: [403, GEMINI_LICENSE_MESSAGES.license_payload_key_mismatch],
   license_unconfigured: [403, GEMINI_LICENSE_MESSAGES.license_unconfigured],
+  license_format_superseded: [403, GEMINI_LICENSE_MESSAGES.license_format_superseded],
   gemini_subscription_sync_pending: [503, GEMINI_LICENSE_MESSAGES.gemini_subscription_sync_pending],
 }
 const INFERENCE_STATES = new Set([...RUN_STATES, 'cancelled'])

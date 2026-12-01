@@ -103,6 +103,7 @@ const LICENSE_ERROR_CODES = new Set([
   'license_binding_mismatch',
   'license_payload_key_mismatch',
   'license_unconfigured',
+  'license_format_superseded',
 ])
 
 const TRANSPORT_FALLBACK_CODES = new Set([

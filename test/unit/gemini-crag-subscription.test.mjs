@@ -18,8 +18,12 @@ import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
+  GEMINI_LICENSE_MESSAGES,
+  RECOVERABLE_GEMINI_SEAT_CODES,
   createGeminiCragSubscription,
   parseCragGeminiMachineCode,
+  probeCragGeminiCapabilities,
+  supportsCragGeminiWrapV2,
   verifyCragGeminiHostEntitlement,
   verifyCragGeminiSlotPermit,
 } from '../../src/lib/gemini/subscription.mjs'
@@ -63,7 +67,7 @@ function makeMachineCode(vmId, { product = CRAG_GEMINI_PRODUCT } = {}) {
   }
 }
 
-function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMINI_PRODUCT } = {}) {
+function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMINI_PRODUCT, version = 1 } = {}) {
   const c = JSON.parse(Buffer.from(machineCode.split('.')[1], 'base64url'))
   const ephemeral = crypto.generateKeyPairSync('x25519')
   const devPub = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: c.device_public_key }, format: 'jwk' })
@@ -80,7 +84,7 @@ function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMI
   cipher.setAAD(Buffer.from(`${c.vm_id}\0${c.machine_id_hash}\0${c.device_public_key}\0${authority.payloadKeyId}`))
   const ciphertext = Buffer.concat([cipher.update(authority.payloadKey), cipher.final()])
   const claims = {
-    version: 1,
+    version,
     product,
     host_id: hostId,
     seat,
@@ -2073,4 +2077,235 @@ test('createGeminiCragSubscription supports orders, claimByOrder collision auto-
   const csrfBlocked = responses.pop()
   assert.equal(csrfBlocked.status, 403)
   assert.equal(csrfBlocked.payload.error.code, 'crag_subscription_origin_denied')
+})
+
+test('verifyCragGeminiSlotPermit accepts v1 and v2 permits and rejects unsupported versions', () => {
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const hostId = 'd'.repeat(64)
+  const vmId = 'gemini-wrap-v2'
+  const machine = makeMachineCode(vmId)
+
+  const permitV1 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 1 })
+  const permitV2 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 2 })
+  const permitV0 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 0 })
+  const permitV3 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 3 })
+  const permitStr = issuePermit(authority, machine.machine_code, hostId, 1, { version: '2' })
+
+  const makeH2 = (permit) => ({
+    version: 2,
+    product: CRAG_GEMINI_PRODUCT,
+    host_id: hostId,
+    revision: 1,
+    issued_at: now - 10,
+    expires_at: now + 3600,
+    slot_limit: 2,
+    roster: [{ seat: 1, permit_sha256: permit.permit_sha256 }],
+  })
+
+  const v1Ok = verifyCragGeminiSlotPermit(permitV1.code, makeH2(permitV1), authority.publicKey, {
+    expectedHostId: hostId,
+    expectedVmId: vmId,
+    expectedPayloadKeyId: authority.payloadKeyId,
+    now,
+  })
+  assert.equal(v1Ok.permit.version, 1)
+  assert.equal(v1Ok.permit.seat, 1)
+
+  const v2Ok = verifyCragGeminiSlotPermit(permitV2.code, makeH2(permitV2), authority.publicKey, {
+    expectedHostId: hostId,
+    expectedVmId: vmId,
+    expectedPayloadKeyId: authority.payloadKeyId,
+    now,
+  })
+  assert.equal(v2Ok.permit.version, 2)
+  assert.equal(v2Ok.permit.seat, 1)
+
+  for (const bad of [permitV0, permitV3, permitStr]) {
+    assert.throws(
+      () =>
+        verifyCragGeminiSlotPermit(bad.code, makeH2(bad), authority.publicKey, {
+          expectedHostId: hostId,
+          expectedVmId: vmId,
+          expectedPayloadKeyId: authority.payloadKeyId,
+          now,
+        }),
+      { code: 'license_invalid' },
+    )
+  }
+})
+
+test('bindEnvironment probes craggemini --license-capabilities and sends x-crag-wrap: 2 only when wrap_profiles includes 2', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-wrap-v2-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '55555555555555555555555555555555\n')
+  const dataDir = path.join(root, 'data')
+
+  // Unit-check supportsCragGeminiWrapV2 & probeCragGeminiCapabilities fail-safe behavior.
+  assert.equal(
+    supportsCragGeminiWrapV2({
+      product: CRAG_GEMINI_PRODUCT,
+      host_subscription: 2,
+      entitlement_versions: [1, 2, 3],
+      wrap_profiles: [1, 2],
+    }),
+    true,
+  )
+  assert.equal(
+    supportsCragGeminiWrapV2({ product: CRAG_GEMINI_PRODUCT, host_subscription: 2, entitlement_versions: [1, 2, 3] }),
+    false,
+  )
+  assert.equal(supportsCragGeminiWrapV2({ product: 'crag-v2', wrap_profiles: [1, 2] }), false)
+  assert.equal(supportsCragGeminiWrapV2({ product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, '2'] }), false)
+  assert.equal(
+    await probeCragGeminiCapabilities('/nonexistent/craggemini', {
+      execFileImpl: async () => {
+        throw new Error('ENOENT')
+      },
+    }),
+    null,
+  )
+  assert.deepEqual(
+    await probeCragGeminiCapabilities('/opt/craggemini', {
+      execFileImpl: async (_bin, args) => {
+        assert.deepEqual(args, ['--license-capabilities'])
+        return { stdout: JSON.stringify({ product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] }) }
+      },
+    }),
+    { product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] },
+  )
+
+  const machine = makeMachineCode('gemini-wrap-slot')
+  const observedBindHeaders = []
+  let capsResponse = { product: CRAG_GEMINI_PRODUCT, host_subscription: 2, entitlement_versions: [1, 2, 3] }
+  let conflictOnce = false
+  let revision = 1
+
+  const fetchImpl = async (url, opts) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(opts.body)
+    if (action === 'redeem') {
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: revision++,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        slot_limit: 2,
+        roster: [],
+      })
+      return new Response(JSON.stringify({ ok: true, data: { entitlement: ent } }), { status: 200 })
+    }
+    if (action === 'bind') {
+      observedBindHeaders.push({
+        wrap: opts.headers['x-crag-wrap'] ?? null,
+        reissue: Boolean(body.reissue),
+      })
+      if (conflictOnce && !body.reissue) {
+        conflictOnce = false
+        return new Response(JSON.stringify({ ok: false, error: { code: 'payload_key_conflict' } }), { status: 409 })
+      }
+      const wrapHeader = opts.headers['x-crag-wrap']
+      const version = wrapHeader === '2' ? 2 : 1
+      const permit = issuePermit(authority, body.machine_code, body.host_id, 1, { version })
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: revision++,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        slot_limit: 2,
+        roster: [{ seat: 1, permit_sha256: permit.permit_sha256 }],
+      })
+      return new Response(JSON.stringify({ ok: true, data: { seat: 1, slot_permit: permit.code, entitlement: ent } }), {
+        status: 200,
+      })
+    }
+    throw new Error(`unexpected authority action: ${action}`)
+  }
+
+  const activatedCodes = []
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    probeCapabilities: async () => {
+      if (capsResponse instanceof Error) throw capsResponse
+      return capsResponse
+    },
+    callHost: async (op, params) => {
+      if (op === 'get') return { id: params.id, auth_method: 'oauth', auth_state: 'authorized' }
+      if (op === 'license-machine-code') return { machine_code: machine.machine_code }
+      if (op === 'license-activate') {
+        activatedCodes.push(params.code)
+        return { valid: true, seat: 1, status: 'valid' }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    fetchImpl,
+    machineIdFile: machineIdPath,
+  })
+
+  await sub.redeem(`CRAGR1.${crypto.randomBytes(32).toString('base64url')}`)
+
+  // 1) Legacy 0.5.x capabilities (no wrap_profiles): omits x-crag-wrap and activates v1 permit.
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: null, reissue: false })
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 1)
+
+  // 2) Upgraded 0.6.0 capabilities (wrap_profiles: [1, 2]): sends x-crag-wrap: 2 on initial bind and reissue retry, accepts v2 permit.
+  capsResponse = {
+    product: CRAG_GEMINI_PRODUCT,
+    host_subscription: 2,
+    entitlement_versions: [1, 2, 3],
+    wrap_profiles: [1, 2],
+  }
+  conflictOnce = true
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.slice(-2), [
+    { wrap: '2', reissue: false },
+    { wrap: '2', reissue: true },
+  ])
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 2)
+
+  // 3) Probe error fails safe to legacy v1 (omits x-crag-wrap header).
+  capsResponse = new Error('probe failed')
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: null, reissue: false })
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 1)
+
+  // 4) license_format_superseded is mapped by checkAdmission and auto-healed by ensureEnvironmentSeat.
+  assert.ok(RECOVERABLE_GEMINI_SEAT_CODES.has('license_format_superseded'))
+  assert.ok(typeof GEMINI_LICENSE_MESSAGES.license_format_superseded === 'string')
+  const supersededEnv = {
+    id: 'gemini-wrap-slot',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    payload_mode: 'crag_subscription',
+    crag_license: { valid: false, seat_required: true, code: 'license_format_superseded' },
+  }
+  const adm = sub.checkAdmission(supersededEnv, { payloadMode: 'crag_subscription' })
+  assert.equal(adm.ok, false)
+  assert.equal(adm.status, 403)
+  assert.equal(adm.code, 'license_format_superseded')
+
+  capsResponse = { product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] }
+  const healed = await sub.ensureEnvironmentSeat('gemini-wrap-slot', {
+    env: supersededEnv,
+    payloadMode: 'crag_subscription',
+  })
+  assert.equal(healed.attempted, true)
+  assert.equal(healed.bound, true)
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: '2', reissue: false })
 })
