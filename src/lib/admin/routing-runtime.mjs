@@ -351,8 +351,8 @@ export function createRoutingRuntime(ctx) {
     return applied
   }
 
-  function syncTierDefaultsIntoRouting() {
-    const routingConfig = getRouting()
+  function syncTierDefaultsIntoRouting(target = getRouting()) {
+    const routingConfig = target
     const def = routingConfig.tiers?.default || {}
     routingConfig.concurrency = {
       ...(routingConfig.concurrency || {}),
@@ -368,20 +368,19 @@ export function createRoutingRuntime(ctx) {
     }
   }
 
-  function applyOfficialCcRoutingBody(body, previous = null) {
+  function applyOfficialCcRoutingBody(body, previous = null, { target = getRouting() } = {}) {
     if (!body || typeof body !== 'object' || body.official_cc == null) return
-    const routingConfig = getRouting()
-    routingConfig.official_cc = normalizeOfficialCcConfig({
+    target.official_cc = normalizeOfficialCcConfig({
       ...(previous || {}),
       ...body.official_cc,
     })
   }
 
-  function applyHealthProbeRoutingBody(body, previous = null) {
+  function applyHealthProbeRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.health_probe == null) return
     const prev = normalizeHealthProbeConfig(previous && typeof previous === 'object' ? previous : {})
     const next = body.health_probe && typeof body.health_probe === 'object' ? body.health_probe : {}
-    const routingConfig = getRouting()
+    const routingConfig = target
 
     const hasNextAnthropic = next.anthropic && typeof next.anthropic === 'object'
     const hasNextOpenai = next.openai && typeof next.openai === 'object'
@@ -444,44 +443,40 @@ export function createRoutingRuntime(ctx) {
       google: nextGoogle,
       match: { ...(prev.match || {}), ...(next.match || {}) },
     })
-    getHealth()?.setConfig(routingConfig.health_probe)
+    if (applyLive) getHealth()?.setConfig(routingConfig.health_probe)
   }
 
-  function applyUsageProbeRoutingBody(body, previous = null) {
+  function applyUsageProbeRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.usage_probe == null) return
-    const routingConfig = getRouting()
-    routingConfig.usage_probe = normalizeUsageProbeConfig({
+    target.usage_probe = normalizeUsageProbeConfig({
       ...(previous && typeof previous === 'object' ? previous : {}),
       ...(body.usage_probe && typeof body.usage_probe === 'object' ? body.usage_probe : {}),
     })
-    getUsage()?.setConfig(routingConfig.usage_probe)
+    if (applyLive) getUsage()?.setConfig(target.usage_probe)
   }
 
-  function applyWarmupRoutingBody(body, previous = null) {
+  function applyWarmupRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.warmup == null) return
-    const routingConfig = getRouting()
-    routingConfig.warmup = normalizeWarmupConfig({
+    target.warmup = normalizeWarmupConfig({
       ...(previous && typeof previous === 'object' ? previous : {}),
       ...(body.warmup && typeof body.warmup === 'object' ? body.warmup : {}),
     })
-    getWarmup()?.setConfig(routingConfig.warmup)
+    if (applyLive) getWarmup()?.setConfig(target.warmup)
   }
 
-  function applyCragZombieGuardRoutingBody(body, previous = null) {
+  function applyCragZombieGuardRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.crag_zombie_guard == null) return
-    const routingConfig = getRouting()
-    routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig({
+    target.crag_zombie_guard = normalizeCragZombieGuardConfig({
       ...(previous && typeof previous === 'object' ? previous : {}),
       ...(body.crag_zombie_guard && typeof body.crag_zombie_guard === 'object' ? body.crag_zombie_guard : {}),
     })
-    getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
+    if (applyLive) getCragZombieGuard()?.setConfig(target.crag_zombie_guard)
   }
 
-  function applyNotifyRoutingBody(body, previous = null) {
+  function applyNotifyRoutingBody(body, previous = null, { target = getRouting(), applyLive = true } = {}) {
     if (!body || typeof body !== 'object' || body.notify == null) return
-    const routingConfig = getRouting()
-    routingConfig.notify = mergeNotifyConfig(previous, body.notify)
-    getNotify()?.setConfig(routingConfig.notify)
+    target.notify = mergeNotifyConfig(previous, body.notify)
+    if (applyLive) getNotify()?.setConfig(target.notify)
   }
 
   function compatibilityTouchesKernel(compatibility) {
@@ -581,118 +576,139 @@ export function createRoutingRuntime(ctx) {
     return applied
   }
 
-  async function persistRoutingPatch(body = {}) {
+  let persistQueue = Promise.resolve()
+
+  function commitRoutingSnapshot(draft) {
+    if (typeof ctx.setRoutingConfig === 'function') {
+      setRouting(draft)
+      return draft
+    }
+    if (ctx.routingConfig && typeof ctx.routingConfig === 'object') {
+      for (const key of Object.keys(ctx.routingConfig)) {
+        if (!Object.prototype.hasOwnProperty.call(draft, key)) delete ctx.routingConfig[key]
+      }
+      Object.assign(ctx.routingConfig, draft)
+      return ctx.routingConfig
+    }
+    ctx.routingConfig = draft
+    return draft
+  }
+
+  function persistRoutingPatch(body = {}) {
+    const run = persistQueue.then(
+      () => _persistRoutingPatchImpl(body),
+      () => _persistRoutingPatchImpl(body),
+    )
+    persistQueue = run.catch(() => {})
+    return run
+  }
+
+  async function _persistRoutingPatchImpl(body = {}) {
+    const currentRouting = getRouting() || {}
     validateNotifyRoutingPatch(body)
     const hasCodexQuota = body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
     validateInferenceWebsocketPatch(body)
     validateGeminiRoutingPatch(body)
-    validateQuotaRoutingPatch(body, getRouting()?.quota)
-    validateLoggingRoutingPatch(body, getRouting()?.logging)
-    let nextRedaction = null
-    if (body.redaction !== undefined) {
-      nextRedaction = normalizeRedaction(body.redaction, { strict: true })
-      const effectiveRouting = {
-        ...getRouting(),
-        ...(body.failover ? { failover: { ...(getRouting()?.failover || {}), ...body.failover } } : {}),
-        redaction: nextRedaction,
-      }
-      await ensureRedaction(effectiveRouting, { projectRoot: ctx.cfg.paths.project })
-    }
-    let routingConfig = getRouting()
-    const prevOfficialCc = routingConfig.official_cc
-    const prevHealthProbe = routingConfig.health_probe
-    const prevUsageProbe = routingConfig.usage_probe
-    const prevWarmup = routingConfig.warmup
-    const prevCragZombieGuard = routingConfig.crag_zombie_guard
-    const prevNotify = routingConfig.notify
-    const prevTiers = routingConfig.tiers
-    const prevIdleMs = streamIdleTimeoutMs(routingConfig)
-    const prevRequestBytes = maxRequestBytes(routingConfig)
-    const prevUploadInterval = telemetryUploadInterval(routingConfig)
-    const prevDefaultEnabled = telemetryDefaultEnabled(routingConfig)
-    const prevDisableNonessential = telemetryDisableNonessentialTraffic(routingConfig)
-    setRouting(routingConfig)
-    if (body.sticky) routingConfig.sticky = { ...(routingConfig.sticky || {}), ...body.sticky }
-    if (body.quota) routingConfig.quota = { ...(routingConfig.quota || {}), ...body.quota }
-    if (body.concurrency) routingConfig.concurrency = { ...(routingConfig.concurrency || {}), ...body.concurrency }
+    validateQuotaRoutingPatch(body, currentRouting.quota)
+    validateLoggingRoutingPatch(body, currentRouting.logging)
+    const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
+
+    // Pre-normalize all fields on an isolated clone so failed validation, redaction
+    // startup, or disk persistence never leaves a half-mutated `ctx.routingConfig`.
+    const draft = JSON.parse(JSON.stringify(currentRouting))
+    const prevOfficialCc = draft.official_cc
+    const prevHealthProbe = draft.health_probe
+    const prevUsageProbe = draft.usage_probe
+    const prevWarmup = draft.warmup
+    const prevCragZombieGuard = draft.crag_zombie_guard
+    const prevNotify = draft.notify
+    const prevTiers = draft.tiers
+    const prevIdleMs = streamIdleTimeoutMs(currentRouting)
+    const prevRequestBytes = maxRequestBytes(currentRouting)
+    const prevUploadInterval = telemetryUploadInterval(currentRouting)
+    const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
+    const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
+
+    if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
+    if (body.quota) draft.quota = { ...(draft.quota || {}), ...body.quota }
+    if (body.concurrency) draft.concurrency = { ...(draft.concurrency || {}), ...body.concurrency }
     if (body.pool) {
-      routingConfig.pool = normalizePoolRouting({ ...(routingConfig.pool || {}), ...body.pool })
+      draft.pool = normalizePoolRouting({ ...(draft.pool || {}), ...body.pool })
     }
     if (body.batch_group && typeof body.batch_group === 'object' && !Array.isArray(body.batch_group)) {
-      routingConfig.batch_group = mergeBatchGroupConfig({
-        ...(routingConfig.batch_group || {}),
+      draft.batch_group = mergeBatchGroupConfig({
+        ...(draft.batch_group || {}),
         ...body.batch_group,
       })
     }
-    if (body.failover) routingConfig.failover = { ...(routingConfig.failover || {}), ...body.failover }
+    if (body.failover) draft.failover = { ...(draft.failover || {}), ...body.failover }
     if (body.inference) {
-      routingConfig.inference = normalizeInferenceConfig({
-        ...(routingConfig.inference || {}),
+      draft.inference = normalizeInferenceConfig({
+        ...(draft.inference || {}),
         ...body.inference,
       })
     }
-    const nextSessionSlots = normalizeSessionSlots(routingConfig.inference?.session_slots)
+    const nextSessionSlots = normalizeSessionSlots(draft.inference?.session_slots)
     if (body.compatibility) {
-      routingConfig.compatibility = { ...(routingConfig.compatibility || {}), ...body.compatibility }
-      delete routingConfig.compatibility.persona_rules
-      delete routingConfig.compatibility.persona_leak_append
+      draft.compatibility = { ...(draft.compatibility || {}), ...body.compatibility }
+      delete draft.compatibility.persona_rules
+      delete draft.compatibility.persona_leak_append
       // Unified SSOT: saving persona_preset retires stale crag_persona_preset drift.
       if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'persona_preset') &&
         !Object.prototype.hasOwnProperty.call(body.compatibility, 'crag_persona_preset')
       ) {
-        delete routingConfig.compatibility.crag_persona_preset
+        delete draft.compatibility.crag_persona_preset
       } else if (
         !Object.prototype.hasOwnProperty.call(body.compatibility, 'persona_preset') &&
         Object.prototype.hasOwnProperty.call(body.compatibility, 'crag_persona_preset') &&
         String(body.compatibility.crag_persona_preset || '').trim() !== ''
       ) {
-        routingConfig.compatibility.persona_preset = body.compatibility.crag_persona_preset
-        delete routingConfig.compatibility.crag_persona_preset
+        draft.compatibility.persona_preset = body.compatibility.crag_persona_preset
+        delete draft.compatibility.crag_persona_preset
       }
       if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'cch_enabled') ||
-        routingConfig.compatibility.cch_enabled == null
+        draft.compatibility.cch_enabled == null
       ) {
-        routingConfig.compatibility.cch_enabled = routingConfig.compatibility.cch_enabled !== false
+        draft.compatibility.cch_enabled = draft.compatibility.cch_enabled !== false
       }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
-        routingConfig.compatibility.preserve_pruned_tool_results =
-          routingConfig.compatibility.preserve_pruned_tool_results === true
+        draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
       }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
-        routingConfig.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
-          routingConfig.compatibility.tool_result_prune_cache_mib,
+        draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
+          draft.compatibility.tool_result_prune_cache_mib,
         )
       }
     }
     if (body.websocket) {
-      routingConfig.websocket = normalizeInferenceWebsocket({
-        ...(routingConfig.websocket || {}),
+      draft.websocket = normalizeInferenceWebsocket({
+        ...(draft.websocket || {}),
         ...body.websocket,
       })
     }
     if (body.codex) {
-      const nextCodex = { ...(routingConfig.codex || {}), ...body.codex }
+      const nextCodex = { ...(draft.codex || {}), ...body.codex }
       if (hasCodexQuota) {
-        nextCodex.quota = mergeOpenAIQuotaPolicy(routingConfig.codex?.quota, body.codex.quota)
+        nextCodex.quota = mergeOpenAIQuotaPolicy(draft.codex?.quota, body.codex.quota)
       }
-      routingConfig.codex = normalizeCodexRouting(nextCodex)
+      draft.codex = normalizeCodexRouting(nextCodex)
     }
     if (body.gemini) {
-      routingConfig.gemini = mergeGeminiRouting(routingConfig.gemini, body.gemini)
+      draft.gemini = mergeGeminiRouting(draft.gemini, body.gemini)
     }
     if (body.vm) {
-      const prev = routingConfig.vm && typeof routingConfig.vm === 'object' ? routingConfig.vm : {}
+      const prev = draft.vm && typeof draft.vm === 'object' ? draft.vm : {}
       const next = { ...prev, ...body.vm }
       if (body.vm.smbios && typeof body.vm.smbios === 'object') {
         next.smbios = { ...(prev.smbios || {}), ...body.vm.smbios }
       }
-      routingConfig.vm = normalizeVmConfig(next)
+      draft.vm = normalizeVmConfig(next)
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {
-      const nextTelemetry = { ...(routingConfig.telemetry || {}) }
+      const nextTelemetry = { ...(draft.telemetry || {}) }
       if (Object.hasOwn(body.telemetry, 'upload_interval_seconds')) {
         nextTelemetry.upload_interval_seconds = telemetryUploadInterval({ telemetry: body.telemetry })
       }
@@ -702,22 +718,39 @@ export function createRoutingRuntime(ctx) {
       if (Object.hasOwn(body.telemetry, 'disable_nonessential_traffic')) {
         nextTelemetry.disable_nonessential_traffic = body.telemetry.disable_nonessential_traffic === true
       }
-      routingConfig.telemetry = nextTelemetry
+      draft.telemetry = nextTelemetry
     }
-    applyOfficialCcRoutingBody(body, prevOfficialCc)
-    applyHealthProbeRoutingBody(body, prevHealthProbe)
-    applyUsageProbeRoutingBody(body, prevUsageProbe)
-    applyWarmupRoutingBody(body, prevWarmup)
-    applyCragZombieGuardRoutingBody(body, prevCragZombieGuard)
-    applyNotifyRoutingBody(body, prevNotify)
-    routingConfig.tiers = normalizeTiers(
+    applyOfficialCcRoutingBody(body, prevOfficialCc, { target: draft })
+    applyHealthProbeRoutingBody(body, prevHealthProbe, { target: draft, applyLive: false })
+    applyUsageProbeRoutingBody(body, prevUsageProbe, { target: draft, applyLive: false })
+    applyWarmupRoutingBody(body, prevWarmup, { target: draft, applyLive: false })
+    applyCragZombieGuardRoutingBody(body, prevCragZombieGuard, { target: draft, applyLive: false })
+    applyNotifyRoutingBody(body, prevNotify, { target: draft, applyLive: false })
+    draft.tiers = normalizeTiers(
       body.tiers ? mergeTierMaps(prevTiers, body.tiers) : prevTiers,
-      routingConfig.quota,
-      routingConfig.concurrency,
+      draft.quota,
+      draft.concurrency,
     )
-    syncTierDefaultsIntoRouting()
+    syncTierDefaultsIntoRouting(draft)
     if (body.logging) {
-      routingConfig.logging = normalizeLoggingConfig({ ...(routingConfig.logging || {}), ...body.logging })
+      draft.logging = normalizeLoggingConfig({ ...(draft.logging || {}), ...body.logging })
+    }
+    if (nextRedaction) {
+      draft.redaction = nextRedaction
+      await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
+    }
+
+    fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
+    atomicWriteJson(ctx.routingConfigPath, draft, { mode: 0o600 })
+
+    // Disk write succeeded: atomically publish new config and apply live monitor configs.
+    const routingConfig = commitRoutingSnapshot(draft)
+    if (body.health_probe != null) getHealth()?.setConfig(routingConfig.health_probe)
+    if (body.usage_probe != null) getUsage()?.setConfig(routingConfig.usage_probe)
+    if (body.warmup != null) getWarmup()?.setConfig(routingConfig.warmup)
+    if (body.crag_zombie_guard != null) getCragZombieGuard()?.setConfig(routingConfig.crag_zombie_guard)
+    if (body.notify != null) getNotify()?.setConfig(routingConfig.notify)
+    if (body.logging) {
       ctx.requestLog.setConfig({
         mode: routingConfig.logging.mode,
         retainDays: routingConfig.logging.retain_days,
@@ -726,9 +759,6 @@ export function createRoutingRuntime(ctx) {
         mutedErrorClasses: routingConfig.logging.muted_error_classes,
       })
     }
-    if (nextRedaction) routingConfig.redaction = nextRedaction
-    fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
-    atomicWriteJson(ctx.routingConfigPath, routingConfig, { mode: 0o600 })
     ctx.stickyRouter.reloadConfig(routingConfig)
     ctx.accountQuota.reloadConfig(routingConfig)
     getPool()?.reloadConfig?.(poolSchedulerConfig())
@@ -945,9 +975,13 @@ export function createRoutingRuntime(ctx) {
     setRuntimeRepo(runtimeRepo)
     setAttemptsRepo(attemptsRepo)
     ctx.accountQuota.attachRuntimeRepo(runtimeRepo)
-    try {
-      attemptsRepo.cleanup(routingConfig?.logging?.retain_days || 7)
-    } catch {}
+    // On PostgreSQL, `request_attempts` retention runs periodically off-main-thread
+    // inside `runRetentionCleanupAsync` (`ctid` batches) instead of a blocking boot DELETE.
+    if (attemptsRepo.db?.engine !== 'postgres') {
+      try {
+        attemptsRepo.cleanup(routingConfig?.logging?.retain_days || 7)
+      } catch {}
+    }
     const poolScheduler = new PoolScheduler({
       projectRoot: ctx.cfg.paths.project,
       stickyRouter: ctx.stickyRouter,

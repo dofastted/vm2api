@@ -8,6 +8,8 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
   const setCalls = []
   let pipelineExecCount = 0
   let zremrangebyrankCount = 0
+  let zremrangebyscoreCount = 0
+  let mgetCount = 0
 
   function getEntry(key) {
     const e = store.get(key)
@@ -29,6 +31,12 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
     get zremrangebyrankCount() {
       return zremrangebyrankCount
     },
+    get zremrangebyscoreCount() {
+      return zremrangebyscoreCount
+    },
+    get mgetCount() {
+      return mgetCount
+    },
     async set(key, value, ...args) {
       if (redis.failWrites) throw new Error('redis write error')
       setCalls.push({ key, value })
@@ -42,6 +50,7 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
       return 'OK'
     },
     async mget(...keys) {
+      mgetCount += 1
       if (redis.failWrites) throw new Error('redis read error')
       return keys.map((k) => {
         const e = getEntry(k)
@@ -95,6 +104,7 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
       return e && e.type === 'zset' ? e.value.size : 0
     },
     async zremrangebyscore(key, min, max) {
+      zremrangebyscoreCount += 1
       const e = getEntry(key)
       if (!e || e.type !== 'zset') return 0
       const lo = min === '-inf' ? -Infinity : Number(min)
@@ -292,10 +302,8 @@ test('LiveLogCache fallback mode tracks full lifecycle, _live shape, recent brid
   assert.equal(sessCounts.get('sess_alpha'), 1)
   assert.equal(sessCounts.get('sess_beta'), 1)
   assert.equal(sessCounts.get('sess_none'), 0)
-
-  const activeKeys = await live.getActiveSessionKeys(300_000)
-  assert.equal(activeKeys.includes('sess_alpha'), true)
-  assert.equal(activeKeys.includes('sess_beta'), true)
+  assert.equal(live.getActiveSessionKeys, undefined)
+  assert.equal(live._localActiveSessions, undefined)
 
   // Verify frontend/backend aligned output fields
   const items = await live.listLiveAndRecent({ limit: 10 })
@@ -614,6 +622,95 @@ test('LiveLogCache owner filtering matches user_id, owner_user_id, vm_owner_user
   const withKeys = await live.listLiveAndRecent({ ownerUserId: 'u_t1', ownerKeyIds: ['key_t1'], limit: 20 })
   const idsWithKeys = withKeys.map((x) => x.request_id).sort()
   assert.deepEqual(idsWithKeys, ['own_by_key', 'own_by_owner_field', 'own_by_user', 'own_by_vm'])
+
+  live.clearLocal()
+  await client.close()
+})
+
+test('LiveLogCache L1/L2/L6/L9: omits sess:active, early-breaks inflight prune, strips jev_state, and single-flights/throttles reads', async () => {
+  const mockRedis = createLiveMockRedis()
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  const live = new LiveLogCache(client, {
+    reqTtlMs: 300_000,
+    recentTtlMs: 15_000,
+    listCacheTtlMs: 1_000,
+    readPruneIntervalMs: 5_000,
+  })
+
+  // L1: no live:sess:active key ever written, no _localActiveSessions map
+  assert.equal(live._localActiveSessions, undefined)
+  assert.equal(live.getActiveSessionKeys, undefined)
+  const t0 = Date.now()
+  await live.startRequest('req_jev', { started_at: t0, session_id: 'sess_clean', model: 'claude-sonnet-4-6' })
+  await live.flushPending()
+  assert.equal(mockRedis.store.has('vm2api:live:sess:active'), false, 'must not write dead live:sess:active ZSET')
+  assert.equal((await live.getActiveSessionCounts(['sess_clean'])).get('sess_clean'), 1)
+
+  // L6: finishRequest strips large non-list jev_state/advisor_usage/image_usage while keeping list columns
+  await live.finishRequest('req_jev', {
+    status: 200,
+    duration_ms: 420,
+    model: 'claude-sonnet-4-6',
+    total_cost: 0.05,
+    jev_state: 'J'.repeat(64_000),
+    advisor_usage: '[{"model":"haiku"}]',
+    image_usage: '{"input_tokens":10}',
+  })
+  await live.flushPending()
+  const storedRecentRaw = mockRedis.store.get('vm2api:live:recent:req:req_jev')?.value
+  assert.ok(storedRecentRaw)
+  const storedRecent = JSON.parse(storedRecentRaw)
+  assert.equal(storedRecent.status, 200)
+  assert.equal(storedRecent.model, 'claude-sonnet-4-6')
+  assert.equal(storedRecent.jev_state, undefined, 'jev_state must be stripped from recent bridge payload')
+  assert.equal(storedRecent.advisor_usage, undefined)
+  assert.equal(storedRecent.image_usage, undefined)
+
+  // L9: concurrent calls single-flight into 1 Redis read, repeated calls within 1s reuse cached result,
+  // and ZREMRANGEBYSCORE is throttled to readPruneIntervalMs (5s) even after 1s cache expiry.
+  const pipeBefore = mockRedis.pipelineExecCount
+  const zremBefore = mockRedis.zremrangebyscoreCount
+  const [r1, r2, r3] = await Promise.all([
+    live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 100 }),
+    live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 100 }),
+    live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 100 }),
+  ])
+  assert.equal(r1.length, 1)
+  assert.equal(r2.length, 1)
+  assert.equal(r3.length, 1)
+  assert.equal(mockRedis.pipelineExecCount, pipeBefore + 1, 'concurrent listLiveAndRecent must single-flight')
+  assert.equal(mockRedis.zremrangebyscoreCount, zremBefore + 2, 'first read prunes inflight + recent once')
+
+  // Within 1s cache TTL: 0 additional Redis pipelines
+  const r4 = await live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 500 })
+  assert.equal(r4.length, 1)
+  assert.equal(mockRedis.pipelineExecCount, pipeBefore + 1, 'call within 1s must hit short list cache')
+
+  // After 1s TTL (t0 + 1500) but before 5s readPruneIntervalMs: fetches Redis but skips ZREMRANGEBYSCORE
+  const r5 = await live.listLiveAndRecent({ limit: 50, includeRecent: true, now: t0 + 1500 })
+  assert.equal(r5.length, 1)
+  assert.equal(mockRedis.pipelineExecCount, pipeBefore + 2)
+  assert.equal(mockRedis.zremrangebyscoreCount, zremBefore + 2, 'ZREMRANGEBYSCORE must be throttled within 5s')
+
+  // L2: _pruneLocalInflight breaks immediately upon first non-expired item (O(expired), not O(N))
+  live.clearLocal()
+  const base = Date.now()
+  await live.startRequest('exp_1', { started_at: base - 10_000, session_id: 's_exp' })
+  await live.startRequest('live_1', { started_at: base - 1_000, session_id: 's_live' })
+  // Inject a sentinel entry after `live_1` with an artificially old timestamp to prove early break stops at `live_1`
+  live._localInflight.set('sentinel_after_live', { request_id: 'sentinel_after_live', started_at: base - 50_000 })
+  live._pruneLocalInflight(5_000, base)
+  assert.equal(live._localInflight.has('exp_1'), false, 'expired head entry must be pruned')
+  assert.equal(live._localInflight.has('live_1'), true, 'non-expired entry must remain')
+  assert.equal(
+    live._localInflight.has('sentinel_after_live'),
+    true,
+    '_pruneLocalInflight must break on first started >= cutoff instead of scanning full Map',
+  )
+  assert.equal(live._localSessionConc.has('s_exp'), false)
+  assert.equal(live._localSessionConc.get('s_live'), 1)
 
   live.clearLocal()
   await client.close()

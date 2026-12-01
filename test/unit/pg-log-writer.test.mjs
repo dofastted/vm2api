@@ -667,23 +667,29 @@ test('PgLogWriter falls back row-by-row on batch SQL failure to isolate poison r
   await writer.close()
 })
 
-test('PgLogWriter protects against maxPending overflow via urgent flush + direct write without dropping logs', async () => {
+test('PgLogWriter handles maxPending soft-limit overflow via urgent batched flush bounded by concurrency without dropping logs', async () => {
   const persisted = []
-  const pool = createMockPool(async (_sql, params) => {
-    // Small async delay to simulate slow PG under spike
-    await new Promise((r) => setTimeout(r, 5))
-    const reqIds = params[1]
-    for (const reqId of reqIds) {
-      persisted.push(reqId)
+  const pool = createTransactionalMockPool(async (sql, params) => {
+    if (sql.startsWith('INSERT INTO usage_logs')) {
+      // Small async delay to simulate slow PG under spike
+      await new Promise((r) => setTimeout(r, 15))
+      const reqIds = params[1]
+      for (const reqId of reqIds) {
+        persisted.push(reqId)
+      }
+      return { rows: [], rowCount: reqIds.length }
     }
-    return { rows: [], rowCount: reqIds.length }
+    return { rows: [], rowCount: 0 }
   })
 
   const writer = createPgLogWriter(pool, {
-    batchSize: 10,
+    batchSize: 2,
     maxPending: 3,
+    concurrency: 2,
     flushIntervalMs: 5000,
   })
+  assert.equal(writer.enqueue, undefined, 'dead enqueue() method must be removed')
+  assert.equal(writer.enqueueDebug, undefined, 'dead enqueueDebug() method must be removed')
 
   for (let i = 1; i <= 6; i += 1) {
     assert.equal(
@@ -692,11 +698,15 @@ test('PgLogWriter protects against maxPending overflow via urgent flush + direct
     )
   }
 
-  // Queue itself stayed strictly <= maxPending while overflow items wrote directly
-  assert.ok(writer.pending() <= 3)
+  // Soft-limit backpressure counts overflow events without spawning unbounded direct DB connections
   assert.equal(writer.stats().overflowDirect, 3)
 
   const st = await writer.close()
+  assert.ok(
+    pool.maxConcurrentClients <= 2,
+    `concurrent PG clients (${pool.maxConcurrentClients}) must stay <= concurrency`,
+  )
+  assert.equal(pool.activeClients, 0)
   assert.equal(st.closed, true)
   assert.equal(st.queued, 0)
   assert.equal(st.enqueued, 6)
@@ -708,6 +718,131 @@ test('PgLogWriter protects against maxPending overflow via urgent flush + direct
   assert.equal(writer.enqueueUsageLog({ id: 'after', request_id: 'req_after' }), false)
   assert.equal(writer.stats().dropped, 1)
   // Repeat close is idempotent
+  await writer.close()
+})
+
+test('PgLogWriter uses 1 client + 1 transaction per channel and isolates debug failure via SAVEPOINT', async () => {
+  // 1. Happy path: usage_logs + request_attempts + request_log_debug share 1 checked-out client and 1 BEGIN/COMMIT
+  const okPool = createTransactionalMockPool()
+  const okWriter = createPgLogWriter(okPool, { batchSize: 16, flushIntervalMs: 5000 })
+  okWriter.enqueueUsageLog(
+    { id: 'u1', request_id: 'req_tx_1', ts: '2026-11-28T10:00:00.000Z', status: 200 },
+    { request_id: 'req_tx_1', body: 'ok' },
+  )
+  okWriter.enqueueAttempt({
+    requestId: 'req_tx_1',
+    attemptNo: 1,
+    startedAt: '2026-11-28T10:00:00.000Z',
+    terminalState: 'succeeded',
+  })
+  const stOk = await okWriter.flush()
+  assert.equal(stOk.flushed, 3)
+  assert.equal(okPool.releasedClients, 1, 'all 3 tables in a channel must reuse 1 client')
+  assert.deepEqual(
+    okPool.calls.map((c) => {
+      if (c.sql.startsWith('INSERT INTO usage_logs')) return 'INSERT_USAGE'
+      if (c.sql.startsWith('INSERT INTO request_attempts')) return 'INSERT_ATTEMPTS'
+      if (c.sql.startsWith('INSERT INTO request_log_debug')) return 'INSERT_DEBUG'
+      return c.sql
+    }),
+    [
+      'BEGIN',
+      'SET LOCAL synchronous_commit = off',
+      'INSERT_USAGE',
+      'SAVEPOINT sp_attempts',
+      'INSERT_ATTEMPTS',
+      'RELEASE SAVEPOINT sp_attempts',
+      'SAVEPOINT sp_debug',
+      'INSERT_DEBUG',
+      'RELEASE SAVEPOINT sp_debug',
+      'COMMIT',
+    ],
+  )
+  await okWriter.close()
+
+  // 2. Debug failure inside single tx rolls back ONLY SAVEPOINT sp_debug; usage_logs & request_attempts still COMMIT
+  const committedTables = []
+  let pendingTables = []
+  const errors = []
+  const failDbgPool = createTransactionalMockPool((sql) => {
+    if (sql === 'BEGIN') pendingTables = []
+    if (sql.startsWith('INSERT INTO usage_logs')) pendingTables.push('usage_logs')
+    if (sql.startsWith('INSERT INTO request_attempts')) pendingTables.push('request_attempts')
+    if (sql.startsWith('INSERT INTO request_log_debug')) throw new Error('injected_debug_write_failure')
+    if (sql === 'COMMIT') committedTables.push(...pendingTables)
+    return { rows: [], rowCount: 1 }
+  })
+  const failWriter = createPgLogWriter(failDbgPool, {
+    batchSize: 16,
+    flushIntervalMs: 5000,
+    onError: (err, ctx) => errors.push({ msg: err.message, ctx }),
+  })
+  failWriter.enqueueUsageLog(
+    { id: 'u2', request_id: 'req_tx_2', ts: '2026-11-28T10:00:00.000Z', status: 200 },
+    { request_id: 'req_tx_2', body: 'boom' },
+  )
+  failWriter.enqueueAttempt({
+    requestId: 'req_tx_2',
+    attemptNo: 1,
+    startedAt: '2026-11-28T10:00:00.000Z',
+    terminalState: 'succeeded',
+  })
+  const stFail = await failWriter.flush()
+  assert.deepEqual(committedTables, ['usage_logs', 'request_attempts'])
+  assert.equal(stFail.flushed, 2)
+  assert.equal(stFail.dropped, 1)
+  assert.equal(failDbgPool.releasedClients, 1)
+  assert.ok(failDbgPool.calls.some((c) => c.sql === 'ROLLBACK TO SAVEPOINT sp_debug'))
+  assert.ok(failDbgPool.calls.some((c) => c.sql === 'COMMIT'))
+  assert.equal(
+    failDbgPool.calls.some((c) => c.sql === 'ROLLBACK'),
+    false,
+    'outer tx must COMMIT rather than ROLLBACK when debug fails inside SAVEPOINT',
+  )
+  assert.ok(errors.some((e) => e.ctx.table === 'request_log_debug'))
+  await failWriter.close()
+})
+
+test('PgLogWriter mergeToolContinuationInQueue updates queued parent usage_logs and debug in place without flushing', async () => {
+  const pool = createMockPool()
+  const writer = createPgLogWriter(pool, { batchSize: 64, flushIntervalMs: 60_000 })
+  writer.enqueueUsageLog(
+    {
+      id: 'u_parent',
+      request_id: 'req_parent_mem',
+      ts: '2026-11-28T10:00:00.000Z',
+      log_mode: 'debug',
+      duration_ms: 120,
+      status: 200,
+    },
+    {
+      request_id: 'req_parent_mem',
+      ts: '2026-11-28T10:00:00.000Z',
+      duration_ms: 120,
+      hop_meta: { via: 'gemini' },
+    },
+  )
+
+  const merged = writer.mergeToolContinuationInQueue('req_parent_mem', {
+    durationMs: 85,
+    continuation: { request_id: 'req_child_1', duration_ms: 85 },
+  })
+  assert.equal(merged, true)
+  assert.equal(pool.calls.length, 0, 'in-memory continuation merge must perform zero DB I/O')
+  assert.equal(writer.pending(), 2)
+
+  await writer.flush()
+  const usageCall = pool.calls.find((c) => c.sql.startsWith('INSERT INTO usage_logs'))
+  const debugCall = pool.calls.find((c) => c.sql.startsWith('INSERT INTO request_log_debug'))
+  const durIdx = USAGE_LOG_COLUMNS.indexOf('duration_ms')
+  assert.equal(usageCall.params[durIdx][0], 205)
+  const dbgParsed = JSON.parse(debugCall.params[2][0])
+  assert.equal(dbgParsed.duration_ms, 205)
+  assert.equal(dbgParsed.hop_meta.tool_continuations.length, 1)
+  assert.equal(dbgParsed.hop_meta.tool_continuations[0].request_id, 'req_child_1')
+
+  // Once flushed, parent is no longer in queue -> returns false
+  assert.equal(writer.mergeToolContinuationInQueue('req_parent_mem', { durationMs: 10 }), false)
   await writer.close()
 })
 
@@ -776,17 +911,16 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(skipped.skipped, true)
   assert.equal(skipped.reason, 'lock_busy')
 
-  // 2. Multi-batch usage_logs + monotonic settings + debug age + debug size trim
+  // 2. Multi-batch usage_logs + monotonic settings + debug age + window-cutoff size trim + request_attempts
   const usageBatchCounts = [5000, 5000, 1200]
   const debugAgeCounts = [5000, 300]
-  const debugSizeSteps = [
-    { used_bytes: 10_000, total_count: 10 },
-    { used_bytes: 5_000, total_count: 5 },
-    { used_bytes: 2_000, total_count: 2 },
-  ]
+  const debugSizeBatchCounts = [5000, 8]
+  const attemptBatchCounts = [5000, 420]
   let usageCallIdx = 0
   let debugAgeIdx = 0
-  let debugSizeIdx = 0
+  let debugSizeScanCalls = 0
+  let debugSizeDelIdx = 0
+  let attemptDelIdx = 0
   let unlocked = false
   let released = false
   let savedPrunedThrough = null
@@ -818,13 +952,23 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
         debugAgeIdx += 1
         return { rows: [], rowCount: n }
       }
-      if (sql.includes('SUM(OCTET_LENGTH(record_json))')) {
-        const step = debugSizeSteps[debugSizeIdx] ?? { used_bytes: 0, total_count: 0 }
-        debugSizeIdx += 1
-        return { rows: [step] }
+      if (sql.includes('SUM(OCTET_LENGTH(record_json)) OVER')) {
+        debugSizeScanCalls += 1
+        assert.equal(params[0], 3000)
+        return { rows: [{ cutoff_ts: '2026-11-27T08:00:00.000Z' }] }
       }
-      if (sql.includes('ORDER BY ts ASC LIMIT $1')) {
-        return { rows: [], rowCount: Math.min(5, Number(params[0])) }
+      if (sql.includes('DELETE FROM request_log_debug') && sql.includes('WHERE ts <= $1')) {
+        assert.equal(params[0], '2026-11-27T08:00:00.000Z')
+        assert.equal(params[1], 5000)
+        const n = debugSizeBatchCounts[debugSizeDelIdx] ?? 0
+        debugSizeDelIdx += 1
+        return { rows: [], rowCount: n }
+      }
+      if (sql.includes('DELETE FROM request_attempts') && sql.includes('WHERE started_at < $1')) {
+        assert.equal(params[1], 5000)
+        const n = attemptBatchCounts[attemptDelIdx] ?? 0
+        attemptDelIdx += 1
+        return { rows: [], rowCount: n }
       }
       throw new Error(`unexpected SQL in mock: ${sql}`)
     },
@@ -843,9 +987,11 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
   assert.equal(res.usage_logs, 11_200)
   assert.equal(res.usage_batches, 3)
   assert.equal(res.debug_by_age, 5_300)
-  // Pass 1: need=8 (capped by mock 5 -> 5), Pass 2: need=3 (-> 3), Pass 3: 2000 <= 3000 stop
-  assert.equal(res.debug_by_size, 8)
-  assert.equal(res.request_log_debug, 5_308)
+  assert.equal(debugSizeScanCalls, 1, 'debug size trim must compute cutoff ts in 1 window scan')
+  assert.equal(res.debug_by_size, 5_008)
+  assert.equal(res.request_log_debug, 10_308)
+  assert.equal(res.request_attempts, 5_420)
+  assert.equal(res.attempts_batches, 2)
   assert.equal(savedPrunedThrough, new Date(now - 7 * 86400_000).toISOString())
   assert.equal(unlocked, true)
   assert.equal(released, true)
@@ -976,6 +1122,14 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
       { request_id: 'req_new_1', body: 'new debug payload' },
     )
     writer.enqueueAttempt({
+      requestId: 'req_old_1',
+      attemptNo: 1,
+      vmId: 'vm-1',
+      accountId: 'acc-live',
+      startedAt: oldTs,
+      terminalState: 'succeeded',
+    })
+    writer.enqueueAttempt({
       requestId: 'req_new_1',
       attemptNo: 1,
       vmId: 'vm-1',
@@ -1021,6 +1175,9 @@ test('Live PostgreSQL end-to-end: migrations 011+012, UNNEST PgLogWriter, and ru
     })
     assert.equal(clean.usage_logs, 1)
     assert.equal(clean.debug_by_age, 1)
+    assert.equal(clean.request_attempts, 1)
+    const remainingAttempts = (await pool.query('SELECT request_id FROM request_attempts')).rows
+    assert.deepEqual(remainingAttempts, [{ request_id: 'req_new_1' }])
 
     const arch = (await pool.query('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'))
       .rows

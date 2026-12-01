@@ -689,6 +689,8 @@ export class RequestLogStore {
     this._inflightRefreshPromise = null
     this._cleanupTimer = null
     this._cleanupInFlight = null
+    this._jsonlDirReady = false
+    this._jsonlWriteChain = Promise.resolve()
   }
 
   _getCache() {
@@ -744,7 +746,6 @@ export class RequestLogStore {
   _isHighConcurrency() {
     const liveLogs = this._getCache()?.liveLogs
     if (!liveLogs) return false
-    if (typeof liveLogs.isHighConcurrency === 'function') return Boolean(liveLogs.isHighConcurrency())
     if (typeof liveLogs.isHighConcurrencyMode === 'function') return Boolean(liveLogs.isHighConcurrencyMode())
     return liveLogs.highConcurrencyMode === true
   }
@@ -1242,8 +1243,14 @@ export class RequestLogStore {
           } catch {}
         }
         const pgWriter = this._activePgLogWriter()
-        if (pgWriter && pgWriter.pending() > 0) {
-          // Ensure parent row queued in PgLogWriter is flushed before merging continuation duration/debug.
+        const mergedInMemory =
+          pgWriter &&
+          typeof pgWriter.mergeToolContinuationInQueue === 'function' &&
+          pgWriter.mergeToolContinuationInQueue(parentId, { durationMs: duration_ms, continuation })
+        if (mergedInMemory) {
+          // Parent row still buffered in PgLogWriter; updated in place with zero DB I/O.
+        } else if (pgWriter && (pgWriter.pending() > 0 || (pgWriter.stats?.().activeChannels || 0) > 0)) {
+          // Parent already left queue (in-flight or flushed): await flush barrier before DB merge.
           Promise.resolve(pgWriter.flush())
             .catch(() => {})
             .finally(() => {
@@ -1424,13 +1431,28 @@ export class RequestLogStore {
     return summary
   }
 
-  /** Optional legacy JSONL mirror for external log collectors. */
+  /** Optional legacy JSONL mirror for external log collectors (async, creates directory once). */
   _appendJsonl(summary) {
+    let line
     try {
-      fs.mkdirSync(this.root, { recursive: true })
-      const file = path.join(this.root, `${dayKey()}.jsonl`)
-      fs.appendFileSync(file, JSON.stringify(summary) + '\n', { mode: 0o600 })
-    } catch {}
+      line = JSON.stringify(summary) + '\n'
+    } catch {
+      return
+    }
+    const file = path.join(this.root, `${dayKey()}.jsonl`)
+    const task = this._jsonlWriteChain.then(async () => {
+      try {
+        if (!this._jsonlDirReady) {
+          await fs.promises.mkdir(this.root, { recursive: true })
+          this._jsonlDirReady = true
+        }
+        await fs.promises.appendFile(file, line, { mode: 0o600 })
+      } catch {
+        this._jsonlDirReady = false
+      }
+    })
+    this._jsonlWriteChain = task
+    return task
   }
 
   _mutedExclude(opts = {}) {
@@ -1596,11 +1618,12 @@ export class RequestLogStore {
     return this.repo.windowStats(opts)
   }
 
-  async _windowStatsPgAsync(pool, { since = null, until = null } = {}) {
+  async _windowStatsPgAsync(pool, { since = null, until = null, owner_user_id = null } = {}) {
     const condParts = []
     const params = []
     const sinceIso = since ? new Date(since).toISOString() : null
     const untilIso = until ? new Date(until).toISOString() : null
+    const ownerId = owner_user_id != null ? String(owner_user_id).trim() : ''
     if (sinceIso) {
       params.push(sinceIso)
       condParts.push(`created_at >= $${params.length}`)
@@ -1608,6 +1631,13 @@ export class RequestLogStore {
     if (untilIso) {
       params.push(untilIso)
       condParts.push(`created_at <= $${params.length}`)
+    }
+    if (ownerId) {
+      params.push(ownerId)
+      const p = `$${params.length}`
+      condParts.push(
+        `(user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+      )
     }
     const where = condParts.length ? `WHERE ${condParts.join(' AND ')}` : ''
     const errWhere = condParts.length ? `WHERE ${condParts.join(' AND ')} AND ${ERROR_PRED}` : `WHERE ${ERROR_PRED}`
@@ -1624,6 +1654,13 @@ export class RequestLogStore {
     if (untilIso) {
       attParams.push(untilIso)
       attConds.push(`started_at <= $${attParams.length}`)
+    }
+    if (ownerId) {
+      attParams.push(ownerId)
+      const p = `$${attParams.length}`
+      attConds.push(
+        `request_id IN (SELECT request_id FROM usage_logs WHERE (user_id = ${p} OR COALESCE(api_key_id, '') IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p}))`,
+      )
     }
     const attWhere = attConds.length ? `WHERE ${attConds.join(' AND ')}` : ''
 
@@ -1647,17 +1684,11 @@ export class RequestLogStore {
           COUNT(duration_ms)::bigint AS dur_samples,
           AVG(duration_ms) AS dur_avg,
           MAX(duration_ms) AS dur_max,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p50,
-          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p90,
-          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p95,
-          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_p99,
+          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS dur_percentiles,
           COUNT(first_token_ms)::bigint AS ttft_count,
           AVG(first_token_ms) AS ttft_avg,
           MAX(first_token_ms) AS ttft_max,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p50,
-          PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p90,
-          PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p95,
-          PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p99
+          PERCENTILE_CONT(ARRAY[0.5, 0.9, 0.95, 0.99]) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_percentiles
         FROM usage_logs ${where}`,
         params,
       ),
@@ -1744,7 +1775,18 @@ export class RequestLogStore {
     const lastMinute = minuteRows.length ? minuteRows[minuteRows.length - 1] : null
 
     const roundOrNull = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v)))
-    const buildLatency = (samples, avg, max, p50, p90, p95, p99) => {
+    const extractPercentiles = (arr, p50, p90, p95, p99) => {
+      if (Array.isArray(arr)) return [arr[0], arr[1], arr[2], arr[3]]
+      if (typeof arr === 'string' && arr.startsWith('{') && arr.endsWith('}')) {
+        const parts = arr
+          .slice(1, -1)
+          .split(',')
+          .map((s) => (s === 'NULL' || s === '' ? null : Number(s)))
+        return [parts[0], parts[1], parts[2], parts[3]]
+      }
+      return [p50, p90, p95, p99]
+    }
+    const buildLatency = (samples, avg, max, [p50, p90, p95, p99]) => {
       const n = Number(samples || 0)
       if (!n) return { samples: 0, p50_ms: null, p90_ms: null, p95_ms: null, p99_ms: null, avg_ms: null, max_ms: null }
       return {
@@ -1809,19 +1851,13 @@ export class RequestLogStore {
         counts.dur_samples,
         counts.dur_avg,
         counts.dur_max,
-        counts.dur_p50,
-        counts.dur_p90,
-        counts.dur_p95,
-        counts.dur_p99,
+        extractPercentiles(counts.dur_percentiles, counts.dur_p50, counts.dur_p90, counts.dur_p95, counts.dur_p99),
       ),
       ttft: buildLatency(
         counts.ttft_count,
         counts.ttft_avg,
         counts.ttft_max,
-        counts.ttft_p50,
-        counts.ttft_p90,
-        counts.ttft_p95,
-        counts.ttft_p99,
+        extractPercentiles(counts.ttft_percentiles, counts.ttft_p50, counts.ttft_p90, counts.ttft_p95, counts.ttft_p99),
       ),
       by_model: (byModelRes?.rows || []).map((r) => ({
         model: r.model,
@@ -1847,8 +1883,8 @@ export class RequestLogStore {
     const queryOpts = { since, until, owner_user_id }
     const load = async () => {
       const pool = this._resolvePgPool()
-      if (!owner_user_id && this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-        return this._windowStatsPgAsync(pool, { since, until })
+      if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
+        return this._windowStatsPgAsync(pool, { since, until, owner_user_id })
       }
       if (this._canUseReadPool()) {
         try {
@@ -1872,6 +1908,7 @@ export class RequestLogStore {
           owner: owner_user_id ? String(owner_user_id).trim() : '__all__',
           since: bucketOf(since),
           until: bucketOf(until),
+          muted: this.mutedErrorClasses,
         },
         load,
         {
@@ -1948,7 +1985,11 @@ export class RequestLogStore {
         try {
           const result = await runRetentionCleanupAsync(pool, opts)
           this._invalidateTotalRowsCache()
-          if (result && !result.skipped && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+          if (
+            result &&
+            !result.skipped &&
+            (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0)
+          ) {
             await this._getCache()
               ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
               .catch(() => {})
@@ -1971,7 +2012,17 @@ export class RequestLogStore {
     try {
       result = this.repo.cleanup(opts)
     } catch {}
-    if (result && (result.usage_logs > 0 || result.request_log_debug > 0)) {
+    let attemptsDeleted = 0
+    try {
+      const cutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
+      attemptsDeleted = Number(
+        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(cutoff).changes || 0,
+      )
+    } catch {}
+    if (result && typeof result === 'object') {
+      result = { ...result, request_attempts: attemptsDeleted }
+    }
+    if (result && (result.usage_logs > 0 || result.request_log_debug > 0 || attemptsDeleted > 0)) {
       this._getCache()
         ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
         .catch(() => {})

@@ -993,7 +993,7 @@ test('tenant VM-owner and API-key-owner live logs stay visible while other tenan
   assert.equal(u2Overview.inflightCount, 1)
 })
 
-test('merge_into_request_id flushes pending PgLogWriter queue before merging continuation', async (t) => {
+test('merge_into_request_id merges in-memory in PgLogWriter queue when parent is pending and falls back to flush+DB merge when flushed', async (t) => {
   const { dir, db } = createFixtureDb(t)
   const cache = createIsolatedCache()
   const events = []
@@ -1008,33 +1008,63 @@ test('merge_into_request_id flushes pending PgLogWriter queue before merging con
     await pgWriter.close()
   })
 
-  const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal', cache, pgLogWriter: pgWriter })
+  const store = new RequestLogStore({ dataDir: dir, db, mode: 'debug', cache, pgLogWriter: pgWriter })
   store.repo.mergeToolContinuation = (parentId, opts) => {
     events.push({ kind: 'merge', parentId, durationMs: opts.durationMs })
     return true
   }
 
+  // 1. Parent is still buffered in PgLogWriter -> in-memory merge (zero PG flush, zero sync DB merge)
   const parentCtx = store.start(
     { method: 'POST', url: '/v1/messages', headers: { 'x-request-id': 'req-pg-parent' }, socket: {} },
     { pathName: '/v1/messages' },
   )
+  parentCtx.t0 = Date.now() - 100
   store.finish(parentCtx, { status: 200, model: 'claude-sonnet-4-6' })
-  assert.equal(pgWriter.pending(), 1)
+  assert.equal(pgWriter.pending(), 2) // usage_logs + request_log_debug
 
   const childCtx = store.start(
     { method: 'POST', url: '/v1/messages', headers: { 'x-request-id': 'req-pg-child' }, socket: {} },
     { pathName: '/v1/messages' },
   )
-  store.finish(childCtx, { merge_into_request_id: 'req-pg-parent' })
+  childCtx.t0 = Date.now() - 50
+  store.finish(childCtx, {
+    merge_into_request_id: 'req-pg-parent',
+    tool_continuation: { phase: 'drain' },
+  })
 
-  // Allow microtask / flush promise chain to settle
+  assert.equal(pgWriter.pending(), 2, 'in-memory continuation merge must keep micro-batch intact')
+  assert.equal(events.length, 0, 'in-memory continuation merge must not flush PgLogWriter or hit sync DB')
+
+  await pgWriter.flush()
+  const usageInsert = events.find((e) => e.kind === 'pg_flush' && e.sql.startsWith('INSERT INTO usage_logs'))
+  const debugInsert = events.find((e) => e.kind === 'pg_flush' && e.sql.startsWith('INSERT INTO request_log_debug'))
+  assert.ok(usageInsert)
+  assert.ok(debugInsert)
+  const dbg = JSON.parse(debugInsert.params[2][0])
+  assert.equal(dbg.hop_meta?.tool_continuations?.length, 1)
+  assert.equal(dbg.hop_meta.tool_continuations[0].request_id, 'req-pg-child')
+
+  // 2. Parent already flushed to PG while another unrelated item is pending -> flushes barrier then runs DB merge
+  events.length = 0
+  const otherCtx = store.start(
+    { method: 'POST', url: '/v1/messages', headers: { 'x-request-id': 'req-pg-other' }, socket: {} },
+    { pathName: '/v1/messages' },
+  )
+  store.finish(otherCtx, { status: 200, model: 'claude-sonnet-4-6' })
+  assert.equal(pgWriter.pending(), 2)
+
+  const lateChildCtx = store.start(
+    { method: 'POST', url: '/v1/messages', headers: { 'x-request-id': 'req-pg-child-late' }, socket: {} },
+    { pathName: '/v1/messages' },
+  )
+  store.finish(lateChildCtx, { merge_into_request_id: 'req-pg-parent' })
+
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(pgWriter.pending(), 0)
-  assert.deepEqual(
-    events.map((e) => e.kind),
-    ['pg_flush', 'merge'],
-  )
-  assert.equal(events[1].parentId, 'req-pg-parent')
+  assert.equal(events[0].kind, 'pg_flush')
+  assert.equal(events.at(-1).kind, 'merge')
+  assert.equal(events.at(-1).parentId, 'req-pg-parent')
 })
 
 test('client disconnect, premature close, and handler errors clean up live:inflight and sess:conc with zero orphans', async (t) => {

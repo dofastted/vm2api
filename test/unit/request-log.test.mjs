@@ -1142,15 +1142,32 @@ test('cleanup removes rows older than retainDays', () => {
   assert.equal(store.getDebug('rid-old'), null)
 })
 
-test('jsonl mirror writes legacy format when enabled', () => {
+test('jsonl mirror writes legacy format asynchronously and creates directory once', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   const store = new RequestLogStore({ dataDir: dir, mode: 'normal', jsonlMirror: true })
-  logOne(store, { model: 'mm' })
-  const day = new Date().toISOString().slice(0, 10)
-  const file = path.join(dir, 'request-logs', `${day}.jsonl`)
-  assert.ok(fs.existsSync(file))
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8').trim())
-  assert.equal(rec.model, 'mm')
+  let mkdirCalls = 0
+  const origMkdir = fs.promises.mkdir
+  fs.promises.mkdir = async (...args) => {
+    mkdirCalls += 1
+    return origMkdir.apply(fs.promises, args)
+  }
+  try {
+    logOne(store, { model: 'mm' })
+    logOne(store, { model: 'mm-2' })
+    await store._jsonlWriteChain
+    const day = new Date().toISOString().slice(0, 10)
+    const file = path.join(dir, 'request-logs', `${day}.jsonl`)
+    assert.ok(fs.existsSync(file))
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 2)
+    assert.equal(JSON.parse(lines[0]).model, 'mm')
+    assert.equal(JSON.parse(lines[1]).model, 'mm-2')
+    assert.equal(mkdirCalls, 1, 'jsonl mirror must create directory only once')
+  } finally {
+    fs.promises.mkdir = origMkdir
+    store.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('sanitizeRequestBodySnapshot redacts secrets and summarizes tools', async () => {
@@ -1822,4 +1839,116 @@ test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, a
   const jsonl = logsToJsonl(exported.items)
   assert.match(jsonl, /"prior_reason":"client_cancelled"/)
   assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
+})
+
+test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and SQLite cleanup prunes request_attempts', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-pg7-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const { DashboardCache, MultiTierCacheClient } = await import('../../src/lib/cache/index.mjs')
+  const cacheClient = new MultiTierCacheClient({ redisConfig: null })
+  const cache = { client: cacheClient, dashboard: new DashboardCache(cacheClient) }
+  t.after(() => cacheClient.close())
+
+  const seenQueries = []
+  const fakePool = {
+    async query(sql, params = []) {
+      seenQueries.push({ sql, params })
+      if (/PERCENTILE_CONT/i.test(sql)) {
+        return {
+          rows: [
+            {
+              requests: '4',
+              success: '4',
+              errors: '0',
+              status_429: '0',
+              status_529: '0',
+              status_503: '0',
+              stream_requests: '4',
+              ttft_samples: '4',
+              input_tokens: '400',
+              output_tokens: '100',
+              cache_read_tokens: '0',
+              cache_creation_tokens: '0',
+              prompt_tokens: '400',
+              total_cost: 0.2,
+              dur_samples: '4',
+              dur_avg: 150,
+              dur_max: 300,
+              dur_percentiles: [100, 220, 260, 295],
+              ttft_count: '4',
+              ttft_avg: 40,
+              ttft_max: 80,
+              ttft_percentiles: [30, 60, 70, 78],
+            },
+          ],
+        }
+      }
+      if (/SUBSTR\(created_at, 1, 16\)/i.test(sql)) {
+        return { rows: [{ minute: '2026-11-28T10:00', requests: '4', tokens: '500' }] }
+      }
+      if (/FROM request_attempts/i.test(sql)) {
+        return { rows: [{ selection_reason: 'sticky', n: '3' }] }
+      }
+      return { rows: [] }
+    },
+  }
+
+  const store = new RequestLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
+  t.after(() => store.db.close())
+  // Simulate PG engine for windowStatsAsync routing while keeping SQLite db for cleanup test below
+  const origEngine = store.db.engine
+  store.db.engine = 'postgres'
+  let syncRepoCalled = false
+  const origSyncWindow = store.repo.windowStats.bind(store.repo)
+  store.repo.windowStats = (...args) => {
+    syncRepoCalled = true
+    return origSyncWindow(...args)
+  }
+
+  const since = '2026-11-28T09:00:00.000Z'
+  const wTenant = await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.equal(syncRepoCalled, false, 'tenant PG windowStatsAsync must use native async pgPool, not sync repo')
+  assert.equal(wTenant.duration.p50_ms, 100)
+  assert.equal(wTenant.duration.p95_ms, 260)
+  assert.equal(wTenant.ttft.p99_ms, 78)
+
+  const pctQuery = seenQueries.find((q) => /PERCENTILE_CONT/i.test(q.sql))
+  assert.ok(pctQuery)
+  const pctCalls = pctQuery.sql.match(/PERCENTILE_CONT\s*\(/gi) || []
+  assert.equal(pctCalls.length, 2, 'must consolidate 8 scalar PERCENTILE_CONT calls into 2 array calls')
+  assert.match(pctQuery.sql, /PERCENTILE_CONT\(ARRAY\[0\.5, 0\.9, 0\.95, 0\.99\]\)/i)
+  assert.ok(pctQuery.params.includes('u_tenant_1'), 'owner_user_id must be pushed down to PG SQL')
+  assert.doesNotMatch(pctQuery.sql, /\bIFNULL\s*\(/i)
+
+  const attQuery = seenQueries.find((q) => /FROM request_attempts/i.test(q.sql))
+  assert.ok(attQuery?.params.includes('u_tenant_1'), 'sticky attempts query must filter by owner_user_id')
+
+  // P2: changing mutedErrorClasses must miss ops-window cache instead of returning stale cached entry
+  const queriesBeforeMute = seenQueries.length
+  await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.equal(seenQueries.length, queriesBeforeMute, 'same mutedErrorClasses hits SWR cache')
+  store.setConfig({ mutedErrorClasses: ['auth', 'rate_limit'] })
+  await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.ok(
+    seenQueries.length > queriesBeforeMute,
+    'changing mutedErrorClasses must produce a distinct ops-window cache key',
+  )
+
+  // PG2 SQLite parity: periodic store.cleanup() also prunes expired request_attempts
+  store.db.engine = origEngine
+  const attempts = new RequestAttemptsRepo(store.db)
+  attempts.record({
+    requestId: 'req-old-att',
+    attemptNo: 1,
+    startedAt: new Date(Date.now() - 30 * 86400_000).toISOString(),
+  })
+  attempts.record({
+    requestId: 'req-fresh-att',
+    attemptNo: 1,
+    startedAt: new Date().toISOString(),
+  })
+  const cleanRes = store.cleanup()
+  assert.equal(cleanRes.request_attempts, 1)
+  assert.equal(attempts.list('req-old-att').length, 0)
+  assert.equal(attempts.list('req-fresh-att').length, 1)
 })
