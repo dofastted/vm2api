@@ -964,6 +964,14 @@ export async function handleCodexProtocol({
       : null) ||
     stickyKeys[0] ||
     null
+  const hadLiveHomeAtStart = new Set(
+    typeof stickyRouter?.resolve === 'function'
+      ? stickyKeys.filter((k) => {
+          const bound = stickyRouter.resolve(k)
+          return Boolean(bound?.vmId && bound?.sessionId)
+        })
+      : [],
+  )
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -1226,7 +1234,10 @@ export async function handleCodexProtocol({
       const attemptStartedAt = Date.now()
       const stickyBound =
         stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
-      const borrowedSlot = activeStoodIn && Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
+      const protectPinnedHome =
+        activeStoodIn &&
+        Boolean(stickyKey && hadLiveHomeAtStart.has(stickyKey) && stickyBound?.vmId && stickyBound?.sessionId)
+      const borrowedSlot = protectPinnedHome && stickyBound.vmId !== vm.id
       const sessionOptions = {
         boundSessionId: borrowedSlot ? '' : stickyBound?.sessionId || '',
         boundVmId: borrowedSlot ? '' : stickyBound?.vmId || '',
@@ -1253,21 +1264,51 @@ export async function handleCodexProtocol({
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
           : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
       // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
-      // Stand-in hops never overwrite the pinned home's outbound session.
-      if (outboundSessionId && stickyKeys.length > 0 && !activeStoodIn && typeof stickyRouter?.bind === 'function') {
-        const replaceSession = Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
+      // Stand-in hops never overwrite a live pinned home's outbound session, but must:
+      // 1) seed/self-heal the ledger when no live home binding existed at request start, and
+      // 2) periodically renew a live home binding's TTL so long-lived `stood_in` sessions
+      //    never expire `sticky_sessions` while `scheduler_sticky_bindings` stays alive.
+      if (outboundSessionId && stickyKeys.length > 0 && typeof stickyRouter?.bind === 'function') {
+        const stickyTtlMs = (Number(stickyRouter?.config?.ttl_seconds) || 86400) * 1000
+        const renewGapMs = Math.min(60_000, Math.floor(stickyTtlMs / 2))
         for (const key of stickyKeys) {
           const prev = stickyRouter.resolve?.(key) || null
-          stickyRouter.bind(
-            key,
-            { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
-            {
-              countHit: false,
-              ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
-              replaceSession,
-              allowMove: true,
-            },
-          )
+          const hasProtectedHome =
+            activeStoodIn && hadLiveHomeAtStart.has(key) && Boolean(prev?.vmId && prev?.sessionId)
+          if (!hasProtectedHome) {
+            const replaceSession = !prev?.vmId || !prev?.sessionId || prev.vmId !== vm.id
+            stickyRouter.bind(
+              key,
+              { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
+              {
+                countHit: false,
+                ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
+                replaceSession,
+                allowMove: true,
+              },
+            )
+          } else {
+            const rawEnt = stickyRouter._l1?.get?.(key)?.ent
+            if (
+              rawEnt?.expires_at != null &&
+              Number(rawEnt.expires_at) - attemptStartedAt <= stickyTtlMs - renewGapMs
+            ) {
+              stickyRouter.bind(
+                key,
+                {
+                  accountId: prev.accountId || prev.vmId,
+                  vmId: prev.vmId,
+                  sessionId: prev.sessionId,
+                },
+                {
+                  countHit: false,
+                  ifGeneration: prev.generation || 0,
+                  replaceSession: false,
+                  allowMove: false,
+                },
+              )
+            }
+          }
         }
       }
       const session = {
