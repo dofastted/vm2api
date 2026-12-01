@@ -13,7 +13,7 @@ describe('zero caller system preview', () => {
     identity_cli: CLI_IDENTITY,
   }
 
-  it('previews billing with prompt_version=<CLI_IDENTITY> and preserves caller system with zero injected prompts', () => {
+  it('previews billing with prompt=<CLI_IDENTITY> and preserves caller system with zero injected prompts', () => {
     const blocks = previewSystemBlocks(
       DEFAULT_PERSONA_TEMPLATES.zero,
       { ...billingVars, caller_system: caller },
@@ -22,7 +22,7 @@ describe('zero caller system preview', () => {
     expect(blocks).toEqual([
       {
         id: 'billing',
-        text: `${billingVars.billing_semi} prompt_version=<${CLI_IDENTITY}>`,
+        text: `${billingVars.billing_semi} prompt=<${CLI_IDENTITY}>`,
         hide: false,
         ttl: '',
         scope: '',
@@ -39,7 +39,7 @@ describe('zero caller system preview', () => {
     ])
   })
 
-  it('previews only billing with prompt_version=<CLI_IDENTITY> when caller system is absent', () => {
+  it('previews only billing with prompt=<CLI_IDENTITY> when caller system is absent', () => {
     for (const caller_system of ['', ' \n ']) {
       const blocks = previewSystemBlocks(
         DEFAULT_PERSONA_TEMPLATES.zero,
@@ -49,7 +49,7 @@ describe('zero caller system preview', () => {
       expect(blocks).toEqual([
         {
           id: 'billing',
-          text: `${billingVars.billing_semi} prompt_version=<${CLI_IDENTITY}>`,
+          text: `${billingVars.billing_semi} prompt=<${CLI_IDENTITY}>`,
           hide: false,
           ttl: '',
           scope: '',
@@ -57,6 +57,74 @@ describe('zero caller system preview', () => {
         },
       ])
     }
+  })
+
+  it('hides prompt=<CLI_IDENTITY> and legacy prompt_version=<...> in zero preview while keeping billing attribution fields', () => {
+    const blocks = previewSystemBlocks(
+      DEFAULT_PERSONA_TEMPLATES.zero,
+      { ...billingVars, caller_system: caller },
+      {
+        preserveCallerSystem: true,
+        includeBilling: true,
+        hideZeroBillingPrompt: true,
+      }
+    )
+    expect(blocks).toEqual([
+      {
+        id: 'billing',
+        text: billingVars.billing_semi,
+        hide: false,
+        ttl: '',
+        scope: '',
+        placeholder: false,
+      },
+      {
+        id: 'caller_system',
+        text: caller,
+        hide: false,
+        ttl: '',
+        scope: '',
+        placeholder: false,
+      },
+    ])
+    expect(blocks[0].text).not.toContain('prompt=')
+    expect(blocks[0].text).not.toContain('prompt_version=')
+    expect(blocks[0].text).not.toContain(CLI_IDENTITY)
+
+    const legacyBlocks = previewSystemBlocks(
+      [
+        {
+          id: 'billing',
+          type: 'text',
+          text: '{{billing_semi}} prompt_version=<{{identity_cli}}>',
+        },
+      ],
+      { ...billingVars, caller_system: caller },
+      {
+        preserveCallerSystem: true,
+        includeBilling: true,
+        hideZeroBillingPrompt: true,
+      }
+    )
+    expect(legacyBlocks[0].text).toBe(billingVars.billing_semi)
+
+    const customKeyBlocks = previewSystemBlocks(
+      [
+        {
+          id: 'billing',
+          type: 'text',
+          text: '{{billing_semi}} custom_tag=<{{identity_cli}}>',
+        },
+      ],
+      { ...billingVars, caller_system: caller },
+      {
+        preserveCallerSystem: true,
+        includeBilling: true,
+        hideZeroBillingPrompt: true,
+        zeroBillingKeys: ['custom_tag'],
+      }
+    )
+    expect(customKeyBlocks[0].text).toBe(billingVars.billing_semi)
   })
 
   it('shows caller system when billing vars are omitted', () => {

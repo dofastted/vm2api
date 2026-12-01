@@ -326,10 +326,16 @@ describe('prompt fields', () => {
     expect(onBlocksChange).not.toHaveBeenCalled()
   })
 
-  it('still exposes billing text in the billing-only zero preset', () => {
+  it('hides billing/prompt_version fields in the zero preset and renders risk notice items', () => {
     const html = render('zero')
-    expect(html).toContain('计费归因详情')
+    expect(html).not.toContain('计费归因')
+    expect(html).not.toContain('prompt_version')
+    expect(html).not.toContain('prompt=')
     expect(html).not.toContain('aria-label="环境注入"')
+    expect(html).toContain('data-testid="zero-inject-notice"')
+    expect(html).toContain('说明事项')
+    expect(html).toContain('Setup Token / Cookie 换票')
+    expect(html).toContain('封号率极高')
   })
 
   it('changes only text, preserving block order, cache breakpoints and other metadata', () => {
