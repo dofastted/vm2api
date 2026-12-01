@@ -10,6 +10,7 @@ import {
   DEFAULT_AGENT_STANDING,
   agentStandingVar,
   extractTemplateVars,
+  formatZeroBillingField,
   normalizeOverlayPreset,
   normalizePersonaPreset,
   parsePersonaHides,
@@ -20,6 +21,9 @@ import {
   renderPersonaTemplate,
   resolveOverlayTemplate,
   resolvePersonaTemplate,
+  resolveZeroBillingConfig,
+  sanitizeZeroBillingKey,
+  sanitizeZeroBillingValue,
   selectedTemplateBlocks,
   stringifyPersonaTemplate,
   templateHidesAnything,
@@ -46,7 +50,7 @@ import {
   wrapMandatoryConstraint,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_HARNESS, renderOfficial303Guidance } from '../../src/lib/identity/official-profiles.mjs'
-import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
+import { isCliOwnedSystemText, prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import {
   buildOfficialEnvironmentSection,
@@ -234,6 +238,39 @@ test('zero billing prompt uses the interactive CLI identity', () => {
   assert.ok(!billing.includes('prompt_version='))
   assert.ok(!billing.includes(CRS_OFFICIAL_SYSTEM))
   assert.ok(!billing.includes(CRS_COMPACT_IDENTITY))
+})
+
+test('zero billing field: reserved attribution keys, bad key shapes, and field-forging values are each rejected on their own', () => {
+  // Reserved billing attribution keys can never be configured (case-insensitive) — each is its own violation.
+  for (const reserved of ['cch', 'cc_version', 'CC_ENTRYPOINT', 'cc_workload']) {
+    assert.equal(sanitizeZeroBillingKey(reserved), null, reserved)
+  }
+  // Key shape: charset and length are separate rules, and a non-reserved well-formed key passes.
+  assert.equal(sanitizeZeroBillingKey('bad key'), null)
+  assert.equal(sanitizeZeroBillingKey('a'.repeat(65)), null)
+  assert.equal(sanitizeZeroBillingKey('custom_tag'), 'custom_tag')
+  // A reserved key falls back to the default instead of reaching the header.
+  assert.equal(resolveZeroBillingConfig({ zero_billing_key: 'cch' }).key, 'prompt')
+  // A value cannot smuggle a second attribution field: ';' and control characters are stripped.
+  assert.equal(sanitizeZeroBillingValue('Zero; cch=00000'), 'Zero cch=00000')
+  assert.equal(sanitizeZeroBillingValue('Zero\nIdentity'), 'ZeroIdentity')
+  assert.ok(!formatZeroBillingField('x; cch=00000').includes(';'))
+  // Length and emptiness are their own rules; an angle-wrapped value is unwrapped once.
+  assert.equal(sanitizeZeroBillingValue('v'.repeat(513)), null)
+  assert.equal(sanitizeZeroBillingValue(' ; '), null)
+  assert.equal(sanitizeZeroBillingValue('<Custom Zero Identity>'), 'Custom Zero Identity')
+})
+
+test('zero billing line written with the legacy prompt_version field is still recognised as CLI-owned zero billing', () => {
+  const legacy = `x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000; prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`
+  const current = legacy.replace('prompt_version=', 'prompt=')
+  // Zero billing lines (either field name) are kept as caller-visible; plain attribution lines are CLI-owned.
+  assert.equal(isCliOwnedSystemText(legacy), false)
+  assert.equal(isCliOwnedSystemText(current), false)
+  assert.equal(
+    isCliOwnedSystemText('x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000;'),
+    true,
+  )
 })
 
 test('whole-preset usage mask: persona_hide_presets > persona_hides > template hide flags', () => {
