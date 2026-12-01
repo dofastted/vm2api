@@ -14,13 +14,11 @@ const (
 // Scope owns the reversible mapping for one authenticated principal and session.
 // Bind it with WithScope before masking or restoring. Values stay in memory.
 type Scope struct {
-	mu      sync.RWMutex
-	values  map[string]string
-	kinds   map[string]bool
-	keyOf   []byte
-	keyPath string
-	shapes  map[string]string
-	known   map[string][]knownValue
+	mu     sync.RWMutex
+	values map[string]string
+	kinds  map[string]bool
+	shapes map[string]string
+	known  map[string][]knownValue
 	// knownBits has a bit for the first four bytes of each known value.
 	knownBits [1 << 14]uint64
 	knownGen  atomic.Uint64
@@ -86,7 +84,6 @@ func NewScope(deployKey []byte, principal, session string) (*Scope, error) {
 		kinds:     map[string]bool{},
 		shapes:    map[string]string{},
 		known:     map[string][]knownValue{},
-		keyOf:     k,
 		deployKey: k,
 		principal: principal,
 		session:   session,
