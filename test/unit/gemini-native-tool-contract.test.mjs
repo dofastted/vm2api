@@ -2492,6 +2492,200 @@ test('Responses synthesized output retains reasoning, message identity and tool 
   }
 })
 
+// A done frame that arrives without the streamed text makes clients that trust it blank the visible reply
+// (pi-ai replaces the accumulated text with `item.content`), so the forwarded done frames must agree with
+// the text this gateway actually sent.
+function responsesDoneFrames(text) {
+  return text
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)))
+}
+
+test('Responses done frames that arrive empty are completed from the text already forwarded', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const message = { id: 'msg_empty_done', type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: message }),
+      event('response.content_part.added', {
+        output_index: 0,
+        content_index: 0,
+        part: { type: 'output_text', text: '' },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'OPERATOR_FINAL_TEXT_VISIBLE' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0 }),
+      event('response.output_item.done', { output_index: 0, item: { ...message, status: 'completed' } }),
+      event('response.completed', {
+        response: {
+          id: 'resp_empty_done',
+          status: 'completed',
+          output: [
+            {
+              ...message,
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'OPERATOR_FINAL_TEXT_VISIBLE' }],
+            },
+          ],
+        },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  const partDone = events.find((e) => e.type === 'response.content_part.done')
+  const itemDone = events.find((e) => e.type === 'response.output_item.done')
+  assert.equal(partDone.part.type, 'output_text')
+  assert.equal(partDone.part.text, 'OPERATOR_FINAL_TEXT_VISIBLE')
+  assert.equal(itemDone.item.content.length, 1)
+  assert.equal(itemDone.item.content[0].text, 'OPERATOR_FINAL_TEXT_VISIBLE')
+  assert.equal(events.filter((e) => e.type === 'response.output_text.delta').length, 1)
+  assert.equal(
+    events.find((e) => e.type === 'response.completed').response.output[0].content[0].text,
+    'OPERATOR_FINAL_TEXT_VISIBLE',
+  )
+})
+
+test('Responses done frames that already carry text are forwarded unchanged', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const done = {
+    id: 'msg_full_done',
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+  }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: { ...done, status: 'in_progress', content: [] } }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'answer' }),
+      event('response.output_text.done', { output_index: 0, content_index: 0, text: 'answer' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0, part: done.content[0] }),
+      event('response.output_item.done', { output_index: 0, item: done }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  assert.deepEqual(events.find((e) => e.type === 'response.content_part.done').part, done.content[0])
+  assert.deepEqual(events.find((e) => e.type === 'response.output_item.done').item, done)
+  assert.equal(events.filter((e) => e.type === 'response.output_text.done').length, 1, 'no extra text.done is added')
+})
+
+test('Responses done frames never override non-empty upstream text with the streamed text', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const part = { type: 'output_text', text: 'Answer (final)', annotations: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', {
+        output_index: 0,
+        item: { id: 'msg_differs', type: 'message', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'answer' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0, part }),
+      event('response.output_item.done', {
+        output_index: 0,
+        item: { id: 'msg_differs', type: 'message', role: 'assistant', status: 'completed', content: [part] },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  assert.deepEqual(events.find((e) => e.type === 'response.content_part.done').part, part)
+  assert.deepEqual(events.find((e) => e.type === 'response.output_item.done').item.content, [part])
+})
+
+test('Responses empty done frames take the text of their own output item and leave tool items alone', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const tool = { id: 'fc_done', type: 'function_call', call_id: 'call_done', name: 'lookup', arguments: '' }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', {
+        output_index: 0,
+        item: { id: 'msg_a', type: 'message', role: 'assistant', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'first' }),
+      event('response.output_item.done', {
+        output_index: 0,
+        item: { id: 'msg_a', type: 'message', role: 'assistant', status: 'completed', content: [] },
+      }),
+      event('response.output_item.added', {
+        output_index: 1,
+        item: { id: 'msg_b', type: 'message', role: 'assistant', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 1, content_index: 0, delta: '第二' }),
+      event('response.output_item.done', {
+        output_index: 1,
+        item: { id: 'msg_b', type: 'message', role: 'assistant', status: 'completed', content: [] },
+      }),
+      event('response.output_item.added', { output_index: 2, item: tool }),
+      event('response.function_call_arguments.delta', { output_index: 2, item_id: tool.id, delta: '{"q":"x"}' }),
+      event('response.function_call_arguments.done', { output_index: 2, item_id: tool.id, arguments: '{"q":"x"}' }),
+      event('response.output_item.done', {
+        output_index: 2,
+        item: { ...tool, status: 'completed', arguments: '{"q":"x"}' },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({
+    model,
+    stream: true,
+    input: 'hi',
+    tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }],
+  })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const done = responsesDoneFrames(response.text).filter((e) => e.type === 'response.output_item.done')
+  assert.deepEqual(
+    done.map((e) => e.item.content?.[0]?.text),
+    ['first', '第二', undefined],
+  )
+  assert.equal('content' in done[2].item, false, 'a tool item gains no content')
+  assert.equal(done[2].item.arguments, '{"q":"x"}')
+})
+
+test('Responses empty done frames never carry text beyond the local output cap', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const message = { id: 'msg_capped', type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: message }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'abcdefgh' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0 }),
+      event('response.output_item.done', { output_index: 0, item: { ...message, status: 'completed' } }),
+      event('response.completed', {
+        response: {
+          id: 'resp_capped',
+          status: 'completed',
+          output: [{ ...message, status: 'completed', content: [{ type: 'output_text', text: 'abcdefgh' }] }],
+        },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi', max_output_tokens: 1 })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  assert.doesNotMatch(response.text, /abcdefgh/)
+  const events = responsesDoneFrames(response.text)
+  const sent = events
+    .filter((e) => e.type === 'response.output_text.delta')
+    .map((e) => e.delta)
+    .join('')
+  assert.notEqual(sent, '')
+  assert.equal(events.find((e) => e.type === 'response.content_part.done').part.text, sent)
+  assert.equal(events.find((e) => e.type === 'response.output_item.done').item.content[0].text, sent)
+})
+
 function trackSchedulerTimers(t) {
   const activeTimers = new Map()
   const recordedTimers = []
