@@ -1569,6 +1569,71 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       },
     },
   )
+  // The relocation above must not leak into the zero paths that own caller system themselves:
+  // a custom zero template keeps its own {{caller_system}} placement, and the legacy TUI worker
+  // never relocates into messages[0].
+  {
+    const callerSystem = [
+      {
+        type: 'text',
+        text: 'You are a bespoke third-party reviewer.',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]
+    const zeroCompat = { ...routing.compatibility, crag_persona_preset: 'zero' }
+    const userOnly = [{ type: 'text', text: 'Review my patch.' }]
+    const thirdPartyRequest = () => ({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 1024,
+      stream: false,
+      system: callerSystem,
+      messages: [{ role: 'user', content: 'Review my patch.' }],
+    })
+    const thirdPartyHeaders = { authorization: 'Bearer sk-vm-3p', 'user-agent': 'OpenCode/2.0.0' }
+    // Prefix stability: appending later turns must not change the relocated first message.
+    const firstTurn = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: zeroCompat,
+    })
+    const laterTurn = await runRequest(
+      {
+        ...thirdPartyRequest(),
+        messages: [
+          { role: 'user', content: 'Review my patch.' },
+          { role: 'assistant', content: 'Looks fine.' },
+          { role: 'user', content: 'And the tests?' },
+        ],
+      },
+      thirdPartyHeaders,
+      { ...routing, compatibility: zeroCompat },
+    )
+    assert.deepEqual(firstTurn.payload.gated.messages[0].content[0], {
+      type: 'text',
+      text: callerSystem[0].text,
+      cache_control: callerSystem[0].cache_control,
+    })
+    assert.equal(
+      JSON.stringify(laterTurn.payload.gated.messages[0]),
+      JSON.stringify(firstTurn.payload.gated.messages[0]),
+      'relocated first message is byte-stable when later turns are appended',
+    )
+    const templateRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: { ...zeroCompat, persona_templates: { zero: [{ type: 'text', text: '{{caller_system}}' }] } },
+    })
+    assert.deepEqual(templateRun.payload.gated.messages[0].content, userOnly, 'custom zero template: not relocated')
+    assert.deepEqual(templateRun.payload.gated.crag_prompt, { mode: 'replace', blocks: callerSystem })
+    health.capabilities = ['generation_controls_v3', 'linux_tui_native_queue']
+    rememberRustHealth(exec, { ok: true, health })
+    try {
+      const tuiRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, { ...routing, compatibility: zeroCompat })
+      assert.deepEqual(tuiRun.payload.gated.messages[0].content, userOnly, 'legacy TUI zero: not relocated')
+      assert.equal('system' in tuiRun.payload.gated, false)
+    } finally {
+      health.capabilities = HEADLESS_CAPS
+      rememberRustHealth(exec, { ok: true, health })
+    }
+  }
   assert.equal('crag_prompt' in zeroRun.payload.gated, false)
   assert.equal(zeroRun.payload.gated.crag_persona_preset, 'zero')
   assert.equal(zeroRun.payload.gated.crag_prompt_version, CRS_OFFICIAL_CLI_SYSTEM)

@@ -104,7 +104,7 @@ Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `v
 |------|----------|
 | `official`（官方提示词） | 仅保留计费头与官方身份句（`You are Claude Code, Anthropic's official CLI for Claude.`）；核心提示词（`harness`）、行为指引（`guidance`）、环境注入（`env` 及子项）均默认关闭并可独立开关。 |
 | `official_full`（完整官方提示词） | 保持现有完整官方 CC 提示词逻辑（默认开启核心提示词与环境注入；行为指引及环境子项独立可控）。 |
-| `zero`（0注入） | 剔除全部官方系统提示词与官方身份句，将官方身份句写入计费头 `prompt_version`；原样保留调用方业务 `system[]` 与缓存断点，不向 `messages[0]` 迁移，不注入任何环境段。 |
+| `zero`（0注入） | 剔除全部官方系统提示词与官方身份句，将官方身份句写入计费头 `prompt_version`；原样保留调用方业务 `system[]` 与缓存断点，不注入任何环境段；官方流量不向 `messages[0]` 迁移。CRAG V4 headless bridge 上的第三方流量（无自定义 zero 模板）因上游会对 system 里的第三方 agent 提示词回 400，改为沿用其它档位的搬迁闸门，把 `system[]` 搬到首条 user 消息开头（`cache_control` 随块保留、`system` 清空）；自定义 zero 模板、旧 TUI worker、池显式 `zero_inject` / `override` / `passthrough` 不搬迁。 |
 | `custom`（自定义） | 由 `vm2api` 编译用户自定义模板块并统一下发到 `cli-node` 或 CRAG。 |
 
 官方 Claude Code 的 `agent_summary` 旁路只按当前完整摘要指令识别，使用独立执行会话, stickyKey 为空. 默认独占席位. 家族模式下, 有效根登记使摘要共享根席位并计入 m, 可与父请求并行执行. 根 VM 不可用时, 已验证的摘要用独立摘要 ID 在其他 VM 申请普通席位, 包括外形与短探测相同的单轮 Haiku 摘要. CRAG 的工具续接按工具 ID 认领，换 session ID 不会隔离继承的 `tool_result`：print 入核前，仅将已识别摘要的末条 user 消息中的工具结果展开为只读标签和原始内容块，保留正文、图片、错误标记、缓存断点及尾随 system 提示。历史工具调用/结果对与正常主请求保持原样；不靠匹配工具输出里的 `tool_result replayed` 文本触发清洗，不吞真实重放错误、不重发已消费结果。
