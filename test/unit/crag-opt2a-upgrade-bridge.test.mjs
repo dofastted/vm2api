@@ -1534,9 +1534,10 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal(nativeRun.payload.headers['x-claude-code-session-id'], '11111111-1111-4111-8111-111111111111')
   assert.equal(nativeRun.payload.headers['user-agent'], 'claude-cli/2.1.321 (external, cli)')
 
-  // Third-party zero (0注入) preset on headless_claude_bridge_v1:
-  // preserves caller system[] verbatim (NOT relocated into messages[0]!), >64KiB & citations OK,
-  // sets crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt!
+  // Third-party zero (0注入) preset on headless_claude_bridge_v1: a third-party agent prompt in
+  // system[] draws the subscription 400 ("Third-party apps now draw from your extra usage") even
+  // with prompt_version, so it is relocated to the head of messages[0] (>64KiB OK, cache_control
+  // kept) and system[] is left empty; crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt.
   const hugePrompt = `You are a bespoke third-party reviewer. ${'x'.repeat(70 * 1024)}`
   const zeroSystem = [
     {
@@ -1571,11 +1572,12 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal('crag_prompt' in zeroRun.payload.gated, false)
   assert.equal(zeroRun.payload.gated.crag_persona_preset, 'zero')
   assert.equal(zeroRun.payload.gated.crag_prompt_version, CRS_OFFICIAL_CLI_SYSTEM)
-  assert.equal(zeroRun.payload.gated.system.length, 1, '0 extra system blocks injected')
-  assert.equal(zeroRun.payload.gated.system[0].text, hugePrompt)
-  assert.deepEqual(zeroRun.payload.gated.system[0].citations, zeroSystem[0].citations)
+  assert.equal('system' in zeroRun.payload.gated, false, '0 system blocks injected; caller prompt relocated')
   assert.equal(zeroRun.payload.gated.messages.length, 1)
-  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [{ type: 'text', text: 'Review my patch.' }])
+  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [
+    { type: 'text', text: hugePrompt, cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'Review my patch.' },
+  ])
   assert.equal(zeroRun.payload.headers, undefined, 'third-party UA is not forwarded')
 
   // Third-party official_full on headless_claude_bridge_v1: no crag_prompt, no citations/64KiB throw
