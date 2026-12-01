@@ -81,28 +81,30 @@ var (
 	reOfficialMCPTool        = regexp.MustCompile(`^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.:-]+$`)
 
 	// Clone / third-party harness signatures (applied to zero-width-stripped text).
-	reCloneOmpUA         = regexp.MustCompile(`(?i)oh-my-pi|\bomp/`)
-	reCloneOmpSystem     = regexp.MustCompile(`(?i)oh-my-pi|\boh my pi\b|\bpi coding harness\b|\bomp coding harness\b|inside omp|running inside omp`)
-	reCloneOmpTrusted    = regexp.MustCompile(`(?im)^You are omp['’]s trusted coding assistant\.?\s*$`)
-	reCloneOmpRole       = regexp.MustCompile(`(?m)^ROLE\s*\n\s*=+`)
-	reCloneOmpProject    = regexp.MustCompile(`(?m)^PROJECT\s*\n\s*=+`)
-	reCloneRFC2119       = regexp.MustCompile(`(?i)RFC 2119 keywords:\s*MUST,\s*REQUIRED`)
-	reCloneLocalAgentEP  = regexp.MustCompile(`(?i)\bcc_entrypoint\s*=\s*local-agent\b`)
-	reCloneOpenClawUA    = regexp.MustCompile(`(?i)\b(?:openclaw|clawdbot|moltbot)\b`)
-	reCloneOpenClawSys   = regexp.MustCompile(`(?i)\brunning inside OpenClaw\b|(?m)^## OpenClaw Control\b|"schema"\s*:\s*"openclaw\.inbound_meta\.|\bdocs\.openclaw\.ai\b`)
-	reCloneOpenCodeUA    = regexp.MustCompile(`(?i)\bopencode\b`)
-	reCloneOpenCodeSys   = regexp.MustCompile(`(?im)^You are OpenCode\b`)
-	reClonePiSys         = regexp.MustCompile(`(?i)a coding assistant running inside pi\b`)
-	reCloneHermesUA      = regexp.MustCompile(`(?i)hermes-agent|\bhermes/`)
-	reCloneHermesSys     = regexp.MustCompile(`(?i)\bYou are Hermes Agent\b|an intelligent AI assistant (?:created|built) by Nous Research|\bNous Research\b`)
-	reCloneCodexUA       = regexp.MustCompile(`(?i)\bcodex_cli_rs\b|\bcodex_cli\b`)
-	reCloneCodexSys      = regexp.MustCompile(`(?i)\bYou are Codex,\s*an? (?:coding )?agent based on GPT-|You are a coding agent running in the Codex CLI\b`)
-	reCloneClineRooKilo  = regexp.MustCompile(`(?im)^You are (?:Cline|Roo|Kilo Code)\b`)
-	reCloneDeepSeekSys   = regexp.MustCompile(`(?i)\bpowered by DeepSeek Harness\b`)
-	reCloneKeliAgentSys  = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
-	reCloneToonflowSys   = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
-	reOfficialChildTitle = regexp.MustCompile(`^You write short session titles\b`)
-	reLeadingSysReminder = regexp.MustCompile(`(?is)^(?:\s*<system-reminder>[\s\S]*?</system-reminder>\s*)+`)
+	reCloneOmpUA          = regexp.MustCompile(`(?i)oh-my-pi|\bomp/`)
+	reCloneOmpSystem      = regexp.MustCompile(`(?i)oh-my-pi|\boh my pi\b|\bpi coding harness\b|\bomp coding harness\b|inside omp|running inside omp`)
+	reCloneOmpTrusted     = regexp.MustCompile(`(?im)^You are omp['’]s trusted coding assistant\.?\s*$`)
+	reCloneOmpRole        = regexp.MustCompile(`(?m)^ROLE\s*\n\s*=+`)
+	reCloneOmpProject     = regexp.MustCompile(`(?m)^PROJECT\s*\n\s*=+`)
+	reCloneRFC2119        = regexp.MustCompile(`(?i)RFC 2119 keywords:\s*MUST,\s*REQUIRED`)
+	reCloneLocalAgentEP   = regexp.MustCompile(`(?i)\bcc_entrypoint\s*=\s*local-agent\b`)
+	reCloneOpenClawUA     = regexp.MustCompile(`(?i)\b(?:openclaw|clawdbot|moltbot)\b`)
+	reCloneOpenClawSys    = regexp.MustCompile(`(?i)\brunning inside OpenClaw\b|(?m)^## OpenClaw Control\b|"schema"\s*:\s*"openclaw\.inbound_meta\.|\bdocs\.openclaw\.ai\b`)
+	reCloneOpenCodeUA     = regexp.MustCompile(`(?i)\bopencode\b`)
+	reCloneOpenCodeSys    = regexp.MustCompile(`(?im)^You are OpenCode\b`)
+	reClonePiSys          = regexp.MustCompile(`(?i)a coding assistant running inside pi\b`)
+	reCloneHermesUA       = regexp.MustCompile(`(?i)hermes-agent|\bhermes/`)
+	reCloneHermesSys      = regexp.MustCompile(`(?i)\bYou are Hermes Agent\b|an intelligent AI assistant (?:created|built) by Nous Research|\bNous Research\b`)
+	reCloneCodexUA        = regexp.MustCompile(`(?i)\bcodex_cli_rs\b|\bcodex_cli\b`)
+	reCloneCodexSys       = regexp.MustCompile(`(?i)\bYou are Codex,\s*an? (?:coding )?agent based on GPT-|You are a coding agent running in the Codex CLI\b`)
+	reCloneClineRooKilo   = regexp.MustCompile(`(?im)^You are (?:Cline|Roo|Kilo Code)\b`)
+	reCloneDeepSeekSys    = regexp.MustCompile(`(?i)\bpowered by DeepSeek Harness\b`)
+	reCloneKeliAgentSys   = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
+	reCloneToonflowSys    = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
+	reOfficialChildTitle  = regexp.MustCompile(`^You write short session titles\b`)
+	reMetaWrapperBlock    = regexp.MustCompile(`(?is)<system-reminder>[\s\S]*?</system-reminder>|<local-command-caveat>[\s\S]*?</local-command-caveat>`)
+	reLeadingMetaWrappers = regexp.MustCompile(`(?is)^(?:\s*(?:<system-reminder>[\s\S]*?</system-reminder>|<local-command-caveat>[\s\S]*?</local-command-caveat>)\s*)+`)
+	reLocalCommandBlock   = regexp.MustCompile(`(?is)<command-name>[\s\S]*?</command-name>|<command-message>[\s\S]*?</command-message>|<command-args>[\s\S]*?</command-args>|<local-command-stdout>[\s\S]*?</local-command-stdout>|<local-command-stderr>[\s\S]*?</local-command-stderr>`)
 )
 
 // officialClaudeCodeToolNames is the strict case-sensitive PascalCase built-in allowlist
@@ -558,6 +560,21 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 	return ""
 }
 
+func isMetaWrapperOnly(text string) bool {
+	t := strings.TrimSpace(text)
+	return t != "" && strings.TrimSpace(reMetaWrapperBlock.ReplaceAllString(t, "")) == ""
+}
+
+func isLocalCommandTranscriptOnly(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	s := reMetaWrapperBlock.ReplaceAllString(t, "")
+	s = reLocalCommandBlock.ReplaceAllString(s, "")
+	return strings.TrimSpace(s) == ""
+}
+
 func firstUserCandidateTexts(raw map[string]any) []string {
 	msgs, ok := raw["messages"].([]any)
 	if !ok || len(msgs) == 0 {
@@ -574,7 +591,7 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			candidates = append(candidates, val)
 		}
 		addOne(s)
-		if stripped := strings.TrimLeft(reLeadingSysReminder.ReplaceAllString(s, ""), " \t\r\n"); stripped != s && stripped != "" {
+		if stripped := strings.TrimLeft(reLeadingMetaWrappers.ReplaceAllString(s, ""), " \t\r\n"); stripped != s && stripped != "" {
 			addOne(stripped)
 		}
 	}
@@ -591,7 +608,7 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 				sawFirstUser = true
 				addCand(c)
 			}
-			if !sawNonMeta && !strings.HasPrefix(strings.TrimSpace(c), "<system-reminder>") {
+			if !sawNonMeta && c != "" && !isMetaWrapperOnly(c) {
 				sawNonMeta = true
 				addCand(c)
 			}
@@ -600,30 +617,41 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			hasFirst := false
 			var firstNonMeta string
 			hasNonMeta := false
+			var firstPlainUser string
+			hasPlainUser := false
 			for _, blk := range c {
+				var txt string
+				var hasTxt bool
 				switch b := blk.(type) {
 				case string:
-					if !hasFirst {
-						hasFirst = true
-						firstText = b
-					}
-					if !hasNonMeta && !strings.HasPrefix(strings.TrimSpace(b), "<system-reminder>") {
-						hasNonMeta = true
-						firstNonMeta = b
-					}
+					txt, hasTxt = b, true
 				case map[string]any:
 					if b["type"] == "text" {
-						if txt, ok := b["text"].(string); ok {
-							if !hasFirst {
-								hasFirst = true
-								firstText = txt
-							}
-							if !hasNonMeta && !strings.HasPrefix(strings.TrimSpace(txt), "<system-reminder>") {
-								hasNonMeta = true
-								firstNonMeta = txt
-							}
-						}
+						txt, hasTxt = b["text"].(string)
 					}
+				}
+				if !hasTxt {
+					continue
+				}
+				if !hasFirst {
+					hasFirst = true
+					firstText = txt
+				}
+				if txt == "" || isMetaWrapperOnly(txt) {
+					continue
+				}
+				if !hasNonMeta {
+					hasNonMeta = true
+					firstNonMeta = txt
+					if !isLocalCommandTranscriptOnly(txt) {
+						break
+					}
+					continue
+				}
+				if !hasPlainUser && !isLocalCommandTranscriptOnly(txt) {
+					hasPlainUser = true
+					firstPlainUser = txt
+					break
 				}
 			}
 			if !sawFirstUser {
@@ -633,10 +661,16 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 				} else {
 					addCand("")
 				}
+				if hasNonMeta {
+					addCand(firstNonMeta)
+				}
+				if hasPlainUser {
+					addCand(firstPlainUser)
+				}
 			}
-			if !sawNonMeta && hasNonMeta {
+			if !sawNonMeta && hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
 				sawNonMeta = true
-				addCand(firstNonMeta)
+				addCand(firstText)
 			}
 		}
 		if sawFirstUser && sawNonMeta {

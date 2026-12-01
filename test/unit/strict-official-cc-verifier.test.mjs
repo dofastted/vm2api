@@ -538,6 +538,43 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
   )
   assert.equal(withReminder.valid, true)
   assert.equal(withReminder.fp3Verified, true)
+
+  // isMeta <local-command-caveat> before /model or /compact command blocks must be skipped
+  const cmdText =
+    '<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-5-5</command-args>\n'
+  const userPrompt = 'fix local model list and launcher issues'
+  const localCmdBlocks = [
+    { type: 'text', text: '<system-reminder>\nCodebase instructions\n</system-reminder>\n' },
+    {
+      type: 'text',
+      text: '<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>\n',
+    },
+    { type: 'text', text: cmdText },
+    { type: 'text', text: '<local-command-stdout>Set model to Opus 5.5</local-command-stdout>\n' },
+    { type: 'text', text: userPrompt },
+  ]
+  const withLocalCmd = verifyBillingHeader(
+    [{ type: 'text', text: billingLine('2.1.332', cmdText, 'cli') }],
+    [{ role: 'user', content: localCmdBlocks }],
+  )
+  assert.equal(withLocalCmd.valid, true)
+  assert.equal(withLocalCmd.fp3Verified, true)
+
+  // Also accepts fp3 computed from the trailing user prompt after local command transcript blocks
+  const withLocalCmdUserFp = verifyBillingHeader(
+    [{ type: 'text', text: billingLine('2.1.332', userPrompt, 'cli') }],
+    [{ role: 'user', content: localCmdBlocks }],
+  )
+  assert.equal(withLocalCmdUserFp.valid, true)
+  assert.equal(withLocalCmdUserFp.fp3Verified, true)
+
+  // Bogus fp3 still fails with fp3_mismatch even when caveat/command blocks are present
+  const withLocalCmdBadFp = verifyBillingHeader(
+    [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.332.000; cc_entrypoint=cli;' }],
+    [{ role: 'user', content: localCmdBlocks }],
+  )
+  assert.equal(withLocalCmdBadFp.valid, false)
+  assert.ok(withLocalCmdBadFp.failReasons.includes('fp3_mismatch'))
 })
 
 test('zero-width Unicode cloaking does not evade clone detection', () => {

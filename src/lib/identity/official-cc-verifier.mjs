@@ -49,7 +49,12 @@ const LEGACY_STRICT_USER_ID_RE = /^user_([0-9a-f]{64})_account_([0-9a-f-]{0,36})
 const USER_ID_MAX_BYTES = 512
 
 const INVISIBLE_UNICODE_RE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFEFF]/g
-const SYSTEM_REMINDER_BLOCK_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
+const META_WRAPPER_BLOCK_RE =
+  /<(?:system-reminder|local-command-caveat)>[\s\S]*?<\/(?:system-reminder|local-command-caveat)>/gi
+const LEADING_META_WRAPPERS_RE =
+  /^(?:\s*<(?:system-reminder|local-command-caveat)>[\s\S]*?<\/(?:system-reminder|local-command-caveat)>\s*)+/i
+const LOCAL_COMMAND_TRANSCRIPT_BLOCK_RE =
+  /<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr)>[\s\S]*?<\/(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr)>/gi
 
 /** Strict case-sensitive PascalCase built-in tool allowlist for CC 2.1.321–2.1.332. */
 export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
@@ -570,14 +575,20 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
   return null
 }
 
-function isSystemReminderOnly(text) {
+function isMetaWrapperOnly(text) {
   const t = String(text ?? '').trim()
-  return t !== '' && t.replace(SYSTEM_REMINDER_BLOCK_RE, '').trim() === ''
+  return t !== '' && t.replace(META_WRAPPER_BLOCK_RE, '').trim() === ''
 }
 
-function stripLeadingSystemReminders(text) {
+function isLocalCommandTranscriptOnly(text) {
+  const t = String(text ?? '').trim()
+  if (t === '') return false
+  return t.replace(META_WRAPPER_BLOCK_RE, '').replace(LOCAL_COMMAND_TRANSCRIPT_BLOCK_RE, '').trim() === ''
+}
+
+function stripLeadingMetaWrappers(text) {
   return String(text ?? '')
-    .replace(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+/i, '')
+    .replace(LEADING_META_WRAPPERS_RE, '')
     .trimStart()
 }
 
@@ -609,9 +620,10 @@ function candidateFirstUserTexts(messages) {
       sawFirstUser = true
       const rawFirst = firstTextFromMessage(msg)
       add(rawFirst)
-      const stripped = stripLeadingSystemReminders(rawFirst)
+      const stripped = stripLeadingMetaWrappers(rawFirst)
       if (stripped !== rawFirst) add(stripped)
       if (Array.isArray(content)) {
+        let sawNonMetaBlock = false
         for (const block of content) {
           const text =
             typeof block === 'string'
@@ -620,9 +632,18 @@ function candidateFirstUserTexts(messages) {
                 ? block.text
                 : ''
           if (!text) continue
-          if (!isSystemReminderOnly(text)) {
+          if (isMetaWrapperOnly(text)) continue
+          if (!sawNonMetaBlock) {
+            sawNonMetaBlock = true
             add(text)
-            const s = stripLeadingSystemReminders(text)
+            const s = stripLeadingMetaWrappers(text)
+            if (s !== text) add(s)
+            if (!isLocalCommandTranscriptOnly(text)) break
+            continue
+          }
+          if (!isLocalCommandTranscriptOnly(text)) {
+            add(text)
+            const s = stripLeadingMetaWrappers(text)
             if (s !== text) add(s)
             break
           }
@@ -631,9 +652,9 @@ function candidateFirstUserTexts(messages) {
     }
     // Also check first non-isMeta / non-reminder user message
     const first = firstTextFromMessage(msg)
-    if (first && !isSystemReminderOnly(first)) {
+    if (first && !isMetaWrapperOnly(first)) {
       add(first)
-      const stripped = stripLeadingSystemReminders(first)
+      const stripped = stripLeadingMetaWrappers(first)
       if (stripped !== first) add(stripped)
       break
     }

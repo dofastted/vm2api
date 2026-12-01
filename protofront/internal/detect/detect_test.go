@@ -577,6 +577,45 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 		}
 	})
 
+	t.Run("local_command_caveat_before_slash_command_passes_fp3", func(t *testing.T) {
+		cmdText := "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-5-5</command-args>\n"
+		userPrompt := "fix local model list and launcher issues"
+		hdrs := validDirectCCHeaders("claude-cli/2.1.332 (external, cli)", testSessionV4)
+		blocks := []any{
+			map[string]any{"type": "text", "text": "<system-reminder>\nCodebase instructions\n</system-reminder>\n"},
+			map[string]any{"type": "text", "text": "<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>\n"},
+			map[string]any{"type": "text", "text": cmdText},
+			map[string]any{"type": "text", "text": "<local-command-stdout>Set model to Opus 5.5</local-command-stdout>\n"},
+			map[string]any{"type": "text", "text": userPrompt},
+		}
+		for _, tc := range []struct {
+			name    string
+			billing string
+			wantOK  bool
+		}{
+			{"fp3_from_command_block", makeBillingLine("2.1.332", "cli", cmdText, ""), true},
+			{"fp3_from_user_prompt", makeBillingLine("2.1.332", "cli", userPrompt, ""), true},
+			{"fp3_bogus_rejected", "x-anthropic-billing-header: cc_version=2.1.332.000; cc_entrypoint=cli;", false},
+		} {
+			body := map[string]any{
+				"model": "claude-opus-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": tc.billing},
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"messages": []any{map[string]any{"role": "user", "content": blocks}},
+			}
+			v := VerifyOfficialClaudeCode(hdrs, body, true)
+			if tc.wantOK && (!v.Official || !v.AllowPassthrough) {
+				t.Fatalf("case %s MUST pass, got %+v", tc.name, v)
+			}
+			if !tc.wantOK && (v.Official || v.AllowPassthrough) {
+				t.Fatalf("case %s MUST be rejected, got %+v", tc.name, v)
+			}
+		}
+	})
+
 	t.Run("session_header_mismatch_and_foreign_system_block_disables_passthrough", func(t *testing.T) {
 		hdrs := validDirectCCHeaders("claude-cli/2.1.321 (external, cli)", "30000000-0000-4000-a000-000000000003")
 		body := map[string]any{
