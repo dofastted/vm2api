@@ -1,15 +1,13 @@
 /**
  * Blue/green overlap: the draining controller's live load, as seen by the new leader.
  *
- * Scheduling state (per-account/per-family/per-VM inflight, open session seats, quota inflight) is
- * in memory only. Without this the new leader would see every slot idle while the old controller
- * still streams on it, and hand out up to twice the configured concurrency.
+ * In-process scheduling counters (per-account/per-family/per-VM inflight, quota inflight, managed-key
+ * inflight) are in memory only. Without this the new leader would see every slot idle while the old
+ * controller still streams on it, and hand out up to twice the configured concurrency.
  *
  * The draining controller writes exportLiveLoad() to a small JSON file as its requests finish; the
  * leader folds the difference into its own counters (createForeignLoad().apply) and takes it out
- * again when the old controller exits (clear). Seats come back as restored seats that carry one
- * hold for the peer, so a session that continues on the new leader keeps its slot, and a request
- * the new leader finishes first does not free a seat the peer is still streaming on.
+ * again when the old controller exits (clear).
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -28,30 +26,13 @@ export function exportLiveLoad({ scheduler, accountQuota, apiKeys } = {}) {
     const row = mapToObject(byFamily)
     if (Object.keys(row).length) families[accountId] = row
   }
-  // byVm is the complete book: a family seat whose session moved on while its requests still run
-  // (planner.leaveHome) is no longer in planner.seats but still occupies its cell.
-  const planner = scheduler?.planner
-  const seats = []
-  for (const book of planner?.byVm?.values?.() || []) {
-    for (const seat of book.values()) {
-      if (!seat?.live || !(seat.inflight > 0)) continue
-      seats.push({
-        seatKey: seat.seatKey,
-        vmId: seat.vmId,
-        accountId: seat.accountId,
-        index: seat.index,
-        home: planner.seats?.get?.(seat.seatKey) === seat,
-        family: !!seat.family,
-      })
-    }
-  }
   return {
     accounts: mapToObject(scheduler?.inflight),
     families,
     vms: mapToObject(scheduler?.vmInflight),
     quota: mapToObject(accountQuota?.inflight),
     keys: mapToObject(apiKeys?.inflight),
-    seats,
+    seats: [],
   }
 }
 
@@ -73,19 +54,8 @@ function diffInto(map, prev = {}, next = {}, touched) {
 
 const EMPTY = Object.freeze({ accounts: {}, families: {}, vms: {}, quota: {}, keys: {}, seats: [] })
 
-const ghostKey = (vmId, seatKey) => `${vmId}\u0000${seatKey}`
-
 export function createForeignLoad({ scheduler, accountQuota, apiKeys, logger = console } = {}) {
   let applied = EMPTY
-  /** vmId+seatKey → the local seat that holds one reservation for the peer */
-  const ghostSeats = new Map()
-
-  function seatOn(planner, vmId, seatKey) {
-    for (const seat of planner?.byVm?.get?.(vmId)?.values?.() || []) {
-      if (seat.live && seat.seatKey === seatKey) return seat
-    }
-    return null
-  }
 
   function apply(snapshot) {
     const next = snapshot && typeof snapshot === 'object' ? { ...EMPTY, ...snapshot } : EMPTY
@@ -106,40 +76,8 @@ export function createForeignLoad({ scheduler, accountQuota, apiKeys, logger = c
       if (byFamily && byFamily.size === 0) scheduler.inflightFamily.delete(accountId)
       accounts.add(accountId)
     }
-    const planner = scheduler?.planner
-    const wanted = new Map()
-    for (const s of next.seats || []) {
-      if (!s?.seatKey || !s?.vmId) continue
-      wanted.set(ghostKey(String(s.vmId), String(s.seatKey)), s)
-    }
-    for (const [key, seat] of ghostSeats) {
-      if (wanted.has(key)) continue
-      ghostSeats.delete(key)
-      // Drop the peer's hold. A session that continued here keeps the seat through its own holds.
-      planner?.release?.(seat)
-      vms.add(seat.vmId)
-    }
-    // Home seats first, so a session's home on the peer becomes its home here too.
-    const order = [...wanted].sort(([, a], [, b]) => Number(b.home !== false) - Number(a.home !== false))
-    for (const [key, s] of order) {
-      if (ghostSeats.has(key)) continue
-      const vmId = String(s.vmId)
-      const seatKey = String(s.seatKey)
-      // The session already has a seat on that VM here: one seat, held by both controllers.
-      let seat = seatOn(planner, vmId, seatKey)
-      if (!seat) {
-        const home = s.home !== false && !planner?.seatOf?.(seatKey)
-        seat = planner?.restore?.(seatKey, { vmId, accountId: s.accountId || null, index: s.index, home })
-        if (seat && s.family) seat.family = true
-      }
-      if (!seat) continue
-      planner.hold(seat)
-      ghostSeats.set(key, seat)
-      vms.add(vmId)
-    }
     applied = next
     for (const accountId of accounts) scheduler?.notifyCapacity?.(accountId)
-    for (const vmId of vms) planner?.pump?.(vmId)
     if (vms.size || accounts.size) scheduler?.signalChange?.()
   }
 
@@ -147,7 +85,7 @@ export function createForeignLoad({ scheduler, accountQuota, apiKeys, logger = c
     apply,
     clear: () => apply(EMPTY),
     snapshot: () => applied,
-    ghostSeatCount: () => ghostSeats.size,
+    ghostSeatCount: () => 0,
     logger,
   }
 }
