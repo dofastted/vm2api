@@ -73,13 +73,39 @@ test('installation payload verifies and stages without cc-node', (t) => {
       assert.equal(fs.existsSync(path.join(stage, 'vmlinuz-custom')), true)
       assert.equal(fs.existsSync(path.join(stage, 'initrd.img-custom')), true)
     }
+
+    const osDir = path.join(dest, manifest.crag_debian13_release.dest_dir || 'share/os/crag-debian13')
+    fs.rmSync(osDir, { recursive: true, force: true })
+    const withoutSkip = spawnSync(
+      process.execPath,
+      [path.join(root, 'scripts/fetch-payload.mjs'), '--manifest', fixtureManifest, '--dest', dest, '--check'],
+      { encoding: 'utf8' },
+    )
+    assert.notEqual(withoutSkip.status, 0)
+    const stageCoreOnly = path.join(dest, 'dist-core-only')
+    for (const args of [
+      ['--check', '--skip-os'],
+      ['--stage', stageCoreOnly, '--skip-os'],
+    ]) {
+      const result = spawnSync(
+        process.execPath,
+        [path.join(root, 'scripts/fetch-payload.mjs'), '--manifest', fixtureManifest, '--dest', dest, ...args],
+        { encoding: 'utf8' },
+      )
+      assert.equal(result.status, 0, result.stderr)
+    }
+    assert.equal(fs.existsSync(path.join(stageCoreOnly, 'cli-node')), true)
+    assert.equal(fs.existsSync(path.join(stageCoreOnly, 'kin-kvm-debian-13.erofs')), false)
   }
 })
 
 test('installation and release scripts do not require cc-node', () => {
+  const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8')
   const arm64 = fs.readFileSync(path.join(root, 'deploy/Dockerfile.arm64-control'), 'utf8')
   const release = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8')
   const installer = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  assert.match(dockerfile, /fetch-payload\.mjs --dest \/payload --skip-os/)
+  assert.match(arm64, /fetch-payload\.mjs --dest \/payload --skip-os/)
   assert.doesNotMatch(arm64, /image-wrap-cli\/cc-node/)
   assert.doesNotMatch(release, /dist\/cc-node/)
   assert.doesNotMatch(installer, /cc-node/)

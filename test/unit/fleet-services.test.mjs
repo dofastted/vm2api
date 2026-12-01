@@ -505,6 +505,23 @@ test('reconcileFleet verifies requested tags against the cache before skipping o
     assert.equal(current.items[0].reason, 'up_to_date')
     assert.deepEqual(installs, [])
   }
+
+  const seenPullOpts = []
+  const pullOps = {
+    ...ops,
+    pullKernelRelease: async (_root, pullOpts) => {
+      seenPullOpts.push(pullOpts)
+      return { ok: true, release: {} }
+    },
+  }
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, latest: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], cragTag: oldRelease, pullCrag: true, latest: true, ops: pullOps })
+  assert.deepEqual(seenPullOpts, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+    { kernel: 'crag', tag: oldRelease, latest: false },
+  ])
 })
 
 function runScript(scriptPath, args = [], env = {}) {

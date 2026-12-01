@@ -63,6 +63,7 @@ import {
   startNativeSlot,
   stopNativeSlot,
 } from '../cluster/native-slot.mjs'
+import { hasNativePayloadFile } from '../cluster/native-payload.mjs'
 import { ClusterError } from '../cluster/ssh-link.mjs'
 import { pushSlotCredentials, pushSlotFiles, queueSlotPush } from '../cluster/remote-slot-files.mjs'
 import {
@@ -393,7 +394,10 @@ function nativeHost(nodeId, record) {
           return `${nativePaths(nodeId, record).payload}/cli-node`
         },
         get cc() {
-          return `${nativePaths(nodeId, record).payload}/cc-node`
+          const payloadDir = nativePaths(nodeId, record).payload
+          return hasNativePayloadFile(placementProjectRoot(), 'cc-node')
+            ? `${payloadDir}/cc-node`
+            : `${payloadDir}/cli-node`
         },
       }
     },
