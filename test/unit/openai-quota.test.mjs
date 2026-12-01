@@ -20,7 +20,6 @@ import {
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { CODEX_CREDITS_TTL_MS } from '../../src/lib/protocol/codex-usage.mjs'
-import { holdOpenAIAccount, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import {
   evaluateOpenAIQuotaGate,
   effectiveOpenAIPolicy,
@@ -361,7 +360,6 @@ test('raw primary/secondary quota and normalized views agree at local boundaries
 })
 
 test('needsStaleCodexCreditsRefresh identifies only ready capped slots with expired spendable credits', () => {
-  resetOpenAIAccountRuntime()
   const now = Date.parse('2026-11-22T00:00:00Z')
   const staleAt = new Date(now - CODEX_CREDITS_TTL_MS - 60_000).toISOString()
   const freshAt = new Date(now - 60_000).toISOString()
@@ -516,13 +514,18 @@ test('needsStaleCodexCreditsRefresh identifies only ready capped slots with expi
     'outside active schedule hours',
   )
 
-  holdOpenAIAccount(baseVm.id, { until: now + 60_000, reason: 'rate_limited', now })
-  assert.equal(needsStaleCodexCreditsRefresh(baseVm, null, now), false, 'real upstream 429 hold')
-  resetOpenAIAccountRuntime()
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      { ...baseVm, node_cooldown: { until: now + 60_000, reason: 'rate_limited' } },
+      null,
+      now,
+    ),
+    false,
+    'Rust node_cooldown block',
+  )
 })
 
 test('refreshStaleCodexCreditsForVm deduplicates single-flight calls and throttles failures/null/exhausted credits', async (t) => {
-  resetOpenAIAccountRuntime()
   resetStaleCodexCreditsRefreshState()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stale-credits-refresh-'))
   t.after(() => {

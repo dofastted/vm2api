@@ -10,7 +10,6 @@ import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
@@ -83,14 +82,24 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
 }
 
-async function listen({ routing, requireAuth, handleProtocol, maxBodyBytes }) {
+async function listen({
+  routing,
+  getRouting = null,
+  requireAuth,
+  handleProtocol,
+  maxBodyBytes,
+  preDispatch = null,
+  poolsRepo = null,
+}) {
   const httpHits = []
   const handler = createResponsesWsHandler({
     handleProtocol,
     requireAuth,
     json,
-    getRouting: () => routing,
+    getRouting: getRouting || (() => routing),
     maxBodyBytes,
+    preDispatch,
+    poolsRepo,
   })
   const server = http.createServer((req, res) => {
     if (req.method === 'POST' && (req.url === '/v1/responses' || req.url === '/responses')) {
@@ -294,8 +303,6 @@ async function listenWithHandleProtocol(
   })
   return listen({ routing, requireAuth, handleProtocol })
 }
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 test('a terminal SSE event without a final newline reaches the WebSocket client', async () => {
   const live = await listen({
@@ -1495,6 +1502,114 @@ test('live x-tap-interrupt websocket mode forwards interrupt (204/409) without a
     assert.equal(capturedInputs[1].length, 3)
   } finally {
     opened.ws.close()
+    await live.close()
+  }
+})
+
+test('responses-ws pre-dispatch resolves zeroInject via pool SSOT and unified global precedence', async () => {
+  const captured = []
+  const pools = new Map([
+    [
+      'pool_zero',
+      {
+        id: 'pool_zero',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'zero_inject',
+        jev_profile: 'bypass_trusted',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-1', enabled: true }],
+      },
+    ],
+    [
+      'pool_official',
+      {
+        id: 'pool_official',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'official',
+        jev_profile: 'enforce',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-2', enabled: true }],
+      },
+    ],
+  ])
+  const mockPoolsRepo = {
+    get(id) {
+      return pools.get(id) || null
+    },
+    listBindingsByKey(keyId) {
+      if (keyId === 'key-zero') return [{ pool_id: 'pool_zero', is_default: true }]
+      if (keyId === 'key-official') return [{ pool_id: 'pool_official', is_default: true }]
+      return []
+    },
+  }
+
+  let activeRouting = { websocket: { enabled: true }, compatibility: { persona_preset: 'official_full' } }
+  let activeKeyId = 'key-zero'
+
+  const live = await listen({
+    getRouting: () => activeRouting,
+    poolsRepo: mockPoolsRepo,
+    requireAuth(req) {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: activeKeyId }
+      req.presentedApiKey = 'sk-test'
+      return true
+    },
+    async preDispatch(input) {
+      captured.push({
+        model: input.body?.model,
+        zeroInject: input.zeroInject,
+        poolJevProfile: input.poolJevProfile,
+      })
+      return { action: 'allow' }
+    },
+    async handleProtocol(_req, res) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: {"type":"response.completed","response":{"id":"resp_ws_zi","status":"completed","output":[]}}\n\n')
+    },
+  })
+
+  try {
+    const sendCase = async ({ keyId, compat, model }) => {
+      activeKeyId = keyId
+      activeRouting = { websocket: { enabled: true }, compatibility: compat }
+      const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+      assert.equal(opened.ok, true)
+      try {
+        const done = nextFrame(opened.ws, (f) => f.type === 'response.completed')
+        opened.ws.send(JSON.stringify({ type: 'response.create', model, input: 'hi' }))
+        await done
+      } finally {
+        opened.ws.close()
+      }
+    }
+
+    // 1. Pool zero_inject overrides global official_full
+    await sendCase({ keyId: 'key-zero', compat: { persona_preset: 'official_full' }, model: 'claude-sonnet-5-5' })
+    // 2. Pool official overrides global zero
+    await sendCase({ keyId: 'key-official', compat: { persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 3. Global persona_preset='official' overrides stale persona_inject='zero'
+    await sendCase({
+      keyId: 'key-legacy',
+      compat: { persona_preset: 'official', persona_inject: 'zero' },
+      model: 'claude-sonnet-5-5',
+    })
+    // 4. Global alias persona_preset='0' resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: '0' }, model: 'claude-sonnet-5-5' })
+    // 5. Legacy crag_persona_preset='zero' fallback resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { crag_persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 6. OpenAI model always resolves to zeroInject=false even with global zero
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: 'zero' }, model: 'gpt-5.4' })
+
+    assert.deepEqual(captured, [
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: 'bypass_trusted' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: 'enforce' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'gpt-5.4', zeroInject: false, poolJevProfile: null },
+    ])
+  } finally {
     await live.close()
   }
 })

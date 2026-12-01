@@ -226,7 +226,7 @@ for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']
         users: { getById: () => ({ role: 'admin' }) },
       },
       apiScheduler: {
-        pick: () => {
+        matchEndpoints: () => {
           selections++
           return { ok: false }
         },

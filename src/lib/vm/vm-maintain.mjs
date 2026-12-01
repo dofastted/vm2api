@@ -665,7 +665,7 @@ function inspectAndMaintainCircuits({
     if (appliedAction) bucket.applied.push(appliedAction)
   }
 
-  if (!db && !unitCircuit) return perVm
+  if (!db) return perVm
 
   const vmById = new Map(vms.map((v) => [v.id, v]))
   const repo = db ? new AccountRuntimeRepo(db) : null
@@ -693,9 +693,8 @@ function inspectAndMaintainCircuits({
         apply ? 'reset_stale_circuit' : null,
       )
       if (apply) {
-        unitCircuit?.reset?.(state.account_id)
         const nextModels = { ...(state.model_states || {}) }
-        nextModels.__circuit = { state: 'closed', failures: 0, openUntil: 0 }
+        delete nextModels.__circuit
         repo.upsert({
           ...state,
           model_states: nextModels,
@@ -739,30 +738,6 @@ function inspectAndMaintainCircuits({
   }
 
   if (apply && repo) repo.clearExpired(now)
-
-  // Also inspect in-memory unitCircuit if DB states did not list a VM
-  if (unitCircuit) {
-    for (const vm of vms) {
-      if (isCodexVm(vm)) continue
-      const accId = accountIdOf(vm, projectRoot)
-      const view = unitCircuit.view?.(accId, now)
-      if (!view) continue
-      const existing = perVm.get(vm.id)
-      const alreadyFound = existing?.findings.some((f) => f.code.startsWith('stale_circuit'))
-      if (!alreadyFound && (view.state === 'half_open' || (view.state === 'open' && remediatedIds.has(vm.id)))) {
-        add(
-          vm.id,
-          { code: 'stale_circuit_open', severity: 'fixable', detail: `in-memory circuit=${view.state}` },
-          'reset_stale_circuit',
-          apply ? 'reset_stale_circuit' : null,
-        )
-        if (apply) {
-          unitCircuit.reset?.(accId)
-          if (typeof resetCircuitApi === 'function') resetCircuitApi(vm.id)
-        }
-      }
-    }
-  }
   return perVm
 }
 

@@ -27,6 +27,24 @@ import { getModelEntry } from '../protocol/model-policy.mjs'
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
 export const MAX_INLINE_TEXT_DECODE_BYTES = 2 * 1024 * 1024
 
+export function normalizeCragGeminiPersonaPreset(value) {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replaceAll('_', '-')
+  if (
+    raw === 'zero' ||
+    raw === '0' ||
+    raw === 'replace' ||
+    raw === '0-inject' ||
+    raw === '0inject' ||
+    raw === 'zero-inject'
+  ) {
+    return 'zero'
+  }
+  return 'official_full'
+}
+
 const FENCED_CODE_BLOCK_RE = /(?:```[\s\S]*?```|~~~[\s\S]*?~~~)/g
 const ANSI_ESCAPE_RE =
   /(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]|\x1b(?:\][^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)|[PX^_][\s\S]*?(?:\x1b\\|\u009c)|[@-Z\\-_])/g
@@ -942,14 +960,7 @@ export function normalizeGeminiOutboundPrompt(
     }
   }
 
-  const rawPreset = String(policy?.preset ?? '')
-    .trim()
-    .toLowerCase()
-    .replaceAll('_', '-')
-  const preset =
-    rawPreset === 'zero' || rawPreset === '0' || rawPreset === 'replace' || rawPreset === '0-inject'
-      ? 'zero'
-      : 'official_full'
+  const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
@@ -2918,14 +2929,7 @@ export function canonicalizeInboundForAntigravity(
   const unknownTopFieldsObserved = new Set()
   let midTurnRemindersFolded = 0
 
-  const rawPreset = String(policy?.preset ?? '')
-    .trim()
-    .toLowerCase()
-    .replaceAll('_', '-')
-  const preset =
-    rawPreset === 'zero' || rawPreset === '0' || rawPreset === 'replace' || rawPreset === '0-inject'
-      ? 'zero'
-      : 'official_full'
+  const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''

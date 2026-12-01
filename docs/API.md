@@ -465,6 +465,8 @@ Claude Code Usage Policy `API Error`（含内核报成 400 的）不换号、不
 
 新号调度资格不受影响（不写冷却、不摘调度）。**全新部署豁免**：池内全部账号都在窗口内时（全新池），续入会话没有窗口外的 home 可等待，直接放行保证首日可用。建议新号入池后开启 24–48 小时。
 
+> **M3（v1.5）说明**：切换到 Rust `kin-scheduler` 后，`routing.pool.fresh_account_isolation_ms` 目前仅为配置兼容保留（默认 `0` 关闭），M3 Rust 调度引擎暂不据此执行新号隔离拦截。
+
 ### CLI / kernel 故障与取消
 
 已知原因不会再被统一改成 `incomplete_response`。流式与非流式都保留错误码、真实 HTTP 状态和 `retry-after`；已写出业务 SSE 时只结束当前流，不重放。

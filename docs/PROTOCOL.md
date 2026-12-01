@@ -97,8 +97,8 @@ native cli-hop 优先完整保留 Node 已组装、带 billing 的 wire system�
 
 Claude 系统提示词统一由 `compatibility.persona_preset`（以及槽位 `vm.persona_preset`、池级策略 `M1b`）作为唯一真值源，解析为抽象 IR `prompt_spec` v1 后按目标内核编译投递：
 
-- **`cli-node`（免费内核）**：通过内部请求 envelope 顶层 `prompt_spec` 透传给 `kin-kernel` / `cli-node`（绝不混入发往 Anthropic 上游的 `envelope.body`），同时投影 `persona_preset` / `system_layout` 到 `kernel.json`。
-- **CRAG V4**：能力包含 `prompt_spec_v1` 时通过 `body.crag_prompt_spec` 下发完整 IR，并附带对齐的 `crag_persona_preset`（`official` / `official_full` / `zero` / `custom`）、`crag_prompt_version`、`crag_env`；对未升级旧版 CRAG 自动回退到 `crag_prompt` replace/append 协议。遗留 `compatibility.crag_persona_preset` 仅在 `persona_preset` 缺省时作为兼容回退读取。
+- **`cli-node`（免费内核）**：通过内部请求 envelope 顶层 `prompt_spec` 透传给 `kin-kernel` / `cli-node`（绝不混入发往 Anthropic 上游的 `envelope.body`），同时投影 `persona_preset` / `system_layout` 到 `kernel.json`。0注入下第三方 `messages[].role="system"` 默认继续折叠并记录 `hop_meta.cli_zero_role_system="folded"`；在目标内核支持 `zero_role_system_passthrough_v1` 能力或显式开启 `compatibility.cli_node_preserve_zero_role_system: true` 后按 0注入口径原样透传（设为 `false` 可随时强制回退折叠）。
+- **CRAG V4**：能力包含 `prompt_spec_v1` 时通过 `body.crag_prompt_spec` 下发完整 IR，并附带对齐的 `crag_persona_preset`（`official` / `official_full` / `zero` / `custom`）、`crag_prompt_version`、`crag_env`；对未升级旧版 CRAG（V3，无 `prompt_spec_v1`）自动回退到 `crag_prompt` replace/append 协议（保持 64 KiB 字节上限与 `prompt_replace_empty` fail-closed 能力校验边界）。遗留 `compatibility.crag_persona_preset` 仅在 `persona_preset` 缺省时作为兼容回退读取。
 
 | 档位 | 默认行为 |
 |------|----------|

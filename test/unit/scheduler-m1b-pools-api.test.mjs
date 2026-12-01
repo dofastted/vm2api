@@ -1099,3 +1099,43 @@ test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on
     h.cleanup()
   }
 })
+
+test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async () => {
+  const h = makeHarness({ vms: SAMPLE_VMS })
+  try {
+    const createRes = await h.callPool('POST', '/api/panel/pools', {
+      name: 'KVM Required Pool',
+      provider_scope: 'anthropic',
+      required_runtime_capabilities: ['os_kvm_native_smbios', 'vsock_transport_v1', 'os_kvm_native_smbios'],
+    })
+    assert.equal(createRes.status, 201)
+    assert.deepEqual(createRes.body.data.pool.required_runtime_capabilities, [
+      'os_kvm_native_smbios',
+      'vsock_transport_v1',
+    ])
+
+    const poolId = createRes.body.data.pool.id
+    assert.deepEqual(h.repo.get(poolId).required_runtime_capabilities, ['os_kvm_native_smbios', 'vsock_transport_v1'])
+
+    const patchRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: ['os_crag_debian13'],
+    })
+    assert.equal(patchRes.status, 200)
+    assert.deepEqual(patchRes.body.data.pool.required_runtime_capabilities, ['os_crag_debian13'])
+    assert.deepEqual(h.repo.get(poolId).required_runtime_capabilities, ['os_crag_debian13'])
+
+    const badRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: ['bad capability!'],
+    })
+    assert.equal(badRes.status, 400)
+    assert.equal(badRes.body.error.code, 'invalid_required_runtime_capabilities')
+
+    const clearRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: [],
+    })
+    assert.equal(clearRes.status, 200)
+    assert.deepEqual(clearRes.body.data.pool.required_runtime_capabilities, [])
+  } finally {
+    h.cleanup()
+  }
+})

@@ -903,7 +903,7 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
     apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
     schedulerRuntime: createMockSchedulerRuntime(),
     apiScheduler: {
-      pick: () => ({
+      matchEndpoints: () => ({
         ok: true,
         endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://gemini.invalid' },
         requested_model: 'gemini-3-pro-high',

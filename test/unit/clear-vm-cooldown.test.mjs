@@ -47,7 +47,7 @@ test('clearVmCooldown drops runtime leftover and usage 429 flag', () => {
       last_probe: { ok: true, source: 'official-cc-usage', rate_limited: true },
     },
   })
-  const unbound = []
+  const releasedSessions = []
   const unrested = []
   let woken = 0
   const out = clearVmCooldown({
@@ -79,10 +79,8 @@ test('clearVmCooldown drops runtime leftover and usage 429 flag', () => {
         },
       },
     },
-    stickyRouter: {
-      unbindByAccount: (arg) => unbound.push(arg),
-    },
     poolScheduler: {
+      releaseAccountSessions: (arg) => releasedSessions.push(arg),
       unrestVmNode: (vmId) => unrested.push(vmId),
       notifyCapacity: () => {
         woken += 1
@@ -96,7 +94,7 @@ test('clearVmCooldown drops runtime leftover and usage 429 flag', () => {
   assert.equal(runtime.get('acct-11').cooldown_until, null)
   assert.equal(accounts.get('acct-11').unified.usage_rate_limited_until, undefined)
   assert.equal(accounts.get('acct-11').unified.last_probe.rate_limited, false)
-  assert.ok(unbound.some((item) => item.accountId === 'acct-11' && item.vmId === 'vm-11'))
+  assert.deepEqual(releasedSessions, [{ accountId: 'acct-11', vmId: 'vm-11' }])
   assert.deepEqual(unrested, ['vm-11'])
   assert.equal(woken, 1)
 })

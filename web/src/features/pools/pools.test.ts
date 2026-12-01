@@ -213,7 +213,7 @@ describe('v4 locked defaults & provider prompt lock', () => {
       )
     )
     expect(anthropicOverrideHtml).toContain('官方提示词')
-    expect(anthropicOverrideHtml).toContain('0 注入')
+    expect(anthropicOverrideHtml).toContain('0注入')
     expect(anthropicOverrideHtml).toContain('客户端自带 system 合并策略')
 
     const anthropicAppendHtml = renderToStaticMarkup(
@@ -472,6 +472,11 @@ describe('Explain result formatting', () => {
     expect(summary.excludedCount).toBe(2)
     expect(summary.excludedItems[0].reasonLabel).toBe('冷却中')
     expect(summary.excludedItems[1].reasonLabel).toContain('95%')
+
+    const customSummary = formatExplainSummary({
+      prompt_policy: { mode: 'custom', applies: true },
+    })
+    expect(customSummary.promptLabel).toBe('自定义模板（全局）')
   })
 })
 

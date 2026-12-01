@@ -2092,16 +2092,7 @@ export function createGeminiPanelHandler({
     if (geminiScheduler?.environmentRestriction) {
       return geminiScheduler.environmentRestriction(envId)
     }
-    const rawCircuit = resolvePoolScheduler()?.unitCircuit?.view?.(`gemini:${envId}`) || null
-    const circuit = rawCircuit && rawCircuit.state !== 'closed' ? rawCircuit : null
-    if (!circuit) return { restriction: null, circuit: null }
-    return {
-      circuit,
-      restriction:
-        circuit.state === 'open'
-          ? { reason: 'circuit_open', text: '熔断中', until: circuit.open_until ?? null }
-          : { reason: 'circuit_probe', text: '熔断探测', until: null },
-    }
+    return { restriction: null, circuit: null }
   }
   const toEnvView = (value, opts = {}) => {
     const runtimeState = restrictionFor(value?.id)
@@ -3065,7 +3056,6 @@ export function createGeminiPanelHandler({
         if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
         slotPrefs.clearUnschedulable(id)
         geminiScheduler?.clearRestriction?.(id)
-        resolvePoolScheduler()?.unitCircuit?.reset?.(`gemini:${id}`)
         return ok({ id, cleared: true })
       }
       if (action === 'owner') {
@@ -4769,7 +4759,9 @@ export function createGeminiPublicHandler({
         requestId: activeLogCtx?.request_id || '',
         poolJevProfile:
           poolAccess.effectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
-        zeroInject: false,
+        zeroInject:
+          resolveCragGeminiPromptPolicy(typeof getRoutingConfig === 'function' ? getRoutingConfig() : {}).preset ===
+          'zero',
         channel: 'gemini',
         enforceHardAndJev: true,
         backend: 'oauth',
