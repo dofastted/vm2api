@@ -264,7 +264,7 @@ pub fn filter_members_for<'a>(
                 });
                 continue;
             }
-            if st.new_sessions_blocked && !continuing_known_session && !req.is_ephemeral_probe {
+            if st.new_sessions_blocked && !continuing_known_session {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
                     node: node.node_key.clone(),

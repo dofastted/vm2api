@@ -299,6 +299,8 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
   'session_node_busy',
   'fable_requires_max',
   'daily_session_limit',
+  'daily_session_gate_unavailable',
+  'daily_session_gate_hydrating',
   'pool_rate_limited',
 ])
 

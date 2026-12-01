@@ -705,7 +705,7 @@ test('validateQuotaRoutingPatch validates quota.daily_session_gate alongside exh
   )
 })
 
-test('shouldGateSchedulerLease gates only new primary Claude leases and skips continuing/subagent/probe/admin-pin/codex', () => {
+test('shouldGateSchedulerLease gates new Claude leases (including subagent_follow_parent & short probes) and skips continuing/admin-diagnostic/codex', () => {
   const baseReq = { session_id: 'sess-new-1' }
   const claudeRes = (why) => ({
     selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
@@ -720,13 +720,28 @@ test('shouldGateSchedulerLease gates only new primary Claude leases and skips co
   // Continuing sessions are NOT gated
   assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit')), false)
   assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit_after_wait')), false)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('ephemeral_follow_session')),
+    false,
+  )
 
-  // Verified subagents are NOT gated; client-supplied parent_session_id on a fresh placement IS gated (security)
+  // M1 security: caller-supplied parent_session_id MUST NOT exempt new session_ids,
+  // even when Rust returned subagent_follow_parent or ephemeral_follow_session
   assert.equal(shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('tier_ranked')), true)
-  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('subagent_follow_parent')), false)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('subagent_follow_parent')),
+    true,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
 
-  // Ephemeral probes & admin diagnostic pins are NOT gated
-  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), false)
+  // M2 security: arbitrary short prompts (`is_ephemeral_probe`) ARE gated; genuine admin diagnostics are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), true)
   assert.equal(
     shouldGateSchedulerLease(
       { ...baseReq, is_admin_diagnostic: true, pin_node_key: 'claude_vm:vm-01' },
@@ -734,8 +749,7 @@ test('shouldGateSchedulerLease gates only new primary Claude leases and skips co
     ),
     false,
   )
-  // Admin diagnostic without pin_node_key still follows normal gating
-  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), true)
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), false)
 
   // Missing session_id or non-claude_vm node types (Codex / API endpoint) are NOT gated
   assert.equal(shouldGateSchedulerLease({ session_id: '' }, claudeRes('tier_ranked')), false)

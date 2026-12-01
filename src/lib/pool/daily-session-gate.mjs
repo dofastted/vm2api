@@ -46,6 +46,7 @@ const DEFAULT_RETENTION_DAYS = 7
 // Cross-process DB lease TTL for crash-orphan recovery; live local handles renew this automatically.
 const DEFAULT_DB_RESERVATION_TTL_MS = 900_000
 const PRUNE_MIN_INTERVAL_MS = 3_600_000
+const DEFAULT_HYDRATE_RETRY_BACKOFF_MS = Object.freeze([5_000, 15_000, 30_000, 60_000])
 
 function quotaValidationError(message) {
   const error = new TypeError(message)
@@ -288,19 +289,24 @@ export function resolveDayWindow(now = Date.now(), resetTimezone = 'UTC') {
  * Determine whether a scheduler lease represents a new primary Anthropic session
  * that should be governed by the daily session creation gate.
  *
- * Security: do NOT exempt merely because caller supplied `parent_session_id`.
- * Only exempt verified subagent placements (`affinity.why === 'subagent_follow_parent'`)
- * or verified continuing/ephemeral/admin-diagnostic leases.
+ * Security:
+ * - Do NOT exempt `subagent_follow_parent`: caller-supplied `x-kin-parent-session`
+ *   with a brand-new `session_id` must still be governed by the daily session gate.
+ * - Do NOT exempt arbitrary `is_ephemeral_probe` requests (short prompts like
+ *   "Explain TCP" must not bypass daily limits). Only genuine `is_admin_diagnostic`
+ *   probes or verified same-session continuations (`session_hit`, `session_hit_after_wait`,
+ *   or `ephemeral_follow_session` without a caller-supplied `parent_session_id`)
+ *   are exempted.
  */
 export function shouldGateSchedulerLease(req, res) {
   if (res?.selected_node?.node_type !== 'claude_vm') return false
-  if (req?.is_ephemeral_probe) return false
+  if (req?.is_admin_diagnostic) return false
   const why = res?.explain?.affinity?.why
-  if (why === 'subagent_follow_parent') return false
   if (why === 'session_hit') return false
   if (why === 'session_hit_after_wait') return false
-  if (why === 'ephemeral_follow_session') return false
-  if (req?.is_admin_diagnostic && req?.pin_node_key) return false
+  const parentSessionId =
+    typeof req?.parent_session_id === 'string' ? req.parent_session_id.trim() : req?.parent_session_id
+  if (why === 'ephemeral_follow_session' && !parentSessionId) return false
   const sessionId = typeof req?.session_id === 'string' ? req.session_id.trim() : req?.session_id
   return Boolean(sessionId)
 }
@@ -347,6 +353,82 @@ export class DailySessionGate {
     this._hydrationError = null
     this._lastWriteError = null
     this._pendingWrites = new Set()
+    const rawBackoff = Array.isArray(options.hydrateRetryBackoffMs)
+      ? options.hydrateRetryBackoffMs.map((n) => Math.max(10, Math.floor(Number(n)))).filter(Number.isFinite)
+      : []
+    this._hydrateRetryBackoffMs = rawBackoff.length ? rawBackoff : DEFAULT_HYDRATE_RETRY_BACKOFF_MS
+    this._hydrateRetryTimer = null
+    this._hydrateRetryAttempt = 0
+    this._lastHydrateRetryAt = 0
+    this._closed = false
+  }
+
+  close() {
+    this._closed = true
+    this._clearHydrateRetryTimer()
+  }
+
+  stop() {
+    this.close()
+  }
+
+  _clearHydrateRetryTimer() {
+    if (this._hydrateRetryTimer) {
+      clearTimeout(this._hydrateRetryTimer)
+      this._hydrateRetryTimer = null
+    }
+  }
+
+  _notifyHydrated(res) {
+    try {
+      this._onHydrated?.(res)
+    } catch {}
+  }
+
+  _scheduleHydrateRecovery(now = Date.now()) {
+    if (this._closed || !this._config.enabled || !this._hydrationError) return
+    if (this._hydrateRetryTimer || this._hydrating) return
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    this._lastHydrateRetryAt = ts
+    const idx = Math.min(this._hydrateRetryAttempt, this._hydrateRetryBackoffMs.length - 1)
+    const delayMs = this._hydrateRetryBackoffMs[idx]
+    this._hydrateRetryAttempt += 1
+    this._hydrateRetryTimer = setTimeout(() => {
+      this._hydrateRetryTimer = null
+      if (this._closed || !this._config.enabled || !this._hydrationError) return
+      this._attemptHydrateRecovery(Date.now())
+    }, delayMs)
+    this._hydrateRetryTimer.unref?.()
+  }
+
+  _attemptHydrateRecovery(now = Date.now()) {
+    if (this._closed || !this._config.enabled || !this._hydrationError || this._hydrating) return false
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    this._lastHydrateRetryAt = ts
+    if (this._repo?.isPgAsyncMode) {
+      this._startAsyncHydration(ts)
+      return true
+    }
+    try {
+      this.hydrate(ts)
+    } catch {
+      // hydrate() already recorded _hydrationError and scheduled the next backoff retry.
+    }
+    return true
+  }
+
+  /**
+   * Throttled recovery trigger safe to call from telemetry / status refresh loops
+   * when hydration previously failed (`hydrationError != null`).
+   */
+  maybeRetryHydration(now = Date.now()) {
+    if (this._closed || !this._config.enabled || !this._hydrationError || this._hydrating) return false
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    const idx = Math.min(Math.max(0, this._hydrateRetryAttempt - 1), this._hydrateRetryBackoffMs.length - 1)
+    const minIntervalMs = this._hydrateRetryBackoffMs[idx]
+    if (this._lastHydrateRetryAt && ts - this._lastHydrateRetryAt < minIntervalMs) return false
+    this._clearHydrateRetryTimer()
+    return this._attemptHydrateRecovery(ts)
   }
 
   _reportError(op, err) {
@@ -402,6 +484,9 @@ export class DailySessionGate {
     this._hydrationError = null
     this._hydrating = false
     this._hydrationPromise = null
+    this._hydrateRetryAttempt = 0
+    this._lastHydrateRetryAt = 0
+    this._clearHydrateRetryTimer()
   }
 
   _syncConfig(now) {
@@ -424,6 +509,9 @@ export class DailySessionGate {
     } else if (!nextConfig.enabled && prev.enabled) {
       this._hydrating = false
       this._hydrationError = null
+      this._hydrateRetryAttempt = 0
+      this._lastHydrateRetryAt = 0
+      this._clearHydrateRetryTimer()
     }
     return { changed, timezoneChanged, newlyEnabled }
   }
@@ -451,6 +539,7 @@ export class DailySessionGate {
   }
 
   _startAsyncHydration(ts) {
+    this._clearHydrateRetryTimer()
     const gen = ++this._hydrationGen
     this._hydrating = true
     const p = this.hydrateAsync(ts)
@@ -458,9 +547,7 @@ export class DailySessionGate {
         if (this._hydrationGen === gen) {
           this._hydrating = false
           this._hydrationPromise = null
-          try {
-            this._onHydrated?.(res)
-          } catch {}
+          this._notifyHydrated(res)
         }
         return res
       })
@@ -469,6 +556,7 @@ export class DailySessionGate {
           this._hydrating = false
           this._hydrationPromise = null
           this._hydrationError = err
+          this._scheduleHydrateRecovery(Date.now())
         }
         throw err
       })
@@ -489,15 +577,23 @@ export class DailySessionGate {
     if (this._repo?.isPgAsyncMode) {
       this._startAsyncHydration(ts)
     } else if (typeof this._repo?.listSince === 'function') {
+      const wasDegraded = this._hydrationError != null
       try {
         const sinceMs = Math.min(nextWindow.dayStartMs, ts - this._retentionMs)
         const rows = this._repo.listSince(this._platform, sinceMs)
-        this._mergeRows(rows, nextWindow.dayStartMs)
+        const loaded = this._mergeRows(rows, nextWindow.dayStartMs)
         this._hydrated = true
         this._hydrationError = null
+        this._hydrateRetryAttempt = 0
+        this._lastHydrateRetryAt = 0
+        this._clearHydrateRetryTimer()
+        if (wasDegraded) {
+          this._notifyHydrated({ loaded, window: nextWindow })
+        }
       } catch (err) {
         this._hydrationError = err
         this._reportError('hydrate', err)
+        this._scheduleHydrateRecovery(ts)
       }
     }
   }
@@ -720,10 +816,16 @@ export class DailySessionGate {
       return { loaded: 0, skipped: true, window }
     }
     this._pruneInMemoryCommitted(window.dayStartMs)
+    const wasDegraded = this._hydrationError != null
     if (!this._repo || typeof this._repo.listSince !== 'function') {
       this._hydrated = true
       this._hydrationError = null
-      return { loaded: 0, window }
+      this._hydrateRetryAttempt = 0
+      this._lastHydrateRetryAt = 0
+      this._clearHydrateRetryTimer()
+      const res = { loaded: 0, window }
+      if (wasDegraded) this._notifyHydrated(res)
+      return res
     }
     try {
       const sinceMs = Math.min(window.dayStartMs, ts - this._retentionMs)
@@ -732,11 +834,17 @@ export class DailySessionGate {
       this._rebuildPendingIndex(window.dayStartMs)
       this._hydrated = true
       this._hydrationError = null
-      return { loaded, window }
+      this._hydrateRetryAttempt = 0
+      this._lastHydrateRetryAt = 0
+      this._clearHydrateRetryTimer()
+      const res = { loaded, window }
+      if (wasDegraded) this._notifyHydrated(res)
+      return res
     } catch (err) {
       this._hydrated = false
       this._hydrationError = err
       this._reportError('hydrate', err)
+      this._scheduleHydrateRecovery(ts)
       throw err
     }
   }
@@ -749,10 +857,16 @@ export class DailySessionGate {
       return { loaded: 0, skipped: true, window }
     }
     this._pruneInMemoryCommitted(window.dayStartMs)
+    const wasDegraded = this._hydrationError != null
     if (!this._repo || typeof this._repo.listSinceAsync !== 'function') {
       this._hydrated = true
       this._hydrationError = null
-      return { loaded: 0, window }
+      this._hydrateRetryAttempt = 0
+      this._lastHydrateRetryAt = 0
+      this._clearHydrateRetryTimer()
+      const res = { loaded: 0, window }
+      if (wasDegraded && !this._hydrating) this._notifyHydrated(res)
+      return res
     }
     try {
       const sinceMs = Math.min(window.dayStartMs, ts - this._retentionMs)
@@ -762,11 +876,17 @@ export class DailySessionGate {
       this._rebuildPendingIndex(activeWindow.dayStartMs)
       this._hydrated = true
       this._hydrationError = null
-      return { loaded, window: activeWindow }
+      this._hydrateRetryAttempt = 0
+      this._lastHydrateRetryAt = 0
+      this._clearHydrateRetryTimer()
+      const res = { loaded, window: activeWindow }
+      if (wasDegraded && !this._hydrating) this._notifyHydrated(res)
+      return res
     } catch (err) {
       this._hydrated = false
       this._hydrationError = err
       this._reportError('hydrateAsync', err)
+      this._scheduleHydrateRecovery(ts)
       throw err
     }
   }
@@ -1786,16 +1906,17 @@ export class DailySessionGate {
   }
 
   /** Release a pre-commit pending reservation without counting it as a created session. */
-  releaseReservation(leaseToken, now = Date.now()) {
+  _releaseReservationLocal(leaseToken, now = Date.now(), { skipPgFireAndForget = false } = {}) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
     const window = this._ensureWindow(ts)
     const token = String(leaseToken || '').trim()
     if (!token) {
       return { released: false, uncapped: false, vmId: null, accountKey: null, status: null }
     }
+    const shouldSyncRepoRelease = !(skipPgFireAndForget && this._repo?.isPgAsyncMode)
     const entry = this._pending.get(token)
     if (!entry) {
-      if (this._config.enabled) {
+      if (this._config.enabled && shouldSyncRepoRelease) {
         try {
           this._repo?.releaseReservation?.(token)
         } catch {}
@@ -1805,10 +1926,12 @@ export class DailySessionGate {
     const beforeBlocked = entry.vm ? this._buildStatus(entry.vm, window, { now: ts }).blocked : false
     this._pending.delete(token)
     this._unindexPendingEntry(entry)
-    try {
-      this._repo?.releaseReservation?.(token)
-    } catch (err) {
-      this._reportError('releaseReservation', err)
+    if (shouldSyncRepoRelease) {
+      try {
+        this._repo?.releaseReservation?.(token)
+      } catch (err) {
+        this._reportError('releaseReservation', err)
+      }
     }
     const afterStatus = entry.vm ? this._buildStatus(entry.vm, window, { now: ts }) : null
     return {
@@ -1820,8 +1943,12 @@ export class DailySessionGate {
     }
   }
 
+  releaseReservation(leaseToken, now = Date.now()) {
+    return this._releaseReservationLocal(leaseToken, now, { skipPgFireAndForget: false })
+  }
+
   async releaseReservationAsync(leaseToken, now = Date.now()) {
-    const res = this.releaseReservation(leaseToken, now)
+    const res = this._releaseReservationLocal(leaseToken, now, { skipPgFireAndForget: true })
     const token = String(leaseToken || '').trim()
     if (token && this._repo?.isPgAsyncMode && typeof this._repo?.releaseReservationAsync === 'function') {
       try {

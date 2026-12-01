@@ -1642,7 +1642,7 @@ export class SchedulerRuntime {
     }
   }
 
-  #releaseTrackedDailySessionLease(leaseId, now = Date.now()) {
+  async #releaseTrackedDailySessionLeaseAsync(leaseId, now = Date.now()) {
     const id = String(leaseId || '').trim()
     if (!id) return null
     const entry = this.#dailySessionLeases.get(id)
@@ -1651,7 +1651,10 @@ export class SchedulerRuntime {
     if (this.#dailySessionLeases.size === 0) this.#stopDailySessionHeartbeat()
     const dailyGate = this.#resolveDailySessionGate()
     if (dailyGate && (entry.tracked || entry.reserved)) {
-      const rel = dailyGate.releaseReservation(id, now)
+      const rel =
+        typeof dailyGate.releaseReservationAsync === 'function'
+          ? await dailyGate.releaseReservationAsync(id, now)
+          : dailyGate.releaseReservation(id, now)
       if (rel?.uncapped) {
         this.#notifyDailySessionBlock(entry.vm, entry.nodeKey, false, now)
       }
@@ -2689,6 +2692,9 @@ export class SchedulerRuntime {
 
       if (schedulable && !codex) {
         const dailyGate = this.#resolveDailySessionGate()
+        if (dailyGate?.hydrationError) {
+          dailyGate.maybeRetryHydration?.(now)
+        }
         if (dailyGate?.isVmNewSessionsBlocked?.(vm, now)) {
           newSessionsBlocked = true
         }
@@ -3724,10 +3730,35 @@ export class SchedulerRuntime {
     })
   }
 
+  #isDailySessionUnavailableOnly(statuses = []) {
+    if (!Array.isArray(statuses) || statuses.length === 0) return false
+    return statuses.every((st) => {
+      if (!st?.degraded && !st?.hydrating) return false
+      const limit = Number(st?.limit || 0)
+      const used = Number(st?.used || 0)
+      const pending = Number(st?.pending || 0)
+      return !(limit > 0 && used + pending >= limit)
+    })
+  }
+
+  #dailySessionUnavailableError(statuses = [], explain = null) {
+    const hydratingOnly = statuses.length > 0 && statuses.every((st) => st?.hydrating && !st?.degraded)
+    const code = hydratingOnly ? 'daily_session_gate_hydrating' : 'daily_session_gate_unavailable'
+    return new SchedulerApiError({
+      status: 503,
+      code,
+      message: hydratingOnly
+        ? 'Anthropic daily session gate is initializing'
+        : 'Anthropic daily session gate is temporarily unavailable',
+      retryAfterSec: 5,
+      ...(explain != null ? { explain } : {}),
+    })
+  }
+
   #dailySessionBlockedStatusesFromExplain(explain, req, extraStatuses = [], now = Date.now()) {
     const dailyGate = this.#resolveDailySessionGate()
     if (!dailyGate) return []
-    if (req?.is_ephemeral_probe || (req?.is_admin_diagnostic && req?.pin_node_key)) {
+    if (req?.is_admin_diagnostic) {
       return []
     }
     const statuses = [...(extraStatuses || [])]
@@ -3758,6 +3789,9 @@ export class SchedulerRuntime {
     if (err.code !== 'pool_exhausted' && err.status !== 503) return null
     const statuses = this.#dailySessionBlockedStatusesFromExplain(err.explain, req, extraStatuses, now)
     if (!statuses.length) return null
+    if (this.#isDailySessionUnavailableOnly(statuses)) {
+      return this.#dailySessionUnavailableError(statuses, err.explain ?? null)
+    }
     return this.#dailySessionLimitError(statuses, err.explain ?? null, now)
   }
 
@@ -3783,7 +3817,7 @@ export class SchedulerRuntime {
     if (typeof dailyGate.whenReady === 'function') {
       await dailyGate.whenReady().catch(() => {})
     }
-    if (req?.is_ephemeral_probe || (req?.is_admin_diagnostic && req?.pin_node_key)) return
+    if (req?.is_admin_diagnostic) return
     const sid = String(req?.session_id || '').trim()
     if (!sid || typeof dailyGate.findCommittedAccountsForSessionAsync !== 'function') return
     const committedAccounts = await dailyGate.findCommittedAccountsForSessionAsync(sid)
@@ -3857,8 +3891,11 @@ export class SchedulerRuntime {
         throw new SchedulerApiError({
           status: 503,
           code: reserve.reason,
-          message: 'Anthropic daily session gate is temporarily unavailable',
-          retryAfterSec: 2,
+          message:
+            reserve.reason === 'daily_session_gate_hydrating'
+              ? 'Anthropic daily session gate is initializing'
+              : 'Anthropic daily session gate is temporarily unavailable',
+          retryAfterSec: 5,
           ...(res?.explain != null ? { explain: res.explain } : {}),
         })
       }
@@ -3933,7 +3970,7 @@ export class SchedulerRuntime {
 
   async switchNode(params = {}, opts = {}) {
     const release_lease_id = String(params.releaseLeaseId ?? params.release_lease_id ?? '').trim()
-    this.#releaseTrackedDailySessionLease(release_lease_id)
+    await this.#releaseTrackedDailySessionLeaseAsync(release_lease_id)
     const rawFailure = params.failure || {}
     const http_status = Number(rawFailure.http_status ?? rawFailure.httpStatus ?? 0) || 0
     const error_class =
@@ -4078,7 +4115,7 @@ export class SchedulerRuntime {
     const ttftMs = raw.ttft_ms ?? raw.ttftMs
     const tokensUsed = raw.tokens_used ?? raw.tokensUsed
     const leaseIdToRelease = String(raw.lease_id).trim()
-    this.#releaseTrackedDailySessionLease(leaseIdToRelease)
+    await this.#releaseTrackedDailySessionLeaseAsync(leaseIdToRelease)
     const payload = {
       lease_id: leaseIdToRelease,
       outcome,
@@ -4121,10 +4158,12 @@ export class SchedulerRuntime {
       }
       const dailyStatuses = this.#dailySessionBlockedStatusesFromExplain(res.explain, req)
       if (dailyStatuses.length) {
-        const dailyErr = this.#dailySessionLimitError(dailyStatuses, res.explain ?? null)
+        const dailyErr = this.#isDailySessionUnavailableOnly(dailyStatuses)
+          ? this.#dailySessionUnavailableError(dailyStatuses, res.explain ?? null)
+          : this.#dailySessionLimitError(dailyStatuses, res.explain ?? null)
         return {
           ...res,
-          error_code: 'daily_session_limit',
+          error_code: dailyErr.code,
           retry_after_sec: dailyErr.retryAfterSec,
           message: dailyErr.message,
         }

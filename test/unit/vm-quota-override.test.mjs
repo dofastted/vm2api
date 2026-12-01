@@ -848,7 +848,8 @@ test('DailySessionGate cross-day resume & shouldGateSchedulerLease parent_sessio
   // Brand-new session on Day 2 is still blocked
   assert.equal(g2.canAcceptNewSession(vm, 'brand-new-day2', day2 + 300).ok, false)
 
-  // Security (Cursor HIGH): client-supplied parent_session_id MUST NOT exempt a new primary placement
+  // Security (M1 & M2): caller-supplied parent_session_id (even with live parent stick) and
+  // arbitrary short prompts (`is_ephemeral_probe`) MUST still be governed by the daily session gate!
   assert.equal(
     shouldGateSchedulerLease(
       { session_id: 's-forged', parent_session_id: 'fake-parent' },
@@ -859,10 +860,89 @@ test('DailySessionGate cross-day resume & shouldGateSchedulerLease parent_sessio
   )
   assert.equal(
     shouldGateSchedulerLease(
-      { session_id: 's-verified-sub', parent_session_id: 'real-parent' },
+      { session_id: 's-new-sub', parent_session_id: 'real-parent' },
       { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'subagent_follow_parent' } } },
     ),
-    false,
-    'verified subagent_follow_parent placement is exempted',
+    true,
+    'caller-supplied parent_session_id with a brand-new session_id must NOT bypass daily session gate',
   )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-short-prompt', is_ephemeral_probe: true },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'tier_ranked' } } },
+    ),
+    true,
+    'arbitrary short prompt (is_ephemeral_probe) must NOT bypass daily session gate',
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-short-parent', is_ephemeral_probe: true, parent_session_id: 'real-parent' },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'ephemeral_follow_session' } } },
+    ),
+    true,
+    'ephemeral_follow_session via caller-supplied parent_session_id with a new session_id must still be gated',
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-own-session', is_ephemeral_probe: true },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'ephemeral_follow_session' } } },
+    ),
+    false,
+    'seatless probe following its own live session pin (no parent_session_id) remains exempt',
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-admin-diag', is_admin_diagnostic: true },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'tier_ranked' } } },
+    ),
+    false,
+    'genuine admin diagnostic requests remain exempt',
+  )
+})
+
+test('DailySessionGate hydration failure auto-recovers with backoff and fires onHydrated once DB recovers', async (t) => {
+  const vm = { id: 'vm-rec', claude: { account_uuid: 'acc-rec', subscription_type: 'pro' } }
+  let dbDown = true
+  let listCalls = 0
+  const hydratedEvents = []
+
+  const fakePgPool = {
+    async query(sql) {
+      if (String(sql).includes('FROM vm_daily_session_creations')) {
+        listCalls += 1
+        if (dbDown) throw new Error('pg_temp_outage')
+        return { rows: [] }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const gate = new DailySessionGate({
+    config: { enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 1 } },
+    pgPool: fakePgPool,
+    hydrateRetryBackoffMs: [25, 25, 50],
+    onError: () => {},
+    onHydrated: (res) => hydratedEvents.push(res),
+  })
+  t.after(() => gate.close())
+
+  await assert.rejects(() => gate.hydrateAsync(), /pg_temp_outage/)
+  const degradedStatus = gate.statusForVm(vm)
+  assert.equal(degradedStatus.blocked, true)
+  assert.equal(degradedStatus.degraded, true)
+  assert.equal(gate.hydrationError?.message, 'pg_temp_outage')
+
+  // DB recovers; backoff timer automatically re-hydrates, clears degraded/blocked, and invokes onHydrated.
+  dbDown = false
+  const deadline = Date.now() + 2_000
+  while (gate.hydrationError && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.equal(gate.hydrationError, null, 'hydrationError must clear automatically after DB recovery')
+  assert.ok(listCalls >= 2, `expected retry hydration call, got ${listCalls}`)
+  assert.equal(hydratedEvents.length, 1, 'onHydrated must fire once upon recovery')
+  const recoveredStatus = gate.statusForVm(vm)
+  assert.equal(recoveredStatus.degraded, undefined)
+  assert.equal(recoveredStatus.blocked, false)
+  assert.equal(recoveredStatus.remaining, 1)
 })

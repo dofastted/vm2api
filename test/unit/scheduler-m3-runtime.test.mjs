@@ -1664,23 +1664,14 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   assert.equal(x1Tel.new_sessions_blocked, false)
   await runtime.pushTelemetryNow(telemetry)
 
-  // 3. Continuing session (session_hit), subagent, and ephemeral probe all bypass the gate on capped vm-c1
+  // 3. Continuing session (session_hit) and genuine admin diagnostic probe bypass the gate on capped vm-c1,
+  //    while a new session_id carrying parentSessionId: sess1 MUST spill off capped vm-c1 (not bypass cap)!
   const cont = await runtime.acquireNode({ ...baseReq, sessionId: sess1 })
   assert.equal(cont.selected_node.node_key, 'claude_vm:vm-c1')
   assert.equal(cont.explain?.affinity?.why, 'session_hit')
   await runtime.commitLease(cont.lease_id)
   await runtime.releaseLease(cont.lease_id, 'ok')
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'continuing session must not increment daily count')
-
-  const sub = await runtime.acquireNode({
-    ...baseReq,
-    sessionId: '550e8400-e29b-41d4-a716-446655440102',
-    parentSessionId: sess1,
-  })
-  assert.equal(sub.selected_node.node_key, 'claude_vm:vm-c1')
-  await runtime.commitLease(sub.lease_id)
-  await runtime.releaseLease(sub.lease_id, 'ok')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'subagent must not increment daily count')
 
   const probe = await runtime.acquireNode({
     ...baseReq,
@@ -1691,7 +1682,7 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   })
   assert.equal(probe.selected_node.node_key, 'claude_vm:vm-c1')
   await runtime.releaseLease(probe.lease_id, 'ok')
-  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'probe/admin-pin must not increment daily count')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1, 'admin diagnostic probe must not increment daily count')
 
   // 4. Race-guard: even if Rust telemetry is briefly stale (new_sessions_blocked=false on vm-c1),
   //    acquireNode aborts the capped vm-c1 lease and retries cleanly onto vm-c2!
@@ -1704,22 +1695,54 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
   assert.equal(dailySessionGate.statusForVm(fx.vms[1]).blocked, true)
 
-  // 5. All Claude VMs capped -> standalone ephemeral probe STILL succeeds without admin pin or parent sticky,
-  //    while forged parentSessionId and brand-new sessions are rejected with 429 daily_session_limit!
+  // 5. All Claude VMs capped (1/1 each):
+  //    - M1: caller-supplied parentSessionId pointing to LIVE turn-1 session (sess1) + new sessionId -> 429 daily_session_limit!
+  //    - M2: short prompt (`isEphemeralProbe: true`, e.g. "Explain TCP" max_tokens:4096) with or without parentSessionId -> 429 daily_session_limit!
+  //    - Forged parentSessionId and normal new sessions -> 429 daily_session_limit!
+  //    - Genuine admin diagnostic (isAdminDiagnostic: true + pinNodeKey) still works.
   await runtime.pushTelemetryNow()
 
-  // Standalone ephemeral probe (NO pinNodeKey, NO isAdminDiagnostic, NO parentSessionId)
-  const standaloneProbe = await runtime.acquireNode({
-    ...baseReq,
-    sessionId: '550e8400-e29b-41d4-a716-446655440199',
-    isEphemeralProbe: true,
-  })
-  assert.ok(standaloneProbe.selected_node?.node_key?.startsWith('claude_vm:'))
-  await runtime.releaseLease(standaloneProbe.lease_id, 'ok')
+  // M1 attack: brand-new session_ids with x-kin-parent-session pointing to live sess1 MUST all be rejected 429!
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(
+      () =>
+        runtime.acquireNode({
+          ...baseReq,
+          sessionId: `550e8400-e29b-41d4-a716-44665544018${i}`,
+          parentSessionId: sess1,
+        }),
+      (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+      'caller-supplied parentSessionId pointing to live turn-1 session must not bypass daily limit',
+    )
+  }
+
+  // M2 attack: short prompt (`{messages:[{role:'user',content:'Explain TCP'}], max_tokens:4096}` -> isEphemeralProbe: true)
+  // MUST be rejected with 429 daily_session_limit (both standalone and paired with live parentSessionId)!
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        ...baseReq,
+        sessionId: '550e8400-e29b-41d4-a716-446655440199',
+        isEphemeralProbe: true,
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+    'short prompt (isEphemeralProbe: true) must be rejected with 429 daily_session_limit when all VMs are capped',
+  )
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        ...baseReq,
+        sessionId: '550e8400-e29b-41d4-a716-446655440197',
+        isEphemeralProbe: true,
+        parentSessionId: sess1,
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+    'short prompt with live parentSessionId must also be rejected with 429 daily_session_limit when all VMs are capped',
+  )
   assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
   assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
 
-  // Forged parentSessionId (no active parent sticky session) MUST NOT bypass daily limit (Cursor HIGH)
+  // Forged parentSessionId (no active parent sticky session) MUST NOT bypass daily limit
   await assert.rejects(
     () =>
       runtime.acquireNode({
@@ -1767,6 +1790,143 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   assert.equal(cappedRes.body?.error?.code, 'daily_session_limit')
   assert.ok(Number(cappedRes.retryAfterSec) >= 1)
   assert.equal(JSON.stringify(cappedRes.body).includes('explain'), false)
+
+  // 6. When cap has room (raise cap to 2), a new session with parentSessionId: sess1 MUST count against vm-c1's ledger!
+  dailySessionGate.reloadConfig({
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 2, pro: 2, max_5x: 2, max_20x: 2, team: 2, enterprise: 2 },
+  })
+  await runtime.pushTelemetryNow()
+  const subCounted = await runtime.acquireNode({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440102',
+    parentSessionId: sess1,
+  })
+  assert.equal(subCounted.selected_node.node_key, 'claude_vm:vm-c1')
+  await runtime.commitLease(subCounted.lease_id)
+  await runtime.releaseLease(subCounted.lease_id, 'ok')
+  assert.equal(
+    dailySessionGate.statusForVm(fx.vms[0]).used,
+    2,
+    'new session_id carrying live parentSessionId must count against the daily ledger when cap has room',
+  )
+})
+
+test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_session_gate_unavailable and auto-recovers once DB returns', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-dsg-m4-')
+  const fx = makeFixtureState(tmp)
+  let dbDown = true
+  const committedRows = []
+  const fakePgPool = {
+    async query(sql, params = []) {
+      const q = String(sql)
+      if (q.includes('FROM vm_daily_session_creations')) {
+        if (dbDown) throw new Error('pg_hydrate_conn_refused')
+        return { rows: committedRows }
+      }
+      if (q.includes('INSERT INTO vm_daily_session_creations')) {
+        committedRows.push({
+          platform: params[0],
+          account_key: params[1],
+          day_key: params[2],
+          session_id: params[3],
+          vm_id: params[4],
+          created_at: params[5],
+        })
+        return { rowCount: 1, rows: [] }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  let runtime = null
+  const gateConfig = {
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 2, pro: 2, max_5x: 2, max_20x: 2, team: 2, enterprise: 2 },
+  }
+  const dailySessionGate = createDailySessionGate({
+    config: gateConfig,
+    pgPool: fakePgPool,
+    hydrateRetryBackoffMs: [30, 30, 50],
+    onError: () => {},
+    onHydrated: () => {
+      void runtime?.pushTelemetryNow?.().catch(() => {})
+    },
+  })
+  runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ quota: { daily_session_gate: gateConfig } }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    dailySessionGate,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'dsg-m4.sock'),
+      tokenPath: path.join(tmp, 'dsg-m4.token'),
+      capFile: path.join(tmp, 'dsg-m4.cap.json'),
+    },
+  })
+  t.after(async () => {
+    dailySessionGate.close()
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await assert.rejects(() => dailySessionGate.hydrateAsync(), /pg_hydrate_conn_refused/)
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  const baseReq = {
+    originPoolId: fx.poolAnth.id,
+    apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+    apiKeyKind: 'managed',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+  }
+
+  // While degraded from hydration failure, acquireNode and explainDispatch MUST return 503 daily_session_gate_unavailable
+  // with short retryAfterSec=5 (NOT 429 daily_session_limit with midnight Retry-After)!
+  const expDegraded = await runtime.explainDispatch({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440501',
+  })
+  assert.equal(expDegraded.ok, false)
+  assert.equal(expDegraded.error_code, 'daily_session_gate_unavailable')
+  assert.equal(expDegraded.retry_after_sec, 5)
+
+  await assert.rejects(
+    () => runtime.acquireNode({ ...baseReq, sessionId: '550e8400-e29b-41d4-a716-446655440502' }),
+    (err) =>
+      err instanceof SchedulerApiError &&
+      err.status === 503 &&
+      err.code === 'daily_session_gate_unavailable' &&
+      err.retryAfterSec === 5,
+  )
+
+  // DB recovers -> automatic re-hydration clears degraded/blocked & onHydrated pushes telemetry -> new session succeeds!
+  dbDown = false
+  const deadline = Date.now() + 3_000
+  while (dailySessionGate.hydrationError && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.equal(dailySessionGate.hydrationError, null)
+  // Give the async onHydrated -> pushTelemetryNow a brief tick to reach Rust
+  await new Promise((r) => setTimeout(r, 80))
+
+  const acqRecovered = await runtime.acquireNode({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440503',
+  })
+  assert.ok(acqRecovered.selected_node.node_key.startsWith('claude_vm:'))
+  await runtime.commitLease(acqRecovered.lease_id)
+  await runtime.releaseLease(acqRecovered.lease_id, 'ok')
 })
 
 test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit release has zero leak & shared-account sibling telemetry pushes together', async (t) => {
