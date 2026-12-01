@@ -233,23 +233,16 @@ export function VmSchedulingBlock({
             </span>
             <span className='tabular-nums'>
               {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
-              {vm.seats_grace ? ` · 交接 ${vm.seats_grace}` : ''}
               {queued ? (
                 <span className='text-[color:var(--status-warn)]'>
                   {' '}
                   · 排队 {queued}
-                  {vm.conc_waiting ? `（等并发 ${vm.conc_waiting}）` : ''}
                 </span>
               ) : null}
             </span>
           </div>
           {vm.gemini && vm.seats_used == null ? null : (
-            <SeatCells
-              used={seatsUsed}
-              grace={Number(vm.seats_grace) || 0}
-              max={seatsMax}
-              size='sm'
-            />
+            <SeatCells used={seatsUsed} max={seatsMax} size='sm' />
           )}
           <SeatSessionList sessions={vm.seat_sessions} />
         </div>
@@ -602,7 +595,6 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   />
                   <SeatCells
                     used={Number(vm.seats_used) || 0}
-                    grace={Number(vm.seats_grace) || 0}
                     max={draft.seats.value}
                   />
                 </KnobRow>

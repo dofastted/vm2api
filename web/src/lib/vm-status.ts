@@ -266,16 +266,13 @@ export function vmCooldown(
   }
 }
 
-/** Claude 席位悬浮说明：`seats_grace` 只在重启交接的短窗口里出现。 */
+/** Claude / Gemini 席位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（账号并发上限）；不含外部直连 worker 请求，不等于物理执行位或排队数`
   const used = Number(vm.seats_used) || 0
-  const held = Number(vm.seats_grace) || 0
   const queued = Number(vm.queue_depth) || 0
-  const conc = Number(vm.conc_waiting) || 0
   const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
-  if (held) parts.push(`交接 ${held}`)
   const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
   if (sessions.length) {
     const labels = sessions
@@ -298,7 +295,7 @@ export function seatTitle(vm: Vm): string {
       })
     parts.push(labels.join(' · '))
   }
-  if (queued) parts.push(`排队 ${queued}${conc ? `（等并发 ${conc}）` : ''}`)
+  if (queued) parts.push(`排队 ${queued}`)
   return parts.join(' · ')
 }
 

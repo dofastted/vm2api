@@ -1156,6 +1156,22 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     assert.equal(m.failoverable, false, valCode)
   }
 
+  // `prompt_part_too_long` keeps its byte bounds as `details` (nested protocol envelope), but only for that code
+  // and only for a safe-integer pair; a nested `error.limit/actual` must not leak onto other validation codes.
+  const bounded = mapCragWorkerError(400, {
+    error: { code: 'prompt_part_too_long', message: 'too long', limit: 190000, actual: 196215 },
+  })
+  assert.deepEqual(bounded.details, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 })
+  assert.equal(bounded.workerCode, 'prompt_part_too_long')
+  for (const [code, extra] of [
+    ['invalid_messages', { limit: 190000, actual: 196215 }],
+    ['prompt_part_too_long', { limit: 190000 }],
+    ['prompt_part_too_long', { limit: 190000, actual: Number.MAX_SAFE_INTEGER + 2 }],
+  ]) {
+    const m = mapCragWorkerError(400, { code, message: 'bad', ...extra })
+    assert.equal(m.details, undefined, `${code} ${JSON.stringify(extra)}`)
+  }
+
   // Generic unmapped 400 / 413 / 422 must map to gemini_invalid_request, NEVER gemini_inference_failed
   const unk400 = mapCragWorkerError(400, { code: 'future_unmapped_400', message: 'unknown 400' })
   assert.equal(unk400.code, 'gemini_invalid_request')
@@ -1755,4 +1771,112 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   const resSyncAdmin = await call({ apiKeyKind: 'master', text: 'admin sync check', reqHeaders: adminDiagHeaders })
   assert.equal(resSyncAdmin.status, 503)
   assert.equal(resSyncAdmin.body.error.code, 'gemini_subscription_sync_pending')
+})
+
+test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and never reads/writes JS unitCircuit', async () => {
+  const unitCircuitCalls = []
+  const unitCircuitSpy = {
+    view: (...a) => unitCircuitCalls.push(['view', ...a]) && null,
+    reset: (...a) => unitCircuitCalls.push(['reset', ...a]),
+    recordSuccess: (...a) => unitCircuitCalls.push(['recordSuccess', ...a]),
+    recordFailure: (...a) => unitCircuitCalls.push(['recordFailure', ...a]),
+    releaseProbe: (...a) => unitCircuitCalls.push(['releaseProbe', ...a]),
+  }
+
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const dispatchCalls = []
+  const switchCalls = []
+  const unrestCalls = []
+  let acquireCount = 0
+  let scheduler = null
+
+  const runtime = {
+    invalidateGeminiEnvsCache() {},
+    async pushTelemetryNow() {},
+    enqueueTelemetry() {},
+    liveNodeState(nodeKey) {
+      if (nodeKey === 'gemini_env:env-a') {
+        return {
+          node_key: nodeKey,
+          in_cooldown: true,
+          cooldown_reason: 'quota',
+          cooldown_until_ms: 99_999_999_999_999,
+          cooldown_left_ms: 15_000,
+          probe_in_flight: false,
+        }
+      }
+      return null
+    },
+    async unrestNode(nodeKey) {
+      unrestCalls.push(nodeKey)
+      return { ok: true }
+    },
+    async acquireNode(params) {
+      acquireCount += 1
+      const id = (params.excludeNodes || []).includes('gemini_env:env-a') ? 'env-b' : 'env-a'
+      if (acquireCount === 1 && id === 'env-a') {
+        // Flip env-a quota to exhausted right after acquire returns (before dispatch).
+        scheduler.syncAccountQuotaState('env-a', {
+          ...envs[0],
+          state: 'ok',
+          eligibility: null,
+          quotas: [{ model: 'gemini-4-neon-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00.000Z' }],
+        })
+      }
+      return {
+        lease_id: `gem-race-${acquireCount}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: `gemini_env:${id}` },
+        explain: { affinity: { why: 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      switchCalls.push(body)
+      return {
+        lease_id: 'gem-race-switch-1',
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: 'env-b', node_key: 'gemini_env:env-b' },
+        explain: { affinity: { why: 'failover' } },
+      }
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+
+  scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: { unitCircuit: unitCircuitSpy },
+    stickyRouter: makeMemoryStickyRouter(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      dispatchCalls.push(payload.id)
+      return okSse(`ok-from-${payload.id}`)
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // Rust liveNodeState drives environmentRestriction, and clearRestriction drives unrestNode with 0 unitCircuit calls.
+  const restricted = scheduler.environmentRestriction('env-a', 1_000)
+  assert.equal(restricted.restriction?.reason, 'quota')
+  assert.equal(restricted.circuit, null)
+  scheduler.clearRestriction('env-a')
+  assert.deepEqual(unrestCalls, ['gemini_env:env-a'])
+
+  const result = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hello after quota race',
+  })
+  assert.equal(result.account_id, 'env-b')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(switchCalls[0].failure?.http_status, 429)
+  assert.equal(switchCalls[0].failure?.error_class, 'quota_exhausted')
+  assert.deepEqual(dispatchCalls, ['env-b'])
+  assert.deepEqual(unitCircuitCalls, [])
 })

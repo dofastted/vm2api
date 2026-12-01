@@ -623,11 +623,6 @@ export function evaluateSlotView(input = {}) {
   return evaluateAccount(input)
 }
 
-/** @deprecated use evaluateAccount */
-export function availabilityFromQuotaRefresh(input = {}) {
-  return evaluateAccount(input)
-}
-
 export function credStatusFromAvailability(av = {}) {
   const key = av.key || 'none'
   const tone =

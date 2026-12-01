@@ -15,6 +15,7 @@ import { applyMigrations } from '../../src/lib/db/database.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import {
@@ -266,6 +267,8 @@ function fixture({
   inferenceEvidence,
   onDispatch,
   responseHeaders = {},
+  responseStatus = 200,
+  directOutcome,
   responseFactory = () => Readable.from(frames),
   streamSilenceGraceMs,
   thinkingCommitGraceMs,
@@ -280,7 +283,7 @@ function fixture({
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
     const response = Object.assign(responseFactory(calls), {
-      statusCode: 200,
+      statusCode: responseStatus,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
     responses.push(response)
@@ -298,6 +301,7 @@ function fixture({
           }),
           openDirectStream: async (_target, opts) => {
             directCalls.push(opts)
+            if (directOutcome) return directOutcome()
             return { ok: true, res: openStream() }
           },
           cancelDirectTurn: async () => {
@@ -3355,5 +3359,82 @@ test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate co
   } finally {
     if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
     else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('worker prompt_part_too_long envelope keeps its byte bounds through the scheduler error mapping (#2436)', async () => {
+  // Raw CRAGGemini `error_json` shape: string `error`, top-level `code`, `limit` and `actual`.
+  const envelope = {
+    error: 'cold-reseed ACP prompt length (196215 bytes) exceeds safe single-part limit (190000 bytes)',
+    code: 'prompt_part_too_long',
+    source: 'worker',
+    retryable: false,
+    failoverable: false,
+    limit: 190000,
+    actual: 196215,
+  }
+  for (const [name, body, expectDetails, native] of [
+    ['complete bounds', envelope, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 }, false],
+    ['missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, false],
+    ['non-integer bounds', { ...envelope, limit: 190000.5, actual: '196215' }, undefined, false],
+    // Native direct client: the error object is mapCragWorkerError()'s own return value.
+    [
+      'native direct complete bounds',
+      envelope,
+      { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 },
+      true,
+    ],
+    ['native direct missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, true],
+  ]) {
+    const f = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        wantStream: false,
+      }),
+      (err) => {
+        assert.equal(err.status, 400, name)
+        assert.equal(err.code, 'gemini_invalid_request', name)
+        assert.equal(err.workerCode, 'prompt_part_too_long', name)
+        assert.deepEqual(err.details, expectDetails, name)
+        return true
+      },
+      name,
+    )
+    // Same worker envelope through the real public handler: only complete bounds on a streaming
+    // Responses request become a `response.failed` terminal; anything else keeps the HTTP 400.
+    const g = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    const out = await g.call({ model, input: 'hello', stream: true })
+    if (expectDetails) {
+      assert.equal(out.status, 200, name)
+      assert.equal(out.text.trim().split('\n\n').length, 1, name)
+      const [event, data] = out.text.trim().split('\n')
+      assert.equal(event, 'event: response.failed', name)
+      const failed = JSON.parse(data.slice('data: '.length)).response
+      assert.equal(failed.status, 'failed', name)
+      assert.deepEqual(failed.output, [], name)
+      assert.equal(failed.error.code, 'context_length_exceeded', name)
+      assert.equal(failed.error.limit, 190000, name)
+      assert.equal(failed.error.actual, 196215, name)
+      assert.doesNotMatch(out.text, /response\.completed|\[DONE\]/, name)
+    } else {
+      assert.equal(out.status, 400, name)
+      assert.equal(JSON.parse(out.text).error.code, 'gemini_invalid_request', name)
+    }
   }
 })

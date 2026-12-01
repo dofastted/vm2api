@@ -72,6 +72,7 @@ import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { isMultipartFormData, normalizeImageEditBody } from './image-edit-multipart.mjs'
 import { readRawBody } from '../http/respond.mjs'
@@ -397,6 +398,13 @@ export function prepareInboundProtocolContext({
   return { ctx, inboundIdentity, legacyInboundIdentity }
 }
 
+export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities = []) {
+  const toggle = routing?.compatibility?.cli_node_preserve_zero_role_system
+  if (toggle === false) return false
+  if (toggle === true) return true
+  return Array.isArray(capabilities) && capabilities.includes('zero_role_system_passthrough_v1')
+}
+
 export function createHandleProtocol(deps) {
   const issuedTools = createIssuedToolReplay()
   const json = (...args) => deps.json(...args)
@@ -461,7 +469,13 @@ export function createHandleProtocol(deps) {
   const stickyRouter = deps.stickyRouter
   const getBatchGroups = () =>
     (deps.batchGroups ||= new BatchGroups({
-      onExpire: (memberKey) => stickyRouter?.unbind?.(scopeStickyKey(memberKey, 'anthropic')),
+      onExpire: (memberKey) =>
+        void getSchedulerRuntime()
+          ?.deleteSticky?.({
+            scope_kind: 'session',
+            session_id: scopeStickyKey(memberKey, 'anthropic'),
+          })
+          ?.catch?.(() => {}),
     }))
   const accountQuota = deps.accountQuota
   const apiKeyStore = deps.apiKeyStore
@@ -1599,9 +1613,7 @@ export function createHandleProtocol(deps) {
           ...gateArgs,
           body: inbound,
           poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-          zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-            nodeProvider: 'google',
-          }),
+          zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
           channel: 'gemini',
           enforceHardAndJev: true,
           backend: 'oauth',
@@ -1646,7 +1658,7 @@ export function createHandleProtocol(deps) {
           hasPinnedEndpoints
         ) {
           preferGeminiApiChannel = true
-        } else if (apiScheduler?.pick) {
+        } else if (typeof apiScheduler?.matchEndpoints === 'function') {
           const gemScope = {
             ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
             allowedEnvIds:
@@ -1667,8 +1679,7 @@ export function createHandleProtocol(deps) {
             }
           }
           if (!hasOwnedGeminiEnv) {
-            const probe = (apiScheduler.matchEndpoints || apiScheduler.pick).call(
-              apiScheduler,
+            const probe = apiScheduler.matchEndpoints(
               inbound?.model,
               Date.now(),
               apiScheduleScope(req, 'all', apiKeyStore?.users),
@@ -1716,9 +1727,7 @@ export function createHandleProtocol(deps) {
               ...gateArgs,
               body: inbound,
               poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-              zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-                nodeProvider: 'google',
-              }),
+              zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
               channel: 'gemini',
               enforceHardAndJev: true,
               backend: 'oauth',
@@ -2051,9 +2060,11 @@ export function createHandleProtocol(deps) {
     if (inferenceBackend === 'api') ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
     let apiInbound = inferenceBackend === 'api' ? ctx.body : null
     // Pure read-only metadata lookup BEFORE JEV (zero slot reservation prior to JEV).
-    let apiPicked = apiScope
-      ? (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), apiScope)
-      : null
+    const lookupApiEndpoints = (model, scope) =>
+      typeof apiScheduler?.matchEndpoints === 'function'
+        ? apiScheduler.matchEndpoints(model, Date.now(), scope)
+        : { ok: false, code: 'scheduler_unavailable', message: 'API scheduler lookup unavailable' }
+    let apiPicked = apiScope ? lookupApiEndpoints(ctx.body?.model, apiScope) : null
     if (
       apiPicked &&
       !apiPicked.ok &&
@@ -2063,7 +2074,7 @@ export function createHandleProtocol(deps) {
       !apiScope.endpointId
     ) {
       // Allow Stage 4 fallback_pool_id endpoints owned by the same scope when originPool keys are cooling down.
-      apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), {
+      apiPicked = lookupApiEndpoints(ctx.body?.model, {
         ...apiScope,
         allowedEndpointIds: null,
       })
@@ -2228,10 +2239,24 @@ export function createHandleProtocol(deps) {
         : platform.platform === 'openai'
           ? 'openai'
           : 'anthropic'
-    const poolIsZeroInject = isPoolZeroInjectMode(effectivePool, getRouting() || {}, {
+    const routingForGate = getRouting() || {}
+    const isInternalGateCall = Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))
+    const gatePromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routingForGate, {
       nodeProvider: platform.platform,
-      isInternalCall: Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)),
+      isInternalCall: isInternalGateCall,
     })
+    const gateOfficialPassthrough =
+      officialCcVerdict.allowPassthrough === true &&
+      officialFamilyBodyPassthrough(officialTraffic, routingForGate) &&
+      !(gatePromptPolicy.applies && gatePromptPolicy.mode !== 'official')
+    const poolIsZeroInject =
+      gateChannel === 'gemini'
+        ? !isInternalGateCall &&
+          inferenceBackend !== 'api' &&
+          resolveCragGeminiPromptPolicy(routingForGate).preset === 'zero'
+        : gateOfficialPassthrough
+          ? false
+          : gatePromptPolicy.isZeroInject === true
     if (
       preReviewEnabled &&
       (await applyProtocolIntercept({
@@ -2409,7 +2434,7 @@ export function createHandleProtocol(deps) {
           return unavailable()
         }
         apiInbound = ctx.body
-        apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body.model, Date.now(), {
+        apiPicked = lookupApiEndpoints(ctx.body.model, {
           groupType: platform.platform,
           endpointId: route.kind === 'endpoint' ? route.target : apiScope.endpointId,
           ownerScope: apiScope.ownerScope,
@@ -2829,46 +2854,19 @@ export function createHandleProtocol(deps) {
       : summarySession
         ? `seat:sess:${summarySession}`
         : resolveSeatIdentity({ inbound, body: ctx.body, headers: req.headers, clientIp: clientIp(req) }).key
-    // Prewarm Redis sticky keys in parallel before sync resolution when Redis is connected.
-    if (stickyRouter?.prewarmKeys && getCacheRuntime()?.client?.hasRedis) {
-      const prewarmList = []
-      if (!summarySession) {
-        const canonicalSess = stickyRouter.canonicalSessionKey?.(inboundIdentity.sessionId)
-        if (canonicalSess) prewarmList.push(canonicalSess)
-        for (const k of stickyRouter.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || []) {
-          prewarmList.push(k)
-        }
-        for (const k of stickyRouter.collectPoolKeys?.(req, inbound) || []) {
-          prewarmList.push(k)
-        }
-      }
-      if (stickyDeviceId) {
-        const dk = stickyRouter.canonicalDeviceKey?.(stickyDeviceId)
-        if (dk) prewarmList.push(dk)
-      }
-      const pSess = explicitParentSessionId(inbound, req.headers) || callerSession
-      if (pSess) {
-        const fk = stickyRouter.canonicalFamilyKey?.(pSess)
-        if (fk) prewarmList.push(fk)
-        const lfk = stickyRouter.familyKey?.(req, pSess, 'anthropic')
-        if (lfk) prewarmList.push(lfk)
-      }
-      if (prewarmList.length) await stickyRouter.prewarmKeys(prewarmList)
-    }
-    // Summary forks retain parent affinity, but must not migrate/bind its
-    // aliases or join its serialization queue while the parent is streaming.
-    const sessionKeys = summarySession
-      ? { stickyKey: null, stickyKeys: [] }
-      : stickyRouter?.sessionPoolKeys
-        ? stickyRouter.sessionPoolKeys(req, inbound, {
-            sessionId: inboundIdentity.sessionId,
-            deviceId: stickyDeviceId,
-            migrate: !isProbe,
-          })
-        : {
-            stickyKey: stickyRouter?.extractPoolKey?.(req, inbound, { platform: 'anthropic' }) || null,
-            stickyKeys: stickyRouter?.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || [],
-          }
+    // Summary forks retain parent affinity without sharing or joining the parent session queue.
+    const stickyEnabled = stickyRouter?.config?.enabled !== false
+    const canonicalSession =
+      !summarySession && stickyEnabled ? stickyRouter?.canonicalSessionKey?.(inboundIdentity.sessionId) || null : null
+    const sessionKeys =
+      summarySession || !stickyEnabled
+        ? { stickyKey: null, stickyKeys: [] }
+        : canonicalSession
+          ? { stickyKey: canonicalSession, stickyKeys: [canonicalSession] }
+          : {
+              stickyKey: stickyRouter?.extractPoolKey?.(req, inbound, { platform: 'anthropic' }) || null,
+              stickyKeys: stickyRouter?.collectPoolKeys?.(req, inbound, { platform: 'anthropic' }) || [],
+            }
     // Sessionless batch traffic: stick (key, workload) to a small elastic group
     // of accounts instead of fanning out over the pool. See pool/batch-group.mjs.
     let batchPick = null
@@ -2906,21 +2904,15 @@ export function createHandleProtocol(deps) {
     const familySession = parentSession || callerSession
     const familyTrusted =
       !!parentSession || (!!inboundIdentity.sessionId && familySession === inboundIdentity.sessionId)
-    const familyKey = !familySession
-      ? null
-      : stickyRouter?.familyPoolKey
-        ? stickyRouter.familyPoolKey(req, familySession, { trusted: familyTrusted })
-        : stickyRouter?.familyKey?.(req, familySession, 'anthropic') || null
-    const familyVmId = familyKey ? stickyRouter?.resolve?.(familyKey)?.vmId || null : null
-    const stickyBound =
-      stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
+    const familyKey =
+      !familySession || !stickyEnabled
+        ? null
+        : (familyTrusted ? stickyRouter?.canonicalFamilyKey?.(familySession) : null) ||
+          stickyRouter?.familyKey?.(req, familySession, 'anthropic') ||
+          null
+    const familyVmId = null
     const outboundSessionId = resolveOutboundSessionId(executionSession, {
       ...sessionContext,
-      accountId: stickyBound?.accountId || '',
-      boundSessionId: stickyBound?.sessionId || '',
-      boundAccountId: stickyBound?.accountId || '',
-      boundVmId: stickyBound?.vmId || '',
-      vmId: stickyBound?.vmId || '',
       epoch: 'pending',
     })
     let routingForCacheTtl = getRouting()
@@ -3780,21 +3772,16 @@ export function createHandleProtocol(deps) {
             return owned.body
           }
           const attemptStartedAt = extra.attemptStartedAt ?? Date.now()
-          // The runner snapshots after this session's queue turn, before VM prebinding.
-          const attemptBound = extra.stickyBound
-          const keptSession = extra.freshSlot ? '' : attemptBound?.sessionId || ''
-          const keptAccount = extra.freshSlot ? '' : attemptBound?.accountId || ''
-          const keptVm = extra.freshSlot ? '' : attemptBound?.vmId || ''
+          const attemptEpoch =
+            extra.outboundEpoch ||
+            (extra.freshSlot
+              ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
+              : `${selected.stoodIn ? 'standin' : 'vm'}:${selected.vmId || extra.attemptNo || ''}`)
           const attemptSessionId = resolveOutboundSessionId(executionSession, {
             ...sessionContext,
             accountId: selected.accountId,
-            boundSessionId: keptSession,
-            boundAccountId: keptAccount,
-            boundVmId: keptVm,
             vmId: selected.vmId,
-            epoch: extra.freshSlot
-              ? `slot:${selected.slotIndex ?? 'x'}:${attemptStartedAt}`
-              : `${attemptStartedAt}:${selected.vmId || extra.attemptNo || ''}`,
+            epoch: attemptEpoch,
           })
           const identity = loadVmIdentity(selected.exec)
           if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
@@ -3821,10 +3808,7 @@ export function createHandleProtocol(deps) {
             !(extra.repairs || []).every((policy) =>
               ['cache_control_repairable', 'sampling_repairable', 'search_repairable'].includes(policy?.reason),
             )
-          const preserveThinkingBlocks =
-            !thinkingRepaired &&
-            routingNow?.failover?.signature_repair !== true &&
-            (!keptAccount || keptAccount === selected.accountId)
+          const preserveThinkingBlocks = !thinkingRepaired && routingNow?.failover?.signature_repair !== true
           // cli-node receives the cleaned body after this boundary. Keep every
           // thinking block on the first hop and only let a repaired retry strip it.
           const preserveCliHopThinkingBlocks = !thinkingRepaired
@@ -4083,11 +4067,8 @@ export function createHandleProtocol(deps) {
                   officialClient: officialTraffic,
                   sessionId: attemptSessionId,
                   mode: sessionMode,
-                  boundSessionId: keptSession,
-                  boundAccountId: keptAccount,
-                  boundVmId: keptVm,
                   vmId: selected.vmId,
-                  epoch: attemptStartedAt,
+                  epoch: attemptEpoch,
                 })
               }
               if (
@@ -4179,9 +4160,30 @@ export function createHandleProtocol(deps) {
                   entrypoint: entrypointNow,
                 })
               } else {
-                const callerInput = !officialTraffic
-                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
-                  : shallowCopyBody(attemptPersonaIn)
+                const cliZeroInject =
+                  effectiveCliPersona === 'zero' ||
+                  (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'zero_inject')
+                const cliCaps =
+                  preparedHop.ready?.health?.capabilities || selected.exec?.workerStatus?.capabilities || []
+                const preserveZeroRoleSystem = cliZeroInject && shouldPreserveCliNodeZeroRoleSystem(routingNow, cliCaps)
+                let callerInput
+                if (officialTraffic) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                } else if (preserveZeroRoleSystem) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  const hasRoleSystem =
+                    Array.isArray(callerInput.messages) &&
+                    callerInput.messages.some((m) => m?.role === 'system' || m?.role === 'developer')
+                  if (hasRoleSystem) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'preserved' }
+                  }
+                } else {
+                  const rawCopy = shallowCopyBody(attemptPersonaIn)
+                  callerInput = foldThirdPartyRoleSystemMessages(rawCopy)
+                  if (cliZeroInject && callerInput !== rawCopy) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
+                  }
+                }
                 hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(callerInput, effectiveCliPersona), {
                   forceConfigured: true,
                   routingFile: routingConfigPath,
@@ -4236,11 +4238,8 @@ export function createHandleProtocol(deps) {
                 officialClient: officialTraffic,
                 sessionId: attemptSessionId,
                 mode: sessionMode,
-                boundSessionId: keptSession,
-                boundAccountId: keptAccount,
-                boundVmId: keptVm,
                 vmId: selected.vmId,
-                epoch: attemptStartedAt,
+                epoch: attemptEpoch,
               })
             }
             let clientToolNames = {}
@@ -4402,11 +4401,8 @@ export function createHandleProtocol(deps) {
             officialTraffic,
             sessionId: attemptSessionId,
             accountId: selected.accountId,
-            boundSessionId: keptSession,
-            boundAccountId: keptAccount,
-            boundVmId: keptVm,
             vmId: selected.vmId,
-            epoch: attemptStartedAt,
+            epoch: attemptEpoch,
             mode: sessionMode,
             routing: routingNow,
             clientDiscriminator,

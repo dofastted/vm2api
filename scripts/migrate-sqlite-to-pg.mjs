@@ -66,6 +66,7 @@ export const MIGRATION_TABLES = [
   'vms',
   'codex_slot_runtime',
   'vm_daily_session_creations',
+  'vm_daily_session_reservations',
   'thinking_signature_owners',
   'usage_logs',
   'request_log_debug',

@@ -9,7 +9,6 @@ import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { gatewayModelCatalog } from '../../src/lib/protocol/models.mjs'
@@ -130,7 +129,6 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
 }
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))

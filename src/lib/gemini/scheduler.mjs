@@ -66,7 +66,6 @@ import {
   resolveGeminiErrorScope,
   shouldContinue,
   shouldInvalidateGeminiCatalog,
-  shouldTripGeminiCircuit,
 } from './error-policy.mjs'
 import {
   SchedulerApiError,
@@ -298,6 +297,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
         : effectiveErrStatus || FAILURES[errCode][0]
   const err = fail(finalStatus, errCode, errMsg)
   if (mapped.workerCode) err.workerCode = mapped.workerCode
+  if (mapped.details) err.details = mapped.details
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
@@ -3590,20 +3590,25 @@ export function createGeminiScheduler({
 
     environmentRestriction(envId, ts = now()) {
       if (!envId) return { restriction: null, circuit: null }
-      const rawCircuit = poolScheduler?.unitCircuit?.view?.(`gemini:${envId}`, ts) || null
-      const circuit = rawCircuit && rawCircuit.state !== 'closed' ? rawCircuit : null
-      let restriction = null
-      if (circuit?.state === 'open') {
-        restriction = { reason: 'circuit_open', text: '熔断中', until: circuit.open_until ?? null }
-      } else if (circuit?.state === 'half_open') {
-        restriction = { reason: 'circuit_probe', text: '熔断探测', until: null }
+      const live = resolveSchedulerRuntime()?.liveNodeState?.(formatNodeKey('gemini_env', envId), ts) || null
+      if (live?.in_cooldown) {
+        return {
+          restriction: {
+            reason: live.cooldown_reason || 'cooldown',
+            text: live.cooldown_reason === 'quota' ? '额度冷却' : '冷却中',
+            until: live.cooldown_until_ms || null,
+          },
+          circuit: null,
+        }
       }
-      return { restriction, circuit }
+      if (live?.probe_in_flight) {
+        return { restriction: { reason: 'probe_in_flight', text: '探测恢复中', until: null }, circuit: null }
+      }
+      return { restriction: null, circuit: null }
     },
 
     clearRestriction(envId) {
       if (!envId) return { cleared: false }
-      poolScheduler?.unitCircuit?.reset?.(`gemini:${envId}`)
       slotPrefs?.clearUnschedulable?.(envId)
       const rt = resolveSchedulerRuntime()
       if (rt?.unrestNode) {
@@ -3624,7 +3629,13 @@ export function createGeminiScheduler({
 
     syncAccountQuotaState(envId, account) {
       if (!envId || !account || typeof account !== 'object') return { clearedModels: 0, clearedGroups: 0 }
+      const projected = projectGeminiQuotaAccount(account)
+      const idx = lastEnvironments.findIndex((env) => env?.id === envId)
+      if (idx >= 0) {
+        lastEnvironments[idx] = { ...lastEnvironments[idx], account: projected }
+      }
       const rt = resolveSchedulerRuntime()
+      rt?.invalidateGeminiEnvsCache?.()
       const healthy = account.state === 'ok' && !account.eligibility
       if (healthy && rt?.unrestNode) {
         void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
@@ -3637,6 +3648,9 @@ export function createGeminiScheduler({
             unschedulable_reason: healthy ? null : String(account.eligibility || account.state || 'quota_restricted'),
           },
         ])
+      }
+      if (rt?.pushTelemetryNow) {
+        void rt.pushTelemetryNow().catch(() => {})
       }
       invalidateCatalogCache()
       return { clearedModels: 0, clearedGroups: 0 }
@@ -4260,6 +4274,53 @@ export function createGeminiScheduler({
           const currentAccount = lastEnvironments.find((env) => env.id === account.id)?.account || account
           const quota = adminPinNodeKey ? { exhausted: false } : evaluateGeminiQuota(currentAccount, resolved, now())
           if (quota.exhausted) {
+            const exhaustedNodeKey = formatNodeKey('gemini_env', account.id)
+            const retryAfterSec = quotaRetryAfter([quota], now()) || 60
+            excludedNodeKeys.add(exhaustedNodeKey)
+            if (excludedNodeKeys.size < dispatchAccounts.length && typeof rt.switchNode === 'function') {
+              const prevLeaseId = activeLeaseId
+              activeLeaseId = null
+              let switched
+              try {
+                switched = await rt.switchNode(
+                  {
+                    releaseLeaseId: prevLeaseId,
+                    failure: {
+                      http_status: 429,
+                      error_class: 'quota_exhausted',
+                      retry_after_sec: retryAfterSec,
+                    },
+                    nextAttempt: {
+                      ...baseAcquireParams,
+                      attemptNo: attempts + 1,
+                      excludeNodes: [...excludedNodeKeys],
+                    },
+                  },
+                  { signal },
+                )
+              } catch (switchErr) {
+                signal?.throwIfAborted()
+                if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
+                  throw attachAttemptMeta(known(switchErr))
+                }
+                const exhausted = fail(
+                  429,
+                  'gemini_quota_exhausted',
+                  'The selected account quota was exhausted before dispatch.',
+                )
+                exhausted.retryAfter = retryAfterSec
+                exhausted.upstreamReason = 'quota_exhausted'
+                exhausted.explain = switchErr?.explain || {
+                  reason: 'quota_exhausted',
+                  excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
+                }
+                throw attachAttemptMeta(exhausted)
+              }
+              activeLeaseId = switched.lease_id
+              activeEnvId = String(switched.selected_node?.node_id || '')
+              activeExplain = switched.explain || null
+              continue
+            }
             await releaseActiveLeaseNow({ outcome: 'aborted' })
             const exhausted = fail(
               429,
@@ -4270,7 +4331,7 @@ export function createGeminiScheduler({
             exhausted.upstreamReason = 'quota_exhausted'
             exhausted.explain = {
               reason: 'quota_exhausted',
-              excluded: [{ node_key: formatNodeKey('gemini_env', account.id), reason: 'quota_exhausted' }],
+              excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
             }
             throw attachAttemptMeta(exhausted)
           }
@@ -4928,7 +4989,6 @@ export function createGeminiScheduler({
               resolvedSessionId,
             )
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
-            poolScheduler?.unitCircuit?.recordSuccess?.(accountKey)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
             // Commit and release lease in Rust `kin-scheduler`.
@@ -5117,7 +5177,6 @@ export function createGeminiScheduler({
                 action: 'stop',
                 latency_ms: attemptLatencyMs,
               })
-              poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
               await releaseActiveLeaseNow({ outcome: 'aborted' })
               throw attachAttemptMeta(failure)
             }
@@ -5133,15 +5192,6 @@ export function createGeminiScheduler({
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)
-
-            // Inherit Anthropic circuit policy: never park an account into persistent
-            // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
-            // Admin diagnostic pins never trip the pool circuit.
-            if (!shouldTripGeminiCircuit(failure, classifiedPolicy, { adminPinNodeKey, attemptUpstreamStatus })) {
-              poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
-            } else {
-              poolScheduler?.unitCircuit?.recordFailure?.(accountKey)
-            }
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()

@@ -60,8 +60,8 @@ const MODE_CARDS: Array<{
   },
   {
     mode: 'zero_inject',
-    title: '0 注入',
-    subtitle: 'zero_inject · 剥离官方提示词',
+    title: '0注入',
+    subtitle: 'zero_inject · 不注入系统块，原样透传业务 system',
     detail:
       '剥离全部内置系统提示词与官方身份块，将官方 CLI 身份写入计费头 prompt_version，原样保留调用方业务 system。',
     highlight: 'zero',

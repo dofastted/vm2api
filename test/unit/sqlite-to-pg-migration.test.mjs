@@ -178,7 +178,7 @@ test('#1845: SQLite 069 and PostgreSQL 006 migrations add identical usage_logs a
     }
 
     const pgDailySql = fs.readFileSync(
-      path.join(root, 'src/lib/db/pg/pg-migrations/014_vm_daily_session_creations.sql'),
+      path.join(root, 'src/lib/db/pg/pg-migrations/015_vm_daily_session_creations.sql'),
       'utf8',
     )
     for (const col of ['platform', 'account_key', 'day_key', 'session_id', 'vm_id', 'created_at']) {

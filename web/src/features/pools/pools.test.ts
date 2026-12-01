@@ -214,7 +214,7 @@ describe('v4 locked defaults & provider prompt lock', () => {
       )
     )
     expect(anthropicOverrideHtml).toContain('官方提示词')
-    expect(anthropicOverrideHtml).toContain('0 注入')
+    expect(anthropicOverrideHtml).toContain('0注入')
     expect(anthropicOverrideHtml).toContain('客户端自带 system 合并策略')
 
     const anthropicAppendHtml = renderToStaticMarkup(
@@ -480,6 +480,11 @@ describe('Explain result formatting', () => {
       '暂停接新会话'
     )
     expect(formatExcludedReason('daily_session_limit')).toBe('今日新会话上限')
+
+    const customSummary = formatExplainSummary({
+      prompt_policy: { mode: 'custom', applies: true },
+    })
+    expect(customSummary.promptLabel).toBe('自定义模板（全局）')
   })
 })
 

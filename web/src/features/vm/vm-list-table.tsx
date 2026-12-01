@@ -54,7 +54,9 @@ import {
 import { formatSlotEmail, slotRawEmail } from '@/lib/vm-kind'
 import {
   claudeTier,
+  localProxyOptsFromProxy,
   poolStatus,
+  proxyNamedLabel,
   scheduleStateLabel,
   seatTitle,
   type ScheduleStateLabel,
@@ -107,7 +109,6 @@ export const FIRST_COL_MAX_WIDTH = 960
 export const FIRST_COL_STEP = 16
 export const FIRST_COL_DEFAULT_MIN = 240
 
-/** 除首列与勾选列外所有列最小宽度之和（34 + 250 + 190 + 104×3 + 尾部九列默认和）。 */
 const SELECTION_COL_WIDTH = 34
 
 /**
@@ -132,22 +133,26 @@ export const DATA_COL_KEYS: readonly string[] = [
   'total',
   '__ops__',
 ]
-/** 与 DATA_COL_KEYS 逐位对应的默认轨道宽；今日请求数/执行位在途放宽到装得下五字表头。 */
+/** 与 DATA_COL_KEYS 逐位对应的默认轨道宽；按内容定宽（minmax(min,auto)），拖拽后切固定像素宽。 */
 export const DATA_COL_DEFAULTS: readonly string[] = [
-  '76px',
-  '80px',
-  '40px',
-  '40px',
-  '80px',
-  '60px',
-  '62px',
-  '64px',
+  'minmax(76px,auto)',
+  'minmax(80px,auto)',
+  'minmax(40px,auto)',
+  'minmax(40px,auto)',
+  'minmax(80px,auto)',
+  'minmax(60px,auto)',
+  'minmax(62px,auto)',
+  'minmax(64px,auto)',
   '56px',
 ]
 
+function trackMinPx(track: string): number {
+  return Number(/(\d+)px/.exec(track)?.[1] ?? 0)
+}
+
 export function clampDataColWidth(width: number): number {
   if (!Number.isFinite(width)) {
-    return Number(/^(\d+)px$/.exec(DATA_COL_DEFAULTS[0])?.[1] ?? 76)
+    return trackMinPx(DATA_COL_DEFAULTS[0]) || 76
   }
   return Math.min(
     DATA_COL_MAX_WIDTH,
@@ -285,28 +290,54 @@ export function nextFirstColWidthForKey(
 /**
  * 共享网格轨道：默认首列 `minmax(240px,max-content)` 完整展示信息，
  * 用户拖拽/键盘微调后切为固定像素宽；通过 subgrid 保证表头与所有行严格对齐。
+ *
+ * - 「次要信息常显」时（`accountCol = true`），账号和出口单独成列（`ACCOUNT_TRACKS`），不再挤在槽位格里。
+ * - 除槽位与用户手动拖拽定宽的列外，其余列按内容定宽（`minmax(min,auto)`），表头不叠字、数据不截断，
+ *   屏幕更宽时多余宽度平均分给未固定的列，不再全堆给 5H / 7D / Fable。
+ * - 第 3 参 `colWidths` 保持与尾部列拖拽（`kin.vm.col-widths`）完全兼容，与首列存储键互不影响。
  */
+const ACCOUNT_TRACKS = [
+  ['minmax(96px,auto)', 96], // 账号
+  ['minmax(96px,auto)', 96], // 出口
+] as const
+const ACCOUNT_COL_MIN = ACCOUNT_TRACKS.reduce((n, [, min]) => n + min, 0)
+
+const MID_TRACKS = [
+  ['minmax(170px,auto)', 170], // 调度 · 优先级
+  ['minmax(190px,auto)', 190], // 健康 · 24h
+  ['minmax(104px,auto)', 104], // 5H
+  ['minmax(104px,auto)', 104], // 7D
+  ['minmax(104px,auto)', 104], // Fable
+] as const
+const MID_COL_MIN = MID_TRACKS.reduce((n, [, min]) => n + min, 0)
+
 export function buildVmTableGridTemplate(
   selection: boolean,
   firstColWidth: number | null,
-  colWidths: Readonly<Record<string, number>> = {}
+  colWidths: Readonly<Record<string, number>> = {},
+  accountCol = false
 ): string {
   const firstTrack =
     firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
   const prefix = selection ? '34px 34px' : '34px'
+  const account = accountCol
+    ? ` ${ACCOUNT_TRACKS.map(([t]) => t).join(' ')}`
+    : ''
+  const mid = MID_TRACKS.map(([t]) => t).join(' ')
   const tail = DATA_COL_KEYS.map((key, i) => {
     const w = colWidths[key]
     return w != null ? `${clampDataColWidth(w)}px` : DATA_COL_DEFAULTS[i]
   })
-  return `${prefix} ${firstTrack} minmax(250px,1.3fr) minmax(190px,0.95fr) repeat(3,minmax(104px,0.55fr)) ${tail.join(' ')}`
+  return `${prefix} ${firstTrack}${account} ${mid} ${tail.join(' ')}`
 }
 
 export function buildVmTableMinWidth(
   selection: boolean,
   firstColWidth: number | null,
-  colWidths: Readonly<Record<string, number>> = {}
+  colWidths: Readonly<Record<string, number>> = {},
+  accountCol = false
 ): number {
   const firstMin =
     firstColWidth == null
@@ -317,16 +348,15 @@ export function buildVmTableMinWidth(
       sum +
       (colWidths[key] != null
         ? clampDataColWidth(colWidths[key])
-        : Number(/^(\d+)px$/.exec(DATA_COL_DEFAULTS[i])?.[1] ?? 0)),
+        : trackMinPx(DATA_COL_DEFAULTS[i])),
     0
   )
   return (
     34 +
     (selection ? SELECTION_COL_WIDTH : 0) +
     firstMin +
-    250 +
-    190 +
-    104 * 3 +
+    (accountCol ? ACCOUNT_COL_MIN : 0) +
+    MID_COL_MIN +
     tailMin
   )
 }
@@ -547,7 +577,7 @@ function SchedCell({ vm }: { vm: Vm }) {
       {reason ? (
         <span
           className={cn(
-            'min-w-0 flex-1 truncate',
+            'max-w-[180px] min-w-0 flex-1 truncate',
             label === '关'
               ? TERT
               : breaker || geminiSummary?.warn
@@ -638,7 +668,11 @@ function QuotaCell({
         </span>
       )
     }
-    return <span className={TERT}>不适用</span>
+    return (
+      <span className={TERT} title='这个档位没有这项额度'>
+        —
+      </span>
+    )
   }
   if (w.note)
     return (
@@ -963,7 +997,16 @@ const COLS: Col[] = [
   },
 ]
 
-function ProdCell({ vm, customWidth }: { vm: Vm; customWidth: boolean }) {
+function ProdCell({
+  vm,
+  customWidth,
+  split = false,
+}: {
+  vm: Vm
+  customWidth: boolean
+  /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
+  split?: boolean
+}) {
   const me = useQuery(meQueryOptions())
   const actions = useVmActions()
   const isAfoMode =
@@ -1133,8 +1176,6 @@ function ProdCell({ vm, customWidth }: { vm: Vm; customWidth: boolean }) {
   const tier = claudeTier(vm)
   const plan = tier.label
   const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
-  const registration = credentialRegistrationOf(vm)
-  const node = vm.node_name || vm.node_id || 'local'
   return (
     <>
       <PlatformMark vm={vm} />
@@ -1143,7 +1184,20 @@ function ProdCell({ vm, customWidth }: { vm: Vm; customWidth: boolean }) {
           'font-mono font-semibold',
           customWidth ? 'min-w-0 truncate' : 'shrink-0'
         )}
-        title={vm.name ? `${vm.name} · ${vm.id}` : vm.id}
+        title={
+          split
+            ? vm.name
+              ? `${vm.name} · ${vm.id}`
+              : vm.id
+            : // 不常显时次要信息不再透明占位（会把名字挤截），改为悬停提示 + 右侧悬浮出口芯片。
+              [
+                vm.name ? `${vm.name} · ${vm.id}` : vm.id,
+                slotAccountSummary(vm),
+                slotExitSummary(vm),
+              ]
+                .filter(Boolean)
+                .join('\n')
+        }
       >
         {vm.name || vm.id}
       </span>
@@ -1200,22 +1254,66 @@ function ProdCell({ vm, customWidth }: { vm: Vm; customWidth: boolean }) {
             : undefined
         }
       />
+      {!split ? (
+        <span
+          data-unpinned-exit-overlay
+          className={cn(
+            'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
+            'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
+            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100'
+          )}
+        >
+          <ProxyChip vm={vm} compact />
+        </span>
+      ) : null}
+    </>
+  )
+}
+
+/**
+ * 「次要信息常显」时，账号（邮箱 · 运行方式 · 凭证 · 机器）和出口各占一列，有表头、上下对齐，
+ * 不再挤在槽位格里；内容和原来悬停时出现的一样。不常显时账号与出口摘要放在槽位名的悬停提示里，
+ * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
+ * Gemini 行的这些信息仍在槽位格里（1.5.008 的排法），这两列留空。
+ */
+function slotAccountSummary(vm: Vm): string {
+  const email = slotRawEmail(vm)
+  const registration = credentialRegistrationOf(vm)
+  const node = vm.node_name || vm.node_id || 'local'
+  return [
+    email || '未绑定邮箱',
+    vm.runtime_type === 'kvm' ? 'kvm' : 'vm',
+    registration === 'none' ? '无凭证' : registration,
+    node,
+  ].join(' · ')
+}
+
+function slotExitSummary(vm: Vm): string {
+  const named = proxyNamedLabel(vm.proxy, localProxyOptsFromProxy(vm.proxy))
+  if (!named || named === '—') return ''
+  const lat =
+    vm.proxy?.blocked_reason === 'ipv6_disabled'
+      ? 'IPv6 已关闭'
+      : vm.proxy?.latency_ms != null
+        ? `${vm.proxy.latency_ms}ms`
+        : ''
+  return lat ? `出口 · ${named} · ${lat}` : `出口 · ${named}`
+}
+
+function AccountCell({ vm }: { vm: Vm }) {
+  if (vm.gemini) return null
+  const email = slotRawEmail(vm)
+  const registration = credentialRegistrationOf(vm)
+  const node = vm.node_name || vm.node_id || 'local'
+  return (
+    <>
       <span
-        className={cn(
-          'text-[11.5px] text-muted-foreground',
-          customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0',
-          SEC
-        )}
+        className='shrink-0 text-[11.5px] text-muted-foreground'
         title={email}
       >
         {email ? formatSlotEmail(email) : '未绑定邮箱'}
       </span>
-      <span
-        className={cn(
-          'flex min-w-0 shrink items-center gap-1 overflow-hidden text-[11px] text-muted-foreground',
-          SEC
-        )}
-      >
+      <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
         <span>{vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}</span>
         <span aria-hidden>·</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>
@@ -1224,11 +1322,13 @@ function ProdCell({ vm, customWidth }: { vm: Vm; customWidth: boolean }) {
           {node}
         </span>
       </span>
-      <span className={cn('min-w-0 shrink overflow-hidden', SEC)}>
-        <ProxyChip vm={vm} compact />
-      </span>
     </>
   )
+}
+
+function ExitCell({ vm }: { vm: Vm }) {
+  if (vm.gemini) return null
+  return <ProxyChip vm={vm} compact />
 }
 
 type Agg = {
@@ -1466,18 +1566,15 @@ function useDataColWidths() {
   const [widths, setWidthsState] = useState<Record<string, number>>(() =>
     readDataColWidths()
   )
-  const setWidth = useCallback(
-    (key: string, next: number | null) => {
-      setWidthsState((prev) => {
-        const out = { ...prev }
-        if (next == null) delete out[key]
-        else out[key] = clampDataColWidth(next)
-        writeDataColWidths(out)
-        return out
-      })
-    },
-    []
-  )
+  const setWidth = useCallback((key: string, next: number | null) => {
+    setWidthsState((prev) => {
+      const out = { ...prev }
+      if (next == null) delete out[key]
+      else out[key] = clampDataColWidth(next)
+      writeDataColWidths(out)
+      return out
+    })
+  }, [])
   return [widths, setWidth] as const
 }
 
@@ -1723,15 +1820,19 @@ export function VmTable({
   }
 
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
+  // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
+  const accountCol = pinSec
   const gridTemplate = buildVmTableGridTemplate(
     Boolean(selection),
     firstColWidth,
-    dataColWidths
+    dataColWidths,
+    accountCol
   )
   const tableMinWidth = buildVmTableMinWidth(
     Boolean(selection),
     firstColWidth,
-    dataColWidths
+    dataColWidths,
+    accountCol
   )
   const allRowIds = rows.map((r) => r.vm.id)
   const selectedRowCount = selection
@@ -1782,7 +1883,9 @@ export function VmTable({
           aria-label='槽位列表'
           style={{
             gridTemplateColumns: gridTemplate,
-            minWidth: `${tableMinWidth}px`,
+            // 按内容定宽、不截断；放不下时整表横向滚动（槽位列固定在左边）。
+            width: 'max-content',
+            minWidth: `max(100%, ${tableMinWidth}px)`,
             ...(zoom === 100 ? {} : { zoom: zoom / 100 }),
           }}
         >
@@ -1856,6 +1959,17 @@ export function VmTable({
                 />
               </div>
             </div>
+            {accountCol
+              ? ['账号', '出口'].map((h) => (
+                  <div
+                    key={h}
+                    role='columnheader'
+                    className='flex min-w-0 items-center px-2 whitespace-nowrap'
+                  >
+                    {h}
+                  </div>
+                ))
+              : null}
             {COLS.map((c, i) => {
               const active = sort && c.sort === sort.key
               const headerLabel =
@@ -1911,9 +2025,7 @@ export function VmTable({
                       aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
                       aria-valuemin={DATA_COL_MIN_WIDTH}
                       aria-valuemax={DATA_COL_MAX_WIDTH}
-                      aria-valuenow={
-                        dataColWidths[c.sort] ?? undefined
-                      }
+                      aria-valuenow={dataColWidths[c.sort] ?? undefined}
                       tabIndex={0}
                       data-col-resizer={c.sort}
                       title='拖拽调整列宽；双击或按 Home 恢复默认'
@@ -2133,8 +2245,36 @@ export function VmTable({
                                 dim && 'opacity-50'
                               )}
                             >
-                              <ProdCell vm={vm} customWidth={customWidth} />
+                              <ProdCell
+                                vm={vm}
+                                customWidth={customWidth}
+                                split={accountCol && !vm.gemini}
+                              />
                             </div>
+                            {accountCol ? (
+                              <>
+                                <div
+                                  role='cell'
+                                  data-account-cell
+                                  className={cn(
+                                    'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
+                                    dim && 'opacity-50'
+                                  )}
+                                >
+                                  <AccountCell vm={vm} />
+                                </div>
+                                <div
+                                  role='cell'
+                                  data-exit-cell
+                                  className={cn(
+                                    'flex min-w-0 items-center gap-1.5 overflow-hidden px-2 whitespace-nowrap',
+                                    dim && 'opacity-50'
+                                  )}
+                                >
+                                  <ExitCell vm={vm} />
+                                </div>
+                              </>
+                            ) : null}
                             {COLS.map((c, i) => (
                               <div
                                 key={c.label}

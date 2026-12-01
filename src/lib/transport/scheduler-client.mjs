@@ -24,6 +24,7 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   commit: 200,
   release: 300,
   explain: 500,
+  live: 2_000,
   drainPersistence: 500,
   sticky: 500,
   unrestNode: 500,
@@ -1403,6 +1404,14 @@ export class SchedulerClient {
   async unrestNode(nodeKeyOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
     const body = typeof nodeKeyOrPayload === 'string' ? { node_key: nodeKeyOrPayload } : nodeKeyOrPayload
     return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async liveSnapshot({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
+    return this.#requestWithReconnect('GET', '/internal/v1/live', null, {
       timeoutMs,
       signal,
       allowRetry: true,

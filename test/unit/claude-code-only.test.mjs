@@ -215,7 +215,7 @@ function protocolHarness({ routing, body, healthMonitor, logs = [], users = null
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         throw REACHED
       },
     },

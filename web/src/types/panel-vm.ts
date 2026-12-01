@@ -641,14 +641,14 @@ export type Vm = {
   seats_used?: number | null
   /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
-  /** 重启交接短窗口里、请求已结束但槽位尚未交还的数量。正常结束后为 0。 */
-  seats_grace?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
   /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
-  /** `queue_depth` 中已有席位、只在等并发的请求数。 */
-  conc_waiting?: number | null
+  /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
+  schedule_rank?: number | null
+  /** Rust 调度器给出的实时排序/排除原因。 */
+  schedule_rank_reason?: string | null
   status_7d_oi?: string
   window_5h_cost?: number
   window_5h_requests?: number
@@ -686,9 +686,9 @@ export type VmsListResponse = {
 export type PoolSeatLive = {
   seats_used: number
   seats_max: number
-  seats_grace: number
   queue_depth: number
-  conc_waiting: number
+  schedule_rank?: number | null
+  schedule_rank_reason?: string | null
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */

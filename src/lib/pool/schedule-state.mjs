@@ -99,6 +99,8 @@ const STATELESS = [
   /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed)$/,
   // Quota reset-boundary write-guard rejections (stale pre-reset samples ignored; never restrict a slot).
   /^(pre_reset_generation|pre_reset_started_at|pre_reset_probed_at|missing_reset_timing)$/,
+  // Worker answers that move the request to another slot without cooling this one down (continueWithoutCooldown).
+  /^(license_invalid|crag_prompt_replace_empty_unsupported)$/,
   // Seat placement labels (why this VM was picked), not a slot condition.
   /^sticky$/,
 ]

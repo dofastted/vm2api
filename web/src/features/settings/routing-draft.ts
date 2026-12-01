@@ -38,8 +38,6 @@ export const READONLY_ROUTING_KEYS = new Set([
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
-  circuit_failure_threshold: 3,
-  circuit_open_ms: 30000,
 }
 
 export const FAILOVER_DEFAULTS = {

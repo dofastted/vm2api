@@ -1461,18 +1461,54 @@ test('resolveGlobalPromptPolicy maps persona_preset, crag_persona_preset, and pe
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'zero' } }), {
     mode: 'zero_inject',
-    preset: 'official_full',
+    preset: 'zero',
     text: '',
     client_system_policy: 'prepend_pool',
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'zero' } }), {
     mode: 'zero_inject',
-    preset: 'official_full',
+    preset: 'zero',
     text: '',
     client_system_policy: 'prepend_pool',
   })
   assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { crag_persona_preset: 'zero' } }), {
     mode: 'zero_inject',
+    preset: 'zero',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(
+    resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'official', persona_inject: 'none' } }),
+    {
+      mode: 'official',
+      preset: 'official',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    },
+  )
+  assert.deepEqual(
+    resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'official_full', persona_inject: 'zero' } }),
+    {
+      mode: 'official',
+      preset: 'official_full',
+      text: '',
+      client_system_policy: 'prepend_pool',
+    },
+  )
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_preset: 'custom' } }), {
+    mode: 'custom',
+    preset: 'custom',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'rewrite' } }), {
+    mode: 'custom',
+    preset: 'custom',
+    text: '',
+    client_system_policy: 'prepend_pool',
+  })
+  assert.deepEqual(resolveGlobalPromptPolicy({ compatibility: { persona_inject: 'official_full' } }), {
+    mode: 'official',
     preset: 'official_full',
     text: '',
     client_system_policy: 'prepend_pool',
@@ -1668,8 +1704,32 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
   assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
   assert.equal(dailySessionGate.statusForVm(fx.vms[1]).blocked, true)
 
-  // 5. All Claude VMs capped -> acquireNode throws 429 daily_session_limit, explainDispatch reports daily_session_limit, and FailoverRunner maps cleanly to 429
+  // 5. All Claude VMs capped -> standalone ephemeral probe STILL succeeds without admin pin or parent sticky,
+  //    while forged parentSessionId and brand-new sessions are rejected with 429 daily_session_limit!
   await runtime.pushTelemetryNow()
+
+  // Standalone ephemeral probe (NO pinNodeKey, NO isAdminDiagnostic, NO parentSessionId)
+  const standaloneProbe = await runtime.acquireNode({
+    ...baseReq,
+    sessionId: '550e8400-e29b-41d4-a716-446655440199',
+    isEphemeralProbe: true,
+  })
+  assert.ok(standaloneProbe.selected_node?.node_key?.startsWith('claude_vm:'))
+  await runtime.releaseLease(standaloneProbe.lease_id, 'ok')
+  assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
+  assert.equal(dailySessionGate.statusForVm(fx.vms[1]).used, 1)
+
+  // Forged parentSessionId (no active parent sticky session) MUST NOT bypass daily limit (Cursor HIGH)
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        ...baseReq,
+        sessionId: '550e8400-e29b-41d4-a716-446655440198',
+        parentSessionId: 'forged-parent-never-existed',
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+  )
+
   const sess3 = '550e8400-e29b-41d4-a716-446655440105'
   const expCapped = await runtime.explainDispatch({ ...baseReq, sessionId: sess3 })
   assert.equal(expCapped.ok, false)
@@ -1805,6 +1865,164 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
   )
 })
 
+test('M3 runtime + DailySessionGate: releasing daily reservation preserves active 5h/7d quota guard continuing block, and cross-day resume succeeds after restart', async (t) => {
+  // Part A (Major 7): active 5h/7d quota guard in `continuing` band must NOT be cleared on daily reservation release
+  {
+    const tmp = makeTempDir('vm2api-m3-dsg-qguard-')
+    const fx = makeFixtureState(tmp)
+    fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-qguard-1', subscription_type: 'pro' }
+    const gateConfig = { enabled: true, reset_timezone: 'UTC', tier_limits: { default: 1, pro: 1 } }
+    const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+    dailySessionGate.hydrate()
+
+    const enqueuedTelemetry = []
+    let leaseSeq = 0
+    const fakeClient = {
+      stopped: false,
+      async acquire() {
+        leaseSeq += 1
+        return {
+          lease_id: `lease-qg-${leaseSeq}`,
+          selected_node: { node_type: 'claude_vm', node_id: 'vm-c1', node_key: 'claude_vm:vm-c1' },
+          resolved_pool_id: fx.poolAnth.id,
+          explain: { affinity: { why: 'load_balanced' } },
+        }
+      },
+      async release() {
+        return { ok: true, released: true }
+      },
+      enqueueTelemetry(batch) {
+        enqueuedTelemetry.push(batch)
+      },
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    const mockAccountQuota = {
+      repo: {
+        get(id) {
+          if (id !== 'acc-qguard-1') return null
+          return {
+            account_id: 'acc-qguard-1',
+            vm_id: 'vm-c1',
+            unified: {
+              '5h': { utilization: 0.9, reset: nowSec + 3600 },
+              '7d': { utilization: 0.5, reset: nowSec + 86400 },
+            },
+          }
+        },
+      },
+    }
+    const runtime = createSchedulerRuntime({
+      getDb: () => fx.db,
+      getVms: () => [fx.vms[0]],
+      getRoutingConfig: () => ({
+        quota: {
+          exhaustion_guard: true,
+          exhaustion_guard_new_session: 0.85,
+          exhaustion_guard_stop: 0.98,
+          daily_session_gate: gateConfig,
+        },
+      }),
+      accountQuota: mockAccountQuota,
+      apiKeyStore: makeApiKeyStore(fx.db),
+      apiEndpointStore: { listRaw: () => fx.endpoints },
+      geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+      dailySessionGate,
+      telemetryIntervalMs: 0,
+      client: fakeClient,
+    })
+    t.after(() => {
+      fx.db.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    })
+
+    const acq = await runtime.acquireNode({
+      originPoolId: fx.poolAnth.id,
+      apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+      apiKeyKind: 'managed',
+      model: 'claude-sonnet-4-6',
+      protocol: 'anthropic',
+      sessionId: '550e8400-e29b-41d4-a716-446655440301',
+    })
+    enqueuedTelemetry.length = 0
+    await runtime.releaseLease(acq.lease_id, 'aborted')
+    const flattened = enqueuedTelemetry.flat()
+    assert.equal(
+      flattened.some((u) => u.node_key === 'claude_vm:vm-c1' && u.new_sessions_blocked === false),
+      false,
+      'releasing daily reservation must NOT clear new_sessions_blocked when 5h/7d quota guard is in continuing mode',
+    )
+  }
+
+  // Part B (Major 5): cross-day committed session resumes through real kin-scheduler even when today is capped
+  {
+    const tmp = makeTempDir('vm2api-m3-dsg-xday-')
+    const fx = makeFixtureState(tmp)
+    const gateConfig = {
+      enabled: true,
+      reset_timezone: 'UTC',
+      tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+    }
+    const yesterdayMs = Date.now() - 30 * 3_600_000
+    const accKey = fx.vms[0].claude?.account_uuid || fx.vms[0].id
+    fx.db
+      .prepare(
+        'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('anthropic', accKey, '2026-11-30', '550e8400-e29b-41d4-a716-446655440401', fx.vms[0].id, yesterdayMs)
+
+    const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+    dailySessionGate.hydrate()
+    const runtime = createSchedulerRuntime({
+      getDb: () => fx.db,
+      getVms: () => [fx.vms[0]],
+      getRoutingConfig: () => ({ quota: { daily_session_gate: gateConfig } }),
+      apiKeyStore: makeApiKeyStore(fx.db),
+      apiEndpointStore: { listRaw: () => fx.endpoints },
+      geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+      dailySessionGate,
+      telemetryIntervalMs: 0,
+      clientOptions: {
+        binPath: BIN_PATH,
+        dataDir: tmp,
+        socketPath: path.join(tmp, 'xday.sock'),
+        tokenPath: path.join(tmp, 'xday.token'),
+        capFile: path.join(tmp, 'xday.cap.json'),
+      },
+    })
+    t.after(async () => {
+      await runtime.shutdown({ drain: false, stopProcess: true })
+      fx.db.close()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    })
+    await runtime.start({ waitMs: 5_000, startLoops: false })
+    const baseReq = {
+      originPoolId: fx.poolAnth.id,
+      apiKeyRecord: { ...fx.strictKey, allowed_pool_ids: [fx.poolAnth.id] },
+      apiKeyKind: 'managed',
+      model: 'claude-sonnet-4-6',
+      protocol: 'anthropic',
+    }
+    // Cap today (1/1) with a new session
+    const todayAcq = await runtime.acquireNode({ ...baseReq, sessionId: '550e8400-e29b-41d4-a716-446655440402' })
+    await runtime.commitLease(todayAcq.lease_id)
+    await runtime.releaseLease(todayAcq.lease_id, 'ok')
+    await runtime.pushTelemetryNow()
+
+    // Resuming yesterday's session MUST succeed through real Rust scheduler without increasing today's count
+    const resumeAcq = await runtime.acquireNode({ ...baseReq, sessionId: '550e8400-e29b-41d4-a716-446655440401' })
+    assert.equal(resumeAcq.selected_node.node_key, 'claude_vm:vm-c1')
+    await runtime.commitLease(resumeAcq.lease_id)
+    await runtime.releaseLease(resumeAcq.lease_id, 'ok')
+    assert.equal(dailySessionGate.statusForVm(fx.vms[0]).used, 1)
+
+    // A brand-new session is still rejected with 429 daily_session_limit
+    await assert.rejects(
+      () => runtime.acquireNode({ ...baseReq, sessionId: '550e8400-e29b-41d4-a716-446655440403' }),
+      (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
+    )
+  }
+})
+
 test('server.mjs production wiring instantiates, hydrates, and injects dailySessionGate into all consumers', () => {
   const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server.mjs'), 'utf8')
   assert.match(serverSrc, /import\s*\{\s*createDailySessionGate\s*\}\s*from\s*'\.\/lib\/pool\/daily-session-gate\.mjs'/)
@@ -1817,13 +2035,6 @@ test('server.mjs production wiring instantiates, hydrates, and injects dailySess
     serverSrc.indexOf('const routingRt = createRoutingRuntime(') + 1200,
   )
   assert.match(routingRtBlock, /dailySessionGate/)
-
-  const agentBlock = serverSrc.slice(
-    serverSrc.indexOf('createHandleAgentSessions('),
-    serverSrc.indexOf('createHandleAgentSessions(') + 900,
-  )
-  assert.match(agentBlock, /dailySessionGate/)
-  assert.match(agentBlock, /onDailySessionGateChange/)
 
   const schedBlock = serverSrc.slice(
     serverSrc.indexOf('schedulerRuntime = createSchedulerRuntime('),
@@ -1847,4 +2058,300 @@ test('server.mjs production wiring instantiates, hydrates, and injects dailySess
     standbyBlock.indexOf('dailySessionGate.hydrate') < standbyBlock.indexOf('schedulerRuntime.promoteToLeader'),
     'standby handover must re-hydrate dailySessionGate before promoting schedulerRuntime',
   )
+})
+
+test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Stage 0 admission', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-reqcaps-')
+  const fx = makeFixtureState(tmp)
+  fx.vms[0].runtime_capabilities = { os_kvm_native_smbios: false }
+  fx.vms[1].runtime_capabilities = { os_kvm_native_smbios: true }
+
+  const pool = fx.repo.insert({
+    id: 'pool_req_caps',
+    name: 'Requires KVM SMBIOS',
+    slug: 'requires-kvm-smbios',
+    provider_scope: 'anthropic',
+    required_runtime_capabilities: ['os_kvm_native_smbios'],
+  })
+  fx.repo.setMembers(pool.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+    { node_type: 'claude_vm', node_id: 'vm-c2', enabled: true, member_role: 'active', member_order: 1 },
+  ])
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ pool: {} }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'reqcaps.sock'),
+      tokenPath: path.join(tmp, 'reqcaps.token'),
+      capFile: path.join(tmp, 'reqcaps.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const snapPool = runtime.lastSnapshot.pools.find((p) => p.id === pool.id)
+  assert.deepEqual(snapPool.required_runtime_capabilities, ['os_kvm_native_smbios'])
+
+  // Even though vm-c1 has higher priority (9 vs 5), missing os_kvm_native_smbios forces Stage 0 to admit vm-c2.
+  const acq = await runtime.acquireNode({
+    originPoolId: pool.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440092',
+  })
+  assert.equal(acq.selected_node.node_id, 'vm-c2')
+  assert.ok(acq.explain.excluded.some((e) => e.node === 'claude_vm:vm-c1' && e.reason === 'capability_mismatch'))
+  await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window exhaustion switches to healthy sibling, and throws gemini_quota_exhausted when none remain', async (t) => {
+  const binPath = process.env.KIN_SCHEDULER_BIN || path.resolve(process.cwd(), 'bin/kin-scheduler')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-gem-race-'))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+
+  let phase = 'healthy'
+  let phaseAfterAcquire = null
+  const envA = () => ({
+    id: 'gem-a',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 9,
+    max_concurrency: 4,
+    models: ['gemini-2.5-pro'],
+    account: {
+      quotas: [
+        {
+          model: 'gemini-2.5-pro',
+          remaining_fraction: phase === 'healthy' ? 0.6 : 0,
+          reset_at: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+  })
+  const envB = () => ({
+    id: 'gem-b',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 5,
+    max_concurrency: 4,
+    models: ['gemini-2.5-pro'],
+    account: {
+      quotas: [
+        {
+          model: 'gemini-2.5-pro',
+          remaining_fraction: phase === 'both_exhausted_race' ? 0 : 0.2,
+          reset_at: '2099-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+  })
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', circuit_failure_threshold: 0 } } }),
+    geminiScheduler: {
+      listEnvironments: () => [envA(), envB()],
+    },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 0,
+    clientOptions: {
+      binPath,
+      dataDir: tmpDir,
+      socketPath: path.join(tmpDir, 'sched.sock'),
+      tokenPath: path.join(tmpDir, 'sched.token'),
+      capFile: path.join(tmpDir, 'sched.cap.json'),
+    },
+  })
+
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // Verify aggregate Gemini quota utilization reached Rust /internal/v1/live
+  const live = await runtime.fetchLiveSnapshot({ force: true })
+  const nodeA = live?.nodes?.find((n) => n.node_key === 'gemini_env:gem-a')
+  const nodeB = live?.nodes?.find((n) => n.node_key === 'gemini_env:gem-b')
+  assert.equal(nodeA?.quota_util_5h_pct, 40)
+  assert.equal(nodeB?.quota_util_5h_pct, 80)
+
+  const origAcquire = runtime.client.acquire.bind(runtime.client)
+  runtime.client.acquire = async (...args) => {
+    const res = await origAcquire(...args)
+    if (phaseAfterAcquire) phase = phaseAfterAcquire
+    return res
+  }
+
+  // Race 1: gem-a exhausts while acquire is in-flight -> automatically switches to gem-b instead of throwing 429.
+  phase = 'healthy'
+  phaseAfterAcquire = 'a_exhausted'
+  const switched = await runtime.acquireNode({
+    requestId: 'gem-race-1',
+    model: 'gemini-2.5-pro',
+    modelFamily: 'gemini',
+    protocol: 'google.gemini',
+    sessionId: 'gem-race-sess-1',
+  })
+  assert.equal(switched.selected_node.node_id, 'gem-b')
+  await runtime.releaseLease(switched.lease_id, 'ok')
+
+  // Unrest gem-a & restore healthy state so second test starts with both candidates admissible in scope,
+  // then exhaust both during the race/switch window -> surfaces 429 gemini_quota_exhausted.
+  phase = 'healthy'
+  phaseAfterAcquire = null
+  await runtime.unrestNode('gemini_env:gem-a')
+  await runtime.pushTelemetryNow()
+
+  phaseAfterAcquire = 'both_exhausted_race'
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        requestId: 'gem-race-2',
+        model: 'gemini-2.5-pro',
+        modelFamily: 'gemini',
+        protocol: 'google.gemini',
+        sessionId: 'gem-race-sess-2',
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'gemini_quota_exhausted',
+  )
+})
+
+test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-live-seats-')
+  const fx = makeFixtureState(tmp)
+  const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({ pool: { strategy: 'balanced' } }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'live-seats.sock'),
+      tokenPath: path.join(tmp, 'live-seats.token'),
+      capFile: path.join(tmp, 'live-seats.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const acq = await runtime.acquireNode({
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440123',
+  })
+  const selectedId = acq.selected_node.node_id
+
+  const liveSnap = await runtime.fetchLiveSnapshot({ force: true })
+  assert.equal(liveSnap?.ok, true)
+
+  const ps = new PoolScheduler({ projectRoot: tmp, schedulerRuntime: runtime })
+  const seatSnap = ps.seatSnapshot(liveSnap)
+  const activeSeat = seatSnap.seats[selectedId]
+  assert.ok(activeSeat, `expected seat row for ${selectedId}`)
+  assert.equal(activeSeat.inflight, 1)
+  assert.equal(activeSeat.seats_used, 1)
+  assert.equal(activeSeat.sessions.length, 1)
+  assert.equal(activeSeat.sessions[0].session_id, '550e8400-e29b-41d4-a716-446655440123')
+  assert.equal(Object.hasOwn(activeSeat, 'seats_grace'), false)
+  assert.equal(Object.hasOwn(activeSeat, 'conc_waiting'), false)
+
+  // Every Claude VM receives a schedule_rank or reason from Rust /internal/v1/live
+  const ranks = Object.values(seatSnap.seats)
+    .map((s) => s.schedule_rank)
+    .filter((r) => typeof r === 'number')
+  assert.ok(ranks.length >= 1 && ranks.includes(1))
+
+  await runtime.releaseLease(acq.lease_id, 'ok')
+})
+
+test('M3 runtime: global persona_preset=custom propagates through Rust snapshot and acquireNode without folding to official', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-custom-')
+  const fx = makeFixtureState(tmp)
+
+  const defaultAnth = fx.repo.insert({
+    id: 'pool_anth_custom_inh',
+    name: 'Anthropic Custom Inherit',
+    slug: 'anth-custom-inherit',
+    provider_scope: 'anthropic',
+  })
+  fx.repo.setMembers(defaultAnth.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({
+      compatibility: { persona_preset: 'custom', persona_inject: 'none' },
+      pool: {},
+    }),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'custom.sock'),
+      tokenPath: path.join(tmp, 'custom.token'),
+      capFile: path.join(tmp, 'custom.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fx.db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: true })
+  const snap = runtime.lastSnapshot
+  assert.equal(snap.global_prompt_policy.mode, 'custom')
+  assert.equal(snap.global_prompt_policy.preset, 'custom')
+
+  const acq = await runtime.acquireNode({
+    originPoolId: defaultAnth.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440092',
+  })
+  assert.equal(acq.resolved_pool_id, defaultAnth.id)
+  assert.equal(acq.prompt_policy.mode, 'custom')
+  assert.equal(acq.prompt_policy.preset, 'custom')
+  assert.equal(acq.prompt_policy.source, 'global')
+  await runtime.releaseLease(acq.lease_id, 'ok')
 })

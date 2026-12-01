@@ -24,7 +24,7 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
-  normalizePersonaPreset,
+  parsePersonaPreset,
   personaPresetFromLegacyMode,
   presetFlagEnabled,
   stripOfficialIdentityBlocks,
@@ -57,31 +57,12 @@ export function isPromptSpecV1Caps(capabilities, health = null) {
 
 /** Canonicalize any preset string (`official_303` -> `official_full`). */
 export function normalizeUnifiedPreset(value, fallback = DEFAULT_PERSONA_PRESET) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') return fallback
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  ) {
-    return 'official'
-  }
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0' || raw === '0inject' || raw === '0-inject') {
-    return 'zero'
-  }
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return fallback
+  return parsePersonaPreset(value, { fallback, allowCustom: true })
 }
 
 function explicitSlotPreset(slot) {
   if (!slot || typeof slot !== 'object') return null
-  return normalizeUnifiedPreset(slot.persona_preset, null)
+  return parsePersonaPreset(slot.persona_preset, { fallback: null, allowCustom: false })
 }
 
 /**

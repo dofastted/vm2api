@@ -7,7 +7,7 @@
  * - Account session ledger key (`resolveAccountSessionKey`)
  * - Effective per-VM daily policy (`resolveEffectiveDailySessionPolicy`)
  * - Scheduler lease gating predicate (`shouldGateSchedulerLease`)
- * - In-memory reservation + dual-DB persistent daily ledger (`DailySessionGate`)
+ * - Cross-process atomic reservation & commit + dual-DB persistent daily ledger (`DailySessionGate`)
  */
 import crypto from 'node:crypto'
 import { validTimezone, zonedDayStartMs, zonedParts } from '../core/timezone.mjs'
@@ -43,7 +43,8 @@ const ENTERPRISE_TIER_RE = /(?:^|_)claude_enterprise(?:_|$)/i
 const TEAM_TIER_RE = /(?:^|_)claude_team(?:_|$)/i
 
 const DEFAULT_RETENTION_DAYS = 7
-const DEFAULT_PENDING_TTL_MS = 180_000
+// Cross-process DB lease TTL for crash-orphan recovery; live local handles renew this automatically.
+const DEFAULT_DB_RESERVATION_TTL_MS = 900_000
 const PRUNE_MIN_INTERVAL_MS = 3_600_000
 
 function quotaValidationError(message) {
@@ -216,9 +217,11 @@ export function resolveInheritedDailySessionLimit(vm, gateConfig) {
 
 /**
  * Resolve effective daily session creation policy for `vm`.
- * - Per-VM `daily_session_limit === 0`: explicit unlimited override (exempts VM even when global gate enabled).
- * - Per-VM `daily_session_limit >= 1`: explicit cap override (enforced even when global gate disabled).
- * - Absent / `null`: inherit global `tier_limits[tier_key]` when global gate enabled (0 = unlimited, never falls back to `default`).
+ * - Global switch `enabled: false`: master off (zero behavior change; per-VM overrides stay dormant).
+ * - Global switch `enabled: true`:
+ *   - Per-VM `daily_session_limit === 0`: explicit unlimited override (exempts VM).
+ *   - Per-VM `daily_session_limit >= 1`: explicit per-VM cap override.
+ *   - Absent / `null`: inherit global `tier_limits[tier_key]` (0 = unlimited, never falls back to `default`).
  */
 export function resolveEffectiveDailySessionPolicy(vm, gateConfig) {
   const gate = normalizeDailySessionGate(gateConfig)
@@ -232,19 +235,6 @@ export function resolveEffectiveDailySessionPolicy(vm, gateConfig) {
     }
   }
   const tierKey = resolveAnthropicSessionTier(vm)
-  const override = vmQuotaOverrideOf(vm)
-  const hasOverride =
-    override != null && Object.hasOwn(override, 'daily_session_limit') && override.daily_session_limit != null
-  if (hasOverride) {
-    const limit = override.daily_session_limit
-    return {
-      enabled: gate.enabled,
-      active: limit > 0,
-      limit,
-      tier_key: tierKey,
-      source: 'override',
-    }
-  }
   if (!gate.enabled) {
     return {
       enabled: false,
@@ -252,6 +242,19 @@ export function resolveEffectiveDailySessionPolicy(vm, gateConfig) {
       limit: 0,
       tier_key: tierKey,
       source: 'disabled',
+    }
+  }
+  const override = vmQuotaOverrideOf(vm)
+  const hasOverride =
+    override != null && Object.hasOwn(override, 'daily_session_limit') && override.daily_session_limit != null
+  if (hasOverride) {
+    const limit = override.daily_session_limit
+    return {
+      enabled: true,
+      active: limit > 0,
+      limit,
+      tier_key: tierKey,
+      source: 'override',
     }
   }
   const limit = gate.tier_limits[tierKey] ?? 0
@@ -284,15 +287,19 @@ export function resolveDayWindow(now = Date.now(), resetTimezone = 'UTC') {
 /**
  * Determine whether a scheduler lease represents a new primary Anthropic session
  * that should be governed by the daily session creation gate.
+ *
+ * Security: do NOT exempt merely because caller supplied `parent_session_id`.
+ * Only exempt verified subagent placements (`affinity.why === 'subagent_follow_parent'`)
+ * or verified continuing/ephemeral/admin-diagnostic leases.
  */
 export function shouldGateSchedulerLease(req, res) {
   if (res?.selected_node?.node_type !== 'claude_vm') return false
   if (req?.is_ephemeral_probe) return false
-  if (req?.parent_session_id) return false
   const why = res?.explain?.affinity?.why
   if (why === 'subagent_follow_parent') return false
   if (why === 'session_hit') return false
   if (why === 'session_hit_after_wait') return false
+  if (why === 'ephemeral_follow_session') return false
   if (req?.is_admin_diagnostic && req?.pin_node_key) return false
   const sessionId = typeof req?.session_id === 'string' ? req.session_id.trim() : req?.session_id
   return Boolean(sessionId)
@@ -307,24 +314,51 @@ export class DailySessionGate {
       ? extractGateSource(this._getRoutingConfig())
       : extractGateSource(options.config)
     this._config = normalizeDailySessionGate(initialSource)
+    this._onError = typeof options.onError === 'function' ? options.onError : null
+    this._onHydrated = typeof options.onHydrated === 'function' ? options.onHydrated : null
+    this._isLeaseActive = typeof options.isLeaseActive === 'function' ? options.isLeaseActive : null
     this._repo =
       options.repo ||
       new DailySessionGateRepo({
         db: options.db,
         pgPool: options.pgPool,
-        onError: options.onError,
+        onError: (op, err) => this._reportError(op, err),
       })
     this._retentionMs = Math.max(1, Number(options.retentionDays ?? DEFAULT_RETENTION_DAYS)) * 86_400_000
-    this._pendingTtlMs = Math.max(1_000, Number(options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS))
+    this._explicitPendingTtlMs =
+      options.pendingTtlMs != null && Number.isFinite(Number(options.pendingTtlMs))
+        ? Math.max(1_000, Number(options.pendingTtlMs))
+        : null
+    this._dbReservationTtlMs = this._explicitPendingTtlMs ?? DEFAULT_DB_RESERVATION_TTL_MS
     this._window = null
-    /** @type {Map<string, Map<string, number>>} accountKey -> Map<sessionId, createdAtMs> */
+    /** @type {Map<string, Map<string, number>>} accountKey -> Map<sessionId, createdAtMs> (current window) */
     this._committed = new Map()
-    /** @type {Map<string, { leaseToken: string, accountKey: string, vmId: string, sessionId: string, reservedAt: number, dayStartMs: number, vm: object }>} */
+    /** @type {Map<string, Set<string>>} accountKey -> Set<sessionId> (retention window / cross-day) */
+    this._committedHistory = new Map()
+    /** @type {Map<string, { leaseToken: string, accountKey: string, vmId: string, sessionId: string, reservedAt: number, dayStartMs: number, vm: object, isActive: (() => boolean) | null }>} */
     this._pending = new Map()
-    /** @type {Map<string, Map<string, Set<string>>>} accountKey -> Map<sessionId, Set<leaseToken>> (current window only) */
+    /** @type {Map<string, Map<string, Set<string>>>} accountKey -> Map<sessionId, Set<leaseToken>> */
     this._pendingByAccount = new Map()
     this._lastPrunedAt = 0
     this._hydrationPromise = null
+    this._hydrationGen = 0
+    this._hydrating = false
+    this._hydrated = false
+    this._hydrationError = null
+    this._lastWriteError = null
+    this._pendingWrites = new Set()
+  }
+
+  _reportError(op, err) {
+    if (this._onError) {
+      try {
+        this._onError(op, err)
+        return
+      } catch {}
+    }
+    try {
+      console.warn(`[daily-session-gate] ${op} failed:`, err?.message || err)
+    } catch {}
   }
 
   getConfig() {
@@ -336,14 +370,38 @@ export class DailySessionGate {
     }
   }
 
+  get isHydrating() {
+    return this._hydrating
+  }
+
+  get hydrationError() {
+    return this._hydrationError
+  }
+
+  get lastWriteError() {
+    return this._lastWriteError
+  }
+
   whenReady() {
     return this._hydrationPromise || Promise.resolve()
+  }
+
+  async flushPendingWrites() {
+    if (!this._pendingWrites.size) return { ok: true, failed: 0 }
+    const settled = await Promise.allSettled([...this._pendingWrites])
+    const failed = settled.filter((r) => r.status === 'rejected').length
+    return { ok: failed === 0, failed }
   }
 
   rebind(db, { pgPool } = {}) {
     this._repo?.rebind?.(db, { pgPool })
     this._committed.clear()
+    this._committedHistory.clear()
     this._window = null
+    this._hydrated = false
+    this._hydrationError = null
+    this._hydrating = false
+    this._hydrationPromise = null
   }
 
   _syncConfig(now) {
@@ -355,15 +413,19 @@ export class DailySessionGate {
   _applyConfig(nextConfig, now) {
     const prev = this._config
     const timezoneChanged = prev.reset_timezone !== nextConfig.reset_timezone
+    const newlyEnabled = !prev.enabled && nextConfig.enabled
     const changed =
       timezoneChanged ||
       prev.enabled !== nextConfig.enabled ||
       DAILY_SESSION_TIERS.some((tier) => prev.tier_limits[tier] !== nextConfig.tier_limits[tier])
     this._config = nextConfig
-    if (timezoneChanged && this._window) {
-      this._handleTimezoneChange(now)
+    if (nextConfig.enabled && (newlyEnabled || (timezoneChanged && this._window))) {
+      this._handleWindowOrEnableTransition(now)
+    } else if (!nextConfig.enabled && prev.enabled) {
+      this._hydrating = false
+      this._hydrationError = null
     }
-    return { changed, timezoneChanged }
+    return { changed, timezoneChanged, newlyEnabled }
   }
 
   reloadConfig(routingOrGate, now = Date.now()) {
@@ -382,25 +444,61 @@ export class DailySessionGate {
 
   async reloadConfigAsync(routingOrGate, now = Date.now()) {
     const res = this.reloadConfig(routingOrGate, now)
-    if (res.timezoneChanged && this._hydrationPromise) {
+    if (this._hydrationPromise) {
       await this._hydrationPromise
     }
     return res
   }
 
-  _handleTimezoneChange(now) {
+  _startAsyncHydration(ts) {
+    const gen = ++this._hydrationGen
+    this._hydrating = true
+    const p = this.hydrateAsync(ts)
+      .then((res) => {
+        if (this._hydrationGen === gen) {
+          this._hydrating = false
+          this._hydrationPromise = null
+          try {
+            this._onHydrated?.(res)
+          } catch {}
+        }
+        return res
+      })
+      .catch((err) => {
+        if (this._hydrationGen === gen) {
+          this._hydrating = false
+          this._hydrationPromise = null
+          this._hydrationError = err
+        }
+        throw err
+      })
+    // Prevent unhandled rejection crashes when callers use sync reloadConfig;
+    // the error remains recorded in `this._hydrationError` so admission fails closed.
+    p.catch(() => {})
+    this._hydrationPromise = p
+    return p
+  }
+
+  _handleWindowOrEnableTransition(now) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
     const nextWindow = resolveDayWindow(ts, this._config.reset_timezone)
     this._window = nextWindow
     this._pruneInMemoryCommitted(nextWindow.dayStartMs)
     this._rebuildPendingIndex(nextWindow.dayStartMs)
+    if (!this._config.enabled) return
     if (this._repo?.isPgAsyncMode) {
-      this._hydrationPromise = this.hydrateAsync(ts).catch(() => ({ loaded: 0, window: nextWindow }))
+      this._startAsyncHydration(ts)
     } else if (typeof this._repo?.listSince === 'function') {
       try {
-        const rows = this._repo.listSince(this._platform, nextWindow.dayStartMs)
+        const sinceMs = Math.min(nextWindow.dayStartMs, ts - this._retentionMs)
+        const rows = this._repo.listSince(this._platform, sinceMs)
         this._mergeRows(rows, nextWindow.dayStartMs)
-      } catch {}
+        this._hydrated = true
+        this._hydrationError = null
+      } catch (err) {
+        this._hydrationError = err
+        this._reportError('hydrate', err)
+      }
     }
   }
 
@@ -414,14 +512,14 @@ export class DailySessionGate {
       return this._window
     }
     if (this._window.timezone !== nextWindow.timezone) {
-      this._handleTimezoneChange(ts)
+      this._handleWindowOrEnableTransition(ts)
       return this._window
     }
     if (this._window.dayStartMs !== nextWindow.dayStartMs) {
       this._window = nextWindow
       this._pruneInMemoryCommitted(nextWindow.dayStartMs)
       this._rebuildPendingIndex(nextWindow.dayStartMs)
-      this._maybePruneDb(ts)
+      if (this._config.enabled) this._maybePruneDb(ts)
     }
     return this._window
   }
@@ -435,10 +533,13 @@ export class DailySessionGate {
     }
   }
 
+  /**
+   * Preserve ALL live in-flight reservations across midnight rollovers and timezone switches
+   * because an in-flight request that commits after midnight will land in the new day window.
+   */
   _rebuildPendingIndex(dayStartMs) {
     this._pendingByAccount.clear()
     for (const entry of this._pending.values()) {
-      if (entry.reservedAt < dayStartMs) continue
       entry.dayStartMs = dayStartMs
       if (this._isCommittedInMemory(entry.accountKey, entry.sessionId)) continue
       this._indexPendingEntry(entry)
@@ -482,14 +583,65 @@ export class DailySessionGate {
     if (bySession.size === 0) this._pendingByAccount.delete(accountKey)
   }
 
+  _isEntryLive(entry) {
+    if (typeof entry?.isActive === 'function') {
+      try {
+        return Boolean(entry.isActive())
+      } catch {
+        return true
+      }
+    }
+    if (this._isLeaseActive) {
+      try {
+        return Boolean(this._isLeaseActive(entry.leaseToken))
+      } catch {
+        return true
+      }
+    }
+    // Without an explicit TTL override, in-process tracked reservations stay alive until
+    // explicitly committed or released (never prematurely dropped at 180s while in-flight).
+    return this._explicitPendingTtlMs === null
+  }
+
   _sweepExpiredPending(now) {
     if (this._pending.size === 0) return
     for (const [token, entry] of this._pending.entries()) {
-      if (now - entry.reservedAt >= this._pendingTtlMs) {
+      if (this._isEntryLive(entry)) continue
+      const ttl = this._explicitPendingTtlMs ?? this._dbReservationTtlMs
+      if (now - entry.reservedAt >= ttl) {
         this._pending.delete(token)
         this._unindexPendingEntry(entry)
       }
     }
+  }
+
+  /** Renew DB lease expiry for all live in-process reservations so peer instances respect them. */
+  heartbeatReservations(now = Date.now()) {
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    if (!this._pending.size) return 0
+    const liveTokens = []
+    for (const [token, entry] of this._pending.entries()) {
+      if (this._isEntryLive(entry)) liveTokens.push(token)
+    }
+    if (!liveTokens.length) return 0
+    try {
+      return this._repo?.touchReservations?.(liveTokens, ts + this._dbReservationTtlMs) || 0
+    } catch {
+      return 0
+    }
+  }
+
+  _syncLiveSqliteReservations(now) {
+    if (!this._pending.size || this._repo?.isPgAsyncMode) return
+    if (typeof this._repo?.touchReservations !== 'function') return
+    const liveTokens = []
+    for (const [token, entry] of this._pending.entries()) {
+      if (this._isEntryLive(entry)) liveTokens.push(token)
+    }
+    if (!liveTokens.length) return
+    try {
+      this._repo.touchReservations(liveTokens, now + this._dbReservationTtlMs)
+    } catch {}
   }
 
   _maybePruneDb(now) {
@@ -505,7 +657,20 @@ export class DailySessionGate {
     return Boolean(this._committed.get(accountKey)?.has(sessionId))
   }
 
-  _recordCommittedInMemory(accountKey, sessionId, createdAt) {
+  _isCommittedInHistory(accountKey, sessionId) {
+    return Boolean(
+      this._committed.get(accountKey)?.has(sessionId) || this._committedHistory.get(accountKey)?.has(sessionId),
+    )
+  }
+
+  _recordCommittedInMemory(accountKey, sessionId, createdAt, { inWindow = true } = {}) {
+    let history = this._committedHistory.get(accountKey)
+    if (!history) {
+      history = new Set()
+      this._committedHistory.set(accountKey, history)
+    }
+    history.add(sessionId)
+    if (!inWindow) return false
     let sessions = this._committed.get(accountKey)
     if (!sessions) {
       sessions = new Map()
@@ -516,6 +681,21 @@ export class DailySessionGate {
     return true
   }
 
+  _rollbackCommittedInMemory(accountKey, sessionId, { hadInHistory = false } = {}) {
+    const sessions = this._committed.get(accountKey)
+    if (sessions) {
+      sessions.delete(sessionId)
+      if (sessions.size === 0) this._committed.delete(accountKey)
+    }
+    if (!hadInHistory) {
+      const history = this._committedHistory.get(accountKey)
+      if (history) {
+        history.delete(sessionId)
+        if (history.size === 0) this._committedHistory.delete(accountKey)
+      }
+    }
+  }
+
   _mergeRows(rows, dayStartMs) {
     let loaded = 0
     for (const row of rows || []) {
@@ -523,8 +703,8 @@ export class DailySessionGate {
       const sessionId = String(row?.session_id || '').trim()
       const createdAt = Number(row?.created_at)
       if (!accountKey || !sessionId || !Number.isFinite(createdAt)) continue
-      if (createdAt < dayStartMs) continue
-      if (this._recordCommittedInMemory(accountKey, sessionId, Math.floor(createdAt))) {
+      const inWindow = createdAt >= dayStartMs
+      if (this._recordCommittedInMemory(accountKey, sessionId, Math.floor(createdAt), { inWindow })) {
         loaded += 1
         this._clearPendingSession(accountKey, sessionId)
       }
@@ -532,33 +712,63 @@ export class DailySessionGate {
     return loaded
   }
 
-  /** Synchronous startup / re-hydration for SQLite. */
+  /** Synchronous startup / re-hydration for SQLite. Skips DB query when disabled. */
   hydrate(now = Date.now()) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
     const window = this._ensureWindow(ts)
+    if (!this._config.enabled) {
+      return { loaded: 0, skipped: true, window }
+    }
     this._pruneInMemoryCommitted(window.dayStartMs)
     if (!this._repo || typeof this._repo.listSince !== 'function') {
+      this._hydrated = true
+      this._hydrationError = null
       return { loaded: 0, window }
     }
-    const rows = this._repo.listSince(this._platform, window.dayStartMs)
-    const loaded = this._mergeRows(rows, window.dayStartMs)
-    this._rebuildPendingIndex(window.dayStartMs)
-    return { loaded, window }
+    try {
+      const sinceMs = Math.min(window.dayStartMs, ts - this._retentionMs)
+      const rows = this._repo.listSince(this._platform, sinceMs)
+      const loaded = this._mergeRows(rows, window.dayStartMs)
+      this._rebuildPendingIndex(window.dayStartMs)
+      this._hydrated = true
+      this._hydrationError = null
+      return { loaded, window }
+    } catch (err) {
+      this._hydrated = false
+      this._hydrationError = err
+      this._reportError('hydrate', err)
+      throw err
+    }
   }
 
-  /** Async startup / re-hydration for PostgreSQL 18 (and SQLite fallback). */
+  /** Async startup / re-hydration for PostgreSQL 18 (and SQLite fallback). Skips DB query when disabled. */
   async hydrateAsync(now = Date.now()) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
     const window = this._ensureWindow(ts)
+    if (!this._config.enabled) {
+      return { loaded: 0, skipped: true, window }
+    }
     this._pruneInMemoryCommitted(window.dayStartMs)
     if (!this._repo || typeof this._repo.listSinceAsync !== 'function') {
+      this._hydrated = true
+      this._hydrationError = null
       return { loaded: 0, window }
     }
-    const rows = await this._repo.listSinceAsync(this._platform, window.dayStartMs)
-    const activeWindow = this._window || window
-    const loaded = this._mergeRows(rows, activeWindow.dayStartMs)
-    this._rebuildPendingIndex(activeWindow.dayStartMs)
-    return { loaded, window: activeWindow }
+    try {
+      const sinceMs = Math.min(window.dayStartMs, ts - this._retentionMs)
+      const rows = await this._repo.listSinceAsync(this._platform, sinceMs)
+      const activeWindow = this._window || window
+      const loaded = this._mergeRows(rows, activeWindow.dayStartMs)
+      this._rebuildPendingIndex(activeWindow.dayStartMs)
+      this._hydrated = true
+      this._hydrationError = null
+      return { loaded, window: activeWindow }
+    } catch (err) {
+      this._hydrated = false
+      this._hydrationError = err
+      this._reportError('hydrateAsync', err)
+      throw err
+    }
   }
 
   _usedCount(accountKey) {
@@ -569,7 +779,24 @@ export class DailySessionGate {
     return this._pendingByAccount.get(accountKey)?.size || 0
   }
 
-  _buildStatus(vm, window) {
+  _effectiveCounts(accountKey, window, now) {
+    if (!accountKey) return { used: 0, pending: 0 }
+    if (!this._repo?.isPgAsyncMode && typeof this._repo?.accountCounts === 'function') {
+      try {
+        this._syncLiveSqliteReservations(now)
+        const dbCounts = this._repo.accountCounts(this._platform, accountKey, window.dayStartMs, now)
+        if (dbCounts) return dbCounts
+      } catch (err) {
+        this._reportError('accountCounts', err)
+      }
+    }
+    return {
+      used: this._usedCount(accountKey),
+      pending: this._pendingCount(accountKey),
+    }
+  }
+
+  _buildStatus(vm, window, { now = Date.now(), countsOverride = null } = {}) {
     const policy = resolveEffectiveDailySessionPolicy(vm, this._config)
     if (policy.source === 'unsupported') {
       return {
@@ -588,13 +815,30 @@ export class DailySessionGate {
         source: 'unsupported',
       }
     }
+    if (!policy.enabled) {
+      return {
+        enabled: false,
+        active: false,
+        used: 0,
+        pending: 0,
+        limit: 0,
+        remaining: null,
+        blocked: false,
+        day_key: window.dayKey,
+        timezone: window.timezone,
+        reset_at: window.resetAt,
+        reset_at_ms: window.resetAtMs,
+        tier_key: policy.tier_key,
+        source: 'disabled',
+      }
+    }
     const accountKey = resolveAccountSessionKey(vm)
-    const used = accountKey ? this._usedCount(accountKey) : 0
-    const pending = accountKey ? this._pendingCount(accountKey) : 0
+    const { used, pending } = countsOverride || this._effectiveCounts(accountKey, window, now)
     const limit = policy.limit
     const active = policy.active && limit > 0
-    const remaining = active ? Math.max(0, limit - used - pending) : null
-    const blocked = active && used + pending >= limit
+    const degraded = active && (this._hydrating || this._hydrationError != null)
+    const remaining = active ? (degraded ? 0 : Math.max(0, limit - used - pending)) : null
+    const blocked = active && (degraded || used + pending >= limit)
     return {
       enabled: policy.enabled,
       active,
@@ -603,6 +847,8 @@ export class DailySessionGate {
       limit,
       remaining,
       blocked,
+      ...(this._hydrating ? { hydrating: true } : {}),
+      ...(this._hydrationError ? { degraded: true } : {}),
       day_key: window.dayKey,
       timezone: window.timezone,
       reset_at: window.resetAt,
@@ -618,37 +864,106 @@ export class DailySessionGate {
   }
 
   statusForVm(vm, now = Date.now()) {
-    const window = this._ensureWindow(now)
-    return this._buildStatus(vm, window)
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    const window = this._ensureWindow(ts)
+    return this._buildStatus(vm, window, { now: ts })
   }
 
   isVmNewSessionsBlocked(vm, now = Date.now()) {
     return this.statusForVm(vm, now).blocked
   }
 
+  /**
+   * Recognize sessions committed on `vm`'s account either today OR on a prior day
+   * so cross-day session resumes are allowed even when today's cap is full.
+   */
   hasCommittedSession(vm, sessionId, now = Date.now()) {
     if (!isAnthropicSessionVm(vm)) return false
     const sid = String(sessionId || '').trim()
     if (!sid) return false
     this._ensureWindow(now)
     const accountKey = resolveAccountSessionKey(vm)
-    return accountKey ? this._isCommittedInMemory(accountKey, sid) : false
+    if (!accountKey) return false
+    if (this._isCommittedInHistory(accountKey, sid)) return true
+    if (!this._repo?.isPgAsyncMode && typeof this._repo?.hasCommittedSession === 'function') {
+      try {
+        if (this._repo.hasCommittedSession(this._platform, accountKey, sid)) {
+          this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+          return true
+        }
+      } catch (err) {
+        this._reportError('hasCommittedSession', err)
+      }
+    }
+    return false
+  }
+
+  async hasCommittedSessionAsync(vm, sessionId, now = Date.now()) {
+    if (!isAnthropicSessionVm(vm)) return false
+    const sid = String(sessionId || '').trim()
+    if (!sid) return false
+    await this.whenReady().catch(() => {})
+    this._ensureWindow(now)
+    const accountKey = resolveAccountSessionKey(vm)
+    if (!accountKey) return false
+    if (this._isCommittedInHistory(accountKey, sid)) return true
+    if (typeof this._repo?.hasCommittedSessionAsync === 'function') {
+      const hit = await this._repo.hasCommittedSessionAsync(this._platform, accountKey, sid)
+      if (hit) {
+        this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Find all `accountKey`s where `sessionId` was previously committed (any day). */
+  async findCommittedAccountsForSessionAsync(sessionId, now = Date.now()) {
+    const sid = String(sessionId || '').trim()
+    if (!sid) return []
+    if (!this._config.enabled) return []
+    await this.whenReady().catch(() => {})
+    this._ensureWindow(now)
+    const accounts = new Set()
+    for (const [acc, set] of this._committedHistory.entries()) {
+      if (set.has(sid)) accounts.add(acc)
+    }
+    for (const [acc, map] of this._committed.entries()) {
+      if (map.has(sid)) accounts.add(acc)
+    }
+    if (typeof this._repo?.findCommittedAccountsForSessionAsync === 'function') {
+      try {
+        const dbAccounts = await this._repo.findCommittedAccountsForSessionAsync(this._platform, sid)
+        for (const acc of dbAccounts || []) {
+          accounts.add(acc)
+          this._recordCommittedInMemory(acc, sid, 0, { inWindow: false })
+        }
+      } catch (err) {
+        this._reportError('findCommittedAccountsForSessionAsync', err)
+      }
+    }
+    return [...accounts]
   }
 
   canAcceptNewSession(vm, sessionId, now = Date.now()) {
-    const window = this._ensureWindow(now)
-    const status = this._buildStatus(vm, window)
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    const window = this._ensureWindow(ts)
+    const status = this._buildStatus(vm, window, { now: ts })
     if (!isAnthropicSessionVm(vm) || !status.active) {
       return { ok: true, reason: null, status }
     }
     const sid = String(sessionId || '').trim()
     const accountKey = resolveAccountSessionKey(vm)
-    if (
-      sid &&
-      accountKey &&
-      (this._isCommittedInMemory(accountKey, sid) || this._pendingByAccount.get(accountKey)?.has(sid))
-    ) {
-      return { ok: true, reason: null, status }
+    if (sid && accountKey) {
+      if (this.hasCommittedSession(vm, sid, ts) || this._pendingByAccount.get(accountKey)?.has(sid)) {
+        return { ok: true, reason: null, status }
+      }
+    }
+    if (this._hydrating) {
+      return { ok: false, reason: 'daily_session_gate_hydrating', hydrating: true, status }
+    }
+    if (this._hydrationError) {
+      return { ok: false, reason: 'daily_session_gate_unavailable', error: this._hydrationError, status }
     }
     if (status.blocked) {
       return { ok: false, reason: 'daily_session_limit', status }
@@ -656,15 +971,28 @@ export class DailySessionGate {
     return { ok: true, reason: null, status }
   }
 
+  async canAcceptNewSessionAsync(vm, sessionId, now = Date.now()) {
+    await this.whenReady().catch(() => {})
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    if (this._config.enabled && this._hydrationError) {
+      await this.hydrateAsync(ts).catch(() => {})
+    }
+    if (sessionId && (await this.hasCommittedSessionAsync(vm, sessionId, ts).catch(() => false))) {
+      return { ok: true, reason: null, status: this.statusForVm(vm, ts) }
+    }
+    return this.canAcceptNewSession(vm, sessionId, ts)
+  }
+
   /**
-   * Atomically check and reserve an in-memory pending slot for a new primary Anthropic session.
-   * - Already-committed or already-pending `sessionId` for the same account is allowed without consuming another slot.
-   * - When `limit === 0` or gate disabled, still tracks the lease token so `commitReservation` records the session for observability & mid-day enable.
+   * Synchronous check & reserve (atomic via SQLite `BEGIN IMMEDIATE` when SQLite DB is bound).
+   * - Global disabled (`enabled: false`): strict no-op (zero memory/DB mutations).
+   * - Cross-day committed session: allowed without consuming today's cap.
+   * - Hydrating or hydrate-failed (PG): fail closed when active.
    */
-  tryReserveNewSession({ vm, sessionId, leaseToken, now = Date.now() } = {}) {
+  tryReserveNewSession({ vm, sessionId, leaseToken, now = Date.now(), isActive = null } = {}) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
     const window = this._ensureWindow(ts)
-    if (!isAnthropicSessionVm(vm)) {
+    if (!this._config.enabled || !isAnthropicSessionVm(vm)) {
       return {
         ok: true,
         reserved: false,
@@ -673,7 +1001,7 @@ export class DailySessionGate {
         reason: null,
         newlyCapped: false,
         leaseToken: leaseToken || null,
-        status: this._buildStatus(vm, window),
+        status: this._buildStatus(vm, window, { now: ts }),
       }
     }
 
@@ -688,7 +1016,7 @@ export class DailySessionGate {
         reason: null,
         newlyCapped: false,
         leaseToken: leaseToken || null,
-        status: this._buildStatus(vm, window),
+        status: this._buildStatus(vm, window, { now: ts }),
       }
     }
 
@@ -703,7 +1031,7 @@ export class DailySessionGate {
         reason: null,
         newlyCapped: false,
         leaseToken: token,
-        status: this._buildStatus(vm, window),
+        status: this._buildStatus(vm, window, { now: ts }),
       }
     }
     if (existingToken) {
@@ -711,10 +1039,10 @@ export class DailySessionGate {
       this._unindexPendingEntry(existingToken)
     }
 
-    const beforeStatus = this._buildStatus(vm, window)
+    const beforeStatus = this._buildStatus(vm, window, { now: ts })
 
-    // Already committed today -> never double-count or reject.
-    if (this._isCommittedInMemory(accountKey, sid)) {
+    // Cross-day or same-day committed session -> never double-count or reject.
+    if (this.hasCommittedSession(vm, sid, ts)) {
       return {
         ok: true,
         reserved: false,
@@ -727,6 +1055,122 @@ export class DailySessionGate {
       }
     }
 
+    if (beforeStatus.active && this._hydrating) {
+      return {
+        ok: false,
+        reserved: false,
+        duplicate: false,
+        tracked: false,
+        reason: 'daily_session_gate_hydrating',
+        hydrating: true,
+        newlyCapped: false,
+        leaseToken: token,
+        status: beforeStatus,
+      }
+    }
+    if (beforeStatus.active && this._hydrationError) {
+      return {
+        ok: false,
+        reserved: false,
+        duplicate: false,
+        tracked: false,
+        reason: 'daily_session_gate_unavailable',
+        error: this._hydrationError,
+        newlyCapped: false,
+        leaseToken: token,
+        status: beforeStatus,
+      }
+    }
+
+    // Atomic SQLite cross-process reservation path.
+    if (
+      !this._repo?.isPgAsyncMode &&
+      typeof this._repo?.tryReserveAtomic === 'function' &&
+      this._repo.hasPersistentStore
+    ) {
+      this._syncLiveSqliteReservations(ts)
+      let dbRes
+      try {
+        dbRes = this._repo.tryReserveAtomic({
+          platform: this._platform,
+          accountKey,
+          sessionId: sid,
+          vmId: String(vm?.id || accountKey),
+          leaseToken: token,
+          dayStartMs: window.dayStartMs,
+          limit: beforeStatus.limit,
+          active: beforeStatus.active,
+          now: ts,
+          expiresAt: ts + this._dbReservationTtlMs,
+        })
+      } catch (err) {
+        this._reportError('tryReserveAtomic', err)
+        return {
+          ok: false,
+          reserved: false,
+          duplicate: false,
+          tracked: false,
+          reason: 'daily_session_gate_unavailable',
+          error: err,
+          newlyCapped: false,
+          leaseToken: token,
+          status: beforeStatus,
+        }
+      }
+      if (dbRes) {
+        const counts = { used: dbRes.used, pending: dbRes.pending }
+        const afterStatus = this._buildStatus(vm, window, { now: ts, countsOverride: counts })
+        if (dbRes.alreadyCommitted) {
+          this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+          return {
+            ok: true,
+            reserved: false,
+            duplicate: true,
+            tracked: false,
+            reason: null,
+            newlyCapped: false,
+            leaseToken: token,
+            status: afterStatus,
+          }
+        }
+        if (!dbRes.ok) {
+          return {
+            ok: false,
+            reserved: false,
+            duplicate: false,
+            tracked: false,
+            reason: 'daily_session_limit',
+            newlyCapped: false,
+            leaseToken: token,
+            status: afterStatus,
+          }
+        }
+        const entry = {
+          leaseToken: token,
+          accountKey,
+          vmId: String(vm?.id || accountKey),
+          sessionId: sid,
+          reservedAt: ts,
+          dayStartMs: window.dayStartMs,
+          vm,
+          isActive: typeof isActive === 'function' ? isActive : null,
+        }
+        this._pending.set(token, entry)
+        this._indexPendingEntry(entry)
+        return {
+          ok: true,
+          reserved: Boolean(dbRes.reserved),
+          duplicate: Boolean(dbRes.duplicate),
+          tracked: true,
+          reason: null,
+          newlyCapped: !beforeStatus.blocked && afterStatus.blocked,
+          leaseToken: token,
+          status: afterStatus,
+        }
+      }
+    }
+
+    // In-memory (no DB bound or PG sync fallback) path.
     const alreadyPending = Boolean(this._pendingByAccount.get(accountKey)?.has(sid))
     if (beforeStatus.active && beforeStatus.blocked && !alreadyPending) {
       return {
@@ -749,11 +1193,12 @@ export class DailySessionGate {
       reservedAt: ts,
       dayStartMs: window.dayStartMs,
       vm,
+      isActive: typeof isActive === 'function' ? isActive : null,
     }
     this._pending.set(token, entry)
     this._indexPendingEntry(entry)
 
-    const afterStatus = this._buildStatus(vm, window)
+    const afterStatus = this._buildStatus(vm, window, { now: ts })
     return {
       ok: true,
       reserved: !alreadyPending,
@@ -767,12 +1212,445 @@ export class DailySessionGate {
   }
 
   /**
+   * Async admission & atomic cross-process reservation (preferred on async hot paths & PG 18).
+   * - Awaits pending timezone/startup hydration (`whenReady()`), eliminating PG hot-switch gaps.
+   * - Recovers from prior hydrate failure or fails closed if DB remains unreachable.
+   * - Uses `pg_advisory_xact_lock` in PG mode and `BEGIN IMMEDIATE` in SQLite mode.
+   */
+  async tryReserveNewSessionAsync({ vm, sessionId, leaseToken, now = Date.now(), isActive = null } = {}) {
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    this._ensureWindow(ts)
+    if (!this._config.enabled || !isAnthropicSessionVm(vm)) {
+      return this.tryReserveNewSession({ vm, sessionId, leaseToken, now: ts, isActive })
+    }
+
+    // Always wait for any in-flight timezone/startup hydration before admitting.
+    if (this._hydrationPromise) {
+      await this._hydrationPromise.catch(() => {})
+    }
+    if (this._hydrationError) {
+      await this.hydrateAsync(ts).catch(() => {})
+    }
+
+    const window = this._ensureWindow(ts)
+    if (!this._repo?.isPgAsyncMode) {
+      return this.tryReserveNewSession({ vm, sessionId, leaseToken, now: ts, isActive })
+    }
+
+    const accountKey = resolveAccountSessionKey(vm)
+    const sid = String(sessionId || '').trim()
+    const token = String(leaseToken || '').trim() || crypto.randomUUID()
+    if (!accountKey || !sid) {
+      return {
+        ok: true,
+        reserved: false,
+        duplicate: false,
+        tracked: false,
+        reason: null,
+        newlyCapped: false,
+        leaseToken: token,
+        status: this._buildStatus(vm, window, { now: ts }),
+      }
+    }
+
+    const beforeStatus = this._buildStatus(vm, window, { now: ts })
+    if (beforeStatus.active && this._hydrationError) {
+      return {
+        ok: false,
+        reserved: false,
+        duplicate: false,
+        tracked: false,
+        reason: 'daily_session_gate_unavailable',
+        error: this._hydrationError,
+        newlyCapped: false,
+        leaseToken: token,
+        status: beforeStatus,
+      }
+    }
+
+    // Full PG pool with `.connect()`: run cross-process atomic advisory-locked transaction.
+    const pgPool = this._repo?._resolvePgPool?.()
+    if (pgPool && typeof pgPool.connect === 'function' && typeof this._repo.tryReserveAtomicAsync === 'function') {
+      let dbRes
+      try {
+        dbRes = await this._repo.tryReserveAtomicAsync({
+          platform: this._platform,
+          accountKey,
+          sessionId: sid,
+          vmId: String(vm?.id || accountKey),
+          leaseToken: token,
+          dayStartMs: window.dayStartMs,
+          limit: beforeStatus.limit,
+          active: beforeStatus.active,
+          now: ts,
+          expiresAt: ts + this._dbReservationTtlMs,
+        })
+      } catch (err) {
+        this._reportError('tryReserveAtomicAsync', err)
+        return {
+          ok: false,
+          reserved: false,
+          duplicate: false,
+          tracked: false,
+          reason: 'daily_session_gate_unavailable',
+          error: err,
+          newlyCapped: false,
+          leaseToken: token,
+          status: beforeStatus,
+        }
+      }
+      if (dbRes) {
+        const afterStatus = this._buildStatus(vm, window, {
+          now: ts,
+          countsOverride: { used: dbRes.used, pending: dbRes.pending },
+        })
+        if (dbRes.alreadyCommitted) {
+          this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+          return {
+            ok: true,
+            reserved: false,
+            duplicate: true,
+            tracked: false,
+            reason: null,
+            newlyCapped: false,
+            leaseToken: token,
+            status: afterStatus,
+          }
+        }
+        if (!dbRes.ok) {
+          return {
+            ok: false,
+            reserved: false,
+            duplicate: false,
+            tracked: false,
+            reason: 'daily_session_limit',
+            newlyCapped: false,
+            leaseToken: token,
+            status: afterStatus,
+          }
+        }
+        const entry = {
+          leaseToken: token,
+          accountKey,
+          vmId: String(vm?.id || accountKey),
+          sessionId: sid,
+          reservedAt: ts,
+          dayStartMs: window.dayStartMs,
+          vm,
+          isActive: typeof isActive === 'function' ? isActive : null,
+        }
+        this._pending.set(token, entry)
+        this._indexPendingEntry(entry)
+        return {
+          ok: true,
+          reserved: Boolean(dbRes.reserved),
+          duplicate: Boolean(dbRes.duplicate),
+          tracked: true,
+          reason: null,
+          newlyCapped: !beforeStatus.blocked && afterStatus.blocked,
+          leaseToken: token,
+          status: afterStatus,
+        }
+      }
+    }
+
+    // Lightweight PG mock pool (no `.connect()`): hydration already completed above, delegate safely.
+    if (await this.hasCommittedSessionAsync(vm, sid, ts).catch(() => false)) {
+      return {
+        ok: true,
+        reserved: false,
+        duplicate: true,
+        tracked: false,
+        reason: null,
+        newlyCapped: false,
+        leaseToken: token,
+        status: beforeStatus,
+      }
+    }
+    return this.tryReserveNewSession({ vm, sessionId, leaseToken: token, now: ts, isActive })
+  }
+
+  /**
    * Commit a reserved (or directly supplied) new primary Anthropic session.
-   * Always records committed primary sessions even when `limit === 0` or global gate is disabled
-   * so observability and mid-day enabling remain accurate; O(1) idempotent dedup prevents duplicate DB writes.
+   * - Global disabled (`enabled: false`): strict no-op, ZERO DB writes.
+   * - Re-verifies the cap at commit time so even after an explicit TTL expiry or direct commit,
+   *   `used` cannot exceed `limit`.
+   * - On PG async mode, surfaces write errors via `onError` + `lastWriteError` and rolls back
+   *   optimistic in-memory dedup so retries persist cleanly instead of silently dropping records.
    */
   commitReservation(leaseToken, { vm = null, sessionId = null, now = Date.now() } = {}) {
     const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    const window = this._ensureWindow(ts)
+    const token = String(leaseToken || '').trim()
+    const pendingEntry = token ? this._pending.get(token) || null : null
+    const targetVm = vm || pendingEntry?.vm || null
+
+    if (pendingEntry) {
+      this._pending.delete(token)
+      this._unindexPendingEntry(pendingEntry)
+    }
+
+    if (!this._config.enabled) {
+      return {
+        recorded: false,
+        duplicate: false,
+        rejected: false,
+        persisted: false,
+        newlyCapped: false,
+        vmId: targetVm?.id || pendingEntry?.vmId || null,
+        accountKey: null,
+        status: targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null,
+      }
+    }
+
+    if (targetVm && !isAnthropicSessionVm(targetVm)) {
+      return {
+        recorded: false,
+        duplicate: false,
+        rejected: false,
+        persisted: false,
+        newlyCapped: false,
+        vmId: targetVm?.id || null,
+        accountKey: null,
+        status: this._buildStatus(targetVm, window, { now: ts }),
+      }
+    }
+
+    const accountKey = (targetVm ? resolveAccountSessionKey(targetVm) : '') || pendingEntry?.accountKey || ''
+    const sid = String(sessionId || pendingEntry?.sessionId || '').trim()
+    const vmId = String(targetVm?.id || pendingEntry?.vmId || accountKey).trim() || null
+
+    if (!accountKey || !sid) {
+      return {
+        recorded: false,
+        duplicate: false,
+        rejected: false,
+        persisted: false,
+        newlyCapped: false,
+        vmId,
+        accountKey: accountKey || null,
+        status: targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null,
+      }
+    }
+
+    const beforeStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+    const policy = targetVm ? resolveEffectiveDailySessionPolicy(targetVm, this._config) : { active: false, limit: 0 }
+
+    // Atomic SQLite cross-process commit path.
+    if (!this._repo?.isPgAsyncMode && typeof this._repo?.commitAtomic === 'function' && this._repo.hasPersistentStore) {
+      this._syncLiveSqliteReservations(ts)
+      let dbRes
+      try {
+        dbRes = this._repo.commitAtomic({
+          platform: this._platform,
+          accountKey,
+          dayKey: window.dayKey,
+          sessionId: sid,
+          vmId: vmId || accountKey,
+          leaseToken: token,
+          dayStartMs: window.dayStartMs,
+          limit: policy.limit,
+          active: policy.active,
+          now: ts,
+        })
+      } catch (err) {
+        this._lastWriteError = err
+        this._reportError('commitAtomic', err)
+        return {
+          recorded: false,
+          duplicate: false,
+          rejected: false,
+          persisted: false,
+          error: err,
+          newlyCapped: false,
+          vmId,
+          accountKey,
+          status: beforeStatus,
+        }
+      }
+      if (dbRes) {
+        const afterStatus = targetVm
+          ? this._buildStatus(targetVm, window, {
+              now: ts,
+              countsOverride: { used: dbRes.used, pending: dbRes.pending },
+            })
+          : null
+        if (dbRes.rejected) {
+          this._clearPendingSession(accountKey, sid)
+          return {
+            recorded: false,
+            duplicate: false,
+            rejected: true,
+            reason: dbRes.reason || 'daily_session_limit',
+            persisted: false,
+            newlyCapped: false,
+            vmId,
+            accountKey,
+            status: afterStatus,
+          }
+        }
+        if (dbRes.recorded) {
+          this._recordCommittedInMemory(accountKey, sid, ts, { inWindow: true })
+        } else if (dbRes.duplicate) {
+          this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+        }
+        this._clearPendingSession(accountKey, sid)
+        return {
+          recorded: Boolean(dbRes.recorded),
+          duplicate: Boolean(dbRes.duplicate),
+          rejected: false,
+          persisted: Boolean(dbRes.persisted),
+          newlyCapped: Boolean(beforeStatus && afterStatus && !beforeStatus.blocked && afterStatus.blocked),
+          vmId,
+          accountKey,
+          status: afterStatus,
+        }
+      }
+    }
+
+    // In-memory / PG sync path: check cross-day dedup first.
+    if (this._isCommittedInHistory(accountKey, sid)) {
+      this._clearPendingSession(accountKey, sid)
+      const afterStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+      return {
+        recorded: false,
+        duplicate: true,
+        rejected: false,
+        persisted: true,
+        newlyCapped: false,
+        vmId,
+        accountKey,
+        status: afterStatus,
+      }
+    }
+
+    // Re-check cap excluding this session's own pending tokens.
+    if (policy.active && policy.limit > 0) {
+      const used = this._usedCount(accountKey)
+      let otherPending = 0
+      const bySession = this._pendingByAccount.get(accountKey)
+      if (bySession) {
+        for (const otherSid of bySession.keys()) {
+          if (otherSid !== sid) otherPending += 1
+        }
+      }
+      if (used + otherPending >= policy.limit) {
+        this._clearPendingSession(accountKey, sid)
+        const afterStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+        return {
+          recorded: false,
+          duplicate: false,
+          rejected: true,
+          reason: 'daily_session_limit',
+          persisted: false,
+          newlyCapped: false,
+          vmId,
+          accountKey,
+          status: afterStatus,
+        }
+      }
+    }
+
+    const hadInHistory = Boolean(this._committedHistory.get(accountKey)?.has(sid))
+    const inserted = this._recordCommittedInMemory(accountKey, sid, ts, { inWindow: true })
+    let pendingWrite = null
+    if (inserted) {
+      this._clearPendingSession(accountKey, sid)
+      if (this._repo?.isPgAsyncMode && typeof this._repo.commitAtomicAsync === 'function') {
+        const writeP = this._repo
+          .commitAtomicAsync({
+            platform: this._platform,
+            accountKey,
+            dayKey: window.dayKey,
+            sessionId: sid,
+            vmId: vmId || accountKey,
+            leaseToken: token,
+            dayStartMs: window.dayStartMs,
+            limit: policy.limit,
+            active: policy.active,
+            now: ts,
+          })
+          .then((res) => {
+            if (res?.rejected) {
+              this._rollbackCommittedInMemory(accountKey, sid, { hadInHistory })
+            }
+            return res
+          })
+          .catch((err) => {
+            this._lastWriteError = err
+            this._rollbackCommittedInMemory(accountKey, sid, { hadInHistory })
+            this._reportError('commitReservation', err)
+            throw err
+          })
+          .finally(() => {
+            this._pendingWrites.delete(writeP)
+          })
+        // Attach a passive handler so callers who do not inspect `pendingWrite`
+        // do not crash Node with UnhandledPromiseRejection, while `pendingWrite`
+        // itself still rejects if awaited explicitly.
+        writeP.catch(() => {})
+        this._pendingWrites.add(writeP)
+        pendingWrite = writeP
+      } else if (typeof this._repo?.recordCreation === 'function') {
+        try {
+          this._repo.recordCreation({
+            platform: this._platform,
+            accountKey,
+            dayKey: window.dayKey,
+            sessionId: sid,
+            vmId: vmId || accountKey,
+            createdAt: ts,
+          })
+        } catch (err) {
+          this._lastWriteError = err
+          this._rollbackCommittedInMemory(accountKey, sid, { hadInHistory })
+          this._reportError('commitReservation', err)
+          return {
+            recorded: false,
+            duplicate: false,
+            rejected: false,
+            persisted: false,
+            error: err,
+            newlyCapped: false,
+            vmId,
+            accountKey,
+            status: targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null,
+          }
+        }
+      }
+    }
+
+    const afterStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+    return {
+      recorded: inserted,
+      duplicate: !inserted,
+      rejected: false,
+      persisted: !pendingWrite,
+      ...(pendingWrite ? { pendingWrite } : {}),
+      newlyCapped: Boolean(beforeStatus && afterStatus && !beforeStatus.blocked && afterStatus.blocked),
+      vmId,
+      accountKey,
+      status: afterStatus,
+    }
+  }
+
+  /**
+   * Async durable commit (used by `schedulerRuntime.commitLease` and PG 18 callers).
+   * Awaits PG durability before marking in-memory dedup; DB errors return `{ recorded: false, persisted: false, error }`
+   * instead of silently swallowing and losing the count across restarts.
+   */
+  async commitReservationAsync(leaseToken, { vm = null, sessionId = null, now = Date.now() } = {}) {
+    const ts = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now()
+    if (!this._config.enabled) {
+      return this.commitReservation(leaseToken, { vm, sessionId, now: ts })
+    }
+    if (this._hydrationPromise) {
+      await this._hydrationPromise.catch(() => {})
+    }
+    if (!this._repo?.isPgAsyncMode) {
+      return this.commitReservation(leaseToken, { vm, sessionId, now: ts })
+    }
+
     const window = this._ensureWindow(ts)
     const token = String(leaseToken || '').trim()
     const pendingEntry = token ? this._pending.get(token) || null : null
@@ -787,48 +1665,119 @@ export class DailySessionGate {
       return {
         recorded: false,
         duplicate: false,
+        rejected: false,
+        persisted: false,
         newlyCapped: false,
         vmId: targetVm?.id || null,
         accountKey: null,
-        status: this._buildStatus(targetVm, window),
+        status: this._buildStatus(targetVm, window, { now: ts }),
       }
     }
 
     const accountKey = (targetVm ? resolveAccountSessionKey(targetVm) : '') || pendingEntry?.accountKey || ''
     const sid = String(sessionId || pendingEntry?.sessionId || '').trim()
     const vmId = String(targetVm?.id || pendingEntry?.vmId || accountKey).trim() || null
-
     if (!accountKey || !sid) {
       return {
         recorded: false,
         duplicate: false,
+        rejected: false,
+        persisted: false,
         newlyCapped: false,
         vmId,
         accountKey: accountKey || null,
-        status: targetVm ? this._buildStatus(targetVm, window) : null,
+        status: targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null,
       }
     }
 
-    const beforeStatus = targetVm ? this._buildStatus(targetVm, window) : null
-    const inserted = this._recordCommittedInMemory(accountKey, sid, ts)
-    if (inserted) {
+    const beforeStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+    const policy = targetVm ? resolveEffectiveDailySessionPolicy(targetVm, this._config) : { active: false, limit: 0 }
+
+    if (this._isCommittedInHistory(accountKey, sid)) {
       this._clearPendingSession(accountKey, sid)
-      try {
-        this._repo?.recordCreation?.({
-          platform: this._platform,
-          accountKey,
-          dayKey: window.dayKey,
-          sessionId: sid,
-          vmId: vmId || accountKey,
-          createdAt: ts,
-        })
-      } catch {}
+      const afterStatus = targetVm ? this._buildStatus(targetVm, window, { now: ts }) : null
+      return {
+        recorded: false,
+        duplicate: true,
+        rejected: false,
+        persisted: true,
+        newlyCapped: false,
+        vmId,
+        accountKey,
+        status: afterStatus,
+      }
     }
 
-    const afterStatus = targetVm ? this._buildStatus(targetVm, window) : null
+    let dbRes
+    try {
+      dbRes = await this._repo.commitAtomicAsync({
+        platform: this._platform,
+        accountKey,
+        dayKey: window.dayKey,
+        sessionId: sid,
+        vmId: vmId || accountKey,
+        leaseToken: token,
+        dayStartMs: window.dayStartMs,
+        limit: policy.limit,
+        active: policy.active,
+        now: ts,
+      })
+    } catch (err) {
+      this._lastWriteError = err
+      this._reportError('commitReservationAsync', err)
+      return {
+        recorded: false,
+        duplicate: false,
+        rejected: false,
+        persisted: false,
+        error: err,
+        newlyCapped: false,
+        vmId,
+        accountKey,
+        status: beforeStatus,
+      }
+    }
+
+    if (dbRes?.rejected) {
+      this._clearPendingSession(accountKey, sid)
+      const afterStatus = targetVm
+        ? this._buildStatus(targetVm, window, {
+            now: ts,
+            countsOverride: dbRes.used != null ? { used: dbRes.used, pending: dbRes.pending ?? 0 } : null,
+          })
+        : null
+      return {
+        recorded: false,
+        duplicate: false,
+        rejected: true,
+        reason: dbRes.reason || 'daily_session_limit',
+        persisted: false,
+        newlyCapped: false,
+        vmId,
+        accountKey,
+        status: afterStatus,
+      }
+    }
+
+    const recorded = Boolean(dbRes?.recorded)
+    if (recorded) {
+      this._recordCommittedInMemory(accountKey, sid, ts, { inWindow: true })
+    } else if (dbRes?.duplicate) {
+      this._recordCommittedInMemory(accountKey, sid, 0, { inWindow: false })
+    }
+    this._clearPendingSession(accountKey, sid)
+
+    const afterStatus = targetVm
+      ? this._buildStatus(targetVm, window, {
+          now: ts,
+          countsOverride: dbRes?.used != null ? { used: dbRes.used, pending: dbRes.pending ?? 0 } : null,
+        })
+      : null
     return {
-      recorded: inserted,
-      duplicate: !inserted,
+      recorded,
+      duplicate: !recorded,
+      rejected: false,
+      persisted: true,
       newlyCapped: Boolean(beforeStatus && afterStatus && !beforeStatus.blocked && afterStatus.blocked),
       vmId,
       accountKey,
@@ -846,12 +1795,22 @@ export class DailySessionGate {
     }
     const entry = this._pending.get(token)
     if (!entry) {
+      if (this._config.enabled) {
+        try {
+          this._repo?.releaseReservation?.(token)
+        } catch {}
+      }
       return { released: false, uncapped: false, vmId: null, accountKey: null, status: null }
     }
-    const beforeBlocked = entry.vm ? this._buildStatus(entry.vm, window).blocked : false
+    const beforeBlocked = entry.vm ? this._buildStatus(entry.vm, window, { now: ts }).blocked : false
     this._pending.delete(token)
     this._unindexPendingEntry(entry)
-    const afterStatus = entry.vm ? this._buildStatus(entry.vm, window) : null
+    try {
+      this._repo?.releaseReservation?.(token)
+    } catch (err) {
+      this._reportError('releaseReservation', err)
+    }
+    const afterStatus = entry.vm ? this._buildStatus(entry.vm, window, { now: ts }) : null
     return {
       released: true,
       uncapped: Boolean(beforeBlocked && afterStatus && !afterStatus.blocked),
@@ -859,6 +1818,19 @@ export class DailySessionGate {
       accountKey: entry.accountKey,
       status: afterStatus,
     }
+  }
+
+  async releaseReservationAsync(leaseToken, now = Date.now()) {
+    const res = this.releaseReservation(leaseToken, now)
+    const token = String(leaseToken || '').trim()
+    if (token && this._repo?.isPgAsyncMode && typeof this._repo?.releaseReservationAsync === 'function') {
+      try {
+        await this._repo.releaseReservationAsync(token)
+      } catch (err) {
+        this._reportError('releaseReservationAsync', err)
+      }
+    }
+    return res
   }
 }
 

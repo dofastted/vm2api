@@ -20,6 +20,7 @@ import {
   resolveDayWindow,
   resolveEffectiveDailySessionPolicy,
   resolveInheritedDailySessionLimit,
+  shouldGateSchedulerLease,
   validateDailySessionGatePatch,
 } from '../../src/lib/pool/daily-session-gate.mjs'
 import {
@@ -205,7 +206,7 @@ test('resolveEffectiveDailySessionPolicy enforces override precedence and never 
   assert.equal(resolveInheritedDailySessionLimit(proVm, gateOn), 0)
   assert.equal(resolveInheritedDailySessionLimit(max5Vm, gateOn), 50)
 
-  // Global disabled -> disabled unless per-VM positive override
+  // Global disabled -> master off (zero behavior change; per-VM positive overrides stay dormant)
   assert.deepEqual(resolveEffectiveDailySessionPolicy(max5Vm, gateOff), {
     enabled: false,
     active: false,
@@ -216,6 +217,14 @@ test('resolveEffectiveDailySessionPolicy enforces override precedence and never 
   const cappedWhileOff = { ...max5Vm, policy: { quota: { daily_session_limit: 12 } } }
   assert.deepEqual(resolveEffectiveDailySessionPolicy(cappedWhileOff, gateOff), {
     enabled: false,
+    active: false,
+    limit: 0,
+    tier_key: 'max_5x',
+    source: 'disabled',
+  })
+  // When global gate is enabled, per-VM positive override activates with source='override'
+  assert.deepEqual(resolveEffectiveDailySessionPolicy(cappedWhileOff, gateOn), {
+    enabled: true,
     active: true,
     limit: 12,
     tier_key: 'max_5x',
@@ -399,7 +408,7 @@ test('DailySessionGate handles calendar-day rollover, DST transitions, mid-day t
   assert.equal(dstWin.resetAtMs - dstWin.dayStartMs, 23 * 3600_000)
 
   const vm = { id: 'vm-tz', claude: { account_uuid: 'acc-tz', subscription_type: 'pro' } }
-  // Start with gate disabled -> commits must still be tracked for observability & mid-day enable
+  // Global disabled -> zero behavior change: skips hydrate and performs zero DB writes
   const gate = new DailySessionGate({
     config: { enabled: false, reset_timezone: 'UTC', tier_limits: { pro: 2 } },
     db,
@@ -407,19 +416,24 @@ test('DailySessionGate handles calendar-day rollover, DST transitions, mid-day t
   const tEarlyUtc = Date.parse('2026-12-01T10:00:00.000Z') // before 16:00Z (Shanghai midnight)
   const tLateUtc = Date.parse('2026-12-01T18:00:00.000Z') // after 16:00Z (Shanghai 2026-12-02 02:00)
 
+  const disabledHydrate = gate.hydrate(tEarlyUtc)
+  assert.equal(disabledHydrate.skipped, true)
+  const disabledRes = gate.tryReserveNewSession({ vm, sessionId: 's-off', leaseToken: 'lt-off', now: tEarlyUtc })
+  assert.equal(disabledRes.tracked, false)
+  const disabledCommit = gate.commitReservation('lt-off', { vm, sessionId: 's-off', now: tEarlyUtc })
+  assert.equal(disabledCommit.recorded, false)
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM vm_daily_session_creations').get().c, 0)
+  const offStatus = gate.statusForVm(vm, tEarlyUtc + 1000)
+  assert.equal(offStatus.used, 0)
+  assert.equal(offStatus.active, false)
+  assert.equal(offStatus.blocked, false)
+
+  // Enable gate -> records s-early & s-late in UTC, hits 2/2 cap
+  gate.reloadConfig({ enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 2 } }, tEarlyUtc)
   gate.tryReserveNewSession({ vm, sessionId: 's-early', leaseToken: 'lt-1', now: tEarlyUtc })
   gate.commitReservation('lt-1', { now: tEarlyUtc })
   gate.tryReserveNewSession({ vm, sessionId: 's-late', leaseToken: 'lt-2', now: tLateUtc })
   gate.commitReservation('lt-2', { now: tLateUtc })
-
-  // Still disabled -> used=2, blocked=false
-  const offStatus = gate.statusForVm(vm, tLateUtc + 1000)
-  assert.equal(offStatus.used, 2)
-  assert.equal(offStatus.active, false)
-  assert.equal(offStatus.blocked, false)
-
-  // Enable mid-day -> immediately blocked because 2 sessions were already created today in UTC
-  gate.reloadConfig({ enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 2 } }, tLateUtc + 2000)
   assert.equal(gate.statusForVm(vm, tLateUtc + 2000).blocked, true)
 
   // Switch timezone mid-day to Asia/Shanghai at 18:00Z (= 2026-12-02 02:00+08:00, dayStart = 16:00Z)
@@ -569,4 +583,286 @@ test('DailySessionGate releases concurrent duplicate-session pending reservation
   assert.equal(gate.releaseReservation('tok-c2', t0 + 55).released, false)
   assert.equal(gate.statusForVm(vm, t0 + 60).pending, 0)
   assert.equal(gate.statusForVm(vm, t0 + 60).used, 1)
+})
+
+test('DailySessionGate cross-process SQLite & PG cap enforcement prevents over-issuance across two instances', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-dsg-xproc-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  t.after(() => db.close())
+
+  const t0 = Date.parse('2026-12-01T10:00:00.000Z')
+  const vm = { id: 'vm-x', claude: { account_uuid: 'acc-x', subscription_type: 'pro' } }
+  const config = { enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 1 } }
+
+  const gateA = createDailySessionGate({ config, db })
+  const gateB = createDailySessionGate({ config, db })
+  gateA.hydrate(t0)
+  gateB.hydrate(t0)
+
+  // Gate A reserves s1 -> Gate B must immediately see shared pending reservation and reject s2
+  const rA = gateA.tryReserveNewSession({ vm, sessionId: 's1', leaseToken: 'tok-a', now: t0 })
+  assert.equal(rA.ok, true)
+  const rBWhilePending = gateB.tryReserveNewSession({ vm, sessionId: 's2', leaseToken: 'tok-b', now: t0 + 10 })
+  assert.equal(rBWhilePending.ok, false)
+  assert.equal(rBWhilePending.reason, 'daily_session_limit')
+
+  // Gate A commits s1 -> Gate B still cannot reserve OR directly commit s2
+  const cA = gateA.commitReservation('tok-a', { now: t0 + 20 })
+  assert.equal(cA.recorded, true)
+  const rBAfterCommit = gateB.tryReserveNewSession({ vm, sessionId: 's2', leaseToken: 'tok-b2', now: t0 + 30 })
+  assert.equal(rBAfterCommit.ok, false)
+  const cBDirect = gateB.commitReservation('tok-b2', { vm, sessionId: 's2', now: t0 + 40 })
+  assert.equal(cBDirect.recorded, false)
+  assert.equal(cBDirect.rejected, true)
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM vm_daily_session_creations').get().c, 1)
+  assert.equal(gateB.statusForVm(vm, t0 + 50).used, 1)
+  assert.equal(gateB.statusForVm(vm, t0 + 50).blocked, true)
+})
+
+test('DailySessionGate keeps live in-flight reservations past 180s and across midnight, and re-checks cap on commit', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-dsg-inflight-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  t.after(() => db.close())
+
+  const vm = { id: 'vm-inf', claude: { account_uuid: 'acc-inf', subscription_type: 'pro' } }
+  const config = { enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 1 } }
+
+  // 1. Live in-flight reservation does NOT expire at 180_001ms or 600_001ms
+  const gate = createDailySessionGate({ config, db })
+  const t0 = Date.parse('2026-12-01T10:00:00.000Z')
+  assert.equal(gate.tryReserveNewSession({ vm, sessionId: 's1', leaseToken: 'tok-1', now: t0 }).ok, true)
+  assert.equal(gate.tryReserveNewSession({ vm, sessionId: 's2', leaseToken: 'tok-2', now: t0 + 180_001 }).ok, false)
+  assert.equal(gate.tryReserveNewSession({ vm, sessionId: 's2', leaseToken: 'tok-2', now: t0 + 600_001 }).ok, false)
+  assert.equal(gate.releaseReservation('tok-1', t0 + 600_010).released, true)
+
+  // 2. Reservation acquired at 23:59:30 stays accounted across midnight (00:00:01) so s2 cannot over-issue
+  const tPreMidnight = Date.parse('2026-12-01T23:59:30.000Z')
+  const tPostMidnight = Date.parse('2026-12-02T00:00:01.000Z')
+  assert.equal(
+    gate.tryReserveNewSession({ vm, sessionId: 's-mid-1', leaseToken: 'tok-m1', now: tPreMidnight }).ok,
+    true,
+  )
+  const rMid2 = gate.tryReserveNewSession({ vm, sessionId: 's-mid-2', leaseToken: 'tok-m2', now: tPostMidnight })
+  assert.equal(rMid2.ok, false)
+  assert.equal(rMid2.reason, 'daily_session_limit')
+  assert.equal(gate.commitReservation('tok-m1', { now: tPostMidnight + 1_000 }).recorded, true)
+  assert.equal(gate.statusForVm(vm, tPostMidnight + 2_000).used, 1)
+
+  // 3. Even with an explicit short pendingTtlMs, commitReservation re-checks cap and refuses used=2
+  const ttlGate = createDailySessionGate({ config, db, pendingTtlMs: 5_000 })
+  const tNextDay = Date.parse('2026-12-03T10:00:00.000Z')
+  assert.equal(
+    ttlGate.tryReserveNewSession({ vm, sessionId: 's-ttl-1', leaseToken: 'tok-ttl-1', now: tNextDay }).ok,
+    true,
+  )
+  // After explicit 5s TTL expires, s-ttl-2 takes the slot and commits
+  assert.equal(
+    ttlGate.tryReserveNewSession({ vm, sessionId: 's-ttl-2', leaseToken: 'tok-ttl-2', now: tNextDay + 6_000 }).ok,
+    true,
+  )
+  assert.equal(ttlGate.commitReservation('tok-ttl-2', { now: tNextDay + 6_100 }).recorded, true)
+  // Late commit from expired tok-ttl-1 must be REJECTED by commit cap re-check
+  const lateCommit = ttlGate.commitReservation('tok-ttl-1', { vm, sessionId: 's-ttl-1', now: tNextDay + 6_200 })
+  assert.equal(lateCommit.recorded, false)
+  assert.equal(lateCommit.rejected, true)
+  assert.equal(ttlGate.statusForVm(vm, tNextDay + 6_300).used, 1)
+})
+
+test('DailySessionGate PG timezone hot-switch blocks admission until async hydrate finishes, and surfaces PG write/hydrate failures', async () => {
+  const vm = { id: 'vm-pg-tz', claude: { account_uuid: 'acc-pg-tz', subscription_type: 'pro' } }
+  const tEarly = Date.parse('2026-12-01T10:00:00.000Z')
+  const tLate = Date.parse('2026-12-01T18:00:00.000Z')
+
+  let releaseHydrate = null
+  let failInsert = false
+  let failHydrate = false
+  const rows = [
+    {
+      platform: 'anthropic',
+      account_key: 'acc-pg-tz',
+      day_key: '2026-12-01',
+      session_id: 's-early',
+      vm_id: 'vm-pg-tz',
+      created_at: String(tEarly),
+    },
+    {
+      platform: 'anthropic',
+      account_key: 'acc-pg-tz',
+      day_key: '2026-12-01',
+      session_id: 's-late',
+      vm_id: 'vm-pg-tz',
+      created_at: String(tLate),
+    },
+  ]
+  const errors = []
+  const fakePgPool = {
+    async query(sql, params) {
+      const q = String(sql)
+      if (/^SELECT /i.test(q)) {
+        if (failHydrate) throw new Error('pg_select_boom')
+        if (releaseHydrate) {
+          await new Promise((resolve) => {
+            const fn = releaseHydrate
+            releaseHydrate = null
+            fn(resolve)
+          })
+        }
+        const since = Number(params[1] || 0)
+        return { rows: rows.filter((r) => Number(r.created_at) >= since) }
+      }
+      if (/^INSERT /i.test(q)) {
+        if (failInsert) throw new Error('pg_insert_conn_lost')
+        rows.push({
+          platform: params[0],
+          account_key: params[1],
+          day_key: params[2],
+          session_id: params[3],
+          vm_id: params[4],
+          created_at: String(params[5]),
+        })
+        return { rows: [], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+
+  const gate = new DailySessionGate({
+    config: { enabled: true, reset_timezone: 'Asia/Shanghai', tier_limits: { pro: 2 } },
+    pgPool: fakePgPool,
+    onError: (op, err) => errors.push({ op, msg: err?.message }),
+  })
+  await gate.hydrateAsync(tLate)
+  assert.equal(gate.statusForVm(vm, tLate).used, 1)
+
+  // Hot-switch timezone Shanghai -> UTC at 18:00Z with delayed PG hydrate
+  let unblockHydrate = null
+  releaseHydrate = (resolve) => {
+    unblockHydrate = resolve
+  }
+  gate.reloadConfig({ enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 2 } }, tLate + 1_000)
+  assert.equal(gate.isHydrating, true)
+
+  // Sync attempt during hydration MUST fail closed (no admission gap!)
+  const syncDuringHydrate = gate.tryReserveNewSession({
+    vm,
+    sessionId: 's-gap',
+    leaseToken: 'tok-gap',
+    now: tLate + 1_100,
+  })
+  assert.equal(syncDuringHydrate.ok, false)
+  assert.equal(syncDuringHydrate.reason, 'daily_session_gate_hydrating')
+
+  // Async attempt awaits whenReady(), sees hydrated used=2 (s-early + s-late), and rejects with daily_session_limit!
+  const asyncAttempt = gate.tryReserveNewSessionAsync({
+    vm,
+    sessionId: 's-gap-2',
+    leaseToken: 'tok-gap-2',
+    now: tLate + 1_200,
+  })
+  await new Promise((r) => setTimeout(r, 15))
+  unblockHydrate?.()
+  const asyncRes = await asyncAttempt
+  assert.equal(asyncRes.ok, false)
+  assert.equal(asyncRes.reason, 'daily_session_limit')
+  assert.equal(gate.statusForVm(vm, tLate + 1_300).used, 2)
+
+  // PG INSERT failure must NOT silently drop or permanently deduplicate the session
+  gate.reloadConfig({ enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 3 } }, tLate + 2_000)
+  failInsert = true
+  const r3 = await gate.tryReserveNewSessionAsync({
+    vm,
+    sessionId: 's-pg-retry',
+    leaseToken: 'tok-r3',
+    now: tLate + 2_100,
+  })
+  assert.equal(r3.ok, true)
+  const failedCommit = await gate.commitReservationAsync('tok-r3', { vm, sessionId: 's-pg-retry', now: tLate + 2_200 })
+  assert.equal(failedCommit.recorded, false)
+  assert.equal(failedCommit.persisted, false)
+  assert.ok(failedCommit.error)
+  assert.ok(errors.some((e) => e.msg === 'pg_insert_conn_lost'))
+  assert.equal(gate.statusForVm(vm, tLate + 2_300).used, 2, 'failed PG insert must not claim used=3 in memory')
+
+  // Retry after PG recovers persists cleanly!
+  failInsert = false
+  const retryCommit = await gate.commitReservationAsync('tok-r3-retry', {
+    vm,
+    sessionId: 's-pg-retry',
+    now: tLate + 2_400,
+  })
+  assert.equal(retryCommit.recorded, true)
+  assert.equal(retryCommit.persisted, true)
+  assert.equal(gate.statusForVm(vm, tLate + 2_500).used, 3)
+
+  // Hydrate failure must fail closed rather than silently serving an empty ledger
+  failHydrate = true
+  const failingGate = new DailySessionGate({
+    config: { enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 1 } },
+    pgPool: fakePgPool,
+    onError: (op, err) => errors.push({ op, msg: err?.message }),
+  })
+  await assert.rejects(() => failingGate.hydrateAsync(tLate), /pg_select_boom/)
+  const deniedOnHydrateFail = await failingGate.tryReserveNewSessionAsync({
+    vm,
+    sessionId: 's-unhyd',
+    leaseToken: 'tok-u',
+    now: tLate,
+  })
+  assert.equal(deniedOnHydrateFail.ok, false)
+  assert.equal(deniedOnHydrateFail.reason, 'daily_session_gate_unavailable')
+})
+
+test('DailySessionGate cross-day resume & shouldGateSchedulerLease parent_session_id security guard', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-dsg-xday-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
+  t.after(() => db.close())
+
+  const vm = { id: 'vm-xd', claude: { account_uuid: 'acc-xd', subscription_type: 'pro' } }
+  const config = { enabled: true, reset_timezone: 'UTC', tier_limits: { pro: 1 } }
+  const day1 = Date.parse('2026-12-01T10:00:00.000Z')
+  const day2 = Date.parse('2026-12-02T10:00:00.000Z')
+
+  const g1 = createDailySessionGate({ config, db })
+  g1.hydrate(day1)
+  assert.equal(g1.tryReserveNewSession({ vm, sessionId: 'old-session', leaseToken: 'tok-d1', now: day1 }).ok, true)
+  assert.equal(g1.commitReservation('tok-d1', { now: day1 }).recorded, true)
+
+  // Restart on Day 2 and fill Day 2 cap (1/1) with a new session
+  const g2 = createDailySessionGate({ config, db })
+  g2.hydrate(day2)
+  assert.equal(g2.tryReserveNewSession({ vm, sessionId: 'day2-session', leaseToken: 'tok-d2', now: day2 }).ok, true)
+  assert.equal(g2.commitReservation('tok-d2', { now: day2 }).recorded, true)
+  assert.equal(g2.statusForVm(vm, day2 + 100).blocked, true)
+
+  // Resuming yesterday's committed session MUST be allowed without consuming today's quota
+  assert.equal(g2.hasCommittedSession(vm, 'old-session', day2 + 200), true)
+  assert.equal(g2.canAcceptNewSession(vm, 'old-session', day2 + 200).ok, true)
+  const resumeRes = g2.tryReserveNewSession({ vm, sessionId: 'old-session', leaseToken: 'tok-resume', now: day2 + 200 })
+  assert.equal(resumeRes.ok, true)
+  assert.equal(resumeRes.reserved, false)
+  assert.equal(g2.statusForVm(vm, day2 + 300).used, 1)
+
+  // Brand-new session on Day 2 is still blocked
+  assert.equal(g2.canAcceptNewSession(vm, 'brand-new-day2', day2 + 300).ok, false)
+
+  // Security (Cursor HIGH): client-supplied parent_session_id MUST NOT exempt a new primary placement
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-forged', parent_session_id: 'fake-parent' },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'load_balanced' } } },
+    ),
+    true,
+    'forged parent_session_id on fresh placement must still be gated',
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 's-verified-sub', parent_session_id: 'real-parent' },
+      { selected_node: { node_type: 'claude_vm' }, explain: { affinity: { why: 'subagent_follow_parent' } } },
+    ),
+    false,
+    'verified subagent_follow_parent placement is exempted',
+  )
 })

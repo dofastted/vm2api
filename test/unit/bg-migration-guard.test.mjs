@@ -192,9 +192,9 @@ test('every shipped SQLite migration classifies without throwing', () => {
       assert.ok(['create_table', 'add_column', 'create_index', 'unsafe'].includes(c.kind), `${f}: ${stmt}`)
     }
   }
-  const mig075 = fs.readFileSync(path.join(SQLITE_DIR, '075_vm_daily_session_creations.sql'), 'utf8')
-  const v075 = checkAdditive({ ...sqlite('075_vm_daily_session_creations.sql', mig075), rowCount: () => 0 })
-  assert.equal(v075.additive, true, JSON.stringify(v075.reasons))
+  const mig076 = fs.readFileSync(path.join(SQLITE_DIR, '076_vm_daily_session_creations.sql'), 'utf8')
+  const v076 = checkAdditive({ ...sqlite('076_vm_daily_session_creations.sql', mig076), rowCount: () => 0 })
+  assert.equal(v076.additive, true, JSON.stringify(v076.reasons))
 })
 
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数

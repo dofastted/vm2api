@@ -577,6 +577,163 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 		}
 	})
 
+	t.Run("local_command_caveat_before_slash_command_passes_fp3", func(t *testing.T) {
+		cmdText := "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>claude-opus-5-5</command-args>\n"
+		userPrompt := "fix local model list and launcher issues"
+		hdrs := validDirectCCHeaders("claude-cli/2.1.332 (external, cli)", testSessionV4)
+		blocks := []any{
+			map[string]any{"type": "text", "text": "<system-reminder>\nCodebase instructions\n</system-reminder>\n"},
+			map[string]any{"type": "text", "text": "<local-command-caveat>The command below was run directly in Claude Code.</local-command-caveat>\n"},
+			map[string]any{"type": "text", "text": cmdText},
+			map[string]any{"type": "text", "text": "<local-command-stdout>Set model to Opus 5.5</local-command-stdout>\n"},
+			map[string]any{"type": "text", "text": userPrompt},
+		}
+		for _, tc := range []struct {
+			name    string
+			billing string
+			wantOK  bool
+		}{
+			{"fp3_from_command_block", makeBillingLine("2.1.332", "cli", cmdText, ""), true},
+			{"fp3_bogus_rejected", "x-anthropic-billing-header: cc_version=2.1.332.000; cc_entrypoint=cli;", false},
+		} {
+			body := map[string]any{
+				"model": "claude-opus-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": tc.billing},
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"messages": []any{map[string]any{"role": "user", "content": blocks}},
+			}
+			v := VerifyOfficialClaudeCode(hdrs, body, true)
+			if tc.wantOK && (!v.Official || !v.AllowPassthrough) {
+				t.Fatalf("case %s MUST pass, got %+v", tc.name, v)
+			}
+			if !tc.wantOK && (v.Official || v.AllowPassthrough) {
+				t.Fatalf("case %s MUST be rejected, got %+v", tc.name, v)
+			}
+		}
+
+		// Parity checks with official-cc-verifier.mjs: empty candidate, nested/mismatched/unclosed/non-canonical/
+		// repeated caveat rejection, and strict ASCII-only whitespace trimming (NBSP preserved).
+		proxiedHdrs := map[string]string{
+			"user-agent":        "Go-http-client/2.0",
+			"anthropic-version": "2023-06-01",
+		}
+		parityCases := []struct {
+			name    string
+			billing string
+			msgs    []any
+			wantOK  bool
+		}{
+			{
+				name:    "caveat_only_string_rejects_empty_fp3",
+				billing: makeBillingLine("2.1.332", "cli", "", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
+				wantOK:  false,
+			},
+			{
+				name:    "caveat_only_array_rejects_empty_fp3",
+				billing: makeBillingLine("2.1.332", "cli", "", ""),
+				msgs: []any{map[string]any{
+					"role":    "user",
+					"content": []any{map[string]any{"type": "text", "text": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
+				}},
+				wantOK: false,
+			},
+			{
+				name:    "mismatched_wrapper_tags_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</system-reminder>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nested_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat><local-command-caveat>x</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "unclosed_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "uppercase_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<LOCAL-COMMAND-CAVEAT>x</LOCAL-COMMAND-CAVEAT>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "uppercase_inner_tag_in_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</SYSTEM-REMINDER>y</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "caveat_then_unclosed_reminder_rolls_back",
+				billing: makeBillingLine("2.1.332", "cli", "<system-reminder>unclosed", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>a</local-command-caveat><system-reminder>unclosed"}},
+				wantOK:  false,
+			},
+			{
+				name:    "reminder_quotes_caveat_literal_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<system-reminder>The documentation mentions `<local-command-caveat>` as a literal tag.</system-reminder>\nhello world"}},
+				wantOK:  true,
+			},
+			{
+				name:    "reminder_quotes_uppercase_literal_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<system-reminder>x</LOCAL-COMMAND-CAVEAT>y</system-reminder>hello world"}},
+				wantOK:  true,
+			},
+			{
+				name:    "caveat_with_non_ascii_lookalike_stays_official",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x<system-rem\u0130nder>y</local-command-caveat>hello world"}},
+				wantOK:  true,
+			},
+			{
+				name:    "repeated_caveat_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>a</local-command-caveat><local-command-caveat>b</local-command-caveat>hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nbsp_not_trimmed_rejects_13c",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</local-command-caveat>\u00a0hello world"}},
+				wantOK:  false,
+			},
+			{
+				name:    "nbsp_preserved_matches_f99",
+				billing: makeBillingLine("2.1.332", "cli", "\u00a0hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</local-command-caveat>\u00a0hello world"}},
+				wantOK:  true,
+			},
+		}
+		for _, tc := range parityCases {
+			body := map[string]any{
+				"model": "claude-opus-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": tc.billing},
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"messages": tc.msgs,
+			}
+			v := VerifyOfficialClaudeCode(proxiedHdrs, body, true)
+			if tc.wantOK && (!v.Official || !v.AllowPassthrough) {
+				t.Fatalf("parity case %s MUST pass, got %+v", tc.name, v)
+			}
+			if !tc.wantOK && (v.Official || v.AllowPassthrough) {
+				t.Fatalf("parity case %s MUST be rejected, got %+v", tc.name, v)
+			}
+		}
+	})
+
 	t.Run("session_header_mismatch_and_foreign_system_block_disables_passthrough", func(t *testing.T) {
 		hdrs := validDirectCCHeaders("claude-cli/2.1.321 (external, cli)", "30000000-0000-4000-a000-000000000003")
 		body := map[string]any{
