@@ -7,8 +7,10 @@ import {
   cragEnvFromSpec,
   isOfficialIdentityText,
   isPromptSpecV1Caps,
+  normalizeUnifiedPreset,
   resolveGlobalUnifiedPreset,
   resolveSystemPromptSpec,
+  resolveUnifiedPreset,
   sanitizePromptSpec,
   stripOfficialIdentityBlocks,
 } from '../../src/lib/identity/system-prompt-spec.mjs'
@@ -17,6 +19,8 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
+  normalizePersonaPreset,
+  parsePersonaPreset,
   presetFlagEnabled,
   selectedTemplateBlocks,
 } from '../../src/lib/identity/persona-template.mjs'
@@ -24,16 +28,22 @@ import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_CLI_SYSTEM,
   applyCrsUnofficialPersona,
+  personaPresetFromHopMode,
   personaPreviewVars,
+  personaTemplateSettingsFromRouting,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_AGENT_IDENTITY, OFFICIAL_303_HARNESS } from '../../src/lib/identity/official-profiles.mjs'
 import { prepareCragPrintBody, resolveCragPrintPersona } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { sanitizeCragBodyWhitelist } from '../../src/lib/protocol/crag-whitelist.mjs'
 import { prepareCliNodeRequest, prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
-import { resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
+import { normalizePoolPromptPreset, resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
 import { resolveGlobalPromptPolicy } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { workerEnvelope } from '../../src/lib/transport/go-worker-client.mjs'
-import { resolveCliSystemLayout, resolveSlotPersonaPreset } from '../../src/lib/vm/slot-engine.mjs'
+import {
+  normalizeSlotPersonaPreset,
+  resolveCliSystemLayout,
+  resolveSlotPersonaPreset,
+} from '../../src/lib/vm/slot-engine.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 
 const ALL_THREE_IDENTITIES = [
@@ -698,4 +708,32 @@ test('Cross-repo parity fixes (items 1-8): pool append/override, cli-node env de
   assert.deepEqual(reqPrepared.crag_prompt_spec, specMode1)
   const reqWithoutFlag = prepareCragRequest(withHealthFlag, { capabilities: ['headless_claude_bridge_v1'] })
   assert.equal('crag_prompt_spec' in reqWithoutFlag, false)
+})
+
+test('Batch A0: unified preset normalization converges zero aliases, slot custom rejection, legacy crag_persona_preset fallback, and pool preset aliases', () => {
+  for (const alias of ['0', 'zero', 'zero_inject', '0inject', '0-inject', ' ZERO ']) {
+    assert.equal(parsePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizeUnifiedPreset(alias), 'zero', alias)
+    assert.equal(personaPresetFromHopMode(alias), 'zero', alias)
+    assert.equal(normalizeSlotPersonaPreset(alias), 'zero', alias)
+  }
+
+  assert.equal(normalizeSlotPersonaPreset('custom'), null)
+  assert.equal(normalizeSlotPersonaPreset('custom', { inherit: true }), '')
+  const slotCustomUnified = resolveUnifiedPreset({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomUnified.mode, 'official')
+  assert.equal(slotCustomUnified.source, 'global')
+  const slotCustomSpec = resolveSystemPromptSpec({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomSpec.mode, 'official')
+
+  assert.equal(personaTemplateSettingsFromRouting({ compatibility: { crag_persona_preset: 'zero' } }).preset, 'zero')
+  assert.equal(normalizePoolPromptPreset('official_prompt'), 'official')
+  assert.equal(normalizePoolPromptPreset('OFFICIAL_303'), 'official_full')
 })

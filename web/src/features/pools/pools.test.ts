@@ -213,7 +213,7 @@ describe('v4 locked defaults & provider prompt lock', () => {
       )
     )
     expect(anthropicOverrideHtml).toContain('官方提示词')
-    expect(anthropicOverrideHtml).toContain('0 注入')
+    expect(anthropicOverrideHtml).toContain('0注入')
     expect(anthropicOverrideHtml).toContain('客户端自带 system 合并策略')
 
     const anthropicAppendHtml = renderToStaticMarkup(

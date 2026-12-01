@@ -86,7 +86,7 @@ export const POOL_ROLE_LABELS: Record<PoolRole, string> = {
 
 export const SYSTEM_PROMPT_MODE_LABELS: Record<SystemPromptMode, string> = {
   official: '官方提示词',
-  zero_inject: '0 注入',
+  zero_inject: '0注入',
   override: '自定义覆写',
   append: '尾部追加',
   passthrough: '原样透传',
