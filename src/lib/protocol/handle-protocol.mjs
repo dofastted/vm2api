@@ -1625,7 +1625,7 @@ export function createHandleProtocol(deps) {
           hasPinnedEndpoints
         ) {
           preferGeminiApiChannel = true
-        } else if (apiScheduler?.pick) {
+        } else if (typeof apiScheduler?.matchEndpoints === 'function') {
           const gemScope = {
             ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
             allowedEnvIds:
@@ -1646,8 +1646,7 @@ export function createHandleProtocol(deps) {
             }
           }
           if (!hasOwnedGeminiEnv) {
-            const probe = (apiScheduler.matchEndpoints || apiScheduler.pick).call(
-              apiScheduler,
+            const probe = apiScheduler.matchEndpoints(
               inbound?.model,
               Date.now(),
               apiScheduleScope(req, 'all', apiKeyStore?.users),
@@ -2030,9 +2029,11 @@ export function createHandleProtocol(deps) {
     if (inferenceBackend === 'api') ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
     let apiInbound = inferenceBackend === 'api' ? ctx.body : null
     // Pure read-only metadata lookup BEFORE JEV (zero slot reservation prior to JEV).
-    let apiPicked = apiScope
-      ? (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), apiScope)
-      : null
+    const lookupApiEndpoints = (model, scope) =>
+      typeof apiScheduler?.matchEndpoints === 'function'
+        ? apiScheduler.matchEndpoints(model, Date.now(), scope)
+        : { ok: false, code: 'scheduler_unavailable', message: 'API scheduler lookup unavailable' }
+    let apiPicked = apiScope ? lookupApiEndpoints(ctx.body?.model, apiScope) : null
     if (
       apiPicked &&
       !apiPicked.ok &&
@@ -2042,7 +2043,7 @@ export function createHandleProtocol(deps) {
       !apiScope.endpointId
     ) {
       // Allow Stage 4 fallback_pool_id endpoints owned by the same scope when originPool keys are cooling down.
-      apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), {
+      apiPicked = lookupApiEndpoints(ctx.body?.model, {
         ...apiScope,
         allowedEndpointIds: null,
       })
@@ -2388,7 +2389,7 @@ export function createHandleProtocol(deps) {
           return unavailable()
         }
         apiInbound = ctx.body
-        apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body.model, Date.now(), {
+        apiPicked = lookupApiEndpoints(ctx.body.model, {
           groupType: platform.platform,
           endpointId: route.kind === 'endpoint' ? route.target : apiScope.endpointId,
           ownerScope: apiScope.ownerScope,
