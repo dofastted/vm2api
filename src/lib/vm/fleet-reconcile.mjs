@@ -132,6 +132,7 @@ export async function reconcileFleet(
     ids = null,
     cragTag = '',
     pullCrag = false,
+    latest = false,
     recreateOutdatedImages = false,
     concurrency = 4,
     routing = {},
@@ -186,7 +187,7 @@ export async function reconcileFleet(
   if (wantCrag && pullCrag && !dryRun) {
     const pulled = await pullFn(
       projectRoot,
-      { kernel: 'crag', tag: normalizedTag, latest: !normalizedTag },
+      { kernel: 'crag', tag: normalizedTag, latest: normalizedTag ? false : Boolean(latest) },
       { fetchImpl },
     )
     if (!pulled?.ok) {

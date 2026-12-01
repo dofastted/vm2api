@@ -42,5 +42,7 @@ describe('status board today cost wording', () => {
     expect(html).toContain('今日 · 北京时间')
     expect(html).toContain('$1.25')
     expect(html).not.toContain('>今日<')
+    expect(html).not.toContain('Go telemetry')
+    expect(html).not.toContain('cc-node')
   })
 })

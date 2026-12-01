@@ -26,6 +26,8 @@ test('prepare_gemini_maintenance atomically installs gemini_host_apparmor.py bes
     'bootstrap must commit agy patch helper into maintenance scripts dir',
   )
   assert.match(block, /"\$backup\/agy_patch\.py"/, 'rollback must restore prior agy patch helper')
+  assert.doesNotMatch(block, /'cli_version':\s*'1\.5\.9'/, 'catalog.json must not hardcode legacy agy 1.5.9')
+  assert.match(block, /probe_cli_version\(\)/, 'prepare_gemini_maintenance must probe active agy cli_version')
 })
 
 test('prepare_gemini_host bundles gemini_agy_patch.py and verifies patched agy on install/upgrade', () => {

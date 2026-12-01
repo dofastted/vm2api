@@ -163,13 +163,10 @@ export type VmKernelSnapshot = {
   telemetry?: VmTelemetryState | CragTelemetryState | null
   process_topology?: {
     rust_pid1?: boolean
-    go_worker_pid1?: boolean
-    go_telemetry?: boolean
   } | null
   configured_engine?: 'go' | 'rust' | null
   resolved_engine?: 'go' | 'rust' | null
   active_engine?: 'go' | 'rust' | null
-  go_health?: VmKernelHealth | null
   rust_health?: VmKernelHealth | null
   codex_health?: VmKernelHealth | null
 }

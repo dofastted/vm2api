@@ -1212,7 +1212,7 @@ PY
     chmod 644 "${bundle}/${file}" || return 1
   done
   python3 - "$bundle" "$INSTALL_DIR" <<'PY' || return 1
-import json, re, sys
+import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 bundle, install = Path(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True)
 descriptor = json.loads((bundle / 'deploy/payload.json').read_bytes())['geminiDefaultLinuxAmd64']
@@ -1220,7 +1220,40 @@ tag = descriptor['tag']
 match = re.fullmatch(r'payload-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-gemini-([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)', tag)
 if not match:
     raise SystemExit('Invalid pinned Gemini release')
-(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': '1.5.9'}]) + '\n')
+safe_ver = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}')
+def probe_cli_version():
+    declared = descriptor.get('cli_version')
+    if isinstance(declared, str) and safe_ver.fullmatch(declared):
+        return declared
+    for mpath in (install / 'share/gemini/current/manifest.json', Path('/usr/local/lib/vm2api-gemini/current/manifest.json'), bundle / 'manifest.json'):
+        try:
+            cand = json.loads(mpath.read_bytes()).get('cli_version')
+            if isinstance(cand, str) and safe_ver.fullmatch(cand):
+                return cand
+        except (OSError, ValueError):
+            pass
+    candidates = [install / 'share/gemini/current/agy', Path('/usr/local/lib/vm2api-gemini/current/agy')]
+    defaults_root = Path('/usr/local/lib/vm2api-gemini/defaults')
+    if defaults_root.is_dir():
+        candidates.extend(sorted(defaults_root.glob('*/agy'), key=lambda p: p.stat().st_mtime, reverse=True))
+    if which_agy := shutil.which('agy'):
+        candidates.append(Path(which_agy))
+    for agy in candidates:
+        try:
+            if not agy.is_file() or not os.access(agy, os.X_OK):
+                continue
+            with agy.open('rb') as fh:
+                if fh.read(4) != b'\x7fELF':
+                    continue
+            res = subprocess.run([str(agy), '--version'], capture_output=True, text=True, timeout=3, env={'PATH': '/usr/bin:/bin', 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'})
+            if res.returncode == 0 and res.stdout:
+                first = res.stdout.strip().splitlines()[0].strip()
+                if safe_ver.fullmatch(first):
+                    return first
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return 'latest'
+(bundle / 'catalog.json').write_text(json.dumps([{'id': tag, 'version': match[1], 'cli_version': probe_cli_version()}]) + '\n')
 (bundle / 'maintenance-config.json').write_text(json.dumps({'install_dir': str(install), 'bundle_dir': str(bundle)}) + '\n')
 PY
   for file in "$config" "$root/scripts/gemini-maintenance.py" "$root/scripts/gemini_host_apparmor.py" "$root/scripts/gemini_agy_patch.py" "$unit"; do
