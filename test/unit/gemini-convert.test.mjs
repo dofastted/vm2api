@@ -3620,3 +3620,65 @@ test('K1 & K3 control-char stripping, surgical CLI slash escaping, media-only fa
     'functionResponse-only Turn 0 bytes must stay identical when subsequent turns are appended',
   )
 })
+
+test('IR inbound ID locking: id-less Gemini omits synthetic IDs on antigravity build, reserves exact IDs, and blocks explicit unknown ID hijack', () => {
+  // 1. Gemini native id-less functionCall + id-less functionResponse: IR fallback for antigravity must NOT emit synthetic call_* IDs.
+  const idlessIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'check repo' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'README.md' } } }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { result: 'ok' } } }] },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: idlessIr }))
+  const agIdless = buildGeminiRequest(idlessIr, { target: 'antigravity' })
+  assert.equal(agIdless.contents[1].parts[0].functionCall.id, undefined)
+  assert.equal(agIdless.contents[2].parts[0].functionResponse.id, undefined)
+  // Direct Gemini API target still preserves internal paired IDs.
+  const directGem = buildGeminiRequest(idlessIr, { target: 'gemini' })
+  assert.ok(directGem.contents[1].parts[0].functionCall.id)
+  assert.equal(directGem.contents[1].parts[0].functionCall.id, directGem.contents[2].parts[0].functionResponse.id)
+
+  // 2. Reserved exact ID in the same user turn cannot be stolen by an earlier id-less same-name functionResponse.
+  const reservedIr = parseInboundToGemini('gemini', {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'read two' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'fc_lock_1', name: 'read_file', args: { path: '1.txt' } } },
+          { functionCall: { id: 'fc_lock_2', name: 'read_file', args: { path: '2.txt' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'read_file', response: { result: 'two' } } },
+          { functionResponse: { id: 'fc_lock_1', name: 'read_file', response: { result: 'one' } } },
+        ],
+      },
+    ],
+  })
+  assert.doesNotThrow(() => validateAntigravityTargetAdmission('gemini', {}, { ir: reservedIr }))
+  const agReserved = buildGeminiRequest(reservedIr, { target: 'antigravity' })
+  assert.equal(agReserved.contents[2].parts[0].functionResponse.id, 'fc_lock_2')
+  assert.equal(agReserved.contents[2].parts[1].functionResponse.id, 'fc_lock_1')
+
+  // 3. Explicit unknown Anthropic tool_use_id cannot hijack an unrelated preceding tool_use.
+  const hijackedIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    max_tokens: 128,
+    messages: [
+      { role: 'user', content: 'run' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_real_1', name: 'bash', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_unknown_9', content: 'out' }] },
+    ],
+  })
+  assert.equal(hijackedIr.messages[2].parts[0].callId, 'tu_unknown_9')
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', {}, { ir: hijackedIr }),
+    (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
+  )
+})

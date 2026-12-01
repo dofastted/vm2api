@@ -3889,6 +3889,13 @@ function reconcileIrToolCallPairing(rawIr) {
 
     const isHistoricalMsg =
       msgIdx < messages.length - 1 && (hasLaterNonToolMsg[msgIdx] || messages[msgIdx + 1]?.role === 'assistant')
+    const reservedExactIds = new Set()
+    for (const part of msg.parts) {
+      if (part?.kind !== 'tool_result' || part._autoId) continue
+      const cid = typeof part.callId === 'string' ? part.callId.trim() : ''
+      if (cid && openById.has(cid)) reservedExactIds.add(cid)
+    }
+    const isEligible = (entry) => !(entry.part.id && reservedExactIds.has(entry.part.id))
     const nextParts = []
     for (const part of msg.parts) {
       if (part?.kind !== 'tool_result') {
@@ -3905,11 +3912,11 @@ function reconcileIrToolCallPairing(rawIr) {
         nextParts.push(part)
         continue
       } else if (normName && openByName.has(normName) && openByName.get(normName).length > 0) {
-        matched = openByName.get(normName)[0]
-      } else if (rawId && openById.has(rawId)) {
+        matched = openByName.get(normName).find(isEligible) || null
+      } else if (part._autoId && rawId && openById.has(rawId) && isEligible(openById.get(rawId))) {
         matched = openById.get(rawId)
-      } else if (prevAssistantUnconsumed.length > 0) {
-        matched = prevAssistantUnconsumed[0]
+      } else if ((part._autoId || !rawId) && !normName && prevAssistantUnconsumed.length > 0) {
+        matched = prevAssistantUnconsumed.find(isEligible) || null
       }
 
       if (matched) {
@@ -3919,8 +3926,10 @@ function reconcileIrToolCallPairing(rawIr) {
           matched.part.id = rawId
           matched.part._autoId = false
           part.callId = rawId
+          part._autoId = false
         } else {
           part.callId = matched.part.id
+          part._autoId = Boolean(matched.part._autoId)
         }
         if (!part.name && matched.part.name) part.name = matched.part.name
         nextParts.push(part)
@@ -4373,7 +4382,7 @@ export function buildGeminiRequest(
           callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
         }
         const fnCall = { name: safeName, args: callArgs }
-        if (p.id) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
+        if (p.id && !(ag && p._autoId)) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
         const part = { functionCall: fnCall }
         if (ag) {
           // On CRAGGemini only preserve genuine thoughtSignature anchors (never inject dummy validator strings).
@@ -4414,7 +4423,7 @@ export function buildGeminiRequest(
           name: safeName,
           response: responsePayload,
         }
-        if (p.callId) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
+        if (p.callId && !(ag && p._autoId)) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
         parts.push({ functionResponse: fr })
         // A structured response bypasses merged text, so emit its attachments separately.
         if (isPlainObject(p.rawResponse) && Object.keys(p.rawResponse).length > 0) {

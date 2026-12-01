@@ -2969,7 +2969,6 @@ export function canonicalizeInboundForAntigravity(
     const openByName = new Map()
     const seenIds = new Set()
     let prevBatch = []
-    let autoCounter = 0
 
     const removeEntry = (entry) => {
       if (!entry) return
@@ -2988,17 +2987,17 @@ export function canonicalizeInboundForAntigravity(
     }
 
     return {
-      nextAutoId() {
-        let cand = ''
-        do {
-          autoCounter += 1
-          cand = `call_auto_${autoCounter}`
-        } while (seenIds.has(cand))
-        seenIds.add(cand)
-        return cand
-      },
       startNewAssistantBatch() {
         prevBatch = []
+      },
+      collectReservedIds(ids) {
+        const reserved = new Set()
+        if (!ids) return reserved
+        for (const raw of ids) {
+          const clean = typeof raw === 'string' ? raw.trim() : ''
+          if (clean && openById.has(clean)) reserved.add(clean)
+        }
+        return reserved
       },
       registerCall({ id, name, autoId = false, legacy = false, adoptId = null }) {
         const cleanId = typeof id === 'string' ? id.trim() : ''
@@ -3016,7 +3015,7 @@ export function canonicalizeInboundForAntigravity(
         prevBatch.push(entry)
         return entry
       },
-      matchResult({ id, name }) {
+      matchResult({ id, name, reservedExactIds = null }) {
         const rawId = typeof id === 'string' ? id.trim() : ''
         const normName = cleanMcpToolNameForMatch(name)
         if (rawId && openById.has(rawId)) {
@@ -3028,11 +3027,12 @@ export function canonicalizeInboundForAntigravity(
           const matched = consumedById.get(rawId)
           return { matched, canonicalId: matched.id, rewroteCall: false, duplicate: true }
         }
+        const isEligible = (entry) => !(entry.id && reservedExactIds?.has(entry.id))
         let matched = null
         if (normName && openByName.has(normName) && openByName.get(normName).length > 0) {
-          matched = openByName.get(normName)[0]
-        } else if (prevBatch.length > 0) {
-          matched = prevBatch[0]
+          matched = openByName.get(normName).find(isEligible) || null
+        } else if (!rawId && !normName && prevBatch.length > 0) {
+          matched = prevBatch.find(isEligible) || null
         }
         if (!matched) return null
         removeEntry(matched)
@@ -3040,6 +3040,7 @@ export function canonicalizeInboundForAntigravity(
           if (matched.id) consumedById.delete(matched.id)
           seenIds.add(rawId)
           matched.id = rawId
+          matched.autoId = false
           consumedById.set(rawId, matched)
           matched.adoptId(rawId)
           return { matched, canonicalId: rawId, rewroteCall: true }
@@ -3299,6 +3300,11 @@ export function canonicalizeInboundForAntigravity(
         continue
       }
       if (Array.isArray(m.content)) {
+        const reservedExactIds = isUser
+          ? tracker.collectReservedIds(
+              m.content.filter((b) => isPlainObj(b) && b.type === 'tool_result').map((b) => b.tool_use_id),
+            )
+          : null
         let contentChanged = false
         const nextContent = []
         for (const blk of m.content) {
@@ -3353,11 +3359,6 @@ export function canonicalizeInboundForAntigravity(
             let nextBlk = blk
             const rawId = typeof blk.id === 'string' ? blk.id.trim() : ''
             const autoId = !rawId
-            const callId = rawId || tracker.nextAutoId()
-            if (autoId) {
-              contentChanged = true
-              nextBlk = { ...nextBlk, id: callId }
-            }
             if (isPlainObj(blk.input)) {
               const schema = toolSchemasByName.get(blk.name)
               const nextInput = rewriteSerializedToolArgs(blk.input, schema)
@@ -3370,7 +3371,7 @@ export function canonicalizeInboundForAntigravity(
             nextContent.push(nextBlk)
             const hostMsgIdx = msgIdx
             tracker.registerCall({
-              id: callId,
+              id: rawId,
               name: blk.name,
               autoId,
               adoptId(adopted) {
@@ -3441,7 +3442,7 @@ export function canonicalizeInboundForAntigravity(
               }
             }
             const rawUseId = typeof nextBlk.tool_use_id === 'string' ? nextBlk.tool_use_id.trim() : ''
-            const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '' })
+            const match = tracker.matchResult({ id: rawUseId, name: nextBlk.name || '', reservedExactIds })
             if (match) {
               if (match.canonicalId && match.canonicalId !== nextBlk.tool_use_id) {
                 contentChanged = true
@@ -3685,11 +3686,6 @@ export function canonicalizeInboundForAntigravity(
           const fnName = curTc.function?.name || curTc.custom?.name || curTc.name || ''
           const rawId = typeof curTc.id === 'string' ? curTc.id.trim() : ''
           const autoId = !rawId
-          const callId = rawId || tracker.nextAutoId()
-          if (autoId) {
-            tcChanged = true
-            curTc = { ...curTc, id: callId }
-          }
           if (isPlainObj(curTc.function) && typeof curTc.function.name === 'string') {
             const schema = toolSchemasByName.get(curTc.function.name)
             const nextArgs = rewriteSerializedToolArgs(curTc.function.arguments, schema)
@@ -3699,7 +3695,7 @@ export function canonicalizeInboundForAntigravity(
             }
           }
           tracker.registerCall({
-            id: callId,
+            id: rawId,
             name: fnName,
             autoId,
             adoptId(adopted) {
@@ -3730,6 +3726,20 @@ export function canonicalizeInboundForAntigravity(
       }
 
       if (isTool) {
+        const batchToolIds = []
+        for (let k = msgIdx; k < foldedMsgs.length; k += 1) {
+          const km = foldedMsgs[k]
+          const kr = typeof km?.role === 'string' ? km.role.toLowerCase() : ''
+          if (kr !== 'tool' && kr !== 'function') break
+          const kid =
+            typeof km.tool_call_id === 'string' && km.tool_call_id.trim()
+              ? km.tool_call_id.trim()
+              : typeof km.id === 'string'
+                ? km.id.trim()
+                : ''
+          if (kid) batchToolIds.push(kid)
+        }
+        const reservedExactIds = tracker.collectReservedIds(batchToolIds)
         const rawToolId =
           typeof nextMsg.tool_call_id === 'string' && nextMsg.tool_call_id.trim()
             ? nextMsg.tool_call_id.trim()
@@ -3737,7 +3747,7 @@ export function canonicalizeInboundForAntigravity(
               ? nextMsg.id.trim()
               : ''
         const rawToolName = typeof nextMsg.name === 'string' ? nextMsg.name.trim() : ''
-        const match = tracker.matchResult({ id: rawToolId, name: rawToolName })
+        const match = tracker.matchResult({ id: rawToolId, name: rawToolName, reservedExactIds })
         if (match) {
           if (
             !match.matched.legacy &&
@@ -4038,9 +4048,8 @@ export function canonicalizeInboundForAntigravity(
                 ? nextItem.id.trim()
                 : ''
           const autoId = !rawCallId
-          const callId = rawCallId || tracker.nextAutoId()
-          if (autoId || !nextItem.call_id) {
-            nextItem = { ...nextItem, call_id: callId }
+          if (rawCallId && !nextItem.call_id) {
+            nextItem = { ...nextItem, call_id: rawCallId }
           }
           if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
             const schema = toolSchemasByName.get(nextItem.name)
@@ -4062,7 +4071,7 @@ export function canonicalizeInboundForAntigravity(
           const hostIdx = itemIdx
           mappedItems[itemIdx] = nextItem
           tracker.registerCall({
-            id: callId,
+            id: rawCallId,
             name: builtinName,
             autoId,
             adoptId(adopted) {
@@ -4137,7 +4146,20 @@ export function canonicalizeInboundForAntigravity(
                     : nextItem.type === 'tool_search_output'
                       ? 'tool_search'
                       : nextItem.name || ''
-          const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName })
+          const batchRespIds = []
+          for (let k = itemIdx; k < foldedItems.length; k += 1) {
+            const ki = foldedItems[k]
+            if (!isPlainObj(ki) || !isRespOutputType(ki.type)) break
+            const kid =
+              typeof ki.call_id === 'string' && ki.call_id.trim()
+                ? ki.call_id.trim()
+                : typeof ki.id === 'string' && ki.id.trim()
+                  ? ki.id.trim()
+                  : ''
+            if (kid) batchRespIds.push(kid)
+          }
+          const reservedExactIds = tracker.collectReservedIds(batchRespIds)
+          const match = tracker.matchResult({ id: rawOutId, name: fallbackOutName, reservedExactIds })
           if (match) {
             if (match.canonicalId && match.canonicalId !== nextItem.call_id) {
               nextItem = { ...nextItem, call_id: match.canonicalId }
@@ -4299,6 +4321,19 @@ export function canonicalizeInboundForAntigravity(
             })
           : stripIllegalControlChars(rawStr)
 
+      const reservedExactIds = isUser
+        ? tracker.collectReservedIds(
+            c.parts.map((part) => {
+              if (!isPlainObj(part)) return ''
+              const fr = isPlainObj(part.functionResponse)
+                ? part.functionResponse
+                : isPlainObj(part.function_response)
+                  ? part.function_response
+                  : null
+              return fr?.id
+            }),
+          )
+        : null
       let turnChanged = false
       const nextParts = []
       for (const p of c.parts) {
@@ -4335,9 +4370,9 @@ export function canonicalizeInboundForAntigravity(
           let fcChanged = p.function_call !== undefined
           const rawId = typeof rawFc.id === 'string' ? rawFc.id.trim() : ''
           const autoId = !rawId
-          const callId = rawId || tracker.nextAutoId()
-          if (autoId) {
-            nextFc = { ...nextFc, id: callId }
+          if (autoId && rawFc.id !== undefined) {
+            nextFc = { ...nextFc }
+            delete nextFc.id
             fcChanged = true
           }
           const schema = toolSchemasByName.get(rawFc.name)
@@ -4356,7 +4391,7 @@ export function canonicalizeInboundForAntigravity(
           const hostTurnIdx = turnIdx
           nextParts.push(nextPart)
           tracker.registerCall({
-            id: callId,
+            id: rawId,
             name: rawFc.name,
             autoId,
             adoptId(adopted) {
@@ -4428,10 +4463,14 @@ export function canonicalizeInboundForAntigravity(
           }
           const rawFrId = typeof nextFr.id === 'string' ? nextFr.id.trim() : ''
           const rawFrName = typeof nextFr.name === 'string' ? nextFr.name.trim() : ''
-          const match = tracker.matchResult({ id: rawFrId, name: rawFrName })
+          const match = tracker.matchResult({ id: rawFrId, name: rawFrName, reservedExactIds })
           if (match) {
             if (match.canonicalId && match.canonicalId !== nextFr.id) {
               nextFr = { ...nextFr, id: match.canonicalId }
+              frChanged = true
+            } else if (!match.canonicalId && !rawFrId && nextFr.id !== undefined) {
+              nextFr = { ...nextFr }
+              delete nextFr.id
               frChanged = true
             }
             if (frChanged) {
