@@ -9,10 +9,11 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
 import { resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
-import { keyAllowsModel, parseKeyAllowedModels } from './key-models.mjs'
+import { keyAllowsCatalogModel, keyAllowsModel, parseKeyAllowedModels } from './key-models.mjs'
 import {
   PLATFORM_SCOPE,
   endpointMatchesOwnerScope,
@@ -674,7 +675,12 @@ function geminiEnvServesModel(env, model, { allowUnprefixedGemini3p = false } = 
     .trim()
     .replace(/^models\//i, '')
   if (!cleaned) return true
-  if (resolveUpstreamModel(cleaned, rawModels, { allowUnprefixedNonGemini: allowUnprefixedGemini3p })) {
+  if (
+    resolveUpstreamModel(cleaned, rawModels, {
+      allowUnprefixedNonGemini: allowUnprefixedGemini3p,
+      aliasMap: getGeminiPolicyAliasMap(),
+    })
+  ) {
     return true
   }
   const wantLower = cleaned.toLowerCase()
@@ -1076,7 +1082,7 @@ export function filterModelsForPoolAccess(
   const allowedModels = Array.isArray(poolAccess.allowedModels) ? poolAccess.allowedModels : []
   if (poolAccess.legacy) {
     if (!allowedModels.length) return catalog
-    return wrap(source.filter((item) => keyAllowsModel(allowedModels, modelIdOf(item))))
+    return wrap(source.filter((item) => keyAllowsCatalogModel(allowedModels, modelIdOf(item))))
   }
 
   const members = Array.isArray(poolAccess.allowedMembers) ? poolAccess.allowedMembers : []
@@ -1091,7 +1097,7 @@ export function filterModelsForPoolAccess(
     source.filter((item) => {
       const id = modelIdOf(item)
       if (!id) return false
-      if (allowedModels.length > 0 && !keyAllowsModel(allowedModels, id)) return false
+      if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
       return members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
     }),
   )

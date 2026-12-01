@@ -5,8 +5,8 @@
  * Named official presets use 2.1.303. Empty and legacy presets retain 2.1.296.
  */
 import { createRequire } from 'node:module'
-import { OFFICIAL_SLOT_CWD, officialProjectSlug, sanitizeInboundCwd } from './official-cc-system-2.1.241.mjs'
-import { OFFICIAL_303_PRESET, normalizePersonaPreset } from './persona-template.mjs'
+import { officialProjectSlug, sanitizeInboundCwd } from './official-cc-system-2.1.241.mjs'
+import { OFFICIAL_303_PRESET } from './persona-template.mjs'
 
 const require = createRequire(import.meta.url)
 const FIXTURE_303 = require('./official-cc-system-2.1.303.json')

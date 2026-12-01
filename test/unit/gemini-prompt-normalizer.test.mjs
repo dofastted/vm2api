@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  canonicalizeInboundForAntigravity,
   detectCliFamily,
   mapOutsideFencedCode,
   normalizeGeminiOutboundPrompt,
   normalizePromptNormalizationMode,
   normalizeSystemText,
+  sanitizeWireToolSchema,
   stripVendorBillingLines,
 } from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
@@ -731,4 +733,226 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   assert.ok(cleaned1.report.rules_applied.includes('transport_control_chars'))
   assert.equal(dirtyFrBody.contents[2].parts[0].functionResponse.response.stdout.includes('\x00'), true)
   assert.deepEqual(sanitizeJsonControlCharsDeep({ a: 'x\x00y' }), { a: 'xy' })
+})
+
+test('canonicalizeInboundForAntigravity converts thinking/effort, tool schemas/choice, inline text media, K2 IDs, and K3 media-only turns across all 4 wire formats', () => {
+  // 1. Haiku 4.5 (`enabled_only`): degrades `adaptive` -> `enabled` + `budget_tokens` (< max_tokens) and strips `output_config.effort`
+  const haikuRes = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'ag-claude-haiku-4-5',
+      max_tokens: 2048,
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'high' },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'claude-haiku-4-5', targetSupportsAcpAdmission: true },
+  )
+  assert.equal(haikuRes.body.thinking.type, 'enabled')
+  assert.ok(haikuRes.body.thinking.budget_tokens >= 1024 && haikuRes.body.thinking.budget_tokens < 2048)
+  assert.equal(haikuRes.body.output_config, undefined)
+  assert.deepEqual(
+    canonicalizeInboundForAntigravity('anthropic', haikuRes.body, {
+      model: 'claude-haiku-4-5',
+      targetSupportsAcpAdmission: true,
+    }).body,
+    haikuRes.body,
+  )
+
+  // 2. Sonnet 4.6 (`adaptive_or_enabled`): strips illegal `budget_tokens` on `adaptive` and maps to `output_config.effort`
+  const sonnetRes = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 4096,
+      thinking: { type: 'adaptive', budget_tokens: 16384 },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'claude-sonnet-4-6', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(sonnetRes.body.thinking, { type: 'adaptive' })
+  assert.deepEqual(sonnetRes.body.output_config, { effort: 'high' })
+
+  // 3. Opus 5.5 (`requires_adaptive`): converts `enabled` -> `adaptive` + `output_config.effort`, while Opus 4.6 preserves valid `enabled`
+  const opus55Res = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'claude-opus-5-5',
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 8000 },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'claude-opus-5-5-thinking', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(opus55Res.body.thinking, { type: 'adaptive' })
+  assert.deepEqual(opus55Res.body.output_config, { effort: 'medium' })
+
+  const opus46Res = canonicalizeInboundForAntigravity(
+    'anthropic',
+    {
+      model: 'claude-opus-4-6',
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 8000 },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'claude-opus-4-6-thinking', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(opus46Res.body.thinking, { type: 'enabled', budget_tokens: 8000 })
+
+  // 4. Gemini 4 Carbon clamps `xhigh` -> `high`; Gemini 2.5 Pro maps `thinkingLevel` -> `thinkingBudget`; Nano Banana 2 strips all thinking
+  const carbonChat = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-carbon',
+      reasoning_effort: 'xhigh',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'gemini-4-carbon', targetSupportsAcpAdmission: true },
+  )
+  assert.equal(carbonChat.body.reasoning_effort, 'high')
+
+  const pro25Gem = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-2.5-pro',
+      generationConfig: { thinkingConfig: { thinkingLevel: 'high', includeThoughts: true } },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { model: 'gemini-2.5-pro', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(pro25Gem.body.generationConfig.thinkingConfig, {
+    includeThoughts: true,
+    thinkingBudget: 16384,
+  })
+
+  const imageModelRes = canonicalizeInboundForAntigravity(
+    'openai-responses',
+    {
+      model: 'nano-banana-2',
+      reasoning: { effort: 'high' },
+      effort: 'high',
+      input: [
+        { type: 'configuration_update', reasoning: { effort: 'high' } },
+        { type: 'message', role: 'user', content: 'draw banana' },
+      ],
+    },
+    { model: 'gemini-3.1-flash-image', targetSupportsAcpAdmission: true },
+  )
+  assert.equal(imageModelRes.body.reasoning, undefined)
+  assert.equal(imageModelRes.body.effort, undefined)
+  assert.equal(imageModelRes.body.input.length, 1)
+
+  // 5. Wire tool schema cleaning, `allowed_tools` / `MODE_UNSPECIFIED`, inline text media, K2 pairing & historical orphan degradation
+  const mdB64 = Buffer.from('# Inline Wire Doc', 'utf8').toString('base64')
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const cleanSchema = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+  assert.equal(
+    sanitizeWireToolSchema(cleanSchema, { isRoot: true }),
+    cleanSchema,
+    'copy-on-write preserves clean schema',
+  )
+
+  const gemWire = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      tools: [
+        {
+          functionDeclarations: [
+            {
+              name: 'read_doc',
+              parameters: {
+                $schema: 'https://json-schema.org/draft/2020-12/schema',
+                examples: [{}],
+                properties: { q: { type: 'str', pattern: '^(?!x)[a-z]+$' } },
+                required: ['q', 'missing'],
+              },
+            },
+          ],
+        },
+      ],
+      toolConfig: { functionCallingConfig: { mode: 'MODE_UNSPECIFIED' } },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ functionResponse: { id: 'old_orphan', name: 'old_fn', response: { out: 'stale' } } }],
+        },
+        { role: 'model', parts: [{ text: 'Noted stale output.' }] },
+        {
+          role: 'user',
+          parts: [{ inlineData: { mimeType: 'image/png', data: pngB64 } }, { text: '' }],
+        },
+        { role: 'model', parts: [{ functionCall: { name: 'read_doc', args: { q: 'spec' } } }] },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'custom_wire_id_9',
+                name: 'read_doc',
+                response: { result: 'ok\x00\x07' },
+                parts: [{ inlineData: { mimeType: 'text/markdown', data: mdB64 } }],
+              },
+            },
+          ],
+        },
+      ],
+    },
+    { model: 'gemini-4-neon', targetSupportsAcpAdmission: true },
+  )
+  const outParams = gemWire.body.tools[0].functionDeclarations[0].parameters
+  assert.equal(outParams.$schema, undefined)
+  assert.equal(outParams.properties.q.type, 'string')
+  assert.equal(outParams.properties.q.pattern, undefined)
+  assert.deepEqual(outParams.required, ['q'])
+  assert.equal(gemWire.body.toolConfig.functionCallingConfig.mode, 'AUTO')
+  // Historical orphan in contents[0] degraded to text
+  assert.match(gemWire.body.contents[0].parts[0].text, /\[Historical tool result \(old_fn\)\]/)
+  // Media-only contents[2] synthesized '.'
+  assert.equal(
+    gemWire.body.contents[2].parts.some((p) => p.text === '.'),
+    true,
+  )
+  // Id-less functionCall in contents[3] adopted 'custom_wire_id_9' from contents[4]
+  assert.equal(gemWire.body.contents[3].parts[0].functionCall.id, 'custom_wire_id_9')
+  assert.equal(gemWire.body.contents[4].parts[0].functionResponse.id, 'custom_wire_id_9')
+  assert.equal(gemWire.body.contents[4].parts[0].functionResponse.response.result, 'ok')
+  assert.equal(gemWire.body.contents[4].parts[0].functionResponse.parts[0].text, '# Inline Wire Doc')
+  assert.deepEqual(
+    canonicalizeInboundForAntigravity('gemini', gemWire.body, {
+      model: 'gemini-4-neon',
+      targetSupportsAcpAdmission: true,
+    }).body,
+    gemWire.body,
+    'second pass must be strictly idempotent',
+  )
+})
+
+test('normalizeGeminiOutboundPrompt strips illegal control chars in text, thought, functionResponse, and tool descriptions even when mode=off', () => {
+  const dirtyBody = {
+    systemInstruction: { parts: [{ text: 'System\x00rule\x1b[31m!' }] },
+    tools: [
+      {
+        functionDeclarations: [
+          { name: 't1', description: 'Tool\x07desc\u0085', parameters: { type: 'object', properties: {} } },
+        ],
+      },
+    ],
+    contents: [
+      { role: 'user', parts: [{ text: 'Hello\x00\x7fworld' }] },
+      { role: 'model', parts: [{ thought: true, text: 'Secret\x08thought' }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'c1', name: 't1', response: { out: 'val\x00\x1f' } } }] },
+    ],
+  }
+  const res = normalizeGeminiOutboundPrompt(dirtyBody, {
+    target: 'antigravity',
+    policy: { normalization: 'off' },
+    escapeSlashes: false,
+    omitSystemPromptMode: true,
+  })
+  assert.equal(res.body.systemInstruction.parts[0].text, 'Systemrule!')
+  assert.equal(res.body.tools[0].functionDeclarations[0].description, 'Tooldesc')
+  assert.equal(res.body.contents[0].parts[0].text, 'Helloworld')
+  assert.equal(res.body.contents[1].parts[0].text, 'Secretthought')
+  assert.equal(res.body.contents[2].parts[0].functionResponse.response.out, 'val')
 })

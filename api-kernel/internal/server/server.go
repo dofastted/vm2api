@@ -43,12 +43,18 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+func writeJSONError(w http.ResponseWriter, status int, payload string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, payload)
+}
+
 func (s *Server) authorize(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if token := strings.TrimSpace(s.Token); token != "" {
 			got := r.Header.Get("X-Kin-Internal-Token")
 			if subtle.ConstantTimeCompare([]byte(token), []byte(got)) != 1 {
-				http.Error(w, `{"ok":false,"error":{"code":"internal_auth_failed"}}`, http.StatusUnauthorized)
+				writeJSONError(w, http.StatusUnauthorized, `{"ok":false,"error":{"code":"internal_auth_failed"}}`)
 				return
 			}
 		}
@@ -62,9 +68,10 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
 	var env forwardEnv
 	if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":"bad_envelope"}}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, `{"ok":false,"error":{"code":"bad_envelope"}}`)
 		return
 	}
 	method := strings.ToUpper(strings.TrimSpace(env.Method))
@@ -72,17 +79,17 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 		method = http.MethodPost
 	}
 	if !strings.HasPrefix(env.URL, "http://") && !strings.HasPrefix(env.URL, "https://") {
-		http.Error(w, `{"ok":false,"error":{"code":"invalid_url"}}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, `{"ok":false,"error":{"code":"invalid_url"}}`)
 		return
 	}
 	client, err := s.Pool.Client(env.ProxyURL)
 	if err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":"proxy_invalid"}}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, `{"ok":false,"error":{"code":"proxy_invalid"}}`)
 		return
 	}
 	up, err := http.NewRequestWithContext(r.Context(), method, env.URL, strings.NewReader(env.Body))
 	if err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":"build_failed"}}`, http.StatusInternalServerError)
+		writeJSONError(w, http.StatusInternalServerError, `{"ok":false,"error":{"code":"build_failed"}}`)
 		return
 	}
 	for k, v := range env.Headers {
@@ -93,7 +100,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := client.Do(up)
 	if err != nil {
-		http.Error(w, `{"ok":false,"error":{"code":"upstream_transport","message":`+jsonQuote(err.Error())+`}}`, http.StatusBadGateway)
+		writeJSONError(w, http.StatusBadGateway, `{"ok":false,"error":{"code":"upstream_transport","message":`+jsonQuote(err.Error())+`}}`)
 		return
 	}
 	defer resp.Body.Close()

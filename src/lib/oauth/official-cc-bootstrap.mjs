@@ -20,25 +20,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import {
-  parseVmIndex,
-  containerName,
-  officialCcUidGid,
-  syncNativeTelemetry,
-  isSlotProxyDesynced,
-} from '../vm/vm-runtime.mjs'
+import { containerName, officialCcUidGid, syncNativeTelemetry, isSlotProxyDesynced } from '../vm/vm-runtime.mjs'
 import { slotMemory } from '../vm/machine-spec.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { isCustomKvmMode } from '../vm/custom-os-runtime.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
 import { reloadSlotReady } from '../vm/slot-runtime.mjs'
-import {
-  hasAccessPresence,
-  hasRefreshPresence,
-  needsRefresh,
-  readWorkerCredentialFile,
-  ensureOfficialCredentialLink,
-} from './oauth-credentials.mjs'
+import { needsRefresh, readWorkerCredentialFile, ensureOfficialCredentialLink } from './oauth-credentials.mjs'
 import { canOfficialCc, credentialModeOfVm } from './credential-mode.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import { inferTierFromOfficialStats, parseOfficialCcStats, tierFromOauthProfile } from './official-cc-stats.mjs'

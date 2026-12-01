@@ -95,8 +95,15 @@ export function loadAgyAcpSpecFromFile(filePath = null) {
     typeof spec !== 'object' ||
     spec.schema_version !== 1 ||
     typeof spec.min_agy_version !== 'string' ||
+    !parseSemver(spec.min_agy_version) ||
     !spec.limits ||
+    !Number.isInteger(spec.limits.max_acp_prompt_text_bytes) ||
+    spec.limits.max_acp_prompt_text_bytes < MIN_ACP_PROMPT_BYTES ||
+    !Number.isInteger(spec.limits.max_system_prompt_append_bytes) ||
+    spec.limits.max_system_prompt_append_bytes < MIN_ACP_PROMPT_BYTES ||
     !spec.top_level_fields ||
+    !Array.isArray(spec.top_level_fields.allowed_body_keys) ||
+    spec.top_level_fields.allowed_body_keys.length === 0 ||
     !spec.media
   ) {
     throw new Error(`Invalid AGY ACP protocol spec at ${resolved}`)

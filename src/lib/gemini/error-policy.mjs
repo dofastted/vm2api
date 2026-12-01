@@ -294,7 +294,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       cooldownUntil: null,
       retrySameAccount: false,
       circuit: false,
-      schedulerErrorClass: 'server5xx',
+      schedulerErrorClass: 'request_protocol',
     }
   }
 

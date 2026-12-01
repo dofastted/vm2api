@@ -16,6 +16,7 @@ import {
 import { resolveSlotOAuthProxy } from '../vm/proxy-resolve.mjs'
 
 export const CODEX_OAUTH_SESSION_TTL_MS = 10 * 60 * 1000
+export const MAX_CODEX_OAUTH_SESSIONS = 1000
 const SURFACE_STABLE_ID_DOMAIN = Buffer.from('openai/codex-desktop/surface-stable-id/v1\0')
 
 const sessions = new Map()
@@ -115,6 +116,11 @@ export function generateCodexAuthUrl({ vmId, proxyUrl, installationId } = {}) {
   const sessionId = crypto.randomBytes(16).toString('hex')
   const createdAt = Date.now()
   const install = String(installationId || crypto.randomUUID())
+  while (sessions.size >= MAX_CODEX_OAUTH_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
   sessions.set(sessionId, {
     state,
     codeVerifier,

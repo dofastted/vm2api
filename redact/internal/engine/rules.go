@@ -57,10 +57,6 @@ func RuleKind(kind string) string {
 	return k
 }
 
-// KindName says k is written as a placeholder names a kind (API_KEY, a
-// rule's own), as a setting keyed by kind must name it.
-func KindName(k string) bool { return k != "" && RuleKind(k) == k }
-
 // CheckRules tidies the user's rules (the kind as a placeholder has it,
 // spaces trimmed, the empty and the repeated dropped) and says what is
 // wrong with one that can't be used: a pattern that doesn't compile, or

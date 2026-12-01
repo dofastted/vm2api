@@ -632,13 +632,22 @@ export function extractCragErrorFields(payload) {
     (typeof obj.type === 'string' && obj.type.trim().toLowerCase()) ||
     null
 
+  const isLocalWorker503Code =
+    Boolean(rawCode) && (WORKER_BUSY_503_CODES.has(rawCode) || WORKER_UNAVAILABLE_503_CODES.has(rawCode))
+  const inferredErrorTypeStatus =
+    errorType && ERROR_TYPE_TO_HTTP[errorType]
+      ? isLocalWorker503Code && ERROR_TYPE_TO_HTTP[errorType] === 529
+        ? 503
+        : ERROR_TYPE_TO_HTTP[errorType]
+      : null
+
   const upstreamStatus =
     validHttpErrorStatus(obj.upstream_status) ??
     validHttpErrorStatus(nested?.upstream_status) ??
     validHttpErrorStatus(nested?.code) ??
     validHttpErrorStatus(obj.status) ??
     (grpcStatus && GRPC_STATUS_TO_HTTP[grpcStatus]) ??
-    (errorType && ERROR_TYPE_TO_HTTP[errorType]) ??
+    inferredErrorTypeStatus ??
     null
 
   const explicitReason =
@@ -941,12 +950,10 @@ export function mapCragWorkerError(httpStatus, payload) {
     return makeErr(502, 'gemini_inference_invalid_output', message)
   }
   if (code && (WORKER_BUSY_503_CODES.has(code) || WORKER_UNAVAILABLE_503_CODES.has(code))) {
-    const err = makeErr(
-      503,
-      WORKER_BUSY_503_CODES.has(code) ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable',
-      message,
-    )
+    const isBusy = WORKER_BUSY_503_CODES.has(code)
+    const err = makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
     if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
+    if (isBusy) err.tripCircuit = false
     return err
   }
   if ((code && WORKER_TIMEOUT_CODES.has(code)) || effectiveStatus === 504 || effectiveStatus === 408) {
@@ -996,7 +1003,9 @@ export function mapCragWorkerError(httpStatus, payload) {
     (code && SESSION_CONFLICT_WORKER_CODES.has(code)) ||
     (effectiveStatus === 409 && (!code || code === 'ABORTED' || code === 'ALREADY_EXISTS' || code === 'conflict_error'))
   ) {
-    return makeErr(409, 'gemini_session_conflict', message)
+    const err = makeErr(409, 'gemini_session_conflict', message)
+    err.tripCircuit = false
+    return err
   }
   if (effectiveStatus === 409) {
     return makeErr(409, 'gemini_inference_failed', message || `Upstream HTTP 409 (${code})`)

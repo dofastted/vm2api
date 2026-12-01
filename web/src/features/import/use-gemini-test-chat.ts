@@ -8,7 +8,7 @@ import {
   useGeminiMutation,
 } from './gemini-operations'
 
-type TestInput = { model: string; prompt: string }
+export type TestInput = { model: string; prompt: string; effort?: string }
 type TestSnapshot = {
   state: 'running' | 'completed' | 'failed'
   text: string
@@ -85,11 +85,16 @@ export function useGeminiTestChat(resource: string) {
       publish(latest)
       try {
         // Keep awaiting the start response on close so a late run ID can be cancelled.
+        const payload: TestInput = {
+          model: input.model,
+          prompt: input.prompt,
+          ...(input.effort ? { effort: input.effort } : {}),
+        }
         const { run_id } = await api<{ run_id: string }>(
           `${resource}/test-chat`,
           {
             method: 'POST',
-            body: JSON.stringify(input),
+            body: JSON.stringify(payload),
           }
         )
         void client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })

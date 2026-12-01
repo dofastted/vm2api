@@ -55,9 +55,18 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/codex-runtime-store.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
-import { indexAccountModelCatalog, resolveUpstreamModel, stripAntigravityPrefix } from '../gemini/model-catalog.mjs'
+import {
+  indexAccountModelCatalog,
+  resolveGeminiModelAlias,
+  resolveUpstreamModel,
+  stripAntigravityPrefix,
+} from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota, quotaRetryAfter } from '../gemini/quota-admission.mjs'
-import { isGeminiSeriesId, resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
+import {
+  getGeminiPolicyAliasMap,
+  isGeminiSeriesId,
+  resolveGeminiDefaultEffort,
+} from '../protocol/gemini-model-policy.mjs'
 import { canonicalPersonaCompat, personaPresetFromLegacyMode } from '../identity/persona-template.mjs'
 import { normalizeUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
@@ -576,7 +585,10 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
       allowUnprefixedNonGemini: allowUnprefixedGemini3p,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(cleaned) ? resolveGeminiDefaultEffort(cleaned) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(cleaned, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     })
   ) {
     return true
@@ -1341,6 +1353,8 @@ export class SchedulerRuntime {
       return {
         node_key: key,
         schedulable: node.schedulable !== false && !node.permanent_unschedulable,
+        permanent_unschedulable: Boolean(node.permanent_unschedulable),
+        permanent_reason: node.permanent_reason || null,
         unschedulable_reason: node.permanent_reason || node.unschedulable_reason || null,
         in_cooldown: inCooldown,
         cooldown_until_ms: nodeUntil > now ? nodeUntil : cooldownLeftMs > 0 ? now + cooldownLeftMs : 0,
@@ -3302,7 +3316,10 @@ export class SchedulerRuntime {
       allowUnprefixedNonGemini: true,
       catalogIndex: indexAccountModelCatalog(env.account),
       requestedEffort,
-      defaultEffort: isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null,
+      defaultEffort: resolveGeminiDefaultEffort(
+        resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() }),
+      ),
+      aliasMap: getGeminiPolicyAliasMap(),
     }) || { publicId: model, upstreamModel: model }
     return evaluateGeminiQuota(env.account, resolved)
   }
@@ -3401,8 +3418,9 @@ export class SchedulerRuntime {
 
   #buildAcquireRequest(params = {}, { snapshot = null } = {}) {
     const model = String(params.model || '').trim()
+    const dispatchModel = resolveGeminiModelAlias(model, { aliasMap: getGeminiPolicyAliasMap() })
     const protocol = String(params.protocol || '').trim()
-    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(model, protocol)
+    const modelFamily = params.modelFamily || params.model_family || inferModelFamily(dispatchModel, protocol)
     const nodeTypes = params.nodeTypes || params.node_types || null
     const poolAccess = params.poolAccess || params.pool_access || null
     const apiKeyRecord = params.apiKeyRecord || params.api_key_record || null
@@ -3507,7 +3525,7 @@ export class SchedulerRuntime {
       origin_pool_id: originPoolId,
       jev_downgrade_pool_id: jevDowngradePoolId,
       api_key_scope,
-      model,
+      model: dispatchModel,
       model_family: modelFamily,
       protocol: resolvedProtocol,
       machine_id: params.machineId !== undefined ? params.machineId : (params.machine_id ?? null),

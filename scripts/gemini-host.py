@@ -6522,7 +6522,10 @@ class Host:
         return AGY_SHA256
 
     def installed_agy_version(self):
-        agy_path = self.payload / "agy"
+        payload = getattr(self, "payload", None)
+        if payload is None:
+            return None
+        agy_path = payload / "agy"
         try:
             info = os.stat(agy_path, follow_symlinks=False)
         except OSError:
