@@ -298,6 +298,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
         : effectiveErrStatus || FAILURES[errCode][0]
   const err = fail(finalStatus, errCode, errMsg)
   if (mapped.workerCode) err.workerCode = mapped.workerCode
+  if (mapped.details) err.details = mapped.details
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false

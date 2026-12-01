@@ -1156,6 +1156,22 @@ test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circui
     assert.equal(m.failoverable, false, valCode)
   }
 
+  // `prompt_part_too_long` keeps its byte bounds as `details` (nested protocol envelope), but only for that code
+  // and only for a safe-integer pair; a nested `error.limit/actual` must not leak onto other validation codes.
+  const bounded = mapCragWorkerError(400, {
+    error: { code: 'prompt_part_too_long', message: 'too long', limit: 190000, actual: 196215 },
+  })
+  assert.deepEqual(bounded.details, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 })
+  assert.equal(bounded.workerCode, 'prompt_part_too_long')
+  for (const [code, extra] of [
+    ['invalid_messages', { limit: 190000, actual: 196215 }],
+    ['prompt_part_too_long', { limit: 190000 }],
+    ['prompt_part_too_long', { limit: 190000, actual: Number.MAX_SAFE_INTEGER + 2 }],
+  ]) {
+    const m = mapCragWorkerError(400, { code, message: 'bad', ...extra })
+    assert.equal(m.details, undefined, `${code} ${JSON.stringify(extra)}`)
+  }
+
   // Generic unmapped 400 / 413 / 422 must map to gemini_invalid_request, NEVER gemini_inference_failed
   const unk400 = mapCragWorkerError(400, { code: 'future_unmapped_400', message: 'unknown 400' })
   assert.equal(unk400.code, 'gemini_invalid_request')
