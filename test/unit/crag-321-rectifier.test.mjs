@@ -102,8 +102,9 @@ test('zero-mutation fast path preserves valid 2.1.321 bodies verbatim (strictPas
           { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [] },
         ],
       },
+      // Non-directive role: "system" after assistant(server_tool_result) is legal when
+      // preceding an assistant message or ending messages[] (never when followed by user).
       { role: 'system', content: [{ type: 'text', text: 'post-server-tool reminder' }] },
-      { role: 'user', content: 'continue' },
     ],
   }
 
@@ -180,11 +181,19 @@ test('leading messages[0] role=system tool_addition/tool_removal/text/clear_at r
   }
   const snapshot = structuredClone(inbound)
 
-  // Strict passthrough (e.g. version-skewed official client)
-  const strictOut = prepareCragRequest(inbound, { capabilities: V4_CAPS }, { strictPassthrough: true })
+  // Strict passthrough (e.g. version-skewed official client): strips out-of-spec
+  // unknown top-level keys (Option A) and reports them via onSpecStripped while
+  // keeping all valid 2.1.321 fields & structural repairs intact.
+  const strictStripped = []
+  const strictOut = prepareCragRequest(
+    inbound,
+    { capabilities: V4_CAPS },
+    { strictPassthrough: true, onSpecStripped: (fields) => strictStripped.push(...fields) },
+  )
   assert.deepEqual(inbound, snapshot, 'input must never be mutated')
   assert21321Invariants(strictOut, { strictPassthrough: true })
-  assert.deepEqual(strictOut.future_official_flag, { keep: true })
+  assert.equal('future_official_flag' in strictOut, false)
+  assert.deepEqual(strictStripped, ['future_official_flag'])
   assert.deepEqual(
     strictOut.tools.map((t) => t.name),
     ['existing_tool', 'lookup_doc'],
@@ -489,8 +498,9 @@ test('strictPassthrough rectifies role=developer, empty system shells, legacy pe
   const out = prepared.gated
   assert21321Invariants(out, { strictPassthrough: true })
 
-  // Future official flag preserved untouched
-  assert.deepEqual(out.future_official_flag, { v: '2.1.400' })
+  // Out-of-spec post-2.1.321 top-level flag stripped and recorded for observability
+  assert.equal('future_official_flag' in out, false)
+  assert.deepEqual(prepared.specStrippedFields, ['future_official_flag'])
   // thinking.budgetTokens -> numeric budget_tokens
   assert.deepEqual(out.thinking, { type: 'enabled', budget_tokens: 2048 })
   // Trailing empty effort directive on claude-sonnet-4-6 dropped & lifted (lowercased) to top-level output_config
@@ -645,4 +655,206 @@ test('/v1/messages/count_tokens rectifies illegal 2.1.321 structures before coun
     seenThirdParty.body.messages.map((m) => m.role),
     ['user', 'assistant', 'user', 'system'],
   )
+})
+
+test('non-directive role=system followed by role=user is rejected by isLegalCrag321Request and rectified cleanly', () => {
+  // 1. Live 400 pattern: ["user", "system"|"developer", "user"]
+  const userSysUser = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'First prompt' }] },
+      { role: 'system', content: [{ type: 'text', text: 'Mid instruction' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Second prompt' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(userSysUser, { strictPassthrough: true }), false)
+  assert.equal(isLegalCrag321Request(userSysUser, { strictPassthrough: false }), false)
+
+  for (const role of ['system', 'developer']) {
+    for (const strictPassthrough of [true, false]) {
+      const out = prepareCragRequest(
+        {
+          model: 'claude-opus-5-5',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: 'First prompt' }] },
+            { role, content: [{ type: 'text', text: 'Mid instruction' }] },
+            { role: 'user', content: [{ type: 'text', text: 'Second prompt' }] },
+          ],
+        },
+        { capabilities: V4_CAPS },
+        { strictPassthrough },
+      )
+      assert21321Invariants(out, { strictPassthrough })
+      assert.deepEqual(
+        out.messages.map((m) => m.role),
+        ['user'],
+      )
+      assert.deepEqual(
+        out.messages[0].content.map((b) => b.text),
+        ['First prompt', 'Mid instruction', 'Second prompt'],
+      )
+    }
+  }
+
+  // 2. [assistant(server_tool_result), system(text), user] — non-directive system cannot precede user
+  const afterServerToolBeforeUser = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Search docs' }] },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'x' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [] },
+        ],
+      },
+      { role: 'system', content: [{ type: 'text', text: 'post-server-tool reminder' }] },
+      { role: 'user', content: 'continue' },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(afterServerToolBeforeUser, { strictPassthrough: true }), false)
+  const rectifiedAfterSrv = rectifyCrag321Request(afterServerToolBeforeUser, { strictPassthrough: true })
+  assert21321Invariants(rectifiedAfterSrv, { strictPassthrough: true })
+  assert.deepEqual(
+    rectifiedAfterSrv.messages.map((m) => m.role),
+    ['user', 'assistant', 'user'],
+  )
+  assert.deepEqual(rectifiedAfterSrv.messages[2].content, [
+    { type: 'text', text: 'post-server-tool reminder' },
+    { type: 'text', text: 'continue' },
+  ])
+
+  // 3. Mixed plain text + protocol block (tool_addition) between user turns:
+  //    plain text folds into merged user, protocol block defers after merged user (before assistant)
+  const mixedBeforeUser = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Part 1' }] },
+      {
+        role: 'system',
+        content: [
+          { type: 'text', text: 'Inline guidance' },
+          { type: 'tool_addition', tool: { type: 'tool_reference', name: 'Bash' } },
+        ],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'Part 2' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ack' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(mixedBeforeUser, { strictPassthrough: true }), false)
+  const rectifiedMixed = rectifyCrag321Request(mixedBeforeUser, { strictPassthrough: true })
+  assert21321Invariants(rectifiedMixed, { strictPassthrough: true })
+  assert.deepEqual(
+    rectifiedMixed.messages.map((m) => m.role),
+    ['user', 'system', 'assistant'],
+  )
+  assert.deepEqual(
+    rectifiedMixed.messages[0].content.map((b) => b.text),
+    ['Part 1', 'Inline guidance', 'Part 2'],
+  )
+  assert.deepEqual(rectifiedMixed.messages[1].content, [
+    { type: 'tool_addition', tool: { type: 'tool_reference', name: 'Bash' } },
+  ])
+
+  // 4. clear_at system turn before user stays role=system and defers after merged user
+  const clearAtBeforeUser = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Turn A' }] },
+      { role: 'system', clear_at: 3, content: 'Ephemeral reminder' },
+      { role: 'user', content: [{ type: 'text', text: 'Turn B' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(clearAtBeforeUser, { strictPassthrough: true }), false)
+  const rectifiedClearAt = rectifyCrag321Request(clearAtBeforeUser, { strictPassthrough: true })
+  assert21321Invariants(rectifiedClearAt, { strictPassthrough: true })
+  assert.deepEqual(
+    rectifiedClearAt.messages.map((m) => m.role),
+    ['user', 'system'],
+  )
+  assert.deepEqual(
+    rectifiedClearAt.messages[0].content.map((b) => b.text),
+    ['Turn A', 'Turn B'],
+  )
+  assert.equal(rectifiedClearAt.messages[1].clear_at, 3)
+  assert.equal(rectifiedClearAt.messages[1].content[0].text, 'Ephemeral reminder')
+
+  // 5. Directive-only system turn between non-directive system and user does NOT hide the illegal adjacency
+  const withInterveningDirective = {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Turn 1' }] },
+      { role: 'system', content: [{ type: 'text', text: 'Note' }] },
+      { role: 'system', content: [], output_config: { effort: 'max' } },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 2' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(withInterveningDirective, { strictPassthrough: true }), false)
+  const rectifiedWithDir = rectifyCrag321Request(withInterveningDirective, { strictPassthrough: true })
+  assert21321Invariants(rectifiedWithDir, { strictPassthrough: true })
+  assert.deepEqual(
+    rectifiedWithDir.messages.map((m) => m.role),
+    ['user', 'system', 'user'],
+  )
+  assert.deepEqual(rectifiedWithDir.messages[1], { role: 'system', content: [], output_config: { effort: 'max' } })
+  assert.deepEqual(
+    rectifiedWithDir.messages[0].content.map((b) => b.text),
+    ['Turn 1', 'Note'],
+  )
+})
+
+test('compaction blocks ensure a matching compact_20260112 edit in context_management.edits without clobbering existing strategies', () => {
+  // 1. Leading assistant with compaction block (synthetic user prepended -> messages.1.content.0 compaction)
+  const leadingCompaction = {
+    model: 'claude-opus-5-5',
+    messages: [
+      {
+        role: 'assistant',
+        content: [{ type: 'compaction', content: 'Compacted summary of earlier turns.' }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'Continue from summary' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(leadingCompaction, { strictPassthrough: true }), false)
+
+  for (const strictPassthrough of [true, false]) {
+    const out = prepareCragRequest(leadingCompaction, { capabilities: V4_CAPS }, { strictPassthrough })
+    assert21321Invariants(out, { strictPassthrough })
+    assert.deepEqual(
+      out.messages.map((m) => m.role),
+      ['user', 'assistant', 'user'],
+    )
+    assert.equal(out.messages[1].content[0].type, 'compaction')
+    assert.deepEqual(out.context_management, { edits: [{ type: 'compact_20260112' }] })
+  }
+
+  // 2. Existing non-compact context_management.edits is preserved while appending compact_20260112
+  const withClearThinkingOnly = {
+    model: 'claude-opus-5-5',
+    context_management: { edits: [{ type: 'clear_thinking_20251015', keep: 'all' }] },
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Start' }] },
+      { role: 'assistant', content: [{ type: 'compaction', content: 'Summary' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Next' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(withClearThinkingOnly, { strictPassthrough: true }), false)
+  const appended = rectifyCrag321Request(withClearThinkingOnly, { strictPassthrough: true })
+  assert21321Invariants(appended, { strictPassthrough: true })
+  assert.deepEqual(appended.context_management, {
+    edits: [{ type: 'clear_thinking_20251015', keep: 'all' }, { type: 'compact_20260112' }],
+  })
+
+  // 3. Existing compact_* strategy (e.g. compact_20260904) hits zero-mutation fast path
+  const alreadyHasCompact = {
+    model: 'claude-opus-5-5',
+    context_management: { edits: [{ type: 'compact_20260904', trigger: { type: 'input_tokens', value: 150000 } }] },
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Start' }] },
+      { role: 'assistant', content: [{ type: 'compaction', content: 'Summary' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Next' }] },
+    ],
+  }
+  assert.equal(isLegalCrag321Request(alreadyHasCompact, { strictPassthrough: true }), true)
+  assert.equal(rectifyCrag321Request(alreadyHasCompact, { strictPassthrough: true }), alreadyHasCompact)
 })

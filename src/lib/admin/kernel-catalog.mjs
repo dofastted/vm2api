@@ -43,10 +43,32 @@ const baseFor = (root, kernel) =>
   kernel === 'crag' ? path.join(root, 'share/crag/kernels/v2') : path.join(root, 'share/wrap-cli-releases')
 const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
-const CRAG_PINNED_RELEASES = [
+export const CRAG_PINNED_RELEASES = [
+  {
+    tag: 'payload-2026.11.30-crag-4.0.5',
+    label: '4.0.5（推荐）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT',
+    size: 169916088,
+    manifestSha256: '48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667',
+    sha256: 'fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.4',
+    label: '4.0.4（历史·建议改用 4.0.5）内嵌 2.1.321 协议规范 SSOT（Mode B 零注入缺失 billing header prompt_version=）',
+    size: 170015568,
+    manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
+    sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.3',
+    label: '4.0.3（历史·建议改用 4.0.4）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
+    size: 169907349,
+    manifestSha256: 'aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde',
+    sha256: '8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd',
+  },
   {
     tag: 'payload-2026.11.30-crag-4.0.2',
-    label: '4.0.2（推荐）默认 native_multisession（≥512 MiB 自动启用、256m 保持 co_located_256m）与 KVM 沙箱加固',
+    label:
+      '4.0.2（历史·建议改用 4.0.3）默认 native_multisession 与 KVM 沙箱加固（Mode B 缺 safeguards 等请求体 Beta 推导）',
     size: 169904599,
     manifestSha256: '4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481',
     sha256: '6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8',

@@ -817,6 +817,128 @@ class KinSlotAgentRpcTests(unittest.TestCase):
                 srv.close()
                 echo_thread.join(timeout=2)
 
+    def test_publish_skips_unchanged_inode_and_status_reports_digests(self) -> None:
+        if not self.has_real_tmpfs:
+            self.skipTest("/dev/shm tmpfs not available")
+
+        dev_bytes = b'{"vm_id":"vm-1","private_key":"secret-must-not-appear-in-status"}\n'
+        reg_bytes = b"CRAGS1.secret-permit-body\n"
+        host_bytes = b"a" * 64
+        ent_bytes = b"CRAGH2.entitlement-v1\n"
+
+        db64, dsha = _b64_and_sha(dev_bytes)
+        rb64, rsha = _b64_and_sha(reg_bytes)
+        hb64, hsha = _b64_and_sha(host_bytes)
+        eb64, esha = _b64_and_sha(ent_bytes)
+
+        p_lic = self._rpc({
+            "id": "u-lic-1",
+            "token": self.token,
+            "op": "publish",
+            "params": {
+                "scope": "license",
+                "files": [
+                    {"rel": "device.json", "content_b64": db64, "sha256": dsha},
+                    {"rel": "registration.code", "content_b64": rb64, "sha256": rsha},
+                ],
+            },
+        })
+        self.assertTrue(p_lic["ok"], p_lic)
+        self.assertEqual([f["unchanged"] for f in p_lic["result"]["files"]], [False, False])
+
+        p_host = self._rpc({
+            "id": "u-host-1",
+            "token": self.token,
+            "op": "publish",
+            "params": {
+                "scope": "host",
+                "files": [
+                    {"rel": "host_id", "content_b64": hb64, "sha256": hsha},
+                    {"rel": "entitlement.code", "content_b64": eb64, "sha256": esha},
+                ],
+            },
+        })
+        self.assertTrue(p_host["ok"], p_host)
+
+        st1 = self._rpc({"id": "u-st-1", "token": self.token, "op": "status", "params": {}})
+        self.assertTrue(st1["ok"], st1)
+        st_json = json.dumps(st1)
+        self.assertNotIn("secret-must-not-appear-in-status", st_json)
+        self.assertNotIn("secret-permit-body", st_json)
+        self.assertEqual(st1["result"]["crag_sync_pending"], {"license": False, "host": False})
+        self.assertEqual(
+            st1["result"]["crag_files_sha256"],
+            {
+                "license": {"device.json": dsha, "registration.code": rsha},
+                "host": {"host_id": hsha, "entitlement.code": esha},
+            },
+        )
+
+        # Re-publishing identical bytes must leave inodes and mtime untouched (no inode churn).
+        paths = [
+            self.crag_root / "license" / "device.json",
+            self.crag_root / "license" / "registration.code",
+            self.crag_root / "host" / "host_id",
+            self.crag_root / "host" / "entitlement.code",
+        ]
+        before = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in paths]
+
+        p_lic2 = self._rpc({
+            "id": "u-lic-2",
+            "token": self.token,
+            "op": "publish",
+            "params": {
+                "scope": "license",
+                "files": [
+                    {"rel": "device.json", "content_b64": db64, "sha256": dsha},
+                    {"rel": "registration.code", "content_b64": rb64, "sha256": rsha},
+                ],
+            },
+        })
+        p_host2 = self._rpc({
+            "id": "u-host-2",
+            "token": self.token,
+            "op": "publish",
+            "params": {
+                "scope": "host",
+                "files": [
+                    {"rel": "host_id", "content_b64": hb64, "sha256": hsha},
+                    {"rel": "entitlement.code", "content_b64": eb64, "sha256": esha},
+                ],
+            },
+        })
+        self.assertTrue(p_lic2["ok"] and p_host2["ok"])
+        self.assertEqual([f["unchanged"] for f in p_lic2["result"]["files"]], [True, True])
+        self.assertEqual([f["unchanged"] for f in p_host2["result"]["files"]], [True, True])
+        after = [(p.stat().st_ino, p.stat().st_mtime_ns) for p in paths]
+        self.assertEqual(before, after)
+
+        # Blocking sets crag_sync_pending; updating entitlement clears sync-pending and only rewrites changed file.
+        blk = self._rpc({"id": "u-blk", "token": self.token, "op": "block", "params": {"scope": "host", "reason": "test"}})
+        self.assertTrue(blk["ok"], blk)
+        st_blk = self._rpc({"id": "u-st-blk", "token": self.token, "op": "status", "params": {}})
+        self.assertEqual(st_blk["result"]["crag_sync_pending"], {"license": False, "host": True})
+
+        ent2 = b"CRAGH2.entitlement-v2\n"
+        eb64_2, esha_2 = _b64_and_sha(ent2)
+        p_host3 = self._rpc({
+            "id": "u-host-3",
+            "token": self.token,
+            "op": "publish",
+            "params": {
+                "scope": "host",
+                "files": [
+                    {"rel": "host_id", "content_b64": hb64, "sha256": hsha},
+                    {"rel": "entitlement.code", "content_b64": eb64_2, "sha256": esha_2},
+                ],
+            },
+        })
+        self.assertTrue(p_host3["ok"], p_host3)
+        self.assertEqual([f["unchanged"] for f in p_host3["result"]["files"]], [True, False])
+        st_final = self._rpc({"id": "u-st-final", "token": self.token, "op": "status", "params": {}})
+        self.assertEqual(st_final["result"]["crag_sync_pending"], {"license": False, "host": False})
+        self.assertEqual(st_final["result"]["crag_files_sha256"]["host"]["entitlement.code"], esha_2)
+
 
 if __name__ == "__main__":
     unittest.main()

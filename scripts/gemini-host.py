@@ -137,6 +137,8 @@ OAUTH_AUTH_METHODS = frozenset(
     }
 )
 OAUTH_CLIENT_KEY = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+OAUTH_CLIENT_ID = re.compile(r"[A-Za-z0-9._:/-]{1,256}\Z")
+FIREBASE_ID_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{16,8192}={0,2}\Z")
 OAUTH_PROJECT_ID = re.compile(r"[A-Za-z0-9._:/-]{1,128}\Z")
 WIF_PROVIDER = re.compile(r"[A-Za-z0-9._:/-]{1,512}\Z")
 RELEASE_CODE = re.compile(r"CGG1-[A-Za-z0-9_-]{43}\Z")
@@ -733,7 +735,906 @@ ACCOUNT_BINDING_BASE_FIELDS = frozenset(
 ACCOUNT_BINDING_CAPABILITY_FIELDS = {
     "account_rules_v1": frozenset({"rules_mode", "rules_text"}),
     "acp_process_per_session_v1": frozenset({"max_live_acp_sessions_per_account"}),
+    "account_identity_env_v1": frozenset(
+        {
+            "timezone",
+            "locale",
+            "request_ip_address",
+            "computer_profile_path",
+            "computer_system_dir",
+            "enable_telemetry",
+        }
+    ),
 }
+
+_SAFE_TIMEZONE_RE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+){0,3}\Z")
+_SAFE_POSIX_LOCALE_RE = re.compile(
+    r"[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})?(?:\.[A-Za-z0-9_-]{1,24})?\Z"
+)
+_SAFE_HOSTNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}\Z")
+_SAFE_MACHINE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_SAFE_INSTALLATION_ID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_SAFE_SYSFILE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_MAX_SYSFILE_BYTES = 16384
+_MAX_SYSFILE_ENTRIES = 64
+
+
+def _valid_iana_timezone(value):
+    if not isinstance(value, str):
+        return None
+    tz = value.strip()
+    if not tz or len(tz) > 64 or ".." in tz or tz.startswith("/") or tz.endswith("/"):
+        return None
+    if not _SAFE_TIMEZONE_RE.fullmatch(tz):
+        return None
+    for seg in tz.split("/"):
+        if not seg or seg in (".", ".."):
+            return None
+    return tz
+
+
+def _resolve_zoneinfo_file(tz, *, zoneinfo_root="/usr/share/zoneinfo"):
+    valid_tz = _valid_iana_timezone(tz)
+    if not valid_tz:
+        return None
+    try:
+        root = Path(zoneinfo_root).resolve()
+        candidate = (root / valid_tz).resolve()
+        if not candidate.is_relative_to(root) or candidate == root:
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def _normalize_posix_locale(value):
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > 48:
+        return None
+    if raw.upper() in ("C", "POSIX", "C.UTF-8", "C.UTF8"):
+        return "C.UTF-8"
+    # Convert BCP-47 style e.g. "en-US" -> "en_US.UTF-8"
+    if "-" in raw and "." not in raw and "_" not in raw:
+        parts = raw.split("-")
+        if len(parts) == 2 and parts[0].isalpha() and parts[1].isalnum():
+            raw = f"{parts[0].lower()}_{parts[1].upper()}.UTF-8"
+    elif "." not in raw and "_" in raw:
+        raw = f"{raw}.UTF-8"
+    return raw if _SAFE_POSIX_LOCALE_RE.fullmatch(raw) else None
+
+
+def _valid_ip_string(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    if not trimmed or len(trimmed) > 64:
+        return None
+    try:
+        return str(ipaddress.ip_address(trimmed))
+    except ValueError:
+        return None
+
+
+def _valid_hostname(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed if _SAFE_HOSTNAME_RE.fullmatch(trimmed) else None
+
+
+def _valid_machine_id(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip().lower()
+    return trimmed if _SAFE_MACHINE_ID_RE.fullmatch(trimmed) else None
+
+
+def _valid_installation_id(value):
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip().lower()
+    return trimmed if _SAFE_INSTALLATION_ID_RE.fullmatch(trimmed) else None
+
+
+def _clean_profile_text(value, max_len=128):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+        return None
+    return cleaned[:max_len]
+
+
+def _sanitize_computer_profile(raw):
+    if not isinstance(raw, dict):
+        return None
+    out = {
+        "schema_version": int(raw["schema_version"])
+        if type(raw.get("schema_version")) is int and 1 <= raw["schema_version"] <= 16
+        else 1,
+        "platform": _clean_profile_text(raw.get("platform"), 32) or "windows",
+    }
+    seed_id = _clean_profile_text(raw.get("seed_id"), 160)
+    if seed_id:
+        out["seed_id"] = seed_id
+    fp_rev = raw.get("fingerprint_rev")
+    out["fingerprint_rev"] = fp_rev if type(fp_rev) is int and 1 <= fp_rev <= 1_000_000 else 1
+
+    raw_egress = raw.get("egress") if isinstance(raw.get("egress"), dict) else {}
+    raw_geo = raw_egress.get("geo") if isinstance(raw_egress.get("geo"), dict) else {}
+    geo = {}
+    for key, limit in (
+        ("country", 80),
+        ("iso3166", 16),
+        ("region", 80),
+        ("region_code", 16),
+        ("city", 80),
+        ("locale", 48),
+        ("source", 32),
+    ):
+        val = _clean_profile_text(raw_geo.get(key), limit)
+        if val:
+            geo[key] = val
+    tz = _valid_iana_timezone(raw_geo.get("timezone"))
+    if tz:
+        geo["timezone"] = tz
+    out["egress"] = {
+        "bound_ip": _valid_ip_string(raw_egress.get("bound_ip")),
+        "request_ip_address": _valid_ip_string(raw_egress.get("request_ip_address")),
+        "use_client_ip_as_quota_user": (
+            raw_egress["use_client_ip_as_quota_user"]
+            if type(raw_egress.get("use_client_ip_as_quota_user")) is bool
+            else True
+        ),
+        "block_in_embargoed_countries": (
+            raw_egress["block_in_embargoed_countries"]
+            if type(raw_egress.get("block_in_embargoed_countries")) is bool
+            else False
+        ),
+        "geo": geo,
+    }
+
+    raw_device = raw.get("device") if isinstance(raw.get("device"), dict) else {}
+    device = {}
+    hostname = _valid_hostname(raw_device.get("hostname"))
+    if hostname:
+        device["hostname"] = hostname
+    machine_id = _valid_machine_id(raw_device.get("machine_id"))
+    if machine_id:
+        device["machine_id"] = machine_id
+    install_id = _valid_installation_id(raw_device.get("installation_id"))
+    if install_id:
+        device["installation_id"] = install_id
+        device["clearcut_device_id"] = (
+            _valid_installation_id(raw_device.get("clearcut_device_id")) or install_id
+        )
+    for key, limit in (
+        ("hardware_uuid", 64),
+        ("mac_address", 32),
+        ("hardware_identifier", 128),
+        ("device_fingerprint", 128),
+        ("source_profile", 128),
+        ("sys_vendor", 128),
+        ("product_name", 128),
+        ("cpu_brand", 128),
+        ("os_name", 128),
+        ("os_version", 64),
+        ("os_build", 64),
+        ("platform", 32),
+        ("locale", 48),
+        ("posix_locale", 48),
+        ("timezone", 64),
+        ("vendor", 64),
+        ("model", 128),
+    ):
+        val = _clean_profile_text(raw_device.get(key), limit)
+        if val:
+            device[key] = val
+    out["device"] = device
+
+    raw_account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+    account_meta = {
+        "principal_email": _clean_profile_text(raw_account.get("principal_email"), 254),
+        "oauth_client_id": _clean_profile_text(raw_account.get("oauth_client_id"), 256),
+        "tos_accepted": (
+            raw_account["tos_accepted"]
+            if type(raw_account.get("tos_accepted")) is bool
+            else None
+        ),
+        "is_gcp_tos": (
+            raw_account["is_gcp_tos"]
+            if type(raw_account.get("is_gcp_tos")) is bool
+            else None
+        ),
+        "has_firebase_id_token": raw_account.get("has_firebase_id_token") is True,
+    }
+    out["account"] = account_meta
+
+    raw_tel = raw.get("telemetry") if isinstance(raw.get("telemetry"), dict) else {}
+    raw_mode = raw_tel.get("mode")
+    if raw_mode in ("enabled", "on"):
+        tel_mode = "enabled"
+    elif raw_mode in ("disabled", "off"):
+        tel_mode = "disabled"
+    else:
+        tel_mode = "inherit"
+    out["telemetry"] = {
+        "enabled": raw_tel["enabled"] if type(raw_tel.get("enabled")) is bool else True,
+        "mode": tel_mode,
+        "clearcut_per_device_sampling": (
+            raw_tel["clearcut_per_device_sampling"]
+            if type(raw_tel.get("clearcut_per_device_sampling")) is bool
+            else True
+        ),
+    }
+    for ts_key in ("created_at", "updated_at", "env_id"):
+        ts_val = _clean_profile_text(raw.get(ts_key), 80)
+        if ts_val:
+            out[ts_key] = ts_val
+    return out
+
+
+def env_installation_id(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    dev = cp.get("device")
+    if not isinstance(dev, dict):
+        return None
+    return _valid_installation_id(dev.get("installation_id"))
+
+
+def env_effective_hostname(env):
+    if isinstance(env, dict):
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict) and isinstance(cp.get("device"), dict):
+            hn = _valid_hostname(cp["device"].get("hostname"))
+            if hn:
+                return hn
+    return env_hostname(env)
+
+
+def env_effective_timezone(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    geo = egress.get("geo")
+    if not isinstance(geo, dict):
+        return None
+    return _valid_iana_timezone(geo.get("timezone"))
+
+
+def env_effective_locale(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    geo = egress.get("geo")
+    if not isinstance(geo, dict):
+        return None
+    return _normalize_posix_locale(geo.get("locale"))
+
+
+def env_effective_request_ip(env):
+    if not isinstance(env, dict):
+        return None
+    cp = env.get("computer_profile")
+    if not isinstance(cp, dict):
+        return None
+    egress = cp.get("egress")
+    if not isinstance(egress, dict):
+        return None
+    return _valid_ip_string(egress.get("request_ip_address")) or _valid_ip_string(
+        egress.get("bound_ip")
+    )
+
+
+def env_effective_telemetry(env):
+    if isinstance(env, dict):
+        if type(env.get("telemetry_enabled")) is bool:
+            return env["telemetry_enabled"]
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict) and isinstance(cp.get("telemetry"), dict):
+            val = cp["telemetry"].get("enabled")
+            if type(val) is bool:
+                return val
+    return True
+
+
+def env_identity_signature(env):
+    cp = env.get("computer_profile") if isinstance(env, dict) else None
+    fp_rev = cp.get("fingerprint_rev") if isinstance(cp, dict) else None
+    return (
+        env_effective_timezone(env),
+        env_effective_locale(env),
+        env_effective_request_ip(env),
+        env_effective_telemetry(env),
+        fp_rev,
+        env_installation_id(env),
+    )
+
+
+def extract_account_identity_env_fields(
+    env, *, computer_profile_path=None, computer_system_dir=None
+):
+    out = {"enable_telemetry": env_effective_telemetry(env)}
+    tz = env_effective_timezone(env)
+    if tz:
+        out["timezone"] = tz
+    locale = env_effective_locale(env)
+    if locale:
+        out["locale"] = locale
+    req_ip = env_effective_request_ip(env)
+    if req_ip:
+        out["request_ip_address"] = req_ip
+    if isinstance(computer_profile_path, str) and computer_profile_path:
+        out["computer_profile_path"] = computer_profile_path
+    if isinstance(computer_system_dir, str) and computer_system_dir:
+        out["computer_system_dir"] = computer_system_dir
+    return out
+
+
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_FILE_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _check_safe_component(name):
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\x00" in name
+    ):
+        raise ValueError(f"Unsafe path component: {name!r}")
+    return name
+
+
+def _set_fd_owner_mode(fd, *, mode=None, uid=None, gid=None):
+    if uid is not None and os.geteuid() == 0:
+        os.fchown(fd, uid, uid if gid is None else gid)
+    if mode is not None:
+        os.fchmod(fd, mode)
+
+
+def _open_dir_fd_nofollow(path):
+    """Open an existing directory without following a symlink at the final component."""
+    try:
+        return os.open(path, _DIR_OPEN_FLAGS)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, f"Refusing symlink directory: {path}") from err
+        if err.errno == errno.ENOTDIR:
+            is_link = False
+            try:
+                is_link = stat.S_ISLNK(os.lstat(path).st_mode)
+            except OSError:
+                is_link = False
+            if is_link:
+                raise OSError(
+                    errno.ELOOP, f"Refusing symlink directory: {path}"
+                ) from err
+        raise
+
+
+def _open_or_create_child_dir_fd(parent_fd, name, *, mode=0o755, uid=None, gid=None):
+    """Open or create a single child directory beneath parent_fd without following symlinks."""
+    _check_safe_component(name)
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    try:
+        child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, f"Refusing symlink directory: {name}") from err
+        if err.errno == errno.ENOTDIR:
+            is_link = False
+            try:
+                is_link = stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode)
+            except OSError:
+                is_link = False
+            if is_link:
+                raise OSError(
+                    errno.ELOOP, f"Refusing symlink directory: {name}"
+                ) from err
+        raise
+    try:
+        info = os.fstat(child_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, f"Expected directory: {name}")
+        _set_fd_owner_mode(child_fd, mode=mode, uid=uid, gid=gid)
+        return child_fd
+    except BaseException:
+        os.close(child_fd)
+        raise
+
+
+def _open_or_create_dir_fd(target_dir, *, mode=0o755, uid=None, gid=None, anchor_dir=None):
+    """Open or create target_dir component-by-component with O_NOFOLLOW + dir_fd."""
+    target = Path(target_dir)
+    if ".." in target.parts:
+        raise ValueError(f"Refusing path traversal in target directory: {target}")
+    if anchor_dir is not None:
+        anchor = Path(anchor_dir)
+        if ".." in anchor.parts:
+            raise ValueError(f"Refusing path traversal in anchor directory: {anchor}")
+        rel = target.relative_to(anchor)
+        fd = _open_dir_fd_nofollow(anchor)
+        try:
+            for part in rel.parts:
+                next_fd = _open_or_create_child_dir_fd(
+                    fd, part, mode=mode, uid=uid, gid=gid
+                )
+                os.close(fd)
+                fd = next_fd
+            if not rel.parts:
+                _set_fd_owner_mode(fd, mode=mode, uid=uid, gid=gid)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    missing = []
+    cur = target
+    while True:
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            parent = cur.parent
+            if parent == cur:
+                raise
+            missing.append(cur.name)
+            cur = parent
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlink directory: {cur}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, f"Expected directory: {cur}")
+        break
+
+    if not missing and cur.parent != cur:
+        missing.append(cur.name)
+        cur = cur.parent
+
+    fd = _open_dir_fd_nofollow(cur)
+    try:
+        for part in reversed(missing):
+            next_fd = _open_or_create_child_dir_fd(
+                fd, part, mode=mode, uid=uid, gid=gid
+            )
+            os.close(fd)
+            fd = next_fd
+        if not missing:
+            _set_fd_owner_mode(fd, mode=mode, uid=uid, gid=gid)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _atomic_write_bytes_in_dir_fd(dir_fd, name, data, *, mode=0o644, uid=None, gid=None):
+    """Atomically write data to name inside a verified dir_fd without following symlinks."""
+    _check_safe_component(name)
+    try:
+        existing = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
+        if not stat.S_ISREG(existing.st_mode):
+            raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+
+    tmp_name = f".{name}.{secrets.token_hex(8)}"
+    fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
+    replaced = False
+    try:
+        try:
+            out = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with out:
+            out.write(data)
+            out.flush()
+            _set_fd_owner_mode(out.fileno(), mode=mode, uid=uid, gid=gid)
+            os.fsync(out.fileno())
+        try:
+            existing_after = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing_after = None
+        if existing_after is not None:
+            if stat.S_ISLNK(existing_after.st_mode):
+                raise OSError(errno.ELOOP, f"Refusing symlink file target: {name}")
+            if not stat.S_ISREG(existing_after.st_mode):
+                raise OSError(errno.EPERM, f"Refusing non-regular file target: {name}")
+        # renameat() replaces the directory entry atomically and never follows a dst symlink.
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+
+
+def _safe_clear_dir_fd(dir_fd, *, depth=0):
+    if depth > 16:
+        raise OSError(errno.ELOOP, "Directory removal nesting too deep")
+    for entry in list(os.listdir(dir_fd)):
+        if entry in (".", ".."):
+            continue
+        _safe_remove_entry_in_dir_fd(dir_fd, entry, depth=depth + 1)
+
+
+def _safe_remove_entry_in_dir_fd(parent_fd, name, *, depth=0):
+    _check_safe_component(name)
+    try:
+        info = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        return
+    try:
+        child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError as err:
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            return
+        raise
+    try:
+        _safe_clear_dir_fd(child_fd, depth=depth)
+    finally:
+        os.close(child_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _safe_remove_entry_under_dir(anchor_dir, name):
+    try:
+        parent_fd = _open_dir_fd_nofollow(anchor_dir)
+    except OSError:
+        return
+    try:
+        _safe_remove_entry_in_dir_fd(parent_fd, name)
+    except OSError:
+        pass
+    finally:
+        os.close(parent_fd)
+
+
+def _read_guest_profile_file(profile_dir, rel_parts, expected_uid, *, max_bytes=4096):
+    """Read a small regular file under profile_dir/home/.gemini/antigravity-cli without following symlinks."""
+    fd = None
+    try:
+        fd = _open_dir_fd_nofollow(profile_dir)
+        for part in ("home", ".gemini", "antigravity-cli", *rel_parts[:-1]):
+            _check_safe_component(part)
+            child = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        leaf = _check_safe_component(rel_parts[-1])
+        file_fd = os.open(leaf, _FILE_READ_FLAGS, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or (expected_uid is not None and info.st_uid != expected_uid)
+                or not 0 < info.st_size <= max_bytes
+            ):
+                return None
+            raw = stream.read(max_bytes + 1)
+            return raw if 0 < len(raw) <= max_bytes else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _atomic_write_bytes(target, data, *, mode=0o644, uid=None, anchor_dir=None, dir_mode=0o755):
+    target_path = Path(target)
+    dir_fd = _open_or_create_dir_fd(
+        target_path.parent, mode=dir_mode, uid=uid, anchor_dir=anchor_dir
+    )
+    try:
+        _atomic_write_bytes_in_dir_fd(
+            dir_fd, target_path.name, data, mode=mode, uid=uid
+        )
+    finally:
+        os.close(dir_fd)
+
+
+def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=None):
+    valid_id = _valid_installation_id(installation_id)
+    if not valid_id:
+        return False
+    # AGY 1.5.20+ strictly requires a 36-byte raw ASCII UUID without trailing newline.
+    payload = valid_id.encode("ascii")
+    home_fd = _open_or_create_dir_fd(
+        home_dir, mode=0o700, uid=uid, anchor_dir=anchor_dir
+    )
+    try:
+        gemini_fd = _open_or_create_child_dir_fd(
+            home_fd, ".gemini", mode=0o700, uid=uid
+        )
+        try:
+            for subdir in ("antigravity-cli", "antigravity-ide"):
+                sub_fd = _open_or_create_child_dir_fd(
+                    gemini_fd, subdir, mode=0o700, uid=uid
+                )
+                try:
+                    _atomic_write_bytes_in_dir_fd(
+                        sub_fd, "installation_id", payload, mode=0o600, uid=uid
+                    )
+                finally:
+                    os.close(sub_fd)
+        finally:
+            os.close(gemini_fd)
+    finally:
+        os.close(home_fd)
+    return True
+
+
+def _persist_computer_files(
+    env_dir,
+    *,
+    computer_profile=None,
+    system_files=None,
+    zoneinfo_root="/usr/share/zoneinfo",
+):
+    env_fd = _open_dir_fd_nofollow(env_dir)
+    computer_fd = None
+    system_fd = None
+    etc_fd = None
+    try:
+        computer_fd = _open_or_create_child_dir_fd(env_fd, "computer", mode=0o755)
+        system_fd = _open_or_create_child_dir_fd(computer_fd, "system", mode=0o755)
+        etc_fd = _open_or_create_child_dir_fd(system_fd, "etc", mode=0o755)
+
+        sanitized_profile = (
+            _sanitize_computer_profile(computer_profile)
+            if isinstance(computer_profile, dict)
+            else None
+        )
+        if sanitized_profile is not None:
+            _atomic_write_bytes_in_dir_fd(
+                computer_fd,
+                "computer-profile.json",
+                (json.dumps(sanitized_profile, indent=2, sort_keys=True) + "\n").encode(
+                    "utf-8"
+                ),
+                mode=0o644,
+            )
+
+        sf = system_files if isinstance(system_files, dict) else {}
+        hostname = _valid_hostname(sf.get("hostname")) or (
+            _valid_hostname(sanitized_profile.get("device", {}).get("hostname"))
+            if sanitized_profile
+            else None
+        )
+        if hostname:
+            _atomic_write_bytes_in_dir_fd(
+                etc_fd, "hostname", (hostname + "\n").encode("ascii"), mode=0o644
+            )
+
+        machine_id = _valid_machine_id(sf.get("machine_id")) or (
+            _valid_machine_id(sanitized_profile.get("device", {}).get("machine_id"))
+            if sanitized_profile
+            else None
+        )
+        if machine_id:
+            mid_bytes = (machine_id + "\n").encode("ascii")
+            # Write only the per-computer machine-id under computer/system/etc/machine-id
+            # (mounted by craggemini exclusively for agy child processes via computer_system_dir).
+            # Top-level env_dir/machine-id is locked to CRAGM1 license binding and must never be modified here.
+            _atomic_write_bytes_in_dir_fd(etc_fd, "machine-id", mid_bytes, mode=0o644)
+
+        tz = _valid_iana_timezone(sf.get("timezone")) or (
+            _valid_iana_timezone(
+                sanitized_profile.get("egress", {}).get("geo", {}).get("timezone")
+            )
+            if sanitized_profile
+            else None
+        )
+        if tz:
+            _atomic_write_bytes_in_dir_fd(
+                etc_fd, "timezone", (tz + "\n").encode("ascii"), mode=0o644
+            )
+            zi_src = _resolve_zoneinfo_file(tz, zoneinfo_root=zoneinfo_root)
+            if zi_src is not None:
+                try:
+                    zi_bytes = zi_src.read_bytes()
+                    if 0 < len(zi_bytes) <= 65536:
+                        _atomic_write_bytes_in_dir_fd(
+                            etc_fd, "localtime", zi_bytes, mode=0o644
+                        )
+                except OSError:
+                    pass
+
+        locale_val = _normalize_posix_locale(sf.get("locale")) or (
+            _normalize_posix_locale(
+                sanitized_profile.get("egress", {}).get("geo", {}).get("locale")
+            )
+            if sanitized_profile
+            else None
+        )
+        if locale_val:
+            _atomic_write_bytes_in_dir_fd(
+                etc_fd,
+                "locale.conf",
+                f"LANG={locale_val}\n".encode("ascii"),
+                mode=0o644,
+            )
+
+        os_release = sf.get("os_release")
+        if (
+            isinstance(os_release, str)
+            and 0 < len(os_release.encode("utf-8")) <= _MAX_SYSFILE_BYTES
+        ):
+            _atomic_write_bytes_in_dir_fd(
+                etc_fd, "os-release", os_release.encode("utf-8"), mode=0o644
+            )
+
+        kin_computer = sf.get("kin_computer")
+        if (
+            isinstance(kin_computer, str)
+            and 0 < len(kin_computer.encode("utf-8")) <= _MAX_SYSFILE_BYTES
+        ):
+            _atomic_write_bytes_in_dir_fd(
+                etc_fd, "kin-computer", kin_computer.encode("utf-8"), mode=0o644
+            )
+
+        for map_key, rel_parts in (("dmi", ("dmi", "id")), ("hardware", ("hardware",))):
+            entries = sf.get(map_key)
+            if not isinstance(entries, dict):
+                continue
+            parent_fd = system_fd
+            opened_fds = []
+            try:
+                for part in rel_parts:
+                    child_fd = _open_or_create_child_dir_fd(
+                        parent_fd, part, mode=0o755
+                    )
+                    opened_fds.append(child_fd)
+                    parent_fd = child_fd
+                written = 0
+                for k, v in entries.items():
+                    if written >= _MAX_SYSFILE_ENTRIES:
+                        break
+                    if (
+                        not isinstance(k, str)
+                        or not _SAFE_SYSFILE_KEY_RE.fullmatch(k)
+                        or k in (".", "..")
+                    ):
+                        continue
+                    if not isinstance(v, (str, int, float, bool)):
+                        continue
+                    raw_str = str(v)
+                    raw_bytes = (
+                        raw_str if raw_str.endswith("\n") else raw_str + "\n"
+                    ).encode("utf-8")
+                    if len(raw_bytes) > _MAX_SYSFILE_BYTES:
+                        continue
+                    _atomic_write_bytes_in_dir_fd(parent_fd, k, raw_bytes, mode=0o644)
+                    written += 1
+            finally:
+                for fd in reversed(opened_fds):
+                    os.close(fd)
+
+        return sanitized_profile
+    finally:
+        for fd in (etc_fd, system_fd, computer_fd, env_fd):
+            if fd is not None:
+                os.close(fd)
+
+
+def _copy_dir_fd_recursive(src_fd, dst_fd, uid, *, depth=0):
+    if depth > 16:
+        raise OSError(errno.ELOOP, "Computer tree nesting too deep")
+    expected_entries = set()
+    for entry in sorted(os.listdir(src_fd)):
+        if entry.startswith("."):
+            continue
+        _check_safe_component(entry)
+        try:
+            src_info = os.lstat(entry, dir_fd=src_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(src_info.st_mode):
+            continue
+        if stat.S_ISDIR(src_info.st_mode):
+            try:
+                child_src_fd = os.open(entry, _DIR_OPEN_FLAGS, dir_fd=src_fd)
+            except OSError:
+                continue
+            try:
+                child_dst_fd = _open_or_create_child_dir_fd(
+                    dst_fd, entry, mode=0o755, uid=uid
+                )
+                try:
+                    _copy_dir_fd_recursive(
+                        child_src_fd, child_dst_fd, uid, depth=depth + 1
+                    )
+                finally:
+                    os.close(child_dst_fd)
+            finally:
+                os.close(child_src_fd)
+            expected_entries.add(entry)
+        elif stat.S_ISREG(src_info.st_mode):
+            try:
+                file_fd = os.open(entry, _FILE_READ_FLAGS, dir_fd=src_fd)
+            except OSError:
+                continue
+            try:
+                with os.fdopen(file_fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 131072:
+                        continue
+                    data = stream.read(131073)
+            except OSError:
+                continue
+            if len(data) > 131072:
+                continue
+            # Destination symlink refusal (ELOOP) must propagate and abort staging.
+            _atomic_write_bytes_in_dir_fd(dst_fd, entry, data, mode=0o644, uid=uid)
+            expected_entries.add(entry)
+
+    # Safely prune stale destination entries without following symlinks.
+    for existing_entry in list(os.listdir(dst_fd)):
+        if existing_entry in (".", "..") or existing_entry in expected_entries:
+            continue
+        _safe_remove_entry_in_dir_fd(dst_fd, existing_entry, depth=depth + 1)
+
+
+def _copy_computer_tree_for_uid(src_dir, dst_dir, uid, *, dst_anchor_dir=None):
+    try:
+        src_fd = _open_dir_fd_nofollow(src_dir)
+    except OSError:
+        return False
+    try:
+        dst_fd = _open_or_create_dir_fd(
+            dst_dir, mode=0o755, uid=uid, anchor_dir=dst_anchor_dir
+        )
+        try:
+            _copy_dir_fd_recursive(src_fd, dst_fd, uid)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return True
 
 
 def _valid_account_rules_text(text):
@@ -1013,13 +1914,62 @@ NATIVE_CAPABILITIES = (
     "thinking",
     "multimodal",
 )
+_SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
+_SAFE_ERROR_SECRET_RE = re.compile(
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    re.IGNORECASE,
+)
+_SAFE_VALIDATION_ACTION_URL_RE = re.compile(
+    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+)
+_SAFE_APPEAL_ACTION_URL_RE = re.compile(
+    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+)
+
+
+def _safe_error_action_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    candidate = value.strip()
+    if not candidate or "#" in candidate:
+        return None
+    if not (
+        _SAFE_VALIDATION_ACTION_URL_RE.fullmatch(candidate)
+        or _SAFE_APPEAL_ACTION_URL_RE.fullmatch(candidate)
+    ):
+        return None
+    parts = candidate.split("/", 3)
+    if len(parts) < 4 or "@" in parts[2]:
+        return None
+    return candidate
+
+
+def _normalize_error_reason(value):
+    if not isinstance(value, str):
+        return None
+    token = value.strip().upper()
+    return token if _SAFE_ERROR_REASON_RE.fullmatch(token) else None
+
+
+def _sanitize_host_error_detail(value, limit=300):
+    if not isinstance(value, str):
+        return None
+    cleaned = _SAFE_ERROR_SECRET_RE.sub("[redacted]", value)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit] if cleaned else None
+
+
 # Fixed categories only: process output and exception details are not inventory data.
 INFERENCE_ERROR_CODES = frozenset(
     {
         "gemini_account_ineligible",
+        "gemini_account_suspended",
         "gemini_account_verification_required",
         "gemini_api_key_invalid",
+        "gemini_auth_failed",
         "gemini_client_unsupported",
+        "gemini_content_rejected",
         "gemini_inference_bad_input",
         "gemini_inference_cancelled",
         "gemini_inference_failed",
@@ -1038,6 +1988,7 @@ INFERENCE_ERROR_CODES = frozenset(
         "gemini_oauth_required",
         "gemini_proxy_error",
         "gemini_quota_exhausted",
+        "gemini_upstream_unavailable",
         *LICENSE_ERROR_CODES,
     }
 )
@@ -2187,7 +3138,19 @@ class Agy:
         os.chown(work, self.uid, self.uid)
         if self.profile is None:
             self.initialize_home(home)
-        hostname = env_hostname(self.environment)
+        computer_dir = self.host.directory / self.environment["id"] / "computer"
+        system_dir = computer_dir / "system"
+        has_computer_system = system_dir.is_dir() and not system_dir.is_symlink()
+        hostname = env_effective_hostname(self.environment)
+        if has_computer_system:
+            hn_file = system_dir / "etc" / "hostname"
+            try:
+                if hn_file.is_file() and not hn_file.is_symlink():
+                    disk_hn = _valid_hostname(hn_file.read_text(encoding="ascii", errors="ignore"))
+                    if disk_hn:
+                        hostname = disk_hn
+            except OSError:
+                pass
         files = {
             "resolv.conf": "nameserver 1.1.1.1\noptions timeout:2 attempts:2\n",
             "passwd": f"agy:x:{self.uid}:{self.uid}:Antigravity:/home/agy:/bin/sh\n",
@@ -2201,8 +3164,44 @@ class Agy:
             target.write_text(contents, encoding="ascii")
             target.chmod(0o644)
             identity += ["--ro-bind", str(target), "/etc/" + name]
+        # Outer bwrap runs craggemini itself; keep /etc/machine-id pinned to the
+        # host-locked env_dir/machine-id so CRAGM1 license binding never drifts.
+        # Per-computer machine-id stays under computer/system/etc/machine-id for
+        # agy child process isolation via computer_system_dir.
         machine_id = self.host.ensure_env_machine_id(self.environment)
         identity += ["--ro-bind", str(machine_id), "/etc/machine-id"]
+        if has_computer_system:
+            tz_file = system_dir / "etc" / "timezone"
+            if tz_file.is_file() and not tz_file.is_symlink():
+                identity += ["--ro-bind", str(tz_file), "/etc/timezone"]
+            lt_file = system_dir / "etc" / "localtime"
+            if lt_file.is_file() and not lt_file.is_symlink():
+                identity += ["--ro-bind", str(lt_file), "/etc/localtime"]
+            dmi_dir = system_dir / "dmi" / "id"
+            if dmi_dir.is_dir() and not dmi_dir.is_symlink():
+                identity += ["--dir", "/etc/kin-dmi", "--ro-bind", str(dmi_dir), "/etc/kin-dmi"]
+            hw_dir = system_dir / "hardware"
+            if hw_dir.is_dir() and not hw_dir.is_symlink():
+                identity += ["--dir", "/etc/kin-hardware", "--ro-bind", str(hw_dir), "/etc/kin-hardware"]
+        if computer_dir.is_dir() and not computer_dir.is_symlink():
+            identity += [
+                "--dir",
+                "/etc/kin-computer",
+                "--ro-bind",
+                str(computer_dir),
+                "/etc/kin-computer",
+            ]
+        sandbox_tz = env_effective_timezone(self.environment)
+        if not sandbox_tz and has_computer_system:
+            tz_file = system_dir / "etc" / "timezone"
+            try:
+                if tz_file.is_file() and not tz_file.is_symlink():
+                    sandbox_tz = _valid_iana_timezone(
+                        tz_file.read_text(encoding="ascii", errors="ignore")
+                    )
+            except OSError:
+                pass
+        sandbox_lang = env_effective_locale(self.environment) or "C.UTF-8"
         if hasattr(self.host, "acquire_slot_network"):
             lease = self.host.acquire_slot_network(
                 self.slot,
@@ -2421,7 +3420,8 @@ class Agy:
             "xterm-256color",
             "--setenv",
             "LANG",
-            "C.UTF-8",
+            sandbox_lang,
+            *(["--setenv", "TZ", sandbox_tz] if sandbox_tz else []),
             "--setenv",
             "AGY_CLI_DISABLE_AUTO_UPDATE",
             "true",
@@ -2442,6 +3442,15 @@ class Agy:
             os.chown(private, self.uid, self.uid)
         private_json(settings / "settings.json", CLI_SETTINGS)
         os.chown(settings / "settings.json", self.uid, self.uid)
+        install_id = env_installation_id(self.environment)
+        if install_id:
+            session_dir = getattr(self, "directory", None)
+            anchor = (
+                session_dir
+                if session_dir is not None and Path(home).is_relative_to(session_dir)
+                else None
+            )
+            _write_agy_installation_ids(home, self.uid, install_id, anchor_dir=anchor)
 
     def launch_cli(self, argv, size):
         argv += [
@@ -2628,30 +3637,31 @@ class Headless(Agy):
         self.args, self.prompt = args, prompt
         super().__init__(host, environment, proxy_url, egress_options=egress_options)
 
-    def _copy_profile_file(self, src, dst, mode=0o600):
+    def _copy_profile_file(self, profile_dir, rel_parts, dst, mode=0o600, *, anchor_dir=None):
+        raw = _read_guest_profile_file(profile_dir, rel_parts, self.uid, max_bytes=4096)
+        if raw is None:
+            return
         try:
-            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != self.uid
-                    or not 0 < info.st_size <= 4096
-                ):
-                    return
-                raw = stream.read(4097)
-            if not 0 < len(raw) <= 4096:
-                return
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chown(dst.parent, self.uid, self.uid)
-            dst.write_bytes(raw)
-            os.chmod(dst, mode)
-            os.chown(dst, self.uid, self.uid)
+            _atomic_write_bytes(
+                dst,
+                raw,
+                mode=mode,
+                uid=self.uid,
+                anchor_dir=anchor_dir,
+                dir_mode=0o700,
+            )
         except OSError:
             pass
 
     def initialize_home(self, home):
         super().initialize_home(home)
+        session_dir = getattr(self, "directory", None)
+        home_anchor = (
+            session_dir
+            if session_dir is not None and Path(home).is_relative_to(session_dir)
+            else None
+        )
+        file_anchor = home_anchor if home_anchor is not None else home
         settings = home / ".gemini" / "antigravity-cli"
         private_json(
             settings / "settings.json",
@@ -2674,28 +3684,44 @@ class Headless(Agy):
         # so Google sees the exact same client device rather than a fresh blank install.
         profile_name = self.environment.get("profile")
         if isinstance(profile_name, str) and profile_name:
-            src_cli = (
-                self.host.directory
-                / self.environment["id"]
-                / profile_name
-                / "home"
-                / ".gemini"
-                / "antigravity-cli"
+            try:
+                _check_safe_component(profile_name)
+            except ValueError:
+                profile_name = None
+        if profile_name:
+            profile_dir = self.host.directory / self.environment["id"] / profile_name
+            self._copy_profile_file(
+                profile_dir,
+                ("installation_id",),
+                settings / "installation_id",
+                anchor_dir=file_anchor,
             )
             self._copy_profile_file(
-                src_cli / "installation_id", settings / "installation_id"
-            )
-            self._copy_profile_file(
-                src_cli / "cache" / "default_project_id.txt",
+                profile_dir,
+                ("cache", "default_project_id.txt"),
                 settings / "cache" / "default_project_id.txt",
+                anchor_dir=file_anchor,
             )
             self._copy_profile_file(
-                src_cli / "cache" / "onboarding.json",
+                profile_dir,
+                ("cache", "onboarding.json"),
                 settings / "cache" / "onboarding.json",
+                anchor_dir=file_anchor,
+            )
+        install_id = env_installation_id(self.environment)
+        if install_id:
+            _write_agy_installation_ids(
+                home, self.uid, install_id, anchor_dir=home_anchor
             )
         token = settings / TOKEN_NAME
-        token.write_bytes(self.token_bytes)
-        os.chown(token, self.uid, self.uid)
+        _atomic_write_bytes(
+            token,
+            bytes(self.token_bytes),
+            mode=0o600,
+            uid=self.uid,
+            anchor_dir=file_anchor,
+            dir_mode=0o700,
+        )
         self.token_bytes = None
 
     def launch_cli(self, argv, size):
@@ -2834,6 +3860,7 @@ class NativeAgy(Agy):
         if self.pool_mode:
             # Inside vm2agy<slot>, kin-egress enforces kernel-level fail-closed SOCKS5 routing
             # under a separate UID; pass only the proxy_sha256 digest (never raw credentials).
+            computer_dir = self.host.directory / self.environment["id"] / "computer"
             acc_cfg = {
                 "account_id": self.environment["id"],
                 "env_id": self.environment["id"],
@@ -2855,6 +3882,19 @@ class NativeAgy(Agy):
                 "oauth_proxy_required": True,
                 "enabled": True,
                 **extract_account_rules_fields(self.environment, pol),
+                **extract_account_identity_env_fields(
+                    self.environment,
+                    computer_profile_path=(
+                        "/etc/kin-computer/computer-profile.json"
+                        if (computer_dir / "computer-profile.json").is_file()
+                        else None
+                    ),
+                    computer_system_dir=(
+                        "/etc/kin-computer/system"
+                        if (computer_dir / "system").is_dir()
+                        else None
+                    ),
+                ),
             }
             kernel_cfg.update(
                 {
@@ -3398,57 +4438,102 @@ class CragDaemonShard:
 
     def _stage_account_files(self, env, auth):
         env_id = env["id"]
+        _check_safe_component(env_id)
         acc_root = self.accounts_root / env_id
         home = acc_root / "home"
-        work = acc_root / "work"
-        settings_dir = home / ".gemini" / "antigravity-cli"
-        for directory in (acc_root, home, home / ".gemini", settings_dir, work):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chown(directory, self.uid, self.uid)
-        private_json(settings_dir / "settings.json", NATIVE_CLI_SETTINGS)
-        os.chown(settings_dir / "settings.json", self.uid, self.uid)
-        profile_name = env.get("profile")
-        if isinstance(profile_name, str) and profile_name:
-            src_cli = (
-                self.host.directory
-                / env_id
-                / profile_name
-                / "home"
-                / ".gemini"
-                / "antigravity-cli"
+
+        accounts_fd = _open_or_create_dir_fd(
+            self.accounts_root, mode=0o700, uid=self.uid
+        )
+        acc_fd = None
+        home_fd = None
+        gemini_fd = None
+        cli_fd = None
+        work_fd = None
+        try:
+            acc_fd = _open_or_create_child_dir_fd(
+                accounts_fd, env_id, mode=0o700, uid=self.uid
             )
-            src_uid = self.host.env_uid(env)
-            for rel in (
-                "installation_id",
-                "cache/default_project_id.txt",
-                "cache/onboarding.json",
-            ):
-                src = src_cli / rel
-                dst = settings_dir / rel
+            work_fd = _open_or_create_child_dir_fd(
+                acc_fd, "work", mode=0o700, uid=self.uid
+            )
+            home_fd = _open_or_create_child_dir_fd(
+                acc_fd, "home", mode=0o700, uid=self.uid
+            )
+            gemini_fd = _open_or_create_child_dir_fd(
+                home_fd, ".gemini", mode=0o700, uid=self.uid
+            )
+            cli_fd = _open_or_create_child_dir_fd(
+                gemini_fd, "antigravity-cli", mode=0o700, uid=self.uid
+            )
+            _atomic_write_bytes_in_dir_fd(
+                cli_fd,
+                "settings.json",
+                json.dumps(NATIVE_CLI_SETTINGS).encode("utf-8"),
+                mode=0o600,
+                uid=self.uid,
+            )
+            profile_name = env.get("profile")
+            if isinstance(profile_name, str) and profile_name:
                 try:
-                    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(fd, "rb") as stream:
-                        info = os.fstat(stream.fileno())
-                        if (
-                            stat.S_ISREG(info.st_mode)
-                            and info.st_uid == src_uid
-                            and 0 < info.st_size <= 4096
-                        ):
-                            raw = stream.read(4097)
-                            if 0 < len(raw) <= 4096:
-                                dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                                os.chown(dst.parent, self.uid, self.uid)
-                                dst.write_bytes(raw)
-                                os.chmod(dst, 0o600)
-                                os.chown(dst, self.uid, self.uid)
-                except OSError:
-                    pass
-        token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
-        if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
-            token_path = settings_dir / TOKEN_NAME
-            token_path.write_bytes(token_bytes)
-            os.chmod(token_path, 0o600)
-            os.chown(token_path, self.uid, self.uid)
+                    _check_safe_component(profile_name)
+                except ValueError:
+                    profile_name = None
+            if profile_name:
+                profile_dir = self.host.directory / env_id / profile_name
+                src_uid = self.host.env_uid(env)
+                cache_fd = None
+                try:
+                    for rel_parts in (
+                        ("installation_id",),
+                        ("cache", "default_project_id.txt"),
+                        ("cache", "onboarding.json"),
+                    ):
+                        raw = _read_guest_profile_file(
+                            profile_dir, rel_parts, src_uid, max_bytes=4096
+                        )
+                        if raw is None:
+                            continue
+                        if len(rel_parts) == 1:
+                            _atomic_write_bytes_in_dir_fd(
+                                cli_fd, rel_parts[0], raw, mode=0o600, uid=self.uid
+                            )
+                        else:
+                            if cache_fd is None:
+                                cache_fd = _open_or_create_child_dir_fd(
+                                    cli_fd, "cache", mode=0o700, uid=self.uid
+                                )
+                            _atomic_write_bytes_in_dir_fd(
+                                cache_fd, rel_parts[1], raw, mode=0o600, uid=self.uid
+                            )
+                finally:
+                    if cache_fd is not None:
+                        os.close(cache_fd)
+            token_bytes = auth[1] if isinstance(auth, tuple) and len(auth) > 1 else None
+            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
+                _atomic_write_bytes_in_dir_fd(
+                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
+                )
+        finally:
+            for fd in (cli_fd, gemini_fd, home_fd, work_fd, acc_fd, accounts_fd):
+                if fd is not None:
+                    os.close(fd)
+
+        install_id = env_installation_id(env)
+        if install_id:
+            _write_agy_installation_ids(
+                home, self.uid, install_id, anchor_dir=self.accounts_root
+            )
+        src_computer = self.host.directory / env_id / "computer"
+        if src_computer.is_dir() and not src_computer.is_symlink():
+            # Stage computer identity tree as root-owned 0755/0644 (read-only to sandbox UID),
+            # matching NativeAgy's --ro-bind /etc/kin-computer, with FD-level O_NOFOLLOW checks.
+            _copy_computer_tree_for_uid(
+                src_computer,
+                acc_root / "computer",
+                None,
+                dst_anchor_dir=self.accounts_root,
+            )
         self._sync_account_license_files(env)
         return f"/accounts/{env_id}/home", f"/accounts/{env_id}/work"
 
@@ -3456,52 +4541,61 @@ class CragDaemonShard:
         if getattr(self.host, "payload_mode", None) != "crag_subscription":
             return
         env_id = env["id"]
-        dst_dir = self.accounts_root / env_id / "crag-license"
-        dst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chown(dst_dir, self.uid, self.uid)
-        src_dir = self.host.directory / env_id / "crag-license"
-        for name in ("device.json", "registration.code"):
-            src = src_dir / name
-            dst = dst_dir / name
-            raw = None
-            try:
-                fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 65536:
-                        data = stream.read(65537)
-                        if 0 < len(data) <= 65536:
-                            raw = data
-            except OSError:
+        _check_safe_component(env_id)
+        accounts_fd = _open_or_create_dir_fd(
+            self.accounts_root, mode=0o700, uid=self.uid
+        )
+        acc_fd = None
+        dst_fd = None
+        try:
+            acc_fd = _open_or_create_child_dir_fd(
+                accounts_fd, env_id, mode=0o700, uid=self.uid
+            )
+            dst_fd = _open_or_create_child_dir_fd(
+                acc_fd, "crag-license", mode=0o700, uid=self.uid
+            )
+            src_dir = self.host.directory / env_id / "crag-license"
+            for name in ("device.json", "registration.code"):
+                src = src_dir / name
                 raw = None
-            if raw is None:
                 try:
-                    if dst.exists() or dst.is_symlink():
-                        dst.unlink()
+                    fd = os.open(src, _FILE_READ_FLAGS)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 65536:
+                            data = stream.read(65537)
+                            if 0 < len(data) <= 65536:
+                                raw = data
+                except OSError:
+                    raw = None
+                if raw is None:
+                    try:
+                        os.unlink(name, dir_fd=dst_fd)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    existing_fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dst_fd)
+                    with os.fdopen(existing_fd, "rb") as existing_stream:
+                        existing_info = os.fstat(existing_stream.fileno())
+                        if (
+                            stat.S_ISREG(existing_info.st_mode)
+                            and existing_info.st_size == len(raw)
+                            and existing_stream.read(len(raw) + 1) == raw
+                        ):
+                            _set_fd_owner_mode(
+                                existing_stream.fileno(), mode=0o600, uid=self.uid
+                            )
+                            continue
                 except OSError:
                     pass
-                continue
-            try:
-                if dst.is_file() and not dst.is_symlink() and dst.read_bytes() == raw:
-                    os.chmod(dst, 0o600)
-                    os.chown(dst, self.uid, self.uid)
-                    continue
-            except OSError:
-                pass
-            staging = dst_dir / f".{name}.{secrets.token_hex(6)}"
-            try:
-                with os.fdopen(
-                    os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                    "wb",
-                ) as out:
-                    out.write(raw)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.chown(staging, self.uid, self.uid)
-                os.chmod(staging, 0o600)
-                staging.replace(dst)
-            finally:
-                staging.unlink(missing_ok=True)
+                _atomic_write_bytes_in_dir_fd(
+                    dst_fd, name, raw, mode=0o600, uid=self.uid
+                )
+        finally:
+            for fd in (dst_fd, acc_fd, accounts_fd):
+                if fd is not None:
+                    os.close(fd)
 
     def sync_account_license(self, env):
         with self._lock:
@@ -3516,6 +4610,21 @@ class CragDaemonShard:
             normalize_capabilities_set(capabilities)
             if capabilities is not None
             else _worker_effective_capabilities(self)
+        )
+        host = getattr(self, "host", None)
+        host_dir = getattr(host, "directory", None)
+        accounts_root = getattr(self, "accounts_root", None)
+        staged_computer = (accounts_root / env_id / "computer") if accounts_root is not None else None
+        src_computer = (host_dir / env_id / "computer") if host_dir is not None else None
+        has_profile = (
+            staged_computer is not None and (staged_computer / "computer-profile.json").is_file()
+        ) or (
+            src_computer is not None and (src_computer / "computer-profile.json").is_file()
+        )
+        has_sysdir = (
+            staged_computer is not None and (staged_computer / "system").is_dir()
+        ) or (
+            src_computer is not None and (src_computer / "system").is_dir()
         )
         payload = {
             "account_id": env_id,
@@ -3535,8 +4644,18 @@ class CragDaemonShard:
             "oauth_proxy_required": True,
             "enabled": True,
             **extract_account_rules_fields(env, pol),
+            **extract_account_identity_env_fields(
+                env,
+                computer_profile_path=(
+                    f"/accounts/{env_id}/computer/computer-profile.json"
+                    if has_profile
+                    else None
+                ),
+                computer_system_dir=(
+                    f"/accounts/{env_id}/computer/system" if has_sysdir else None
+                ),
+            ),
         }
-        host = getattr(self, "host", None)
         if getattr(host, "payload_mode", None) == "crag_subscription":
             payload["vm_id"] = env_id
             payload["license_dir"] = f"/accounts/{env_id}/crag-license"
@@ -3585,6 +4704,7 @@ class CragDaemonShard:
                 "egress_options": egress_opts,
                 "max_concurrency": env_concurrency(env),
                 "model": effective_model,
+                "identity_sig": env_identity_signature(env),
             }
             if getattr(self.host, "payload_mode", None) == "crag_subscription":
                 reg = self.accounts_root / env["id"] / "crag-license" / "registration.code"
@@ -3888,7 +5008,11 @@ class CragDaemonShard:
             effective_model = model or self.host._initial_session_model(env)
             self._stage_account_files(env, auth)
             existing = self.members.get(env_id)
-            if existing is None:
+            desired_identity_sig = env_identity_signature(env)
+            if existing is None or (
+                "identity_sig" in existing
+                and existing.get("identity_sig") != desired_identity_sig
+            ):
                 caps = _worker_effective_capabilities(self)
                 payload = self._account_binding_payload(
                     env, proxy_url, effective_model, capabilities=caps
@@ -3914,6 +5038,7 @@ class CragDaemonShard:
                     "egress_options": egress_opts,
                     "max_concurrency": desired_conc,
                     "model": effective_model,
+                    "identity_sig": desired_identity_sig,
                 }
                 return True
             existing_egress_key = existing.get("egress_key", existing["proxy_hash"])
@@ -3970,9 +5095,7 @@ class CragDaemonShard:
                     f"/internal/v1/accounts/{env_id}",
                     timeout=5.0,
                 )
-            acc_dir = self.accounts_root / env_id
-            if acc_dir.exists():
-                shutil.rmtree(acc_dir, ignore_errors=True)
+            _safe_remove_entry_under_dir(self.accounts_root, env_id)
 
     def account_lifecycle(self, env_id, action):
         if action not in LIFECYCLE_ACTIONS or not self.is_alive():
@@ -4579,6 +5702,7 @@ class Host:
         self._sandbox_probe_lock = threading.Lock()
         self._sandbox_probe_cache = None
         self._runtime_proxies = {}
+        self._egress_ip_observations = {}
         self._warm_backoff = {}
         self._warming = set()
         self.active_infers = {}
@@ -5345,9 +6469,48 @@ class Host:
 
     def installed_agy_sha256(self):
         digest, _ = self._inspect_installed_agy()
-        if isinstance(digest, str) and digest in AGY_ALLOWED_SHA256S:
+        if isinstance(digest, str) and len(digest) == 64:
             return digest
         return AGY_SHA256
+
+    def installed_agy_version(self):
+        agy_path = self.payload / "agy"
+        try:
+            info = os.stat(agy_path, follow_symlinks=False)
+        except OSError:
+            return None
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        cached = getattr(self, "_agy_version_cache", None)
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        version = None
+        if os.access(agy_path, os.X_OK):
+            try:
+                with agy_path.open("rb") as fh:
+                    is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    res = subprocess.run(
+                        [str(agy_path), "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                    )
+                    if res.returncode == 0:
+                        raw = (res.stdout or "").strip().splitlines()
+                        cand = raw[0].strip() if raw else ""
+                        if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
+                            version = cand
+            except (OSError, subprocess.SubprocessError):
+                version = None
+        self._agy_version_cache = (stat_key, version)
+        return version
 
     def agy_patch_status(self):
         _, patch_info = self._inspect_installed_agy()
@@ -6430,11 +7593,17 @@ class Host:
         had_blocking = (
             account.get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES
             or "validation_url" in account
+            or "appeal_url" in account
+            or "upstream_reason" in account
         )
         if not had_blocking:
             return False
         account.pop("eligibility", None)
         account.pop("validation_url", None)
+        account.pop("appeal_url", None)
+        account.pop("upstream_reason", None)
+        account.pop("error_code", None)
+        account.pop("error_message", None)
         ts = now()
         account["checked_at"] = ts
         account["eligibility_verified_at"] = ts
@@ -6445,12 +7614,21 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
-    def _clear_eligibility_verified_on_failure_locked(self, identifier, error_code):
+    def _clear_eligibility_verified_on_failure_locked(
+        self,
+        identifier,
+        error_code,
+        *,
+        detail=None,
+        upstream_reason=None,
+        validation_url=None,
+    ):
         if error_code not in (
             "gemini_account_verification_required",
             "gemini_location_unsupported",
             "gemini_client_unsupported",
             "gemini_account_ineligible",
+            "gemini_account_suspended",
         ):
             return
         env = self.environments.get(identifier)
@@ -6462,9 +7640,27 @@ class Host:
             "gemini_location_unsupported": "location_unsupported",
             "gemini_client_unsupported": "client_unsupported",
             "gemini_account_ineligible": "ineligible",
+            "gemini_account_suspended": "ineligible",
         }[error_code]
+        safe_detail = _sanitize_host_error_detail(detail)
+        safe_reason = _normalize_error_reason(upstream_reason)
+        if error_code == "gemini_account_suspended" and not safe_reason:
+            safe_reason = "ACCOUNT_SUSPENDED"
+        safe_url = _safe_error_action_url(validation_url)
         account.pop("eligibility_verified_at", None)
         account["eligibility"] = mapped
+        account["error_code"] = error_code
+        if safe_detail:
+            account["error_message"] = safe_detail
+        if safe_reason:
+            account["upstream_reason"] = safe_reason
+        else:
+            account.pop("upstream_reason", None)
+        if safe_url:
+            if safe_url.startswith("https://accounts.google.com/"):
+                account["validation_url"] = safe_url
+            else:
+                account["appeal_url"] = safe_url
         account["checked_at"] = now()
         private_json(self.state_file, self.environments)
 
@@ -6728,9 +7924,26 @@ class Host:
         return {"last_inference": None}
 
     @staticmethod
-    def finish_inference(evidence, state, code=None):
+    def finish_inference(
+        evidence,
+        state,
+        code=None,
+        *,
+        detail=None,
+        upstream_reason=None,
+        validation_url=None,
+    ):
         if state == "failed" and code == "gemini_inference_cancelled":
             state = "cancelled"
+        safe_detail = (
+            _sanitize_host_error_detail(detail) if state == "failed" else None
+        )
+        safe_reason = (
+            _normalize_error_reason(upstream_reason) if state == "failed" else None
+        )
+        safe_url = (
+            _safe_error_action_url(validation_url) if state == "failed" else None
+        )
         evidence.update(
             state=state,
             finished_at=now(),
@@ -6740,6 +7953,24 @@ class Host:
                 else None
             ),
         )
+        if safe_detail and safe_detail != code:
+            evidence["error_detail"] = safe_detail
+        else:
+            evidence.pop("error_detail", None)
+        if safe_reason:
+            evidence["upstream_reason"] = safe_reason
+        else:
+            evidence.pop("upstream_reason", None)
+        if safe_url:
+            if safe_url.startswith("https://accounts.google.com/"):
+                evidence["validation_url"] = safe_url
+                evidence.pop("appeal_url", None)
+            else:
+                evidence["appeal_url"] = safe_url
+                evidence.pop("validation_url", None)
+        else:
+            evidence.pop("validation_url", None)
+            evidence.pop("appeal_url", None)
 
     def touch_environment(self, env, *, invalidate_business=True):
         # Keep host-test lifecycle unchanged; business proofs use a separate epoch.
@@ -6818,16 +8049,35 @@ class Host:
                 }
             )
             error = result.get("error") if result["state"] == "failed" else None
+            err_code = error.get("code") if isinstance(error, dict) else None
+            err_detail = error.get("message") if isinstance(error, dict) else None
+            err_reason = error.get("upstream_reason") if isinstance(error, dict) else None
+            err_url = (
+                error.get("validation_url") or error.get("appeal_url")
+                if isinstance(error, dict)
+                else None
+            )
             self.finish_inference(
                 entry["evidence"],
                 result["state"],
-                error.get("code") if isinstance(error, dict) else None,
+                err_code,
+                detail=err_detail,
+                upstream_reason=err_reason,
+                validation_url=err_url,
             )
-            if result["state"] == "completed":
-                for env_id, item in self.runs.items():
-                    if item is entry:
+            for env_id, item in getattr(self, "runs", {}).items():
+                if item is entry:
+                    if result["state"] == "completed":
                         self._clear_eligibility_on_inference_success_locked(env_id)
-                        break
+                    elif result["state"] == "failed" and err_code:
+                        self._clear_eligibility_verified_on_failure_locked(
+                            env_id,
+                            err_code,
+                            detail=err_detail,
+                            upstream_reason=err_reason,
+                            validation_url=err_url,
+                        )
+                    break
             entry["process"].close()
             entry["process"] = None
             entry["result"] = result
@@ -7269,6 +8519,255 @@ class Host:
         env.clear()
         env.update(updated)
 
+    def _sync_account_meta_into_computer_profile(self, env):
+        cp = env.get("computer_profile")
+        if not isinstance(cp, dict):
+            return
+        account = env.get("account") if isinstance(env.get("account"), dict) else {}
+        existing_acc = cp.get("account") if isinstance(cp.get("account"), dict) else {}
+        principal_email = (
+            _clean_profile_text(account.get("principal_email"), 254)
+            or _clean_profile_text(account.get("email"), 254)
+            or _clean_profile_text(existing_acc.get("principal_email"), 254)
+        )
+        oauth_client_id = (
+            _clean_profile_text(account.get("oauth_client_id"), 256)
+            or _clean_profile_text(existing_acc.get("oauth_client_id"), 256)
+        )
+        tos_accepted = (
+            account["tos_accepted"]
+            if type(account.get("tos_accepted")) is bool
+            else (
+                existing_acc["tos_accepted"]
+                if type(existing_acc.get("tos_accepted")) is bool
+                else None
+            )
+        )
+        is_gcp_tos = (
+            account["is_gcp_tos"]
+            if type(account.get("is_gcp_tos")) is bool
+            else (
+                existing_acc["is_gcp_tos"]
+                if type(existing_acc.get("is_gcp_tos")) is bool
+                else None
+            )
+        )
+        has_firebase = bool(
+            account.get("has_firebase_id_token") is True
+            or existing_acc.get("has_firebase_id_token") is True
+        )
+        cp["account"] = {
+            "principal_email": principal_email,
+            "oauth_client_id": oauth_client_id,
+            "tos_accepted": tos_accepted,
+            "is_gcp_tos": is_gcp_tos,
+            "has_firebase_id_token": has_firebase,
+        }
+        env_dir = self.directory / env["id"]
+        computer_dir = env_dir / "computer"
+        if computer_dir.is_dir() and not computer_dir.is_symlink():
+            _persist_computer_files(env_dir, computer_profile=cp)
+
+    def _apply_env_computer_payload(
+        self, env, body, *, preserve_device=False
+    ):
+        raw_cp = body.get("computer_profile") if isinstance(body, dict) else None
+        raw_sf = body.get("system_files") if isinstance(body, dict) else None
+        raw_tel = body.get("telemetry_enabled") if isinstance(body, dict) else None
+        if raw_tel is not None and type(raw_tel) is not bool:
+            raise Failure(400)
+        if raw_cp is not None and not isinstance(raw_cp, dict):
+            raise Failure(400)
+        if raw_sf is not None and not isinstance(raw_sf, dict):
+            raise Failure(400)
+
+        sanitized_cp = _sanitize_computer_profile(raw_cp) if isinstance(raw_cp, dict) else None
+        if preserve_device and sanitized_cp is not None and isinstance(env.get("computer_profile"), dict):
+            prev_cp = env["computer_profile"]
+            prev_dev = prev_cp.get("device") if isinstance(prev_cp.get("device"), dict) else {}
+            if prev_dev:
+                # Strategy 2A: keep existing hardware fingerprint and installation_id intact;
+                # only allow timezone / locale updates from the network sync.
+                merged_dev = dict(prev_dev)
+                next_dev = sanitized_cp.get("device") if isinstance(sanitized_cp.get("device"), dict) else {}
+                for net_key in ("timezone", "locale", "posix_locale"):
+                    if next_dev.get(net_key):
+                        merged_dev[net_key] = next_dev[net_key]
+                sanitized_cp["device"] = merged_dev
+                if prev_cp.get("seed_id"):
+                    sanitized_cp["seed_id"] = prev_cp["seed_id"]
+                if type(prev_cp.get("fingerprint_rev")) is int:
+                    sanitized_cp["fingerprint_rev"] = prev_cp["fingerprint_rev"]
+                if isinstance(prev_cp.get("egress"), dict) and prev_cp["egress"].get("bound_ip"):
+                    sanitized_cp.setdefault("egress", {})["bound_ip"] = prev_cp["egress"]["bound_ip"]
+                if isinstance(prev_cp.get("account"), dict):
+                    sanitized_cp["account"] = dict(prev_cp["account"])
+
+        if type(raw_tel) is bool:
+            env["telemetry_enabled"] = raw_tel
+            if sanitized_cp is not None:
+                sanitized_cp.setdefault("telemetry", {})["enabled"] = raw_tel
+            elif isinstance(env.get("computer_profile"), dict):
+                env["computer_profile"].setdefault("telemetry", {})["enabled"] = raw_tel
+
+        if sanitized_cp is not None:
+            env["computer_profile"] = sanitized_cp
+            if type(env.get("telemetry_enabled")) is not bool:
+                env["telemetry_enabled"] = sanitized_cp.get("telemetry", {}).get("enabled", True)
+
+        if sanitized_cp is not None or raw_sf is not None:
+            sf_to_write = dict(raw_sf) if isinstance(raw_sf, dict) else {}
+            if preserve_device and isinstance(env.get("computer_profile"), dict):
+                prev_dev = env["computer_profile"].get("device") or {}
+                if prev_dev.get("hostname"):
+                    sf_to_write["hostname"] = prev_dev["hostname"]
+                if prev_dev.get("machine_id"):
+                    sf_to_write["machine_id"] = prev_dev["machine_id"]
+                sf_to_write.pop("dmi", None)
+                sf_to_write.pop("hardware", None)
+            _persist_computer_files(
+                self.directory / env["id"],
+                computer_profile=env.get("computer_profile"),
+                system_files=sf_to_write,
+            )
+            install_id = env_installation_id(env)
+            profile_name = env.get("profile")
+            if install_id and isinstance(profile_name, str) and ATTEMPT.fullmatch(profile_name):
+                profile_dir = self.directory / env["id"] / profile_name
+                profile_home = profile_dir / "home"
+                if profile_home.exists() or profile_home.is_symlink():
+                    _write_agy_installation_ids(
+                        profile_home,
+                        self.env_uid(env),
+                        install_id,
+                        anchor_dir=profile_dir,
+                    )
+
+    def _observe_egress_ip(self, env, body):
+        if not isinstance(body, dict) or not isinstance(env, dict):
+            return
+        observed = _valid_ip_string(
+            body.get("request_ip_address") or body.get("egress_ip")
+        )
+        if not observed:
+            return
+        profile_ip = env_effective_request_ip(env)
+        observations = getattr(self, "_egress_ip_observations", None)
+        if observations is None:
+            observations = {}
+            self._egress_ip_observations = observations
+        entry = {
+            "observed_ip": observed,
+            "profile_ip": profile_ip,
+            "mismatch": bool(profile_ip and observed != profile_ip),
+            "at": now(),
+        }
+        prev = observations.get(env["id"])
+        observations[env["id"]] = entry
+        if entry["mismatch"] and (
+            not prev or prev.get("observed_ip") != observed or prev.get("profile_ip") != profile_ip
+        ):
+            print(
+                f"Gemini env={env['id']} observed egress IP {observed} differs from profile IP {profile_ip}",
+                file=sys.stderr,
+            )
+
+    def reset_fingerprint(self, env, body):
+        identifier = env["id"]
+        if (
+            self.running(identifier)
+            or identifier in self.terminals
+            or identifier in self.pending
+            or bool(self.active_infers.get(identifier))
+        ):
+            raise Failure(409, "gemini_operation_busy")
+        if not isinstance(body.get("computer_profile"), dict):
+            raise Failure(400)
+        self.stop_run(identifier)
+        self.stop_native_session(identifier)
+        self._remove_account_from_shard(identifier)
+        self._apply_env_computer_payload(env, body, preserve_device=False)
+        self._sync_account_meta_into_computer_profile(env)
+        self.touch_environment(env, invalidate_business=False)
+        self.save()
+        if env.get("auth_state") == "authorized":
+            self._schedule_warm_locked(identifier, force=True)
+        return self.view(env)
+
+    def set_telemetry(self, body):
+        updates = body.get("updates")
+        if isinstance(updates, list):
+            if len(updates) > MAX_ENVIRONMENTS:
+                raise Failure(400)
+            targets = []
+            for item in updates:
+                if not isinstance(item, dict):
+                    raise Failure(400)
+                eid = item.get("id")
+                val = item.get("telemetry_enabled")
+                mode = item.get("telemetry_mode")
+                if not isinstance(eid, str) or type(val) is not bool:
+                    raise Failure(400)
+                if eid in self.environments:
+                    targets.append((self.environments[eid], val, mode))
+            updated_ids = []
+            for env, val, mode in targets:
+                self._apply_single_telemetry_locked(env, val, mode)
+                updated_ids.append(env["id"])
+            if updated_ids:
+                self.save()
+            return {"updated": updated_ids}
+
+        ids = body.get("ids")
+        if isinstance(ids, list):
+            val = body.get("telemetry_enabled")
+            mode = body.get("telemetry_mode")
+            if type(val) is not bool or len(ids) > MAX_ENVIRONMENTS:
+                raise Failure(400)
+            updated_ids = []
+            for eid in ids:
+                if isinstance(eid, str) and eid in self.environments:
+                    self._apply_single_telemetry_locked(self.environments[eid], val, mode)
+                    updated_ids.append(eid)
+            if updated_ids:
+                self.save()
+            return {"updated": updated_ids}
+
+        identifier = body.get("id")
+        val = body.get("telemetry_enabled")
+        mode = body.get("telemetry_mode")
+        if not isinstance(identifier, str) or identifier not in self.environments:
+            raise Failure(404)
+        if type(val) is not bool:
+            raise Failure(400)
+        env = self.environments[identifier]
+        self._apply_single_telemetry_locked(env, val, mode)
+        self.save()
+        return self.view(env)
+
+    def _apply_single_telemetry_locked(self, env, enabled, mode=None):
+        identifier = env["id"]
+        prev_enabled = env_effective_telemetry(env)
+        env["telemetry_enabled"] = bool(enabled)
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict):
+            tel = cp.setdefault("telemetry", {})
+            tel["enabled"] = bool(enabled)
+            if isinstance(mode, str):
+                norm_mode = mode.strip().lower()
+                if norm_mode in ("inherit", "enabled", "disabled"):
+                    tel["mode"] = norm_mode
+            env_dir = self.directory / identifier
+            computer_dir = env_dir / "computer"
+            if computer_dir.is_dir() and not computer_dir.is_symlink():
+                _persist_computer_files(env_dir, computer_profile=cp)
+        self.touch_environment(env, invalidate_business=False)
+        if prev_enabled != bool(enabled) and not self.active_infers.get(identifier):
+            self.stop_native_session(identifier)
+            self._remove_account_from_shard(identifier)
+            if env.get("auth_state") == "authorized":
+                self._schedule_warm_locked(identifier, force=True)
+
     def bind_proxy(self, env, body):
         new_id = body.get("proxy_id")
         if not isinstance(new_id, str) or not ID.fullmatch(new_id):
@@ -7290,6 +8789,9 @@ class Host:
             prev_cached is not None
             and not secrets.compare_digest(prev_cached[2], new_egress_key)
         )
+        has_network_sync = isinstance(body.get("computer_profile"), dict) or isinstance(
+            body.get("system_files"), dict
+        )
         if new_id != env["proxy_id"]:
             self.stop_run(identifier)
             self.stop_native_session(identifier)
@@ -7299,10 +8801,18 @@ class Host:
             updated.pop("call_models", None)
             updated.pop("account", None)
             self.save_environment(env, updated)
-        elif egress_changed:
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            self._remove_account_from_shard(identifier)
+            if has_network_sync:
+                self._apply_env_computer_payload(env, body, preserve_device=True)
+                self.save()
+        else:
+            if has_network_sync:
+                self._apply_env_computer_payload(env, body, preserve_device=True)
+                self.touch_environment(env, invalidate_business=False)
+                self.save()
+            if egress_changed or has_network_sync:
+                self.stop_run(identifier)
+                self.stop_native_session(identifier)
+                self._remove_account_from_shard(identifier)
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
         return self.view(env)
 
@@ -7526,6 +9036,18 @@ class Host:
                 completed_proxy_url = login.proxy_url
                 completed_egress_opts = getattr(login, "egress_options", None)
                 login.close(preserve=True)
+                install_id = env_installation_id(env)
+                if install_id:
+                    profile_dir = self.directory / identifier / login.attempt
+                    try:
+                        _write_agy_installation_ids(
+                            profile_dir / "home",
+                            self.env_uid(env),
+                            install_id,
+                            anchor_dir=profile_dir,
+                        )
+                    except OSError as err:
+                        raise Failure(503) from err
                 env.update(auth_state="authorized", profile=login.attempt)
                 self.touch_environment(env)
                 env.pop("account", None)
@@ -8048,6 +9570,16 @@ class Host:
             "models": env.get("call_models", account.get("models", [])),
             "models_discovered": bool(env.get("call_models")),
             "account": account,
+            **(
+                {"computer_profile": _sanitize_computer_profile(env["computer_profile"])}
+                if isinstance(env.get("computer_profile"), dict)
+                else {}
+            ),
+            **(
+                {"telemetry_enabled": env["telemetry_enabled"]}
+                if type(env.get("telemetry_enabled")) is bool
+                else {}
+            ),
             **({"credential_state": credential_state} if credential_state is not None else {}),
             **({"crag_license": crag_license} if crag_license is not None else {}),
             "created_at": env.get("created_at"),
@@ -8098,7 +9630,9 @@ class Host:
             return result
         return {"account": result}
 
-    def _write_imported_profile(self, env_dir, uid, token_doc, project_id=None):
+    def _write_imported_profile(
+        self, env_dir, uid, token_doc, project_id=None, installation_id=None
+    ):
         env_dir.chmod(0o711)
         profile_id = secrets.token_hex(16)
         profile_dir = env_dir / profile_id
@@ -8113,6 +9647,10 @@ class Host:
         settings_file = settings / "settings.json"
         private_json(settings_file, CLI_SETTINGS)
         os.chown(settings_file, uid, uid)
+        if installation_id:
+            _write_agy_installation_ids(
+                home, uid, installation_id, anchor_dir=profile_dir
+            )
         token_file = settings / TOKEN_NAME
         private_json(token_file, token_doc)
         os.chown(token_file, uid, uid)
@@ -8260,11 +9798,13 @@ class Host:
                     "error_message",
                     "http_status",
                     "eligibility",
+                    "upstream_reason",
                     "validation_url",
+                    "appeal_url",
                 ):
                     if account.get(err_key) is not None:
                         previous[err_key] = account[err_key]
-                    elif err_key in ("error_code", "error_message", "http_status"):
+                    elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
                 env["account"] = account
@@ -8281,6 +9821,7 @@ class Host:
             self.touch_environment(
                 env, invalidate_business=env["auth_state"] != previous_auth_state
             )
+            self._sync_account_meta_into_computer_profile(env)
             self.save()
             new_eligibility = (env.get("account") or {}).get("eligibility")
             existing_session = self.native_sessions.get(env["id"])
@@ -8334,6 +9875,7 @@ class Host:
             proxy_url = body.get("proxy_url")
             proxy_config(proxy_url)
             verify_proxy_sha256(body, proxy_url)
+            self._observe_egress_ip(env, body)
             model = body.get("model")
             if not isinstance(model, str) or not MODEL.fullmatch(model):
                 raise Failure(400, "gemini_invalid_request")
@@ -8555,11 +10097,34 @@ class Host:
                 "oauth_runtime_issue": self.oauth_runtime_issue(),
                 "environments": [self.view(env) for env in self.environments.values()],
             }
+        if operation == "telemetry-set":
+            return self.set_telemetry(body)
         if operation == "create":
             proxy_url = body.get("proxy_url")
             proxy_config(proxy_url)
             name, proxy_id = body.get("name"), body.get("proxy_id")
             method, api_key = body.get("auth_method", "oauth"), body.get("api_key")
+            requested_id = body.get("id")
+            if requested_id is not None and (
+                not isinstance(requested_id, str)
+                or not re.fullmatch(r"gemini-[0-9a-f]{24}", requested_id)
+                or requested_id in self.environments
+            ):
+                raise Failure(409 if requested_id in self.environments else 400)
+            if (
+                "computer_profile" in body
+                and body["computer_profile"] is not None
+                and not isinstance(body["computer_profile"], dict)
+            ) or (
+                "system_files" in body
+                and body["system_files"] is not None
+                and not isinstance(body["system_files"], dict)
+            ) or (
+                "telemetry_enabled" in body
+                and body["telemetry_enabled"] is not None
+                and type(body["telemetry_enabled"]) is not bool
+            ):
+                raise Failure(400)
             if (
                 not isinstance(name, str)
                 or not name.strip()
@@ -8628,9 +10193,13 @@ class Host:
                 auth_method_hint = imported.get("auth_method")
                 wif_provider = imported.get("wif_provider")
                 oauth_client_key = imported.get("oauth_client_key")
+                oauth_client_id = imported.get("oauth_client_id")
                 is_gcp_tos = imported.get("is_gcp_tos")
+                tos_accepted = imported.get("tos_accepted")
                 imported_project_id = imported.get("project_id")
                 imported_email = imported.get("email")
+                imported_principal_email = imported.get("principal_email")
+                firebase_id_token = imported.get("firebase_id_token")
                 if auth_method_hint is not None and (
                     not isinstance(auth_method_hint, str)
                     or auth_method_hint.strip().lower() not in OAUTH_AUTH_METHODS
@@ -8646,7 +10215,14 @@ class Host:
                     or not OAUTH_CLIENT_KEY.fullmatch(oauth_client_key.strip())
                 ):
                     raise Failure(400, "gemini_oauth_import_invalid")
+                if oauth_client_id is not None and (
+                    not isinstance(oauth_client_id, str)
+                    or not OAUTH_CLIENT_ID.fullmatch(oauth_client_id.strip())
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
                 if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if tos_accepted is not None and type(tos_accepted) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if imported_project_id is not None and (
                     not isinstance(imported_project_id, str)
@@ -8657,6 +10233,17 @@ class Host:
                     not isinstance(imported_email, str)
                     or not 1 <= len(imported_email.strip()) <= 254
                     or any(ch in imported_email for ch in "\r\n\x00")
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if imported_principal_email is not None and (
+                    not isinstance(imported_principal_email, str)
+                    or not 1 <= len(imported_principal_email.strip()) <= 254
+                    or any(ch in imported_principal_email for ch in "\r\n\x00")
+                ):
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if firebase_id_token is not None and (
+                    not isinstance(firebase_id_token, str)
+                    or not FIREBASE_ID_TOKEN.fullmatch(firebase_id_token.strip())
                 ):
                     raise Failure(400, "gemini_oauth_import_invalid")
                 has_access_pair = access is not None and expiry is not None
@@ -8677,12 +10264,28 @@ class Host:
                         **({"auth_method": auth_method_hint.strip().lower()} if auth_method_hint else {}),
                         **({"wif_provider": wif_provider} if wif_provider else {}),
                         **({"oauth_client_key": oauth_client_key.strip()} if oauth_client_key else {}),
+                        **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
                         **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
+                        **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
                         **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
                         **({"email": imported_email.strip()} if imported_email else {}),
+                        **({"principal_email": imported_principal_email.strip()} if imported_principal_email else {}),
+                        **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
                     }
                 elif has_access_pair:
-                    credential = {"access_token": access, "expiry": expiry}
+                    credential = {
+                        "access_token": access,
+                        "expiry": expiry,
+                        **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
+                        **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
+                        **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+                        **(
+                            {"principal_email": (imported_principal_email or imported_email).strip()}
+                            if (imported_principal_email or imported_email)
+                            else {}
+                        ),
+                        **({"firebase_id_token": firebase_id_token.strip()} if firebase_id_token else {}),
+                    }
                 else:
                     raise Failure(400, "gemini_oauth_import_invalid")
             taken = {env["slot"] for env in self.environments.values()}
@@ -8742,7 +10345,7 @@ class Host:
                     raise Failure(400, "gemini_oauth_import_rejected")
                 if account["state"] not in ("ok", "partial"):
                     raise Failure(502, "gemini_account_read_failed")
-            identifier = f"gemini-{secrets.token_hex(12)}"
+            identifier = requested_id or f"gemini-{secrets.token_hex(12)}"
             directory = self.directory / identifier
             directory.mkdir(mode=0o711)
             directory.chmod(0o711)
@@ -8770,6 +10373,13 @@ class Host:
                 ).hex(),
             }
             try:
+                if (
+                    body.get("computer_profile") is not None
+                    or body.get("system_files") is not None
+                    or body.get("telemetry_enabled") is not None
+                ):
+                    self._apply_env_computer_payload(env, body, preserve_device=False)
+                self._sync_account_meta_into_computer_profile(env)
                 if method == "api_key":
                     private_json(directory / "credential.json", {"api_key": api_key})
                 if imported_token_doc:
@@ -8781,6 +10391,7 @@ class Host:
                             account.get("project_id")
                             or (refresh_credential.get("project_id") if refresh_credential else None)
                         ),
+                        installation_id=env_installation_id(env),
                     )
                     env["profile"] = profile_id
                 elif credential:
@@ -8829,6 +10440,8 @@ class Host:
             return self.license_clear(env)
         if operation == "proxy-bind":
             return self.bind_proxy(env, body)
+        if operation == "fingerprint-reset":
+            return self.reset_fingerprint(env, body)
         if operation == "concurrency-set":
             raw_concurrency = body.get("max_concurrency")
             if type(raw_concurrency) is not int or not 1 <= raw_concurrency <= MAX_CONCURRENCY:
@@ -9268,6 +10881,7 @@ class Host:
         proxy_url = body.get("proxy_url")
         proxy_config(proxy_url)
         verify_proxy_sha256(body, proxy_url)
+        self._observe_egress_ip(env, body)
         model = body.get("model")
         request_id = body.get("request_id")
         infer_body = body.get("body")
@@ -9402,16 +11016,24 @@ class Host:
                     slot_map.pop(ctx["request_id"], None)
                     if not slot_map:
                         self.active_infers.pop(identifier, None)
+                error_meta = ctx.get("error_meta") or {}
                 self.finish_inference(
                     evidence,
                     final_state,
                     None if final_state == "completed" else final_code,
+                    detail=error_meta.get("detail"),
+                    upstream_reason=error_meta.get("upstream_reason"),
+                    validation_url=error_meta.get("validation_url"),
                 )
                 if final_state == "completed":
                     self._clear_eligibility_on_inference_success_locked(identifier)
                 elif final_state == "failed":
                     self._clear_eligibility_verified_on_failure_locked(
-                        identifier, final_code
+                        identifier,
+                        final_code,
+                        detail=error_meta.get("detail"),
+                        upstream_reason=error_meta.get("upstream_reason"),
+                        validation_url=error_meta.get("validation_url"),
                     )
 
     @staticmethod
@@ -9491,6 +11113,7 @@ class Host:
         retryable=None,
         failoverable=None,
         upstream_status=None,
+        validation_url=None,
     ):
         extra = {}
         if retry_after_ms is not None:
@@ -9507,6 +11130,8 @@ class Host:
             extra["failoverable"] = failoverable
         if type(upstream_status) is int and 400 <= upstream_status <= 599:
             extra["upstream_status"] = upstream_status
+        if isinstance(validation_url, str) and validation_url.strip():
+            extra["validation_url"] = validation_url.strip()
         handler.send_json_error(status, code, message, **extra)
 
     def _stream_api_key_infer(self, ctx, handler):
@@ -9836,29 +11461,46 @@ class Host:
                 else None
             )
             code = diagnostic or error.code
+            raw_msg = None if diagnostic is not None else error.message
+            if isinstance(raw_msg, str) and raw_msg:
+                redacted_msg = self._redact_bytes(raw_msg.encode("utf-8", "replace"), creds).decode(
+                    "utf-8", "replace"
+                )
+                safe_msg = _sanitize_host_error_detail(redacted_msg)
+            else:
+                safe_msg = None
+            upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
+            validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
             if code in (
                 "gemini_location_unsupported",
                 "gemini_account_verification_required",
                 "gemini_client_unsupported",
                 "gemini_account_ineligible",
+                "gemini_account_suspended",
             ):
                 status = 403
-                message = None
+                message = safe_msg
             else:
                 status = error.status or 502
-                message = error.message
+                message = safe_msg or error.message
+            ctx["error_meta"] = {
+                "detail": safe_msg,
+                "upstream_reason": upstream_reason,
+                "validation_url": validation_url,
+            }
             self._emit_json_error(
                 handler,
                 status,
                 code,
                 message,
                 retry_after_ms=error.retry_after_ms,
-                upstream_reason=getattr(error, "upstream_reason", None),
+                upstream_reason=upstream_reason,
                 content_rejected=getattr(error, "content_rejected", False),
                 worker_code=getattr(error, "worker_code", None),
                 retryable=getattr(error, "retryable", None),
                 failoverable=getattr(error, "failoverable", None),
                 upstream_status=getattr(error, "upstream_status", None),
+                validation_url=validation_url,
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
@@ -9985,8 +11627,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 self.server.host.stream_infer(body, self)
                 return
             if length < 1 or length > (
-                32768
-                if operation in ("create", "test-chat")
+                131072
+                if operation in ("create", "proxy-bind", "fingerprint-reset", "telemetry-set", "test-chat")
                 else 16384
                 if operation == "license-activate"
                 else 8192
@@ -10013,6 +11655,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "maintenance-sandbox",
                 "proxy-probe",
                 "proxy-bind",
+                "fingerprint-reset",
+                "telemetry-set",
                 "concurrency-set",
                 "models",
                 "test-chat",

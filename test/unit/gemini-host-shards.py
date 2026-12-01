@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -1160,3 +1161,456 @@ for pool, active, idle in [
     result = host.daemon_status()
     assert result["total_active_slots"] == (2 * active if active is not None else None), result
     assert result["total_idle_slots"] == (2 * idle if idle is not None else None), result
+
+# Unified Windows computer identity: capability gate (account_identity_env_v1),
+# atomic persistence, installation_id pre-provisioning, bwrap mounts & legacy fallback,
+# Strategy 2A proxy-bind, fingerprint-reset, telemetry-set, and egress IP drift observation.
+with tempfile.TemporaryDirectory() as td_id:
+    root_id = Path(td_id)
+    env_id_u = "gemini-" + "a" * 24
+    env_dir_u = root_id / env_id_u
+    env_dir_u.mkdir(mode=0o711)
+    install_id_v1 = "33333333-3333-4333-8333-333333333301"
+    install_id_v2 = "44444444-4444-4444-8444-444444444402"
+    profile_v1 = {
+        "schema_version": 1,
+        "platform": "windows",
+        "env_id": env_id_u,
+        "seed_id": f"{env_id_u}:198.51.100.10:v1",
+        "fingerprint_rev": 1,
+        "egress": {
+            "bound_ip": "198.51.100.10",
+            "request_ip_address": "198.51.100.10",
+            "geo": {
+                "country": "United States",
+                "iso3166": "US",
+                "region": "New York",
+                "city": "New York",
+                "timezone": "America/New_York",
+                "locale": "en-US",
+                "source": "proxy_geo",
+            },
+        },
+        "device": {
+            "hostname": "DESKTOP-WIN01",
+            "machine_id": "a" * 32,
+            "mac_address": "00:1a:2b:3c:4d:01",
+            "hardware_uuid": "11111111-1111-4111-8111-111111111101",
+            "hardware_identifier": "22222222-2222-4222-8222-222222222201",
+            "device_fingerprint": "f" * 64,
+            "installation_id": install_id_v1,
+            "clearcut_device_id": install_id_v1,
+            "source_profile": "dell-win11",
+        },
+        "account": {
+            "principal_email": "alice@example.test",
+            "oauth_client_id": "123.apps.googleusercontent.com",
+            "tos_accepted": True,
+            "is_gcp_tos": False,
+            "has_firebase_id_token": True,
+            "firebase_id_token": "SECRET_MUST_BE_STRIPPED",
+        },
+        "telemetry": {"enabled": True, "mode": "inherit", "clearcut_per_device_sampling": True},
+    }
+    sysfiles_v1 = {
+        "hostname": "DESKTOP-WIN01",
+        "machine_id": "a" * 32,
+        "timezone": "America/New_York",
+        "locale": "en_US.UTF-8",
+        "dmi": {"sys_vendor": "Dell Inc.", "../escape": "bad"},
+        "hardware": {"en0_mac": "00:1a:2b:3c:4d:01"},
+    }
+    # Seed host-locked CRAGM1 license machine-id before any computer profile persistence.
+    host_license_mid_path = env_dir_u / "machine-id"
+    host_license_mid_bytes = ("0" * 32 + "\n").encode("ascii")
+    host_license_mid_path.write_bytes(host_license_mid_bytes)
+    host_license_mid_path.chmod(0o644)
+    host_license_mid_hash = hashlib.sha256(host_license_mid_bytes).hexdigest()
+
+    sanitized_p = impl._persist_computer_files(
+        env_dir_u, computer_profile=profile_v1, system_files=sysfiles_v1
+    )
+    assert "SECRET_MUST_BE_STRIPPED" not in json.dumps(sanitized_p)
+    assert "firebase_id_token" not in sanitized_p["account"]
+    assert sanitized_p["account"]["has_firebase_id_token"] is True
+    assert (env_dir_u / "computer" / "computer-profile.json").is_file()
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN01"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "a" * 32
+    # CRAGM1 license machine-id at env_dir/machine-id must remain byte-for-byte untouched.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
+    assert (env_dir_u / "computer" / "system" / "etc" / "timezone").read_text().strip() == "America/New_York"
+    assert (env_dir_u / "computer" / "system" / "dmi" / "id" / "sys_vendor").read_text().strip() == "Dell Inc."
+    assert not (env_dir_u / "computer" / "system" / "dmi" / "escape").exists()
+    # Path traversal timezone is rejected cleanly
+    assert impl._valid_iana_timezone("../../etc/passwd") is None
+    assert impl._resolve_zoneinfo_file("../../etc/passwd") is None
+
+    # Capability gate: account_identity_env_v1 passes all 6 fields when supported, strips all 6 on legacy payload
+    env_obj = {
+        "id": env_id_u,
+        "name": "u-test",
+        "proxy_id": "px-1",
+        "slot": 0,
+        "max_concurrency": 4,
+        "auth_method": "oauth",
+        "auth_state": "authorized",
+        "computer_profile": sanitized_p,
+        "telemetry_enabled": True,
+    }
+    shard_u = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+    shard_u.shard_id = "shard-u"
+    shard_u.uid = os.getuid()
+    shard_u.accounts_root = root_id / "accounts"
+    shard_u.accounts_root.mkdir(mode=0o700)
+    shard_u.policy = impl.DEFAULT_RUNTIME_POLICY
+    shard_u.host = SimpleNamespace(directory=root_id, payload_mode="legacy_release", env_uid=lambda _e: os.getuid())
+
+    # Stage account files -> writes installation_id (strict 36B raw ASCII UUID, no \n) to BOTH
+    # antigravity-cli & antigravity-ide + stages computer/
+    shard_u._stage_account_files(env_obj, (("tok",), b'{"token":{}}'))
+    cli_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-cli" / "installation_id"
+    ide_id_file = shard_u.accounts_root / env_id_u / "home" / ".gemini" / "antigravity-ide" / "installation_id"
+    cli_id_raw = cli_id_file.read_bytes()
+    ide_id_raw = ide_id_file.read_bytes()
+    assert len(cli_id_raw) == 36 and b"\n" not in cli_id_raw and b"\r" not in cli_id_raw
+    assert len(ide_id_raw) == 36 and b"\n" not in ide_id_raw and b"\r" not in ide_id_raw
+    assert cli_id_raw == install_id_v1.encode("ascii")
+    assert ide_id_raw == install_id_v1.encode("ascii")
+    assert (cli_id_file.stat().st_mode & 0o777) == 0o600
+    assert (ide_id_file.stat().st_mode & 0o777) == 0o600
+    assert (shard_u.accounts_root / env_id_u / "computer" / "computer-profile.json").is_file()
+
+    binding_new = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["account_identity_env_v1"]
+    )
+    assert binding_new["timezone"] == "America/New_York"
+    assert binding_new["locale"] == "en_US.UTF-8"
+    assert binding_new["request_ip_address"] == "198.51.100.10"
+    assert binding_new["computer_profile_path"] == f"/accounts/{env_id_u}/computer/computer-profile.json"
+    assert binding_new["computer_system_dir"] == f"/accounts/{env_id_u}/computer/system"
+    assert binding_new["enable_telemetry"] is True
+
+    binding_legacy = shard_u._account_binding_payload(
+        env_obj, PROXY, "gemini-3-pro", capabilities=["shm_ring_v2"]
+    )
+    for k in (
+        "timezone",
+        "locale",
+        "request_ip_address",
+        "computer_profile_path",
+        "computer_system_dir",
+        "enable_telemetry",
+    ):
+        assert k not in binding_legacy, f"legacy payload must strip {k}"
+
+    # Host operations: Strategy 2A bind_proxy keeps device.*, reset_fingerprint replaces it,
+    # set_telemetry toggles enable_telemetry, _observe_egress_ip tracks drift non-fatally.
+    h_u = impl.Host.__new__(impl.Host)
+    h_u.directory = root_id
+    h_u.state_file = root_id / "environments.json"
+    h_u.uid_base = os.getuid()
+    h_u.environments = {env_id_u: env_obj}
+    h_u.runs = {}
+    h_u.terminals = {}
+    h_u.pending = {}
+    h_u.active_infers = {}
+    h_u.last_inference = {}
+    h_u.native_sessions = {}
+    h_u.daemon_shards = {}
+    h_u._account_shard_map = {}
+    h_u._runtime_proxies = {}
+    h_u._egress_ip_observations = {}
+    h_u.payload_mode = "legacy_release"
+    h_u.payload_version = "0.6.0"
+    h_u.runtime_policy = impl.DEFAULT_RUNTIME_POLICY
+    h_u._schedule_warm_locked = lambda *_a, **_kw: None
+    h_u.save = lambda: None
+
+    # Imported profile gets strict 36B installation_id pre-written (no trailing newline)
+    prof_id = h_u._write_imported_profile(
+        env_dir_u, os.getuid(), {"token": {"access_token": "ya29.x"}}, installation_id=install_id_v1
+    )
+    env_obj["profile"] = prof_id
+    prof_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    prof_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(prof_cli_id_raw) == 36 and b"\n" not in prof_cli_id_raw and prof_cli_id_raw == install_id_v1.encode("ascii")
+    assert len(prof_ide_id_raw) == 36 and b"\n" not in prof_ide_id_raw and prof_ide_id_raw == install_id_v1.encode("ascii")
+
+    # Strategy 2A bind_proxy updates IP/TZ, preserves device & installation_id
+    h_u.bind_proxy(
+        env_obj,
+        {
+            "proxy_id": "px-2",
+            "previous_proxy_id": "px-1",
+            "proxy_url": PROXY,
+            "computer_profile": {
+                **sanitized_p,
+                "egress": {
+                    **sanitized_p["egress"],
+                    "request_ip_address": "198.51.100.20",
+                    "geo": {**sanitized_p["egress"]["geo"], "timezone": "America/Los_Angeles"},
+                },
+                "device": {**sanitized_p["device"], "installation_id": "99999999-9999-4999-8999-999999999999"},
+            },
+            "system_files": {"timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_effective_request_ip(env_obj) == "198.51.100.20"
+    assert impl.env_effective_timezone(env_obj) == "America/Los_Angeles"
+    assert impl.env_installation_id(env_obj) == install_id_v1
+
+    # Explicit fingerprint-reset replaces device & installation_id on disk and active profile
+    h_u.reset_fingerprint(
+        env_obj,
+        {
+            "computer_profile": {
+                **sanitized_p,
+                "fingerprint_rev": 2,
+                "device": {
+                    **sanitized_p["device"],
+                    "hostname": "DESKTOP-WIN02",
+                    "machine_id": "b" * 32,
+                    "installation_id": install_id_v2,
+                    "clearcut_device_id": install_id_v2,
+                },
+            },
+            "system_files": {"hostname": "DESKTOP-WIN02", "machine_id": "b" * 32, "timezone": "America/Los_Angeles"},
+        },
+    )
+    assert impl.env_installation_id(env_obj) == install_id_v2
+    reset_cli_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-cli" / "installation_id").read_bytes()
+    reset_ide_id_raw = (env_dir_u / prof_id / "home" / ".gemini" / "antigravity-ide" / "installation_id").read_bytes()
+    assert len(reset_cli_id_raw) == 36 and b"\n" not in reset_cli_id_raw and reset_cli_id_raw == install_id_v2.encode("ascii")
+    assert len(reset_ide_id_raw) == 36 and b"\n" not in reset_ide_id_raw and reset_ide_id_raw == install_id_v2.encode("ascii")
+    assert (env_dir_u / "computer" / "system" / "etc" / "hostname").read_text().strip() == "DESKTOP-WIN02"
+    assert (env_dir_u / "computer" / "system" / "etc" / "machine-id").read_text().strip() == "b" * 32
+    # fingerprint/reset must NEVER overwrite or drift top-level CRAGM1 env_dir/machine-id.
+    assert host_license_mid_path.read_bytes() == host_license_mid_bytes
+    assert hashlib.sha256(host_license_mid_path.read_bytes()).hexdigest() == host_license_mid_hash
+
+    # Outer bwrap (Agy.start) must always mount env_dir/machine-id (NOT computer/system/etc/machine-id)
+    # to /etc/machine-id so craggemini CRAGM1 license verification never fails after fingerprint/reset,
+    # while keeping non-CRAGM1 computer mounts (/etc/timezone, /etc/kin-dmi, /etc/kin-hardware, /etc/kin-computer).
+    captured_bwrap_argv = []
+    fake_agy = impl.Agy.__new__(impl.Agy)
+    fake_agy.host = SimpleNamespace(
+        directory=root_id,
+        egress_uid=os.getuid(),
+        payload=root_id / "payload",
+        ensure_env_machine_id=lambda _e: host_license_mid_path,
+        acquire_slot_network=lambda *a, **kw: {
+            "lock": None,
+            "egress": SimpleNamespace(poll=lambda: None),
+            "relay": None,
+        },
+    )
+    fake_agy.environment = env_obj
+    fake_agy.slot = 0
+    fake_agy.uid = os.getuid()
+    fake_agy.directory = env_dir_u / ("terminal-" + "e" * 32)
+    fake_agy.profile = env_dir_u / prof_id
+    fake_agy.owns_directory = False
+    fake_agy.network = ["0", str(os.getuid()), "192.0.2.11", "1080"]
+    fake_agy.namespace = "vm2agy0"
+    fake_agy.proxy_hash = b"0" * 32
+    fake_agy.egress_options = {}
+    fake_agy.launch_cli = lambda argv, _size: captured_bwrap_argv.extend(argv)
+    fake_agy.start(PROXY, (80, 24))
+
+    ro_binds = {}
+    idx = 0
+    while idx < len(captured_bwrap_argv) - 2:
+        if captured_bwrap_argv[idx] == "--ro-bind":
+            ro_binds[captured_bwrap_argv[idx + 2]] = captured_bwrap_argv[idx + 1]
+            idx += 3
+        else:
+            idx += 1
+    assert ro_binds.get("/etc/machine-id") == str(host_license_mid_path), (
+        f"outer bwrap must bind env_dir/machine-id, got {ro_binds.get('/etc/machine-id')!r}"
+    )
+    assert ro_binds.get("/etc/machine-id") != str(env_dir_u / "computer" / "system" / "etc" / "machine-id")
+    assert ro_binds.get("/etc/timezone") == str(env_dir_u / "computer" / "system" / "etc" / "timezone")
+    assert ro_binds.get("/etc/kin-dmi") == str(env_dir_u / "computer" / "system" / "dmi" / "id")
+    assert ro_binds.get("/etc/kin-hardware") == str(env_dir_u / "computer" / "system" / "hardware")
+    assert ro_binds.get("/etc/kin-computer") == str(env_dir_u / "computer")
+    hn_idx = captured_bwrap_argv.index("--hostname")
+    assert captured_bwrap_argv[hn_idx + 1] == "DESKTOP-WIN02"
+
+    # telemetry-set toggles enable_telemetry
+    h_u.set_telemetry({"id": env_id_u, "telemetry_enabled": False, "telemetry_mode": "disabled"})
+    assert impl.env_effective_telemetry(env_obj) is False
+    h_u.set_telemetry({"updates": [{"id": env_id_u, "telemetry_enabled": True, "telemetry_mode": "inherit"}]})
+    assert impl.env_effective_telemetry(env_obj) is True
+
+    # Egress IP observation logs drift without failing
+    h_u._observe_egress_ip(env_obj, {"request_ip_address": "203.0.113.99"})
+    assert h_u._egress_ip_observations[env_id_u]["mismatch"] is True
+    assert h_u._egress_ip_observations[env_id_u]["observed_ip"] == "203.0.113.99"
+
+# 10. Security regression: FD-level O_NOFOLLOW / dir_fd symlink refusal in
+# _write_agy_installation_ids, _copy_computer_tree_for_uid, and CragDaemonShard._stage_account_files.
+import errno as _errno
+
+with tempfile.TemporaryDirectory(prefix="gemini-symlink-sec-") as sec_tmp:
+    sec_root = Path(sec_tmp)
+    sentinel_dir = sec_root / "host-sentinel-dir"
+    sentinel_dir.mkdir(mode=0o750)
+    os.chmod(sentinel_dir, 0o750)
+    sentinel_keep = sentinel_dir / "keep.txt"
+    sentinel_keep.write_text("HOST-DIR-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_keep, 0o640)
+
+    sentinel_file = sec_root / "host-sentinel-file"
+    sentinel_file.write_text("HOST-FILE-SENTINEL\n", encoding="utf-8")
+    os.chmod(sentinel_file, 0o640)
+
+    sentinel_dir_ino = sentinel_dir.stat().st_ino
+    sentinel_file_ino = sentinel_file.stat().st_ino
+    sec_install_id = "55555555-5555-4555-8555-555555555501"
+
+    def _assert_sentinels_untouched():
+        assert (sentinel_dir.stat().st_mode & 0o777) == 0o750
+        assert sorted(p.name for p in sentinel_dir.iterdir()) == ["keep.txt"]
+        assert sentinel_keep.read_text(encoding="utf-8") == "HOST-DIR-SENTINEL\n"
+        assert (sentinel_keep.stat().st_mode & 0o777) == 0o640
+        assert sentinel_file.read_text(encoding="utf-8") == "HOST-FILE-SENTINEL\n"
+        assert (sentinel_file.stat().st_mode & 0o777) == 0o640
+
+    def _assert_eloop(fn):
+        try:
+            fn()
+        except OSError as err:
+            assert err.errno == _errno.ELOOP, f"expected ELOOP, got {err!r}"
+        else:
+            raise AssertionError("expected ELOOP symlink refusal, but call succeeded")
+
+    fchown_inodes = []
+
+    def _spy_fchown(fd, uid_val, gid_val):
+        fchown_inodes.append((os.fstat(fd).st_ino, uid_val, gid_val))
+
+    def _forbid_path_chown(*args, **kwargs):
+        raise AssertionError(f"path-based os.chown must not be called: {args!r}")
+
+    with (
+        patch.object(impl.os, "geteuid", return_value=0),
+        patch.object(impl.os, "chown", side_effect=_forbid_path_chown),
+        patch.object(impl.os, "fchown", side_effect=_spy_fchown),
+    ):
+        # Case 1a: guest home itself is a symlink to host sentinel dir
+        home_sym = sec_root / "home-sym"
+        home_sym.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_sym, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1b: guest home/.gemini is a symlink to host sentinel dir
+        home_1b = sec_root / "home-1b"
+        home_1b.mkdir(mode=0o700)
+        (home_1b / ".gemini").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1b, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1c: guest home/.gemini/antigravity-cli is a symlink to host sentinel dir
+        home_1c = sec_root / "home-1c"
+        (home_1c / ".gemini").mkdir(parents=True, mode=0o700)
+        (home_1c / ".gemini" / "antigravity-cli").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1c, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 1d: target installation_id file is a symlink to host sentinel file
+        home_1d = sec_root / "home-1d"
+        (home_1d / ".gemini" / "antigravity-cli").mkdir(parents=True, mode=0o700)
+        (home_1d / ".gemini" / "antigravity-cli" / "installation_id").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._write_agy_installation_ids(home_1d, 2001, sec_install_id))
+        _assert_sentinels_untouched()
+
+        # Case 2: _copy_computer_tree_for_uid refuses destination symlinks & skips source symlinks
+        src_comp = sec_root / "src-computer"
+        (src_comp / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (src_comp / "computer-profile.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+        (src_comp / "system" / "etc" / "hostname").write_text("DESKTOP-SEC01\n", encoding="utf-8")
+        # Plant symlinks in src tree: must never be followed or copied
+        (src_comp / "evil-src-file").symlink_to(sentinel_file)
+        (src_comp / "evil-src-dir").symlink_to(sentinel_dir)
+
+        # Case 2a: destination computer dir itself is a symlink to host sentinel dir
+        dst_2a = sec_root / "dst-2a-computer"
+        dst_2a.symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2a, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2b: destination computer/system subdir is a symlink to host sentinel dir
+        dst_2b = sec_root / "dst-2b-computer"
+        dst_2b.mkdir(mode=0o755)
+        (dst_2b / "system").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2b, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2c: destination file computer/computer-profile.json is a symlink to host sentinel file
+        dst_2c = sec_root / "dst-2c-computer"
+        dst_2c.mkdir(mode=0o755)
+        (dst_2c / "computer-profile.json").symlink_to(sentinel_file)
+        _assert_eloop(lambda: impl._copy_computer_tree_for_uid(src_comp, dst_2c, 2001))
+        _assert_sentinels_untouched()
+
+        # Case 2d: stale symlink in dst_dir is unlinked safely without touching target,
+        # and symlinks in src_dir are never copied.
+        dst_2d = sec_root / "dst-2d-computer"
+        dst_2d.mkdir(mode=0o755)
+        (dst_2d / "stale-dir-link").symlink_to(sentinel_dir)
+        assert impl._copy_computer_tree_for_uid(src_comp, dst_2d, 2001) is True
+        assert not (dst_2d / "stale-dir-link").exists() and not (dst_2d / "stale-dir-link").is_symlink()
+        assert not (dst_2d / "evil-src-file").exists()
+        assert not (dst_2d / "evil-src-dir").exists()
+        assert (dst_2d / "system" / "etc" / "hostname").read_text(encoding="utf-8") == "DESKTOP-SEC01\n"
+        _assert_sentinels_untouched()
+
+        # Case 2e: CragDaemonShard._stage_account_files refuses symlinked computer & .gemini dirs,
+        # and stages clean computer trees root-owned (without fchown to sandbox uid).
+        sec_env_id = "gemini-" + "b" * 24
+        sec_host_dir = sec_root / "host-state"
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc").mkdir(parents=True, mode=0o755)
+        (sec_host_dir / sec_env_id / "computer" / "computer-profile.json").write_text(
+            '{"schema_version":1}\n', encoding="utf-8"
+        )
+        (sec_host_dir / sec_env_id / "computer" / "system" / "etc" / "hostname").write_text(
+            "DESKTOP-SEC02\n", encoding="utf-8"
+        )
+        sec_env = {
+            "id": sec_env_id,
+            "name": "sec-test",
+            "proxy_id": "px-1",
+            "slot": 0,
+            "auth_method": "oauth",
+            "auth_state": "authorized",
+            "computer_profile": {"device": {"installation_id": sec_install_id}},
+        }
+        sec_shard = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+        sec_shard.shard_id = "shard-sec"
+        sec_shard.uid = 2001
+        sec_shard.accounts_root = sec_root / "shard-accounts"
+        sec_shard.accounts_root.mkdir(mode=0o700)
+        sec_shard.host = SimpleNamespace(
+            directory=sec_host_dir,
+            payload_mode="legacy_release",
+            env_uid=lambda _e: 2001,
+        )
+        # Plant symlink at /accounts/<env_id>/computer -> sentinel_dir
+        (sec_shard.accounts_root / sec_env_id).mkdir(mode=0o700)
+        (sec_shard.accounts_root / sec_env_id / "computer").symlink_to(sentinel_dir)
+        _assert_eloop(lambda: sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}')))
+        _assert_sentinels_untouched()
+
+        # Remove symlink -> clean staging succeeds, and staged computer files are NOT fchowned to sandbox uid.
+        (sec_shard.accounts_root / sec_env_id / "computer").unlink()
+        fchown_inodes.clear()
+        sec_shard._stage_account_files(sec_env, (("tok",), b'{"token":{}}'))
+        staged_comp_file = sec_shard.accounts_root / sec_env_id / "computer" / "computer-profile.json"
+        assert staged_comp_file.is_file()
+        assert staged_comp_file.stat().st_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_dir_ino not in {ino for ino, _, _ in fchown_inodes}
+        assert sentinel_file_ino not in {ino for ino, _, _ in fchown_inodes}
+        _assert_sentinels_untouched()
+
+print("UNIFIED_IDENTITY_HOST_OK")

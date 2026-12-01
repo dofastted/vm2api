@@ -34,9 +34,15 @@ function callbackRunner(vm, run) {
     })
 }
 
-export async function publishKvmCragLicense(projectRoot, vm, { force = false, run = execFile, runDockerExec } = {}) {
+export async function publishKvmCragLicense(
+  projectRoot,
+  vm,
+  { force = false, run = execFile, runDockerExec, agentClient } = {},
+) {
   if (!vm?.node_id && isKvmRuntime(vm)) {
     return publishLocalKvmCragLicense(projectRoot, vm, {
+      force,
+      ...(agentClient ? { agentClient } : {}),
       ...(runDockerExec ? { runDockerExec } : run !== execFile ? { runDockerExec: callbackRunner(vm, run) } : {}),
     })
   }

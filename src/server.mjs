@@ -41,12 +41,14 @@ import {
   geminiKeyAllowsPath,
   geminiProxyEgressOptionsFor,
   geminiProxyFor,
+  geminiProxyIpFor,
   googleModelEntry,
   callGeminiHost,
   isGeminiPublicPath,
   isGeminiSharedPath,
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
+  parseMasterPinnedGeminiEnvId,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -1460,6 +1462,7 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   },
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   admitCragInference: (input) => cragSubscription.admitInference(input),
+  resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
   json,
   writeSSEHeaders,
   readBody,
@@ -1511,6 +1514,7 @@ const { handleAgentSessions } = createHandleAgentSessions({
   apiEndpointStore,
   stats,
   admitCragInference: (input) => cragSubscription.admitInference(input),
+  resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   getRoutingConfig: () => routingConfig,
   getPoolScheduler: () => poolScheduler,
@@ -1789,6 +1793,7 @@ const geminiScheduler = createGeminiScheduler({
   resolveProxy: (proxyId, envOwnerId) => geminiProxyFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   resolveProxyEgressOptions: (proxyId, envOwnerId) =>
     geminiProxyEgressOptionsFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
+  resolveProxyIp: (proxyId, envOwnerId) => geminiProxyIpFor(proxyPool, proxyId, { ownerUserId: envOwnerId }),
   poolScheduler,
   stickyRouter,
   apiKeyStore,
@@ -2590,11 +2595,15 @@ const server = http.createServer(async (req, res) => {
         getPoolScheduler: () => poolScheduler,
         geminiScheduler,
         getRoutingConfig: () => routingConfig,
+        resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
       })
     }
 
     if (isGeminiPublicPath(p)) {
       if (!(await requireAuthAsync(req, res))) return
+      if (parseMasterPinnedGeminiEnvId(req)) {
+        return handleGeminiPublic(req, res)
+      }
       const gemGen = req.method === 'POST' ? parseGeminiGeneratePath(p) : null
       const afoGemCfg = afoBackendModeStore.getConfig()
       const afoGemBuyerScope = resolveAfoBuyerResourceScope({

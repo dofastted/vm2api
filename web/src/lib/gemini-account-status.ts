@@ -14,6 +14,10 @@ type LastInference = {
   started_at: string
   finished_at: string | null
   error_code: string | null
+  error_detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
 }
 
 export type GeminiPanelEvidence = {
@@ -213,6 +217,8 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_account_verification_required: 'Google 账号需先完成浏览器验证',
   gemini_client_unsupported: 'Google 拒绝当前客户端版本（UNSUPPORTED_CLIENT）',
   gemini_account_ineligible: 'Google 账号不符合资格或可能已停用',
+  gemini_account_suspended: 'Google 已停用或封禁该账号（403）',
+  gemini_auth_failed: 'Google 拒绝账号认证凭据（403）',
   gemini_proxy_error: '代理连接错误',
   gemini_proxy_unavailable: '代理不可用',
   gemini_model_unavailable: '模型不可用',
@@ -371,6 +377,10 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：Google 拒绝当前 Antigravity 客户端版本或协议标识（403 UNSUPPORTED_CLIENT），不代表账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini，再刷新账号或重新测试。',
   gemini_account_ineligible:
     '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）。若上游为 TOS_VIOLATION，请在 Google 侧申诉或更换账号；资格查询不一定反映停用状态，请以实际对话测试确认。',
+  gemini_account_suspended:
+    '处理方式：Google 已停用或封禁该账号的 Antigravity 服务（403），请在 Google 侧提交申诉或更换其他健康账号。',
+  gemini_auth_failed:
+    '处理方式：Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号。',
   gemini_oauth_required:
     '处理方式：OAuth 凭据已失效或被吊销（401 / invalid_grant），请在「账号」页重新完成官方 Google 授权，并确保授权浏览器与代理出口地区一致。',
   gemini_api_key_invalid:
@@ -438,7 +448,16 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：宿主机上次订阅变更尚未完成同步，请点击「继续同步订阅」或稍候等待自动恢复。',
 }
 
-export function geminiInferenceErrorLabel(code?: string | null): string {
+export function geminiInferenceErrorLabel(
+  code?: string | null,
+  upstreamReason?: string | null
+): string {
+  if (
+    code === 'gemini_account_ineligible' &&
+    upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
+  ) {
+    return 'Google 因违反服务条款已停用该账号（TOS_VIOLATION）'
+  }
   if (
     code &&
     Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
@@ -448,8 +467,15 @@ export function geminiInferenceErrorLabel(code?: string | null): string {
 }
 
 export function geminiInferenceErrorAction(
-  code?: string | null
+  code?: string | null,
+  upstreamReason?: string | null
 ): string | null {
+  if (
+    code === 'gemini_account_ineligible' &&
+    upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
+  ) {
+    return '处理方式：Google 因违反服务条款停用了该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交申诉或更换其他健康账号。'
+  }
   if (
     code &&
     Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_ACTIONS, code)
@@ -460,7 +486,9 @@ export function geminiInferenceErrorAction(
     : null
 }
 
-function safeGoogleValidationUrl(value?: string | null): string | null {
+const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
+
+export function safeGoogleValidationUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
   try {
     const parsed = new URL(value.trim())
@@ -477,6 +505,27 @@ function safeGoogleValidationUrl(value?: string | null): string | null {
   }
 }
 
+export function safeGoogleAppealUrl(value?: string | null): string | null {
+  if (typeof value !== 'string' || !value || value.length > 2048) return null
+  try {
+    const parsed = new URL(value.trim())
+    if (parsed.username || parsed.password || parsed.hash) return null
+    if (
+      parsed.origin === 'https://forms.gle' &&
+      SAFE_FORMS_PATH.test(parsed.pathname) &&
+      !parsed.search
+    ) {
+      return parsed.href
+    }
+    if (parsed.origin === 'https://support.google.com') {
+      return parsed.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 /**
  * 上游资格提示。`lastInference` 是比账号检查更新的成功宿主推理时，
  * 说明验证已完成，旧的资格结论不再提示。
@@ -484,7 +533,10 @@ function safeGoogleValidationUrl(value?: string | null): string | null {
 export function geminiEligibilityNotice(
   account?: {
     eligibility?: string | null
+    upstream_reason?: string | null
+    error_message?: string | null
     validation_url?: string | null
+    appeal_url?: string | null
     checked_at?: string | null
   } | null,
   lastInference?: Pick<LastInference, 'state' | 'finished_at'> | null
@@ -492,6 +544,8 @@ export function geminiEligibilityNotice(
   label: string
   action: string
   validationUrl: string | null
+  appealUrl?: string | null
+  detail?: string | null
   advisory: boolean
 } | null {
   if (lastInference?.state === 'completed' && lastInference.finished_at) {
@@ -507,6 +561,11 @@ export function geminiEligibilityNotice(
     )
       return null
   }
+  const detail = account?.error_message?.trim() || null
+  const reason = account?.upstream_reason?.trim().toUpperCase() || null
+  const appealUrl = safeGoogleAppealUrl(
+    account?.appeal_url ?? account?.validation_url
+  )
   switch (account?.eligibility) {
     case 'verification_required':
       return {
@@ -514,6 +573,8 @@ export function geminiEligibilityNotice(
         action:
           '请在对应 Google 账号浏览器打开下方验证链接完成核验，随后返回刷新账号状态即可恢复对话。',
         validationUrl: safeGoogleValidationUrl(account.validation_url),
+        appealUrl: null,
+        detail,
         advisory: false,
       }
     case 'location_unsupported':
@@ -522,6 +583,8 @@ export function geminiEligibilityNotice(
         action:
           '资格/拉取模型有时仍显示正常，请以实际对话为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理后刷新；若账号被停用，请申诉或更换账号。',
         validationUrl: null,
+        appealUrl,
+        detail,
         advisory: false,
       }
     case 'client_unsupported':
@@ -530,14 +593,40 @@ export function geminiEligibilityNotice(
         action:
           '这通常与客户端版本或协议标识有关，不代表账号订阅失效；请前往「设置 → Gemini 维护」升级最新 CRAGGemini，再刷新账号或测试对话验证。',
         validationUrl: null,
+        appealUrl: null,
+        detail,
         advisory: false,
       }
     case 'ineligible':
+      if (reason === 'TOS_VIOLATION') {
+        return {
+          label: 'Google 因违反服务条款已停用该账号（TOS_VIOLATION）',
+          action:
+            '该账号的 Antigravity 服务已被 Google 停用；如确认误判可打开下方申诉表单提交申诉，或更换其他健康账号。',
+          validationUrl: null,
+          appealUrl,
+          detail,
+          advisory: false,
+        }
+      }
+      if (reason === 'ACCOUNT_SUSPENDED') {
+        return {
+          label: 'Google 已停用或封禁该账号（ACCOUNT_SUSPENDED）',
+          action:
+            '该账号的 Antigravity 服务已被 Google 停用，请在 Google 侧申诉或更换其他健康账号。',
+          validationUrl: null,
+          appealUrl,
+          detail,
+          advisory: false,
+        }
+      }
       return {
         label: 'Google 账号不符合资格或可能已被停用',
         action:
           '若以实际对话确认不可用，请核对订阅/年龄限制或更换账号；若上游原因为 TOS_VIOLATION，请在 Google 侧申诉。资格查询不一定反映停用状态，请以实际对话测试为准。',
         validationUrl: null,
+        appealUrl,
+        detail,
         advisory: false,
       }
     default: {
@@ -548,6 +637,8 @@ export function geminiEligibilityNotice(
             action:
               '若对话提示需要身份核验，请在对应 Google 账号浏览器打开链接，完成核验后重试。',
             validationUrl,
+            appealUrl: null,
+            detail: null,
             advisory: true,
           }
         : null
@@ -564,6 +655,8 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   verification_required: '需完成 Google 身份验证',
   location_unsupported: '账号/代理地区不支持',
   ineligible: '账号资格受限',
+  tos_violation: '违反服务条款 · 已停用',
+  suspended: '账号已停用 · 需申诉或换号',
 }
 
 export function geminiUnschedulableLabel(

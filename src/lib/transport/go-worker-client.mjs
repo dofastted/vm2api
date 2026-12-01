@@ -9,6 +9,7 @@ import { alignSamplingWithThinking, sanitizeAnthropicBodyForBetaTokens } from '.
 import { prepareCliNodeRequest, prepareCragRequest } from '../protocol/kernel-request.mjs'
 import { rectifyCrag321Request } from '../protocol/crag-321-rectifier.mjs'
 import { withRequestProtocolBetas } from '../protocol/claude-code-betas.mjs'
+import { CLAUDE_CODE_SPEC_VERSION, enforceSpecAtomicBetaPairing } from '../protocol/claude-code-spec.mjs'
 import { pinThreadBetas, rememberThreadTurn } from '../protocol/thread-betas.mjs'
 import { applyThinkingDisplay, ensureOfficialPrintThinking, thinkingDisplayMode } from '../protocol/thinking.mjs'
 import { modelDirectiveForCrag } from '../protocol/model-policy.mjs'
@@ -960,8 +961,19 @@ export function prepareWorkerPayload({
   const health = exec?.workerStatus
   const print = nativeCragRequest(exec, cragPrint)
   const strictCrag = strictPassthrough === true && print
+  const specStrippedFields = []
+  const noteSpecStripped = (fields) => {
+    for (const f of fields || []) {
+      if (f && !specStrippedFields.includes(f)) specStrippedFields.push(f)
+    }
+  }
   const canonicalBody = print
-    ? prepareCragRequest(body, health, { requestContext, strictPassthrough: strictCrag, safeguardsSanitized })
+    ? prepareCragRequest(body, health, {
+        requestContext,
+        strictPassthrough: strictCrag,
+        safeguardsSanitized,
+        onSpecStripped: noteSpecStripped,
+      })
     : prepareCliNodeRequest(body, { requestContext })
   const displayed =
     strictCrag || requestContext?.purpose === 'auto_mode_classifier' || repaired
@@ -1020,6 +1032,11 @@ export function prepareWorkerPayload({
     headers['anthropic-beta'] = thread.betas.join(',')
     if (!cliHop) gated = sanitizeAnthropicBodyForBetaTokens(main, headers['anthropic-beta'])
     else if (!officialBetas) gated = { ...main, betas: thread.betas }
+    if (print) {
+      const paired = enforceSpecAtomicBetaPairing(gated, thread.betas, { model: canonicalBody?.model })
+      gated = paired.body
+      noteSpecStripped(paired.strippedFields)
+    }
   }
   const directed = gateCragBody(
     gated,
@@ -1037,6 +1054,8 @@ export function prepareWorkerPayload({
     strictPassthrough: strictCrag,
     acceptsCallerCwd: print && Array.isArray(health?.capabilities) && health.capabilities.includes('caller_cwd'),
     thread: turn,
+    specStrippedFields,
+    specVersion: CLAUDE_CODE_SPEC_VERSION,
   }
 }
 
@@ -1046,6 +1065,8 @@ function sealPreparedPayload(prepared, gated) {
       headers: prepared.headers,
       body: gated,
       thread: prepared.thread,
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
     }
   }
   return {
@@ -1055,6 +1076,8 @@ function sealPreparedPayload(prepared, gated) {
       seal: !prepared.cliHop,
     }),
     thread: prepared.thread,
+    specStrippedFields: prepared.specStrippedFields || [],
+    specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
   }
 }
 
@@ -1139,7 +1162,13 @@ export async function workerEnvelope({
     cache_ttl: defaultCacheTtl == null ? null : String(defaultCacheTtl),
   }
   dumpSessionEnvelope(envelope)
-  return { envelope, thread: finalized.thread, redaction }
+  return {
+    envelope,
+    thread: finalized.thread,
+    redaction,
+    specStrippedFields: finalized.specStrippedFields || [],
+    specVersion: finalized.specVersion || CLAUDE_CODE_SPEC_VERSION,
+  }
 }
 
 async function redactionContext({ routing, exec, redactionPrincipal, redactionSession }) {
@@ -1220,10 +1249,10 @@ function redactionResult(error) {
  * 把这一跳真正 POST 给槽位 worker 的 envelope 交给调用方（请求日志据此记录出站 body / headers）。
  * 只是旁路观察：回调抛错也不能影响这一跳。
  */
-function reportEnvelope(onEnvelope, envelope) {
+function reportEnvelope(onEnvelope, envelope, meta = null) {
   if (typeof onEnvelope !== 'function') return
   try {
-    onEnvelope(envelope)
+    onEnvelope(envelope, meta)
   } catch {}
 }
 
@@ -1325,7 +1354,12 @@ async function callGoWorkerRaw({
 } = {}) {
   const requestId = randomUUID()
   if (isCrsMock()) {
-    const { body: outboundBody, headers } = finalizeWorkerPayload({
+    const {
+      body: outboundBody,
+      headers,
+      specStrippedFields,
+      specVersion,
+    } = finalizeWorkerPayload({
       body,
       reqHeaders,
       exec,
@@ -1342,11 +1376,15 @@ async function callGoWorkerRaw({
       safeguardsSanitized,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
-    reportEnvelope(onEnvelope, {
-      ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
-      body: outboundBody,
-      headers,
-    })
+    reportEnvelope(
+      onEnvelope,
+      {
+        ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
+        body: outboundBody,
+        headers,
+      },
+      { specStrippedFields, specVersion },
+    )
     const rejection = await beforeInferencePost?.()
     if (rejection) return rejection
     writeCrsTrace({ body: outboundBody, headers, stream: false })
@@ -1414,7 +1452,10 @@ async function callGoWorkerRaw({
           redactionPrincipal,
           redactionSession,
         })
-    reportEnvelope(onEnvelope, prepared.envelope)
+    reportEnvelope(onEnvelope, prepared.envelope, {
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
+    })
     const useNativeHandoff = negotiateNativeHandoff(exec, {
       managedCrag,
       requestPath,
@@ -1612,7 +1653,12 @@ async function streamGoWorkerRaw({
 } = {}) {
   const requestId = randomUUID()
   if (isCrsMock()) {
-    const { body: outboundBody, headers } = finalizeWorkerPayload({
+    const {
+      body: outboundBody,
+      headers,
+      specStrippedFields,
+      specVersion,
+    } = finalizeWorkerPayload({
       body,
       reqHeaders,
       exec,
@@ -1630,11 +1676,15 @@ async function streamGoWorkerRaw({
       safeguardsSanitized,
     })
     const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
-    reportEnvelope(onEnvelope, {
-      ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
-      body: outboundBody,
-      headers,
-    })
+    reportEnvelope(
+      onEnvelope,
+      {
+        ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
+        body: outboundBody,
+        headers,
+      },
+      { specStrippedFields, specVersion },
+    )
     const rejection = await beforeInferencePost?.()
     if (rejection) return rejection
     writeCrsTrace({ body: outboundBody, headers, stream: true })
@@ -1773,7 +1823,10 @@ async function streamGoWorkerRaw({
           redactionPrincipal,
           redactionSession,
         })
-    reportEnvelope(onEnvelope, prepared.envelope)
+    reportEnvelope(onEnvelope, prepared.envelope, {
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
+    })
     const useNativeHandoff = negotiateNativeHandoff(exec, {
       managedCrag,
       requestPath,

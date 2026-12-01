@@ -7,6 +7,7 @@ import { applyIntercept } from '../core/intercept.mjs'
 import { resolveStreamIdleTimeoutMs, inboundBodyLimit, queueKeepaliveDelayMs } from '../core/config.mjs'
 import { hashKey } from '../core/security.mjs'
 import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
+import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
 import {
   defaultMaxTokensForModel,
   getCapabilities,
@@ -130,6 +131,7 @@ import {
   passthroughUpstreamError,
   rewriteClient503To429,
   rewritePoolErrorForClient,
+  sanitizeClientLicenseInvalidError,
   validateRequestBody,
   mapModelError,
   extractErrorLogFields,
@@ -806,8 +808,18 @@ export function createHandleProtocol(deps) {
     if (!policyRefusal && Number(result?.retryAfterSec) > 0) {
       mapped.retryAfterSec = Math.max(1, Math.ceil(Number(result.retryAfterSec)))
     }
-    const clientMapped = rewriteClient503To429(mapped, { panelDiagnostics })
-    if (!policyRefusal && result?.headers && typeof result.headers === 'object') {
+    const rewritten503 = rewriteClient503To429(mapped, { panelDiagnostics })
+    const clientMapped = sanitizeClientLicenseInvalidError(rewritten503, {
+      panelDiagnostics,
+      originalBody: result?.body,
+    })
+    const licenseMasked = clientMapped !== rewritten503
+    if (licenseMasked) {
+      console.warn(
+        `[crag-license] masked license_invalid for client request=${logBag.request_id || 'unknown'} vm=${logBag.vm_id || 'unknown'} raw=${String(originalMessage || mapped.body?.error?.message || '').slice(0, 200)}`,
+      )
+    }
+    if (!policyRefusal && !licenseMasked && result?.headers && typeof result.headers === 'object') {
       clientMapped.headers = result.headers
     }
     return clientMapped
@@ -1238,12 +1250,18 @@ export function createHandleProtocol(deps) {
     cancelSessionId = '',
     tenantId = '',
     gatewayRequestId = null,
+    licenseInvalidRetryState = null,
   }) {
     const assembler = createClaudeMessageAssembler()
     const skipResponseHeaders = createResponseHeadersSseFilter()
     const workerResult = await dispatchStreamInference({
       exec: candidate.exec,
       admitCragInference: deps.admitCragInference,
+      resyncCragLicense: deps.resyncCragLicense,
+      licenseInvalidRetryState,
+      ...(deps.licenseInvalidRetryDelayMs != null
+        ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+        : {}),
       body,
       reqHeaders,
       timeoutMs,
@@ -3571,6 +3589,7 @@ export function createHandleProtocol(deps) {
       clientStream && protocol === 'anthropic.messages'
         ? createAnthropicSseErrorRemapper({
             strictPassthrough: strictPassthroughAtIngress,
+            panelDiagnostics,
             isStarted: () => streamTracker?.hasStarted() === true,
             // The client is told to retry, so the real cause has to survive here or
             // it survives nowhere: this relay path sets no other logBag fields, and
@@ -3643,12 +3662,35 @@ export function createHandleProtocol(deps) {
     }
     // Keep the envelope separately; only the CLI send boundary owns final headers.
     // Clear each attempt so a failed retry cannot retain the previous hop's snapshot.
-    const noteOutboundEnvelope = (envelope) => {
+    const noteOutboundEnvelope = (envelope, meta = null) => {
       if (logCtx.capture_outbound) logBag.outbound_body = envelope?.body ?? null
       if (envelope?.body) logBag.reasoning_effort = loggedReasoningEffort(envelope.body)
       logBag.worker_envelope_headers = envelope?.headers ? redactHeaders(envelope.headers) : null
       logBag.outbound_headers = null
       logBag.outbound_headers_source = 'unavailable'
+      const stripped = Array.isArray(meta?.specStrippedFields) ? meta.specStrippedFields : []
+      if (stripped.length > 0) {
+        const hdr = formatSpecStrippedHeader(stripped)
+        if (hdr) res._kinSpecStripped = hdr
+        logBag.spec_version = meta?.specVersion || CLAUDE_CODE_SPEC_VERSION
+        logBag.spec_stripped_fields = stripped
+        if (logBag.crag_print && typeof logBag.crag_print === 'object') {
+          logBag.crag_print = {
+            ...logBag.crag_print,
+            spec_version: logBag.spec_version,
+            spec_stripped_fields: stripped,
+          }
+        }
+        if (isDebugLog || process.env.KIN_DEBUG_SPEC_STRIP === '1') {
+          console.debug(
+            `[claude-spec ${logBag.spec_version}] request ${logCtx.request_id} stripped out-of-spec fields: ${stripped.join(', ')}`,
+          )
+        }
+      } else {
+        delete res._kinSpecStripped
+        delete logBag.spec_stripped_fields
+        delete logBag.spec_version
+      }
     }
     const noteOutboundHeaders = (headers, extra = {}) => {
       if (!logCtx.capture_outbound) return
@@ -3688,6 +3730,7 @@ export function createHandleProtocol(deps) {
         }
       }
     }
+    const licenseInvalidRetryState = { retried: false }
     let result
     try {
       result = await getFailoverRunner().run({
@@ -4459,6 +4502,7 @@ export function createHandleProtocol(deps) {
               cancelSessionId: String(outboundReqHeaders?.['x-claude-code-session-id'] || ''),
               tenantId,
               gatewayRequestId: logCtx.request_id,
+              licenseInvalidRetryState,
             })
           }
           const publicStream = replayScope ? createIssuedToolStream() : null
@@ -4490,6 +4534,11 @@ export function createHandleProtocol(deps) {
             const streamed = await dispatchStreamInference({
               exec: candidate.exec,
               admitCragInference: deps.admitCragInference,
+              resyncCragLicense: deps.resyncCragLicense,
+              licenseInvalidRetryState,
+              ...(deps.licenseInvalidRetryDelayMs != null
+                ? { licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs }
+                : {}),
               cacheTtl,
               preserveCacheBreakpoints,
               cliHop: attemptMeta?.cliHop === true,

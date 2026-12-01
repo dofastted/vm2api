@@ -17,109 +17,40 @@ import {
   repairCacheBreakpoints,
 } from './cache-ttl.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
+import {
+  SPEC_ALL_ALLOWED_TOP_KEYS,
+  SPEC_CAPABILITY_GATED_TOP_KEYS,
+  SPEC_CORE_TOP_KEYS,
+  SPEC_CRAG_INTERNAL_TOP_KEYS,
+  SPEC_NESTED_KEYS,
+  SPEC_PROVIDER_EXECUTION_NAMES,
+  SPEC_PROVIDER_HISTORY_BLOCK_TYPES,
+  SPEC_PROVIDER_TOOL_NAMES,
+  SPEC_REJECT_UNREPRESENTABLE_TOP_KEYS,
+  SPEC_SILENT_STRIP_TOP_KEYS,
+  SPEC_UNKNOWN_TOP_KEY_POLICY,
+} from './claude-code-spec.mjs'
 import { normalizeToolInputSchemas } from './tool-input-schema.mjs'
 
 const BILLING_LINE_RE = /^x-anthropic-billing-header:/i
 
-export const CRAG_CORE_ALLOWED_TOP_KEYS = Object.freeze(
-  new Set([
-    'model',
-    'messages',
-    'system',
-    'tools',
-    'tool_choice',
-    'max_tokens',
-    'temperature',
-    'top_p',
-    'top_k',
-    'stop_sequences',
-    'thinking',
-    'output_config',
-    'context_management',
-    'stream',
-  ]),
-)
+export const CRAG_CORE_ALLOWED_TOP_KEYS = SPEC_CORE_TOP_KEYS
 
-export const CRAG_INTERNAL_ALLOWED_TOP_KEYS = Object.freeze(
-  new Set([
-    'crag_prompt',
-    'crag_prompt_spec',
-    'crag_options',
-    'crag_model',
-    'crag_persona_preset',
-    'crag_prompt_version',
-    'crag_env',
-    'cache_ttl',
-    'cacheTtl',
-    'session_slots',
-    'effort',
-  ]),
-)
+export const CRAG_INTERNAL_ALLOWED_TOP_KEYS = SPEC_CRAG_INTERNAL_TOP_KEYS
 
-export const CRAG_CAPABILITY_GATED_TOP_KEYS = Object.freeze(
-  new Map([
-    ['safeguards', 'request_safeguards'],
-    ['speed', 'request_speed'],
-    ['thread', 'message_threads_beta'],
-    ['service_tier', 'request_service_tier'],
-    ['diagnostics', 'headless_claude_bridge_v1'],
-    ['fallbacks', 'headless_claude_bridge_v1'],
-    ['fallback_credit_token', 'headless_claude_bridge_v1'],
-    ['request_tags', 'headless_claude_bridge_v1'],
-  ]),
-)
+export const CRAG_CAPABILITY_GATED_TOP_KEYS = SPEC_CAPABILITY_GATED_TOP_KEYS
 
 /**
  * Known CC-native / envelope / diagnostic / legacy client keys that are always
  * stripped cleanly on the CRAG boundary instead of 400ing the caller.
  */
-export const CRAG_SILENT_STRIP_TOP_KEYS = Object.freeze(
-  new Set([
-    'metadata',
-    'betas',
-    'auto_compact_window',
-    'caller_cwd',
-    'user',
-    'store',
-    'stream_options',
-    'gateway_policy',
-    'request_context',
-    'kin_outbound_shape',
-    'request_id',
-    'delivery_mode',
-    'prompt_spec',
-  ]),
-)
+export const CRAG_SILENT_STRIP_TOP_KEYS = SPEC_SILENT_STRIP_TOP_KEYS
 
-export const CRAG_PROVIDER_TOOL_NAMES = Object.freeze(
-  new Map([
-    ['web_search_20250305', 'web_search'],
-    ['web_search_20260209', 'web_search'],
-    ['web_fetch_20250910', 'web_fetch'],
-    ['web_fetch_20260209', 'web_fetch'],
-    ['code_execution_20250522', 'code_execution'],
-    ['code_execution_20250825', 'code_execution'],
-    ['code_execution_20260120', 'code_execution'],
-    ['code_execution_20260521', 'code_execution'],
-    ['tool_search_tool_regex_20251119', 'tool_search_tool_regex'],
-    ['tool_search_tool_bm25_20251119', 'tool_search_tool_bm25'],
-  ]),
-)
+export const CRAG_PROVIDER_TOOL_NAMES = SPEC_PROVIDER_TOOL_NAMES
 
-export const CRAG_PROVIDER_EXECUTION_NAMES = Object.freeze(
-  new Set([...CRAG_PROVIDER_TOOL_NAMES.values(), 'bash_code_execution', 'text_editor_code_execution']),
-)
+export const CRAG_PROVIDER_EXECUTION_NAMES = SPEC_PROVIDER_EXECUTION_NAMES
 
-const CUSTOM_TOOL_KEYS = new Set([
-  'type',
-  'name',
-  'description',
-  'input_schema',
-  'strict',
-  'eager_input_streaming',
-  'defer_loading',
-  'cache_control',
-])
+const CUSTOM_TOOL_KEYS = SPEC_NESTED_KEYS.customTool
 
 // `max_tokens` bounds the advisor's own output (thinking + text) per call; at the
 // cap the result block comes back with stop_reason "max_tokens". Dropping it
@@ -131,73 +62,30 @@ const CUSTOM_TOOL_KEYS = new Set([
 // here cost the caller both halves of deferred loading: the field itself, and the
 // advanced-tool-use beta, since beta derivation runs on the sanitized body
 // (go-worker-client.mjs builds `main` from prepareCragRequest's output).
-const ADVISOR_TOOL_KEYS = new Set([
-  'type',
-  'name',
-  'model',
-  'max_uses',
-  'max_tokens',
-  'caching',
-  'defer_loading',
-  'cache_control',
-])
+const ADVISOR_TOOL_KEYS = SPEC_NESTED_KEYS.advisorTool
 
 const PROVIDER_TOOL_DROP_KEYS = new Set(['annotations', 'function', 'parameters'])
 
-const MESSAGE_ALLOWED_KEYS = new Set(['role', 'content', 'output_config', 'clear_at'])
+const MESSAGE_ALLOWED_KEYS = SPEC_NESTED_KEYS.message
 
-const BLOCK_KEYS_BY_TYPE = Object.freeze({
-  text: new Set(['type', 'text', 'citations', 'cache_control']),
-  image: new Set(['type', 'source', 'cache_control']),
-  document: new Set(['type', 'source', 'title', 'context', 'citations', 'cache_control']),
-  // `extension` rides along opaquely: it is minted by the gateway's issued-tool
-  // replay (issued-tool-replay.mjs), which restores its own remembered value over
-  // whatever the client echoed back before this sanitization runs. The CRAG
-  // continuation hash covers these bytes, so it cannot be reshaped or refilled --
-  // dropping it is what broke the replay on the CRAG path. cli-node keeps it too
-  // (see kernel-request.mjs "Keep official extension fields").
-  tool_use: new Set(['type', 'id', 'name', 'input', 'caller', 'extension', 'cache_control']),
-  tool_result: new Set(['type', 'tool_use_id', 'content', 'is_error', 'cache_control']),
-  thinking: new Set(['type', 'thinking', 'signature']),
-  redacted_thinking: new Set(['type', 'data']),
-  compaction: new Set(['type', 'content', 'encrypted_content', 'cache_control']),
-  search_result: new Set(['type', 'source', 'title', 'content', 'citations', 'cache_control']),
-  mcp_tool_use: new Set(['type', 'id', 'name', 'server_name', 'input', 'cache_control']),
-  mcp_tool_result: new Set(['type', 'tool_use_id', 'content', 'is_error', 'cache_control']),
-  tool_reference: new Set(['type', 'tool_name', 'cache_control']),
-  tool_addition: new Set(['type', 'tool', 'cache_control']),
-  tool_removal: new Set(['type', 'tool', 'cache_control']),
-})
+// Block allowlists come from `src/config/claude-code-spec.json` (`nested_schemas.block_keys_by_type`),
+// including `tool_use.extension` (minted by issued-tool-replay.mjs and covered by continuation hash).
+const BLOCK_KEYS_BY_TYPE = SPEC_NESTED_KEYS.blockByType
 
 /**
  * Inline tools carried by `tool_addition` / `tool_removal`. Note the reference
  * form keys off `name` here, unlike the top-level `tool_reference` block which
  * uses `tool_name`.
  */
-const INLINE_TOOL_KEYS_BY_TYPE = Object.freeze({
-  tool_reference: new Set(['type', 'name']),
-  tool_definition: new Set(['type', 'definition']),
-})
+const INLINE_TOOL_KEYS_BY_TYPE = SPEC_NESTED_KEYS.inlineToolByType
 
-export const CRAG_PROVIDER_HISTORY_BLOCK_TYPES = Object.freeze(
-  new Set([
-    'server_tool_use',
-    'web_search_tool_result',
-    'web_fetch_tool_result',
-    'code_execution_tool_result',
-    'bash_code_execution_tool_result',
-    'text_editor_code_execution_tool_result',
-    'tool_search_tool_result',
-    'container_upload',
-    'advisor_tool_result',
-  ]),
-)
+export const CRAG_PROVIDER_HISTORY_BLOCK_TYPES = SPEC_PROVIDER_HISTORY_BLOCK_TYPES
 const PROVIDER_HISTORY_BLOCK_TYPES = CRAG_PROVIDER_HISTORY_BLOCK_TYPES
 
-const THINKING_KEYS = new Set(['type', 'budget_tokens', 'display', 'block_binding'])
-const TOOL_CHOICE_KEYS = new Set(['type', 'name', 'disable_parallel_tool_use'])
-const OUTPUT_CONFIG_KEYS = new Set(['effort', 'format', 'task_budget'])
-const CONTEXT_MANAGEMENT_KEYS = new Set(['edits'])
+const THINKING_KEYS = SPEC_NESTED_KEYS.thinking
+const TOOL_CHOICE_KEYS = SPEC_NESTED_KEYS.toolChoice
+const OUTPUT_CONFIG_KEYS = SPEC_NESTED_KEYS.outputConfig
+const CONTEXT_MANAGEMENT_KEYS = SPEC_NESTED_KEYS.contextManagement
 
 function isPlainObject(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value)
@@ -708,12 +596,27 @@ function sanitizeTools(rawTools, capabilities, { toolsNormalized = false } = {})
 }
 
 /**
+ * Operator kill switch: `VM2API_CRAG_STRIP_SAFEGUARDS=1` drops caller
+ * `safeguards` at the CRAG boundary even when the kernel advertises
+ * `request_safeguards`. Some upstream accounts reject the field with
+ * 400 "safeguards: Extra inputs are not permitted"; the field only carries
+ * auto-mode classifier context, so dropping it keeps the turn usable.
+ */
+export function cragStripSafeguardsForced(env = process.env) {
+  const raw = String(env?.VM2API_CRAG_STRIP_SAFEGUARDS ?? '')
+    .trim()
+    .toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes'
+}
+
+/**
  * Capability-gated strict validation & rebuild for Anthropic `safeguards`.
  * When `capabilities` is an array without `request_safeguards`, strips cleanly
  * so older CRAG binaries do not 400 with "unknown field: safeguards".
  */
 export function sanitizeSafeguardsForCrag(safeguards, capabilities) {
   if (safeguards == null) return { value: undefined, stripped: false }
+  if (cragStripSafeguardsForced()) return { value: undefined, stripped: true }
   if (Array.isArray(capabilities)) {
     if (!capabilities.includes('generation_controls_v3')) {
       return { value: safeguards, stripped: false }
@@ -833,18 +736,7 @@ function repairCragCacheBreakpoints(body, capabilities = null, health = null) {
  * }} [options]
  * @returns {{ body: object, strippedFields: string[], strippedSafeguards: boolean }}
  */
-const UNREPRESENTABLE_CRAG_TOP_KEYS = Object.freeze(
-  new Set([
-    'seed',
-    'logprobs',
-    'top_logprobs',
-    'logit_bias',
-    'presence_penalty',
-    'frequency_penalty',
-    'audio',
-    'prediction',
-  ]),
-)
+const UNREPRESENTABLE_CRAG_TOP_KEYS = SPEC_REJECT_UNREPRESENTABLE_TOP_KEYS
 
 /**
  * Fail closed before legacy `DROP_TOP` stripping can silently discard
@@ -860,6 +752,37 @@ export function assertNoUnrepresentableCragFields(body) {
       invalid(key, 'unsupported request field for CRAG kernel')
     }
   }
+}
+
+/**
+ * Strict-passthrough ceiling enforcement against `claude-code-spec.json`:
+ * - Unrepresentable fields (`n > 1`, `seed`, `logprobs`, etc.) still fail closed 400.
+ * - Valid spec keys (core + conditional + CRAG internal) pass through byte-untouched.
+ * - Private internal fields & unknown out-of-spec keys (e.g. post-2.1.321 fields)
+ *   are silently stripped and reported in `strippedOutOfSpecFields` for observability.
+ */
+export function sanitizeStrictPassthroughTopKeys(input, { privateFields = null } = {}) {
+  if (!isPlainObject(input)) invalid('body', 'must be an object')
+  assertNoUnrepresentableCragFields(input)
+  const out = {}
+  const strippedFields = []
+  const strippedOutOfSpecFields = []
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined) continue
+    if (privateFields?.has(key)) {
+      strippedFields.push(key)
+      continue
+    }
+    if (SPEC_ALL_ALLOWED_TOP_KEYS.has(key)) {
+      out[key] = value
+      continue
+    }
+    strippedFields.push(key)
+    if (!CRAG_SILENT_STRIP_TOP_KEYS.has(key)) {
+      strippedOutOfSpecFields.push(key)
+    }
+  }
+  return { body: out, strippedFields, strippedOutOfSpecFields }
 }
 
 function hasSuppliedToolName(tools, messages, name) {
@@ -887,22 +810,24 @@ export function sanitizeCragBodyWhitelist(
     capabilities,
     health = null,
     preserveCanonicalHistory = false,
-    rejectUnknownTopKeys = true,
+    rejectUnknownTopKeys = SPEC_UNKNOWN_TOP_KEY_POLICY === 'reject',
     validateCacheBudget = true,
     toolsNormalized = false,
     safeguardsSanitized = false,
   } = {},
 ) {
   if (!isPlainObject(input)) invalid('body', 'must be an object')
+  assertNoUnrepresentableCragFields(input)
   const materialized = input.cache_control != null ? materializeAutomaticCache(input) : input
   const caps = Array.isArray(capabilities) ? capabilities : null
   const strippedFields = []
+  const strippedOutOfSpecFields = []
   let strippedSafeguards = false
 
   for (const key of Object.keys(materialized)) {
     if (materialized[key] === undefined) continue
     if (CRAG_CORE_ALLOWED_TOP_KEYS.has(key) || CRAG_INTERNAL_ALLOWED_TOP_KEYS.has(key)) continue
-    if (CRAG_CAPABILITY_GATED_TOP_KEYS.has(key)) continue
+    if (CRAG_CAPABILITY_GATED_TOP_KEYS.has(key) || key === 'cache_control') continue
     if (CRAG_SILENT_STRIP_TOP_KEYS.has(key)) {
       strippedFields.push(key)
       continue
@@ -911,6 +836,7 @@ export function sanitizeCragBodyWhitelist(
       invalid(key, 'unsupported request field for CRAG kernel')
     }
     strippedFields.push(key)
+    strippedOutOfSpecFields.push(key)
   }
 
   const out = {}
@@ -1018,11 +944,12 @@ export function sanitizeCragBodyWhitelist(
     }
   }
 
-  if (materialized.thread != null) {
+  for (const key of ['thread', 'thread_id']) {
+    if (materialized[key] == null) continue
     if (caps && !caps.includes('message_threads_beta')) {
-      strippedFields.push('thread')
+      strippedFields.push(key)
     } else {
-      out.thread = materialized.thread
+      out[key] = materialized[key]
     }
   }
 
@@ -1044,7 +971,15 @@ export function sanitizeCragBodyWhitelist(
     }
   }
 
-  for (const key of ['diagnostics', 'fallbacks', 'fallback_credit_token', 'request_tags']) {
+  for (const key of [
+    'diagnostics',
+    'fallbacks',
+    'fallback_credit_token',
+    'request_tags',
+    'mcp_servers',
+    'container',
+    'inference_geo',
+  ]) {
     if (materialized[key] == null) continue
     if (caps && !caps.includes('headless_claude_bridge_v1')) {
       strippedFields.push(key)
@@ -1111,5 +1046,5 @@ export function sanitizeCragBodyWhitelist(
 
   const finalBody = validateCacheBudget ? repairCragCacheBreakpoints(out, caps, health) : out
 
-  return { body: finalBody, strippedFields, strippedSafeguards }
+  return { body: finalBody, strippedFields, strippedOutOfSpecFields, strippedSafeguards }
 }

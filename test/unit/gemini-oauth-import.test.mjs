@@ -417,4 +417,24 @@ test('normalizeGeminiOAuthImport supports schema_version 2 export, relaxed types
       is_gcp_tos: false,
     },
   )
+
+  // Real optional account identity metadata (principal_email, oauth_client_id, tos_accepted, firebase_id_token)
+  assert.deepEqual(
+    normalizeGeminiOAuthImport({
+      refresh_token: '1//06IdentityMeta_xyz123',
+      principal_email: 'real@example.test',
+      oauth_client_id: '99999-abc.apps.googleusercontent.com',
+      tos_accepted: true,
+      is_gcp_tos: true,
+      firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload_segment.sig_segment',
+    }),
+    {
+      refresh_token: '1//06IdentityMeta_xyz123',
+      principal_email: 'real@example.test',
+      oauth_client_id: '99999-abc.apps.googleusercontent.com',
+      tos_accepted: true,
+      is_gcp_tos: true,
+      firebase_id_token: 'eyJhbGciOiJSUzI1NiJ9.payload_segment.sig_segment',
+    },
+  )
 })

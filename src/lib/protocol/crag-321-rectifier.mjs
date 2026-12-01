@@ -18,7 +18,14 @@
 import { repairCacheBreakpoints } from './cache-ttl.mjs'
 import { isEmptyEffortValue } from './log-fields.mjs'
 import { CONTINUE_USER_TEXT, ensureOutputConfigSchema } from './request-rectifier.mjs'
-import { anthropicContentIsEmpty, messageHasTurnControls, stripIllegalContentFields } from './sanitize.mjs'
+import {
+  anthropicContentIsEmpty,
+  ensureCompactionContextManagement,
+  hasCompactionStrategyEdit,
+  messageHasTurnControls,
+  messagesContainCompactionBlock,
+  stripIllegalContentFields,
+} from './sanitize.mjs'
 
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 const POSITIVE_INT_STR = /^\s*[1-9]\d*\s*$/
@@ -177,7 +184,7 @@ function objectSchemaNeedsFill(node, depth = 0) {
   return false
 }
 
-function needsStructuralRectification(body, { strictPassthrough = false } = {}) {
+function needsStructuralRectification(body, { strictPassthrough = false, countTokens = false } = {}) {
   if (!isPlainObject(body)) return false
   if (thinkingNeedsFix(body.thinking)) return true
   if (body.output_config !== undefined) {
@@ -186,6 +193,13 @@ function needsStructuralRectification(body, { strictPassthrough = false } = {}) 
   }
   if (Array.isArray(body.system) && body.system.some((block) => blockHasAnnotations(block))) return true
   if (!Array.isArray(body.messages) || body.messages.length === 0) return false
+  if (
+    !countTokens &&
+    messagesContainCompactionBlock(body.messages) &&
+    !hasCompactionStrategyEdit(body.context_management)
+  ) {
+    return true
+  }
 
   const rejectsPerMessageEffort = modelRejectsPerMessageEffort(body.model, { strictPassthrough })
   let sawFirstNonDirective = false
@@ -216,6 +230,17 @@ function needsStructuralRectification(body, { strictPassthrough = false } = {}) 
       const prev = body.messages[i - 1]
       if (prev?.role !== 'user' && !isAssistantEndingInServerToolResult(prev)) return true
       if (!sawFirstNonDirective) return true
+      // Anthropic also requires non-directive role: "system" to immediately precede
+      // an `assistant` message or end the array (directive-only system turns with
+      // content: [] + output_config are accepted at any position).
+      let nextNonDirective = null
+      for (let j = i + 1; j < body.messages.length; j++) {
+        if (!isDirectiveOnlySystemMessage(body.messages[j])) {
+          nextNonDirective = body.messages[j]
+          break
+        }
+      }
+      if (nextNonDirective && nextNonDirective.role !== 'assistant') return true
       continue
     }
 
@@ -312,6 +337,52 @@ function canAnchorNonDirectiveSystem(anchor) {
 
 function makeContinueUserTurn() {
   return { role: 'user', content: [{ type: 'text', text: CONTINUE_USER_TEXT }] }
+}
+
+function normalizeFoldableSystemTextBlock(block) {
+  if (typeof block === 'string') return block.trim() ? { type: 'text', text: block } : null
+  if (!isPlainObject(block) || typeof block.text !== 'string' || !block.text.trim()) return null
+  return block.type === 'text' ? block : { ...block, type: 'text' }
+}
+
+function insertTextBlocksIntoUserContent(content, textBlocks) {
+  if (!textBlocks.length) return content
+  const blocks = asContentBlocks(content)
+  let insertAt = 0
+  while (insertAt < blocks.length && isPlainObject(blocks[insertAt]) && blocks[insertAt].type === 'tool_result') {
+    insertAt += 1
+  }
+  return [...blocks.slice(0, insertAt), ...textBlocks, ...blocks.slice(insertAt)]
+}
+
+function partitionSystemBeforeUser(sysMsg, { rejectsPerMessageEffort = false } = {}) {
+  const blocks = asContentBlocks(sysMsg.content)
+  const foldableTextBlocks = []
+  const deferredBlocks = []
+  for (const block of blocks) {
+    if (sysMsg.clear_at == null && isLiftableSystemTextBlock(block)) {
+      const normalized = normalizeFoldableSystemTextBlock(block)
+      if (normalized) foldableTextBlocks.push(normalized)
+      continue
+    }
+    deferredBlocks.push(block)
+  }
+
+  let deferredMsg = null
+  let remainingDirective = null
+  if (deferredBlocks.length > 0) {
+    deferredMsg = { ...sysMsg, role: 'system', content: deferredBlocks }
+  } else if (hasNonEmptyOutputConfig(sysMsg.output_config)) {
+    let cfg = sysMsg.output_config
+    if (rejectsPerMessageEffort && Object.hasOwn(cfg, 'effort')) {
+      const { effort: _dropped, ...rest } = cfg
+      cfg = Object.keys(rest).length ? rest : null
+    }
+    if (cfg) {
+      remainingDirective = { role: 'system', content: [], output_config: cfg }
+    }
+  }
+  return { foldableTextBlocks, deferredMsg, remainingDirective }
 }
 
 /**
@@ -515,6 +586,9 @@ export function rectifyCrag321Request(
 
   // 4B. Place mid-conversation & trailing non-directive role:"system" legally:
   //     - immediately after `user` or `assistant` ending in server tool result;
+  //     - ONLY preceding `assistant` or ending `messages[]` (when followed by
+  //       `user`, fold plain text into the adjacent `user` turn and defer
+  //       protocol/clear_at blocks after the resulting `user` turn);
   //     - after a plain `assistant`, defer past the next `user` turn (or insert
   //       a synthetic `user("continue")` turn if trailing / followed by assistant);
   //     - merge consecutive non-directive `role:"system"` turns into one.
@@ -542,6 +616,52 @@ export function rectifyCrag321Request(
       continue
     }
     if (msg.role === 'user') {
+      const anchor = lastNonDirectiveAnchor(finalMessages)
+      if (anchor && anchor.role === 'system' && !isDirectiveOnlySystemMessage(anchor)) {
+        const trailingDirectives = []
+        while (finalMessages.length > 0 && isDirectiveOnlySystemMessage(finalMessages[finalMessages.length - 1])) {
+          trailingDirectives.unshift(finalMessages.pop())
+        }
+        const sysMsg = finalMessages.pop()
+        const { foldableTextBlocks, deferredMsg, remainingDirective } = partitionSystemBeforeUser(sysMsg, {
+          rejectsPerMessageEffort,
+        })
+        if (remainingDirective) trailingDirectives.unshift(remainingDirective)
+        if (deferredMsg) pendingAfterNextUser.unshift(deferredMsg)
+
+        const prevTurn = finalMessages[finalMessages.length - 1]
+        if (
+          prevTurn?.role === 'user' &&
+          trailingDirectives.length === 0 &&
+          !messageHasTurnControls(prevTurn) &&
+          !messageHasTurnControls(msg)
+        ) {
+          finalMessages[finalMessages.length - 1] = {
+            ...prevTurn,
+            role: 'user',
+            content: [...asContentBlocks(prevTurn.content), ...foldableTextBlocks, ...asContentBlocks(msg.content)],
+          }
+        } else if (prevTurn?.role === 'user') {
+          if (foldableTextBlocks.length > 0) {
+            finalMessages[finalMessages.length - 1] = {
+              ...prevTurn,
+              role: 'user',
+              content: [...asContentBlocks(prevTurn.content), ...foldableTextBlocks],
+            }
+          }
+          for (const directive of trailingDirectives) finalMessages.push(directive)
+          finalMessages.push(msg)
+        } else {
+          for (const directive of trailingDirectives) finalMessages.push(directive)
+          const nextUser =
+            foldableTextBlocks.length > 0
+              ? { ...msg, role: 'user', content: insertTextBlocksIntoUserContent(msg.content, foldableTextBlocks) }
+              : msg
+          finalMessages.push(nextUser)
+        }
+        if (pendingAfterNextUser.length > 0) flushPending()
+        continue
+      }
       finalMessages.push(msg)
       if (pendingAfterNextUser.length > 0) flushPending()
       continue
@@ -560,6 +680,11 @@ export function rectifyCrag321Request(
   }
 
   out.messages = finalMessages
+
+  // 4C. Ensure `compaction` blocks always carry a matching `compact_*` strategy.
+  if (!countTokens) {
+    out = ensureCompactionContextManagement(out)
+  }
 
   // 5. Final cache_control structural & TTL-order check after any reordering.
   return repairCacheBreakpoints(out, {

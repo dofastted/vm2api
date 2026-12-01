@@ -281,6 +281,7 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
     msg = _sanitize_error_message(raw_msg)
     reason = None
     validation_url = None
+    appeal_url = None
     details = err_obj.get("details") if isinstance(err_obj.get("details"), list) else []
     for item in details:
         if not isinstance(item, dict):
@@ -288,17 +289,28 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
         if not reason and isinstance(item.get("reason"), str) and item.get("reason").strip():
             reason = item["reason"].strip().upper()
         meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        for key in ("validation_url", "validationUrl", "verification_url", "verificationUrl", "url"):
-            candidate = safe_google_validation_url(meta.get(key))
-            if candidate and not validation_url:
-                validation_url = candidate
-        if not validation_url and isinstance(item.get("links"), list):
+        for key in ("validation_url", "validationUrl", "verification_url", "verificationUrl", "appeal_url", "appealUrl", "url"):
+            val = meta.get(key)
+            if not validation_url:
+                candidate = safe_google_validation_url(val)
+                if candidate:
+                    validation_url = candidate
+            if not appeal_url:
+                candidate = safe_google_appeal_url(val)
+                if candidate:
+                    appeal_url = candidate
+        if isinstance(item.get("links"), list):
             for link in item["links"]:
                 if isinstance(link, dict):
-                    candidate = safe_google_validation_url(link.get("url"))
-                    if candidate:
-                        validation_url = candidate
-                        break
+                    link_url = link.get("url")
+                    if not validation_url:
+                        candidate = safe_google_validation_url(link_url)
+                        if candidate:
+                            validation_url = candidate
+                    if not appeal_url:
+                        candidate = safe_google_appeal_url(link_url)
+                        if candidate:
+                            appeal_url = candidate
 
     eligibility = None
     if status == 0:
@@ -314,18 +326,32 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "http_status": 401,
         }
     if status == 403:
-        if reason == "VALIDATION_REQUIRED" or validation_url:
+        is_tos = reason == "TOS_VIOLATION" or (
+            isinstance(msg, str) and bool(_TOS_DISABLED_TEXT_RE.search(msg))
+        )
+        is_suspended = reason == "ACCOUNT_SUSPENDED" or (
+            isinstance(msg, str) and bool(_ACCOUNT_SUSPENDED_TEXT_RE.search(msg))
+        )
+        upstream_reason = reason
+        if is_tos:
+            eligibility = "ineligible"
+            code = "gemini_account_ineligible"
+            upstream_reason = upstream_reason or "TOS_VIOLATION"
+            fallback_msg = "Google 因违反服务条款已停用该账号 (403 TOS_VIOLATION)"
+        elif is_suspended:
+            eligibility = "ineligible"
+            code = "gemini_account_suspended"
+            upstream_reason = upstream_reason or "ACCOUNT_SUSPENDED"
+            fallback_msg = "Google 已停用或封禁该账号的 Antigravity 服务 (403)"
+        elif reason == "VALIDATION_REQUIRED" or validation_url:
             eligibility = "verification_required"
             code = "gemini_account_verification_required"
+            upstream_reason = upstream_reason or "VALIDATION_REQUIRED"
             fallback_msg = "Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)"
         elif reason == "UNSUPPORTED_REGION":
             eligibility = "location_unsupported"
             code = "gemini_location_unsupported"
             fallback_msg = "当前账号或代理出口地区不受支持 (403 UNSUPPORTED_REGION)"
-        elif reason == "TOS_VIOLATION":
-            eligibility = "ineligible"
-            code = "gemini_account_ineligible"
-            fallback_msg = "Google 因违反服务条款已停用该账号 (403 TOS_VIOLATION)"
         elif reason == "UNSUPPORTED_CLIENT":
             eligibility = "client_unsupported"
             code = "gemini_client_unsupported"
@@ -344,8 +370,12 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "http_status": 403,
             "eligibility": eligibility,
         }
+        if upstream_reason:
+            out["upstream_reason"] = upstream_reason
         if validation_url:
             out["validation_url"] = validation_url
+        if appeal_url:
+            out["appeal_url"] = appeal_url
         return out
     if status == 429:
         return {
@@ -476,14 +506,14 @@ def refresh_oauth_token(
         if entry[1] in seen_ids:
             continue
         seen_ids.add(entry[1])
-        clients.append(entry)
+        clients.append((name, *entry))
     if not clients:
         return {"state": "error", "error": "oauth_client_not_configured"}
 
     last_error = None
     last_message = None
     last_status = 0
-    for idx, (token_url, client_id, client_secret, resolved_method) in enumerate(clients):
+    for idx, (client_key_name, token_url, client_id, client_secret, resolved_method) in enumerate(clients):
         form = {
             "client_id": client_id,
             "grant_type": "refresh_token",
@@ -524,7 +554,11 @@ def refresh_oauth_token(
                     "expiry": expiry_iso,
                 },
                 "auth_method": resolved_method,
+                "oauth_client_id": client_id,
+                "oauth_client_key": client_key_name,
             }
+            if isinstance(is_gcp_tos, bool):
+                token_doc["is_gcp_tos"] = is_gcp_tos
             if provider:
                 token_doc["wif_provider"] = provider
                 token_doc["saved_wif_provider"] = provider
@@ -562,8 +596,17 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
     auth_method = oauth_token.get("auth_method")
     wif_provider = oauth_token.get("wif_provider")
     oauth_client_key = oauth_token.get("oauth_client_key")
+    oauth_client_id_hint = text(oauth_token.get("oauth_client_id"), 256)
     is_gcp_tos = oauth_token.get("is_gcp_tos") if isinstance(oauth_token.get("is_gcp_tos"), bool) else None
+    tos_accepted_hint = oauth_token.get("tos_accepted") if isinstance(oauth_token.get("tos_accepted"), bool) else None
+    firebase_id_token = (
+        oauth_token.get("firebase_id_token").strip()
+        if isinstance(oauth_token.get("firebase_id_token"), str)
+        and oauth_token.get("firebase_id_token").strip()
+        else None
+    )
     project_hint = text(oauth_token.get("project_id"))
+    email_hint = text(oauth_token.get("principal_email") or oauth_token.get("email"), 254)
     refreshed = refresh_oauth_token(
         proxy_url,
         refresh_token,
@@ -575,14 +618,29 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         token_doc = refreshed["token_doc"]
+        if oauth_client_id_hint and not token_doc.get("oauth_client_id"):
+            token_doc["oauth_client_id"] = oauth_client_id_hint
+        if isinstance(is_gcp_tos, bool) and "is_gcp_tos" not in token_doc:
+            token_doc["is_gcp_tos"] = is_gcp_tos
+        if isinstance(tos_accepted_hint, bool):
+            token_doc["tos_accepted"] = tos_accepted_hint
+        if firebase_id_token:
+            # Persisted only to 0600 local token_doc; never returned in API views or logs.
+            token_doc["firebase_id_token"] = firebase_id_token
         probe_doc = dict(token_doc)
         if project_hint and not probe_doc.get("project_id"):
             probe_doc["project_id"] = project_hint
+        if email_hint and not probe_doc.get("principal_email"):
+            probe_doc["principal_email"] = email_hint
         account = probe_oauth_token(proxy_url, probe_doc, imported=False)
         if account.get("state") in ("ok", "partial"):
-            email = account.get("email")
-            if token_doc.get("auth_method") == "gcp" and isinstance(email, str) and email:
-                token_doc["id_token_email"] = email
+            email = account.get("principal_email") or account.get("email") or email_hint
+            if isinstance(email, str) and email:
+                token_doc["principal_email"] = email
+                if token_doc.get("auth_method") == "gcp":
+                    token_doc["id_token_email"] = email
+            if isinstance(account.get("tos_accepted"), bool):
+                token_doc["tos_accepted"] = account["tos_accepted"]
             return {"account": account, "token_doc": token_doc}
         return {"account": account}
 
@@ -619,6 +677,18 @@ def tier(value):
     return text(value)
 
 
+_TIER_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def tier_id(value):
+    # Google gives every Ultra plan the same display name ("Google AI Ultra"); only the id
+    # (g1-ultra-tier vs g1-ultra-lite-tier) tells the plans apart.
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("id")
+    return raw if isinstance(raw, str) and _TIER_ID_RE.fullmatch(raw) else None
+
+
 def project_id_of(value):
     if isinstance(value, dict):
         return text(value.get("id")) or text(value.get("projectId"))
@@ -632,7 +702,16 @@ _ONBOARD_BLOCKING_REASONS = frozenset(
     {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION"}
 )
 _GOOGLE_VALIDATION_URL = re.compile(
-    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+)
+_GOOGLE_APPEAL_URL = re.compile(
+    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+)
+_TOS_DISABLED_TEXT_RE = re.compile(
+    r"terms of service|service has been disabled in this account", re.IGNORECASE
+)
+_ACCOUNT_SUSPENDED_TEXT_RE = re.compile(
+    r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE
 )
 
 
@@ -640,7 +719,20 @@ def safe_google_validation_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
     candidate = value.strip()
+    if "#" in candidate:
+        return None
     if _GOOGLE_VALIDATION_URL.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def safe_google_appeal_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    candidate = value.strip()
+    if "#" in candidate:
+        return None
+    if _GOOGLE_APPEAL_URL.fullmatch(candidate):
         return candidate
     return None
 
@@ -886,7 +978,16 @@ def _merge_refreshed_token_doc(existing_token, refreshed_doc):
     merged["token"] = dict(refreshed_doc["token"])
     if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
         merged["auth_method"] = refreshed_doc["auth_method"]
-    for extra_key in ("wif_provider", "saved_wif_provider"):
+    for extra_key in (
+        "wif_provider",
+        "saved_wif_provider",
+        "oauth_client_id",
+        "oauth_client_key",
+        "is_gcp_tos",
+        "tos_accepted",
+        "principal_email",
+        "id_token_email",
+    ):
         if extra_key in refreshed_doc:
             merged[extra_key] = refreshed_doc[extra_key]
     return merged
@@ -1230,9 +1331,46 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
     # Keep the link even when paid/current-tier metadata correctly suppresses
     # alternative-tier eligibility failures. A URL alone never blocks scheduling.
     validation_url = validation_url or verification_url(assist_data)
+    principal_email = (
+        text(user_data.get("email"), 254)
+        or text(token.get("principal_email"), 254)
+        or text(token.get("id_token_email"), 254)
+    )
+    oauth_client_id = (
+        text(token.get("oauth_client_id"), 256)
+        or text(token.get("client_id"), 256)
+        or text(credential.get("client_id"), 256)
+    )
+    ineligible_list = assist_data.get("ineligibleTiers") if isinstance(assist_data, dict) else None
+    has_tos_violation = isinstance(ineligible_list, list) and any(
+        isinstance(entry, dict) and entry.get("reasonCode") == "TOS_VIOLATION"
+        for entry in ineligible_list
+    )
+    if has_tos_violation:
+        tos_accepted = False
+    elif assist_status == 200 and (
+        assist_data.get("paidTier") or assist_data.get("currentTier") or onboard_project
+    ):
+        tos_accepted = True
+    elif isinstance(token.get("tos_accepted"), bool):
+        tos_accepted = token["tos_accepted"]
+    else:
+        tos_accepted = None
+    if isinstance(token.get("is_gcp_tos"), bool):
+        is_gcp_tos_val = token["is_gcp_tos"]
+    elif token.get("auth_method") == "gcp":
+        is_gcp_tos_val = True
+    else:
+        is_gcp_tos_val = None
+    has_firebase_id_token = bool(
+        (isinstance(token.get("firebase_id_token"), str) and token["firebase_id_token"].strip())
+        or (
+            isinstance(credential.get("firebase_id_token"), str)
+            and credential["firebase_id_token"].strip()
+        )
+    )
     account = {
-        "email": text(user_data.get("email"), 254)
-        or text(token.get("id_token_email"), 254),
+        "email": principal_email,
         "project_id": project,
         "region": text(token.get("region")),
         "plan": tier(assist_data.get("paidTier"))
@@ -1241,6 +1379,19 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
         or text(token.get("user_tier")),
         "expires_at": text(expiry),
     }
+    plan_id = tier_id(assist_data.get("paidTier")) or tier_id(assist_data.get("currentTier"))
+    if plan_id:
+        account["plan_id"] = plan_id
+    if principal_email:
+        account["principal_email"] = principal_email
+    if oauth_client_id:
+        account["oauth_client_id"] = oauth_client_id
+    if isinstance(tos_accepted, bool):
+        account["tos_accepted"] = tos_accepted
+    if isinstance(is_gcp_tos_val, bool):
+        account["is_gcp_tos"] = is_gcp_tos_val
+    if has_firebase_id_token:
+        account["has_firebase_id_token"] = True
     if eligibility:
         account["eligibility"] = eligibility
     if validation_url:
@@ -1322,8 +1473,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
             account["http_status"] = err_info["http_status"]
             if err_info.get("eligibility") and not account.get("eligibility"):
                 account["eligibility"] = err_info["eligibility"]
+            if err_info.get("upstream_reason") and not account.get("upstream_reason"):
+                account["upstream_reason"] = err_info["upstream_reason"]
             if err_info.get("validation_url") and not account.get("validation_url"):
                 account["validation_url"] = err_info["validation_url"]
+            if err_info.get("appeal_url") and not account.get("appeal_url"):
+                account["appeal_url"] = err_info["appeal_url"]
     return checked(state, **account)
 
 

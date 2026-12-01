@@ -908,7 +908,15 @@ export function createPanelHandler(ctx) {
     geminiMockStore,
     ...(typeof ctx.callGeminiHost === 'function' ? { callHost: ctx.callGeminiHost } : {}),
     billingReady: Boolean(ctx.requestLog),
+    projectRoot: ctx.cfg?.paths?.project || undefined,
     publicBaseUrl: ctx.cfg?.base_url || null,
+    testChatLoopback: () =>
+      ctx.cfg?.api_key
+        ? {
+            baseUrl: resolveSelfLoopbackBaseUrl(ctx.cfg),
+            apiKey: ctx.cfg.api_key,
+          }
+        : null,
   })
   // A checkout can change under a live Node process; report its boot version.
   const runningVersion = readLocalVersion(ctx.cfg?.paths?.project)

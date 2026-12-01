@@ -27,6 +27,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from gemini_agy_patch import (
     AGY_PATCHED_SHA256 as AGY_OFFICIAL_PATCHED_BINARY_SHA256,
     AGY_UNPATCHED_SHA256 as AGY_OFFICIAL_BINARY_SHA256,
+    inspect_agy_patch,
     patch_agy as apply_agy_eligibility_patch,
 )
 
@@ -51,6 +52,13 @@ REMOTE_MEMBER_ASSETS = (
     "craggemini.payload.enc",
     "libagy_bridge.so",
 )
+AGY_MANIFEST_URL = (
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/"
+    "manifests/linux_amd64.json"
+)
+AGY_VERSION_PATTERN = re.compile(r"\A\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?\Z")
+AGY_ARCHIVE_PREFIX = "/antigravity-public/antigravity-cli/"
+# Legacy 1.5.9 constants retained only for backward-compatible imports/tests.
 AGY_URL = (
     "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
     "1.5.9-4515810895593472/linux-x64/cli_linux_x64.tar.gz"
@@ -65,6 +73,7 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset(
         "release-assets.githubusercontent.com",
         "objects.githubusercontent.com",
         "storage.googleapis.com",
+        "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
     }
 )
 CHUNK_SIZE = 1024 * 1024
@@ -231,15 +240,136 @@ def accepted_agy_binary_sha256s():
     return (AGY_BINARY_SHA256,)
 
 
+def _is_elf_file(path):
+    try:
+        with Path(path).open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def detect_agy_version(agy_path):
+    agy_path = Path(agy_path)
+    if not agy_path.is_file() or not os.access(agy_path, os.X_OK) or not _is_elf_file(agy_path):
+        return None
+    try:
+        res = subprocess.run(
+            [str(agy_path), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    lines = (res.stdout or "").strip().splitlines()
+    cand = lines[0].strip() if lines else ""
+    return cand if AGY_VERSION_PATTERN.fullmatch(cand) else None
+
+
+def resolve_latest_agy_manifest(opener, manifest_url=AGY_MANIFEST_URL):
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        try:
+            request = Request(manifest_url, headers={"User-Agent": "vm2api-gemini-payload"})
+            with opener.open(request, timeout=30) as response:
+                if response.status != 200:
+                    if (
+                        response.status in RETRYABLE_HTTP_STATUSES
+                        and attempt + 1 < DOWNLOAD_ATTEMPTS
+                    ):
+                        raise http.client.HTTPException(
+                            f"retryable HTTP status {response.status}"
+                        )
+                    raise RuntimeError(f"unexpected HTTP status {response.status}")
+                raw = response.read(MAX_MANIFEST_SIZE + 1)
+                if not raw or len(raw) > MAX_MANIFEST_SIZE:
+                    raise ValueError("invalid agy manifest size")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("agy manifest must be a JSON object")
+            version = data.get("version")
+            url = data.get("url")
+            sha512 = data.get("sha512")
+            if not isinstance(version, str) or not AGY_VERSION_PATTERN.fullmatch(version):
+                raise ValueError(f"invalid agy manifest version: {version!r}")
+            if not isinstance(sha512, str) or not re.fullmatch(r"[a-f0-9]{128}", sha512):
+                raise ValueError("invalid agy manifest sha512")
+            parsed = urlsplit(url) if isinstance(url, str) else None
+            if (
+                parsed is None
+                or parsed.scheme != "https"
+                or parsed.hostname != "storage.googleapis.com"
+                or parsed.username
+                or parsed.password
+                or parsed.port is not None
+                or parsed.query
+                or parsed.fragment
+                or not parsed.path.startswith(AGY_ARCHIVE_PREFIX)
+                or not parsed.path.endswith("/cli_linux_x64.tar.gz")
+                or ".." in parsed.path.split("/")
+            ):
+                raise ValueError(f"untrusted agy archive URL: {url!r}")
+            return {"version": version, "url": url, "sha512": sha512}
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as error:
+            if attempt + 1 < DOWNLOAD_ATTEMPTS and _is_retryable_download_error(error):
+                print(
+                    f"Retrying agy manifest lookup ({attempt + 2}/{DOWNLOAD_ATTEMPTS}): {error}",
+                    flush=True,
+                )
+                _retry_sleep(attempt)
+                continue
+            raise RuntimeError(f"resolve latest agy manifest from {manifest_url}: {error}") from error
+
+
+def download_agy_archive(opener, manifest, dest):
+    url = manifest["url"]
+    expected_sha512 = manifest["sha512"]
+    print(f"Fetching official agy {manifest['version']}: {dest.name}", flush=True)
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        digest = hashlib.sha512()
+        total = 0
+        try:
+            request = Request(url, headers={"User-Agent": "vm2api-gemini-payload"})
+            with opener.open(request, timeout=60) as response, dest.open("xb") as output:
+                if response.status != 200:
+                    if (
+                        response.status in RETRYABLE_HTTP_STATUSES
+                        and attempt + 1 < DOWNLOAD_ATTEMPTS
+                    ):
+                        raise http.client.HTTPException(
+                            f"retryable HTTP status {response.status}"
+                        )
+                    raise RuntimeError(f"unexpected HTTP status {response.status}")
+                while chunk := response.read(CHUNK_SIZE):
+                    total += len(chunk)
+                    if total > MAX_MEMBER_SIZE:
+                        raise ValueError(f"download exceeds {MAX_MEMBER_SIZE}-byte limit")
+                    digest.update(chunk)
+                    output.write(chunk)
+            if total == 0:
+                raise ValueError("empty download")
+            if digest.hexdigest() != expected_sha512:
+                raise ValueError("SHA-512 does not match official agy manifest")
+            return
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError) as error:
+            dest.unlink(missing_ok=True)
+            if attempt + 1 < DOWNLOAD_ATTEMPTS and _is_retryable_download_error(error):
+                print(
+                    f"Retrying agy archive download ({attempt + 2}/{DOWNLOAD_ATTEMPTS}): {error}",
+                    flush=True,
+                )
+                _retry_sleep(attempt)
+                continue
+            raise RuntimeError(f"download agy {manifest['version']} from {url}: {error}") from error
+
+
 def ensure_agy_patched(agy_path):
-    if AGY_BINARY_SHA256 != AGY_OFFICIAL_BINARY_SHA256:
+    agy_path = Path(agy_path)
+    if not _is_elf_file(agy_path):
         return {"changed": False, "state": "skipped"}
-    result = apply_agy_eligibility_patch(
-        agy_path,
-        create_backup=False,
-        expected_unpatched_sha256=AGY_BINARY_SHA256,
-        expected_patched_sha256=AGY_PATCHED_BINARY_SHA256,
-    )
+    result = apply_agy_eligibility_patch(agy_path, create_backup=False)
     verb = "Applied" if result["changed"] else "Verified"
     print(
         f"{verb} Antigravity CLI eligibility patch: {agy_path.name} @ 0x{result['offset']:x}",
@@ -248,14 +378,13 @@ def ensure_agy_patched(agy_path):
     return result
 
 
-def reuse_verified_agy(source_path, dest):
+def reuse_verified_agy(source_path, dest, *, expected_version=None):
     if source_path is None:
         return False
     try:
         fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return False
-    digest = hashlib.sha256()
     total = 0
     try:
         info = os.fstat(fd)
@@ -266,22 +395,65 @@ def reuse_verified_agy(source_path, dest):
             or not 0 < info.st_size <= MAX_MEMBER_SIZE
         ):
             return False
+        if expected_version is not None:
+            actual_ver = detect_agy_version(source_path)
+            if actual_ver != expected_version:
+                return False
         with os.fdopen(fd, "rb", closefd=False) as source, dest.open("xb") as output:
             while chunk := source.read(CHUNK_SIZE):
                 total += len(chunk)
                 if total > MAX_MEMBER_SIZE:
                     raise ValueError("agy exceeds size limit")
-                digest.update(chunk)
                 output.write(chunk)
-        if digest.hexdigest() not in accepted_agy_binary_sha256s():
-            dest.unlink(missing_ok=True)
-            return False
-        return True
+        return total > 0
     except (OSError, ValueError):
         dest.unlink(missing_ok=True)
         return False
     finally:
         os.close(fd)
+
+
+def fetch_latest_agy(active_opener, stage_agy):
+    manifest = resolve_latest_agy_manifest(active_opener)
+    archive = stage_agy.parent / "cli_linux_x64.tar.gz"
+    download_agy_archive(active_opener, manifest, archive)
+    extract_agy(archive, stage_agy)
+    # Cached members must satisfy check_cached's private-file policy on reuse.
+    # The payload installer assigns the final executable's public 0755 mode.
+    os.chmod(stage_agy, 0o700)
+    return manifest["version"]
+
+
+def upgrade_agy_in_place(dest_agy, *, opener=None, patch_agy=ensure_agy_patched):
+    dest_agy = Path(dest_agy)
+    if not dest_agy.is_absolute() or not dest_agy.name or ".." in dest_agy.parts:
+        raise ValueError("--dest must be an absolute file path for --agy-only")
+    active_opener = opener if opener is not None else build_opener(HttpsRedirects())
+    manifest = resolve_latest_agy_manifest(active_opener)
+    target_version = manifest["version"]
+    if dest_agy.is_file():
+        current_ver = detect_agy_version(dest_agy)
+        patch_state = inspect_agy_patch(dest_agy).get("state")
+        if current_ver == target_version and patch_state == "patched":
+            print(f"Antigravity CLI already at latest {target_version} (patched)", flush=True)
+            return target_version, False
+    with tempfile.TemporaryDirectory(prefix=".agy-upgrade-", dir=dest_agy.parent) as staging:
+        stage = Path(staging)
+        staged_agy = stage / "agy"
+        archive = stage / "cli_linux_x64.tar.gz"
+        download_agy_archive(active_opener, manifest, archive)
+        extract_agy(archive, staged_agy)
+        os.chmod(staged_agy, 0o755)
+        patch_agy(staged_agy)
+        installed_ver = detect_agy_version(staged_agy)
+        if installed_ver is not None and installed_ver != target_version:
+            raise RuntimeError(
+                f"extracted agy version {installed_ver!r} does not match manifest {target_version!r}"
+            )
+        os.chmod(staged_agy, 0o755)
+        os.replace(staged_agy, dest_agy)
+    print(f"Upgraded Antigravity CLI to {target_version}: {dest_agy}", flush=True)
+    return target_version, True
 
 
 def extract_agy(archive, output):
@@ -401,9 +573,7 @@ def prepare(
                     **assets[name],
                 )
             if not reuse_verified_agy(reuse_agy, stage / "agy"):
-                archive = stage / "cli_linux_x64.tar.gz"
-                download(active_opener, AGY_URL, archive, AGY_SIZE, AGY_SHA256)
-                extract_agy(archive, stage / "agy")
+                fetch_latest_agy(active_opener, stage / "agy")
             patch_agy(stage / "agy")
             verify(stage, version)
             stage.rename(dest)
@@ -461,7 +631,13 @@ def prepare_remote_tag(
                 or manifest.get("software_version") != version
                 or not isinstance(sha_map, dict)
                 or sha_map.get("crag-license-public.pem") != pubkey_pin["sha256"]
-                or sha_map.get("agy") not in accepted_agy_binary_sha256s()
+                or (
+                    "agy" in sha_map
+                    and not (
+                        isinstance(sha_map.get("agy"), str)
+                        and re.fullmatch(r"[a-f0-9]{64}", sha_map["agy"])
+                    )
+                )
                 or not all(
                     isinstance(sha_map.get(name), str)
                     and re.fullmatch(r"[a-f0-9]{64}", sha_map[name])
@@ -478,9 +654,7 @@ def prepare_remote_tag(
                     expected_sha256=sha_map[name],
                 )
             if not reuse_verified_agy(reuse_agy, stage / "agy"):
-                archive = stage / "cli_linux_x64.tar.gz"
-                download(active_opener, AGY_URL, archive, AGY_SIZE, AGY_SHA256)
-                extract_agy(archive, stage / "agy")
+                fetch_latest_agy(active_opener, stage / "agy")
             patch_agy(stage / "agy")
             verify(stage, version)
             stage.rename(dest)
@@ -491,15 +665,22 @@ def prepare_remote_tag(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--dest", type=Path, required=True)
     parser.add_argument("--tag", type=str, default=None)
     parser.add_argument("--reuse-agy", type=Path, default=None)
+    parser.add_argument("--agy-only", action="store_true")
     args = parser.parse_args()
     try:
         if sys.platform != "linux" or platform.machine() not in ("x86_64", "amd64"):
             raise RuntimeError("default Gemini payload requires Linux amd64")
         os.umask(0o077)
+        if args.agy_only:
+            version, _ = upgrade_agy_in_place(args.dest)
+            print(f"Verified Antigravity CLI {version}: {args.dest}")
+            return 0
+        if args.manifest is None:
+            raise ValueError("--manifest is required unless --agy-only is specified")
         pins = read_pins(args.manifest)
         if args.tag and args.tag != pins["tag"]:
             version = prepare_remote_tag(

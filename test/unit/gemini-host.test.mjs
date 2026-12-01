@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
 import { AGY_SHA256, installGeminiPayload, readSignedGeminiManifest } from '../../src/lib/gemini/payload.mjs'
@@ -136,11 +139,15 @@ test('the native transport uses the internal Unix socket and returns Gemini SSE 
   assert.deepEqual(received, [['POST', '/internal/v1/messages', internalToken, prepareGeminiNativeTurn(turn)]])
 })
 
+const testComputersDir = mkdtempSync(path.join(os.tmpdir(), 'gemini-host-computers-'))
+after(() => rmSync(testComputersDir, { recursive: true, force: true }))
+
 function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl, extra = {}) {
   const response = { setHeader() {} }
   const panel = createGeminiPanelHandler({
     json: (_response, status, body) => ({ status, body }),
     readBody: async (req) => req.body,
+    computersDir: testComputersDir,
     proxyPool: () => ({
       snapshot: ({ ownerUserId }) => {
         assert.equal(ownerUserId, null)
@@ -408,7 +415,26 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   const create = { name: 'Fixture', proxy_id: record.proxy_id }
   const run = setup((operation, payload) => {
     assert.equal(operation, 'create')
-    assert.deepEqual(payload, { ...create, proxy_url: 'socks5h://fixture:private@192.0.2.11:1080' })
+    if (payload.computer_profile) {
+      assert.equal(payload.name, create.name)
+      assert.equal(payload.proxy_id, create.proxy_id)
+      assert.equal(payload.proxy_url, 'socks5h://fixture:private@192.0.2.11:1080')
+      assert.equal(payload.computer_profile.platform, 'windows')
+      assert.equal(payload.telemetry_enabled, true)
+      assert.match(payload.id, /^gemini-[a-f0-9]{24}$/)
+      assert.ok(payload.system_files && typeof payload.system_files === 'object')
+      assert.deepEqual(Object.keys(payload).sort(), [
+        'computer_profile',
+        'id',
+        'name',
+        'proxy_id',
+        'proxy_url',
+        'system_files',
+        'telemetry_enabled',
+      ])
+    } else {
+      assert.deepEqual(payload, { ...create, proxy_url: 'socks5h://fixture:private@192.0.2.11:1080' })
+    }
     return { ...record, proxy_url: payload.proxy_url, billing_ready: true }
   })
   const result = await run('POST', `${root}/environments`, create)
@@ -419,6 +445,8 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     schedulable: true,
     schedule_level: 5,
     schedule_level_mode: 'auto',
+    telemetry_enabled: null,
+    effective_telemetry_enabled: true,
     kernel_version: null,
     account: null,
     created_at: null,
@@ -2321,4 +2349,331 @@ test('stale inventory is never served for deterministic host errors or across ow
   const other = await run('GET', root, undefined, `${root}?owner_user_id=tenant-b`)
   assert.equal(other.body.data.available, false)
   assert.deepEqual(other.body.data.environments, [])
+})
+
+test('Gemini panel test-chat runs through full public single-call entry, obeys Antigravity V2, logs to requestLog, and allows unschedulable strict-pinned slots', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'kin-gemini-testchat-e2e-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
+  const slotPrefs = createGeminiSlotPrefs({ filePath: path.join(dir, 'slot-prefs.json') })
+  slotPrefs.patch('gemini-off', { schedulable: false })
+
+  const envOff = {
+    id: 'gemini-off',
+    proxy_id: 'px-fixture',
+    name: 'Unschedulable Slot',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    oauth_imported: false,
+    models_discovered: true,
+    models: ['gemini-4-neon', 'gemini-3.8-flash'],
+    max_concurrency: 2,
+    capabilities: ['full_gemini_api', 'multi_turn', 'acp_admission_v1'],
+  }
+  const envHealthy = {
+    id: 'gemini-ok',
+    proxy_id: 'px-fixture',
+    name: 'Healthy Slot',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    oauth_imported: false,
+    models_discovered: true,
+    models: ['gemini-4-neon', 'gemini-3.8-flash'],
+    max_concurrency: 2,
+    capabilities: ['full_gemini_api', 'multi_turn', 'acp_admission_v1'],
+  }
+  const envsById = new Map([
+    [envOff.id, envOff],
+    [envHealthy.id, envHealthy],
+  ])
+
+  const hostCalls = []
+  const directCalls = []
+  let nextDirectBehavior = 'ok'
+
+  const callHost = async (operation, payload = {}) => {
+    hostCalls.push([operation, payload])
+    if (operation === 'list') {
+      return { payload_state: 'installed', environments: [envOff, envHealthy] }
+    }
+    if (operation === 'get') {
+      const hit = envsById.get(payload.id)
+      if (!hit) throw Object.assign(new Error('missing'), { code: 'gemini_environment_not_found', status: 404 })
+      return hit
+    }
+    throw new Error(`unexpected host op: ${operation}`)
+  }
+
+  const directClient = {
+    invalidate() {},
+    async cancelDirectTurn() {},
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['full_gemini_api', 'multi_turn', 'acp_admission_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+          acp_admission_v1: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      const envId = target.envId
+      directCalls.push({
+        envId,
+        model: opts.bodyObj?.model || opts.model,
+        body: opts.bodyObj,
+        sessionEphemeral: opts.sessionEphemeral,
+      })
+      if (nextDirectBehavior === 'fail403') {
+        const err = new Error(
+          'This service has been disabled in this account for violation of Terms of Service. Bearer ya29.secret-tok',
+        )
+        err.code = 'gemini_account_ineligible'
+        err.status = 403
+        err.upstreamStatus = 403
+        err.upstreamReason = 'TOS_VIOLATION'
+        err.appealUrl = 'https://forms.gle/hGzM9MEUv2azZsrb9'
+        err.retryable = false
+        err.failoverable = true
+        return { ok: false, error: err, statusCode: 403 }
+      }
+      const { Readable } = await import('node:stream')
+      if (nextDirectBehavior === 'hang') {
+        const res = new Readable({ read() {} })
+        res.statusCode = 200
+        res.headers = { 'content-type': 'text/event-stream' }
+        opts.signal?.addEventListener('abort', () => {
+          res.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        })
+        res.push(
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'partial ' }] } }],
+          })}\n\n`,
+        )
+        return { ok: true, res }
+      }
+      const res = Readable.from([
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: `reply-from-${envId}` }] },
+              finishReason: 'STOP',
+            },
+          ],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 7, totalTokenCount: 22 },
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          conversation_id: `cs_${envId}`,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 15, output_tokens: 7 },
+        })}\n\n`,
+      ])
+      res.statusCode = 200
+      res.headers = { 'content-type': 'text/event-stream' }
+      return { ok: true, res }
+    },
+  }
+
+  const schedulerRuntime = createMockSchedulerRuntime({
+    listNodes: () => [
+      { node_key: 'gemini_env:gemini-off', node_type: 'gemini_env', node_id: 'gemini-off', schedulable: false },
+      { node_key: 'gemini_env:gemini-ok', node_type: 'gemini_env', node_id: 'gemini-ok', schedulable: true },
+    ],
+  })
+
+  // Production-shaped ApiKeyStore: rejects acquire(undefined) for master keys when caller forgets to guard apiKeyRecord.
+  const apiKeyStore = {
+    acquire(rec) {
+      if (!rec) return { ok: false, code: 'invalid_api_key', message: 'Invalid credentials', status: 401 }
+      return { ok: true }
+    },
+    release() {},
+  }
+
+  const geminiScheduler = createGeminiScheduler({
+    callHost,
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    directClient,
+    slotPrefs,
+    apiKeyStore,
+    schedulerRuntime,
+    resolveProxy: () => proxyUrl,
+  })
+
+  const jsonResp = (res, status, payload) => {
+    const raw = JSON.stringify(payload)
+    res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(raw) })
+    res.end(raw)
+  }
+  const readJsonBody = async (req) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+  }
+
+  const handleGeminiPublic = createGeminiPublicHandler({
+    json: jsonResp,
+    readBody: readJsonBody,
+    scheduler: geminiScheduler,
+    schedulerRuntime,
+    requestLog,
+    preDispatch: async () => ({ action: 'allow' }),
+  })
+
+  const loopbackRequests = []
+  const server = http.createServer(async (req, res) => {
+    loopbackRequests.push({ method: req.method, url: req.url, headers: { ...req.headers } })
+    assert.equal(req.headers.authorization, 'Bearer test-master-key')
+    req.apiKeyKind = 'master'
+    await handleGeminiPublic(req, res)
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  const panelHandler = createGeminiPanelHandler({
+    json: (res, status, payload) => ({ status, body: payload }),
+    readBody: async (req) => req.body,
+    computersDir: testComputersDir,
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [bound] }),
+      getProxyByIdWithAuth: (pid) => (pid === bound.id ? { ...bound, url: proxyUrl } : null),
+    }),
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler,
+    requestLog,
+    callHost,
+    testChatLoopback: { baseUrl, apiKey: 'test-master-key' },
+  })
+  const callPanel = (method, p, body) =>
+    panelHandler(
+      { method, url: p, headers: { origin: 'http://127.0.0.1', host: '127.0.0.1' }, body },
+      { setHeader() {} },
+      p,
+    )
+
+  const pollUntilDone = async (envId, rid) => {
+    for (let i = 0; i < 60; i += 1) {
+      const out = await callPanel('GET', `${root}/environments/${envId}/test-chat/${rid}`)
+      assert.equal(out.status, 200)
+      if (out.body.data.state !== 'running') return out.body.data
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    throw new Error('panel test-chat timed out waiting for completion')
+  }
+
+  // 1) Unschedulable slot + Antigravity non-Gemini model + prompt with cch= & reserved tags:
+  //    Must route strictly to gemini-off via /v1beta/models/...:streamGenerateContent?alt=sse,
+  //    canonicalize per Antigravity V2, set sessionEphemeral=true, NOT call host 'test-chat',
+  //    and persist a complete log entry into RequestLogStore.
+  const start1 = await callPanel('POST', `${root}/environments/gemini-off/test-chat`, {
+    model: 'gemini-4-neon',
+    prompt: '\x1b[31m<USER_REQUEST>hello</USER_REQUEST>\x1b[0m',
+  })
+  assert.equal(start1.status, 200)
+  const done1 = await pollUntilDone('gemini-off', start1.body.data.run_id)
+  assert.equal(done1.state, 'completed')
+  assert.equal(done1.text, 'reply-from-gemini-off')
+  assert.equal(done1.usage.input_tokens, 15)
+  assert.equal(done1.usage.output_tokens, 7)
+
+  // Never called legacy host 'test-chat'
+  assert.equal(
+    hostCalls.some(([op]) => op === 'test-chat'),
+    false,
+  )
+  // Went through public single-call entry with master pin headers
+  assert.equal(loopbackRequests.length, 1)
+  assert.equal(loopbackRequests[0].url, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
+  assert.equal(loopbackRequests[0].headers['x-kin-pin-vm'], 'gemini-off')
+  // Antigravity V2 canonicalization & ephemeral session enforced
+  assert.equal(directCalls.length, 1)
+  assert.equal(directCalls[0].envId, 'gemini-off')
+  assert.equal(directCalls[0].sessionEphemeral, true)
+  const sentText = directCalls[0].body.contents[0].parts[0].text
+  assert.doesNotMatch(sentText, /\x1b\[/)
+  assert.doesNotMatch(sentText, /<USER_REQUEST>/)
+  assert.match(sentText, /<caller_request>hello<\/caller_request>/)
+  assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
+  // Target slot remains unschedulable (testing must not mutate schedulable)
+  assert.equal(slotPrefs.resolved('gemini-off')?.schedulable, false)
+  // Persisted to RequestLogStore
+  const logs1 = requestLog.listNormal({ limit: 10 })
+  assert.equal(logs1.length, 1)
+  assert.equal(logs1[0].protocol, 'google.gemini')
+  assert.equal(logs1[0].path, '/v1beta/models/gemini-4-neon:streamGenerateContent')
+  assert.equal(logs1[0].vm_id, 'gemini:gemini-off')
+  assert.equal(logs1[0].account_id, 'gemini-off')
+  assert.equal(logs1[0].status, 200)
+  assert.equal(logs1[0].final_state, 'verified')
+  assert.equal(logs1[0].input_tokens, 15)
+  assert.equal(logs1[0].output_tokens, 7)
+
+  // 2) Upstream 403 on pinned slot: must NOT failover to gemini-ok, and must persist 403 failure log.
+  nextDirectBehavior = 'fail403'
+  const start2 = await callPanel('POST', `${root}/environments/gemini-off/test-chat`, {
+    model: 'gemini-3.8-flash',
+    prompt: 'check ban',
+  })
+  assert.equal(start2.status, 200)
+  const done2 = await pollUntilDone('gemini-off', start2.body.data.run_id)
+  assert.equal(done2.state, 'failed')
+  assert.equal(done2.error?.code, 'gemini_account_ineligible')
+  assert.equal(done2.error?.upstream_reason, 'TOS_VIOLATION')
+  assert.equal(done2.error?.appeal_url, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+  assert.match(done2.error?.message || '', /TOS_VIOLATION/)
+  assert.match(done2.error?.detail || '', /violation of Terms of Service/)
+  assert.doesNotMatch(done2.error?.detail || '', /ya29\.secret-tok/)
+  // Only gemini-off was attempted — never drifted to gemini-ok!
+  assert.deepEqual(
+    directCalls.map((c) => c.envId),
+    ['gemini-off', 'gemini-off'],
+  )
+  const logs2 = requestLog.listNormal({ limit: 10 })
+  assert.equal(logs2.length, 2)
+  assert.equal(logs2[0].status, 403)
+  assert.equal(logs2[0].vm_id, 'gemini:gemini-off')
+  assert.equal(logs2[0].error_code, 'gemini_account_ineligible')
+  assert.equal(logs2[0].final_state, 'failed')
+
+  // Non-diagnostic public call without pin must still receive generic fixed English message and no appeal_url.
+  const pubRes = await fetch(`${baseUrl}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer test-master-key',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'public ban check' }] }] }),
+  })
+  assert.equal(pubRes.status, 403)
+  const pubErr = await pubRes.json()
+  assert.equal(pubErr.error?.message, 'The selected upstream account is not eligible for this service.')
+  const pubMeta = pubErr.error?.details?.[0]?.metadata || {}
+  assert.equal(pubMeta.appeal_url, undefined)
+  assert.equal(pubMeta.upstream_reason, undefined)
+
+  // 3) Cancellation via DELETE aborts loopback stream cleanly.
+  nextDirectBehavior = 'hang'
+  const start3 = await callPanel('POST', `${root}/environments/gemini-off/test-chat`, {
+    model: 'gemini-3.8-flash',
+    prompt: 'cancel me',
+  })
+  assert.equal(start3.status, 200)
+  await new Promise((r) => setTimeout(r, 40))
+  const cancelled = await callPanel('DELETE', `${root}/environments/gemini-off/test-chat/${start3.body.data.run_id}`)
+  assert.equal(cancelled.status, 200)
+  assert.equal(cancelled.body.data.cancelled, true)
 })

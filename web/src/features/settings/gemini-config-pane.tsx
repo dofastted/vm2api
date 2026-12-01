@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
   Cpu,
+  Fingerprint,
   Gauge,
   Layers,
   RefreshCw,
@@ -20,8 +21,13 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import {
+  GEMINI_CONFIG_KEY,
+  geminiConfigQueryOptions,
   geminiDaemonStatusQueryOptions,
+  patchGeminiConfig,
+  type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
 import {
@@ -401,6 +407,7 @@ export function GeminiConfigPane({
 }) {
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
+  const configQuery = useQuery(geminiConfigQueryOptions())
   const daemonAction = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api('/api/panel/gemini/daemon-action', {
@@ -415,6 +422,42 @@ export function GeminiConfigPane({
     },
     onError: (err: Error) => toast.error(err.message || '操作失败'),
   })
+  const telemetryMutation = useMutation({
+    mutationFn: (telemetry_enabled: boolean) =>
+      patchGeminiConfig(telemetry_enabled),
+    onSuccess: async (data, telemetry_enabled) => {
+      const nextEnabled =
+        typeof data?.telemetry_enabled === 'boolean'
+          ? data.telemetry_enabled
+          : telemetry_enabled
+      qc.setQueryData<GeminiConfig>(GEMINI_CONFIG_KEY, (prev) => ({
+        default_platform: 'windows',
+        fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+        ...prev,
+        ...data,
+        telemetry_enabled: nextEnabled,
+      }))
+      toast.success(
+        nextEnabled ? '已开启全局 Clearcut 遥测' : '已关闭全局 Clearcut 遥测'
+      )
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: GEMINI_CONFIG_KEY }),
+        qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+      ])
+    },
+    onError: (err: Error) =>
+      toast.error(err.message || '更新全局 Clearcut 遥测配置失败'),
+  })
+
+  const globalTelemetryEnabled = configQuery.data?.telemetry_enabled ?? true
+  const defaultPlatform =
+    configQuery.data?.default_platform?.toLowerCase() === 'windows' ||
+    !configQuery.data?.default_platform
+      ? 'Windows'
+      : configQuery.data.default_platform
+  const fallbackGeos = configQuery.data?.fallback_geos?.length
+    ? configQuery.data.fallback_geos
+    : ['New York', 'Los Angeles', 'Oregon']
 
   const root = asBlock(value)
   const routeOn = root.enabled !== false
@@ -554,6 +597,51 @@ export function GeminiConfigPane({
         onAction={(payload) => daemonAction.mutate(payload)}
         actionPending={daemonAction.isPending}
       />
+
+      <PaneSection
+        icon={Fingerprint}
+        title='身份指纹与 Clearcut 遥测'
+        desc='统一管理每账号独立原生电脑指纹与全局 Clearcut 遥测默认策略；开关变更立即保存并同步。'
+        aside={
+          <Badge variant={globalTelemetryEnabled ? 'default' : 'secondary'}>
+            {globalTelemetryEnabled ? '全局开启' : '全局关闭'}
+          </Badge>
+        }
+      >
+        <div className='space-y-3'>
+          <SettingRow
+            label='Clearcut 遥测'
+            desc='基于每账号独立原生 Windows 电脑指纹与 installation_id 聚合，可在单个账号单独覆写。'
+          >
+            <Switch
+              id='gemini-global-telemetry'
+              checked={globalTelemetryEnabled}
+              disabled={telemetryMutation.isPending}
+              onCheckedChange={(checked) => telemetryMutation.mutate(checked)}
+              aria-label='全局 Clearcut 遥测'
+            />
+          </SettingRow>
+          <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground'>
+            <span>
+              默认硬件平台：
+              <span className='font-medium text-foreground'>
+                {defaultPlatform}
+              </span>
+            </span>
+            <span>
+              缺省地理兜底：
+              <span className='font-medium text-foreground'>
+                {fallbackGeos.join(' · ')}
+              </span>
+            </span>
+          </div>
+          {configQuery.isError ? (
+            <p role='status' className='text-xs text-muted-foreground'>
+              未能读取实时遥测配置，当前按默认开启显示；切换开关后将尝试重新保存。
+            </p>
+          ) : null}
+        </div>
+      </PaneSection>
 
       <PaneSection
         icon={ShieldCheck}

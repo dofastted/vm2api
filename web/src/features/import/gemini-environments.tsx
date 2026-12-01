@@ -17,7 +17,10 @@ import {
   geminiInferenceErrorLabel,
   geminiUnschedulableLabel,
   groupGeminiModels,
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -35,6 +38,7 @@ import {
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import {
@@ -44,11 +48,16 @@ import {
   readGeminiAccountImportFile,
 } from './gemini-account-import'
 import {
+  GeminiIdentitySection,
+  GeminiTelemetryTriState,
+} from './gemini-identity-section'
+import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
   geminiProxyOptionLabel,
   geminiProxyOptions,
   type GeminiProxy,
+  type GeminiTelemetryOverride,
   geminiError,
   isGeminiProxy,
   syncGeminiEnvironment,
@@ -69,6 +78,10 @@ export type GeminiInferenceStatus = {
   started_at: string
   finished_at: string | null
   error_code: string | null
+  error_detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
 }
 
 export type GeminiCragLicense = {
@@ -137,10 +150,66 @@ export type GeminiEnvironmentUnschedulable = {
   error_code?: string
 }
 
+export type GeminiComputerGeo = {
+  country?: string | null
+  iso3166?: string | null
+  region?: string | null
+  region_code?: string | null
+  city?: string | null
+  timezone?: string | null
+  locale?: string | null
+  source?: string | null
+}
+
+export type GeminiComputerProfile = {
+  schema_version?: number | null
+  platform?: string | null
+  fingerprint_rev?: number | null
+  created_at?: string | null
+  updated_at?: string | null
+  egress?: {
+    bound_ip?: string | null
+    request_ip_address?: string | null
+    use_client_ip_as_quota_user?: boolean | null
+    block_in_embargoed_countries?: boolean | null
+    geo?: GeminiComputerGeo | null
+  } | null
+  device?: {
+    hostname?: string | null
+    mac_address?: string | null
+    machine_id?: string | null
+    hardware_uuid?: string | null
+    hardware_identifier?: string | null
+    device_fingerprint?: string | null
+    installation_id?: string | null
+    clearcut_device_id?: string | null
+    source_profile?: string | null
+    os_name?: string | null
+    os_version?: string | null
+    timezone?: string | null
+    locale?: string | null
+  } | null
+  account?: {
+    principal_email?: string | null
+    oauth_client_id?: string | null
+    tos_accepted?: boolean | null
+    is_gcp_tos?: boolean | null
+    has_firebase_id_token?: boolean | null
+  } | null
+  telemetry?: {
+    enabled?: boolean | null
+    mode?: string | null
+    clearcut_per_device_sampling?: boolean | null
+  } | null
+}
+
 export type GeminiEnvironment = GeminiPanelEvidence & {
   id: string
   name: string
   proxy_id: string
+  telemetry_enabled?: boolean | null
+  effective_telemetry_enabled?: boolean
+  computer_profile?: GeminiComputerProfile | null
   owner_user_id?: string | null
   supplier?: SupplierTag | null
   supplier_id?: string | null
@@ -182,6 +251,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
     project_id: string | null
     region: string | null
     plan: string | null
+    plan_id?: string | null
     expires_at: string | null
     eligibility?:
       | 'verification_required'
@@ -189,7 +259,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
       | 'client_unsupported'
       | 'ineligible'
       | null
+    upstream_reason?: string | null
     validation_url?: string | null
+    appeal_url?: string | null
     error_code?: string | null
     error_message?: string | null
     http_status?: number | null
@@ -729,14 +801,65 @@ function EnvironmentData({
                 environment.last_inference.started_at
             )}
             {environment.last_inference.state === 'failed'
-              ? ` · ${geminiInferenceErrorLabel(environment.last_inference.error_code)}`
+              ? ` · ${geminiInferenceErrorLabel(
+                  environment.last_inference.error_code,
+                  environment.last_inference.upstream_reason
+                )}`
               : ''}
           </dd>
         ) : null}
         {environment.last_inference?.state === 'failed' &&
-        geminiInferenceErrorAction(environment.last_inference.error_code) ? (
+        environment.last_inference.error_detail ? (
+          <dd className='mt-1 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+            {environment.last_inference.upstream_reason
+              ? `${environment.last_inference.upstream_reason}: `
+              : ''}
+            {environment.last_inference.error_detail}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        geminiInferenceErrorAction(
+          environment.last_inference.error_code,
+          environment.last_inference.upstream_reason
+        ) ? (
           <dd className='mt-0.5 text-xs text-muted-foreground'>
-            {geminiInferenceErrorAction(environment.last_inference.error_code)}
+            {geminiInferenceErrorAction(
+              environment.last_inference.error_code,
+              environment.last_inference.upstream_reason
+            )}
+          </dd>
+        ) : null}
+        {environment.last_inference?.state === 'failed' &&
+        (safeGoogleAppealUrl(
+          environment.last_inference.appeal_url ??
+            environment.last_inference.validation_url
+        ) ||
+          safeGoogleValidationUrl(
+            environment.last_inference.validation_url
+          )) ? (
+          <dd className='mt-1'>
+            {(() => {
+              const appeal = safeGoogleAppealUrl(
+                environment.last_inference.appeal_url ??
+                  environment.last_inference.validation_url
+              )
+              const verify = safeGoogleValidationUrl(
+                environment.last_inference.validation_url
+              )
+              const href = appeal || verify
+              if (!href) return null
+              return (
+                <a
+                  href={href}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  {appeal ? '打开 Google 申诉页' : '打开 Google 验证页'}
+                  <ExternalLink className='size-3' />
+                </a>
+              )
+            })()}
           </dd>
         ) : null}
       </div>
@@ -799,7 +922,7 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>项目 / 地区 / 订阅</dt>
         <dd>
           {account?.project_id || '—'} / {account?.region || '—'} /{' '}
-          {account?.plan || '—'}
+          {geminiPlanLabel(account) || '—'}
         </dd>
       </div>
       <div>
@@ -869,7 +992,40 @@ function EnvironmentData({
                 : `上游资格状态 · ${notice.label}`}
             </dt>
             <dd className='text-xs text-muted-foreground'>{notice.action}</dd>
-            {notice.validationUrl ? (
+            {notice.detail ? (
+              <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                {notice.detail}
+              </dd>
+            ) : null}
+            {notice.appealUrl ? (
+              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                <a
+                  href={notice.appealUrl}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                >
+                  打开 Google 申诉页
+                  <ExternalLink className='size-3' />
+                </a>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className='h-6 px-2 text-xs'
+                  onClick={async () => {
+                    if (await copyText(notice.appealUrl!)) {
+                      toast.success('已复制 Google 申诉链接')
+                    } else {
+                      toast.error('复制失败，请点击链接直接打开')
+                    }
+                  }}
+                >
+                  <Copy className='mr-1 size-3' />
+                  复制申诉链接
+                </Button>
+              </dd>
+            ) : notice.validationUrl ? (
               <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
                 <a
                   href={notice.validationUrl}
@@ -1160,11 +1316,19 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
+  const geminiConfig = useQuery({
+    ...geminiConfigQueryOptions(),
+    enabled: inventory.data?.available === true,
+    retry: false,
+  })
+  const globalTelemetryEnabled = geminiConfig.data?.telemetry_enabled ?? true
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
   const busy = useGeminiBusy()
   const [name, setName] = useState('')
   const [proxyId, setProxyId] = useState('')
+  const [telemetryEnabled, setTelemetryEnabled] =
+    useState<GeminiTelemetryOverride>(null)
   const [authMethod, setAuthMethod] = useState<
     GeminiEnvironment['auth_method'] | 'oauth_file'
   >('oauth')
@@ -1317,6 +1481,7 @@ export function GeminiEnvironments({
                   name: itemName,
                   proxy_id: proxyId,
                   auth_method: item.kind === 'api_key' ? 'api_key' : 'oauth',
+                  telemetry_enabled: telemetryEnabled,
                   ...(item.kind === 'oauth'
                     ? { oauth_account: item.oauth_account }
                     : {}),
@@ -1348,6 +1513,7 @@ export function GeminiEnvironments({
             setName('')
             nameAutoFilled.current = false
             setApiKey('')
+            setTelemetryEnabled(null)
             resetAccountImport()
             const msg = `已批量导入 ${created.length} 个账号。`
             setBatchImportSummary(msg)
@@ -1389,6 +1555,7 @@ export function GeminiEnvironments({
             name,
             proxy_id: proxyId,
             auth_method: effectiveMethod,
+            telemetry_enabled: telemetryEnabled,
             ...(effectiveOAuthAccount
               ? { oauth_account: effectiveOAuthAccount }
               : {}),
@@ -1407,6 +1574,7 @@ export function GeminiEnvironments({
         setName('')
         nameAutoFilled.current = false
         setApiKey('')
+        setTelemetryEnabled(null)
         resetAccountImport()
         setCreatedId(environment.id)
         return
@@ -1485,6 +1653,10 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
+  const boundProxy = environment
+    ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
+    : null
+
   const account = environment ? (
     <div className='space-y-4'>
       {isImport ? <h3 className='font-medium'>{environment.name}</h3> : null}
@@ -1492,12 +1664,13 @@ export function GeminiEnvironments({
       {!isImport ? (
         <GeminiBasicPrefs environment={environment} busy={busy} />
       ) : null}
-      <EnvironmentData
+      <GeminiIdentitySection
         environment={environment}
-        proxy={
-          proxyPool.find((item) => item.id === environment.proxy_id) ?? null
-        }
+        proxy={boundProxy}
+        busy={busy}
+        globalTelemetryEnabled={globalTelemetryEnabled}
       />
+      <EnvironmentData environment={environment} proxy={boundProxy} />
       <div className='flex flex-wrap gap-2'>
         {environment.auth_method !== 'api_key' ? (
           <Button
@@ -1972,6 +2145,20 @@ export function GeminiEnvironments({
                 </option>
               ))}
             </select>
+          </div>
+          <div className='space-y-1.5'>
+            <span className='block text-sm font-medium'>Clearcut 遥测</span>
+            <GeminiTelemetryTriState
+              value={telemetryEnabled}
+              onChange={setTelemetryEnabled}
+              disabled={operation.isPending}
+              ariaLabel='新环境 Clearcut 遥测策略'
+              globalEnabled={globalTelemetryEnabled}
+            />
+            <p className='text-xs text-muted-foreground'>
+              基于每账号独立原生 Windows 电脑指纹与 installation_id
+              聚合，默认跟随全局配置，创建后可在账号详情单独覆写。
+            </p>
           </div>
           {proxies.isError ? <p role='alert'>读取代理列表失败。</p> : null}
           {batchImportSummary ? (

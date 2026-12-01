@@ -1,3 +1,4 @@
+import { createResponsesOutputCollector } from './responses-output.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -380,6 +381,12 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   if (quotaMeta.upstreamReason || mapped.upstreamReason || extracted.upstreamReason) {
     err.upstreamReason = quotaMeta.upstreamReason || mapped.upstreamReason || extracted.upstreamReason
   }
+  if (mapped.validationUrl || extracted.validationUrl) {
+    err.validationUrl = mapped.validationUrl || extracted.validationUrl
+  }
+  if (mapped.appealUrl || extracted.appealUrl) {
+    err.appealUrl = mapped.appealUrl || extracted.appealUrl
+  }
   if (quotaMeta.contentRejected || extracted.contentRejected || errCode === 'gemini_content_rejected') {
     err.contentRejected = true
     err.retryable = false
@@ -540,6 +547,8 @@ function known(error) {
     if (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0) out.retryAfterMs = error.retryAfterMs
     if (error.retryAfter != null) out.retryAfter = error.retryAfter
     if (typeof error.upstreamReason === 'string' && error.upstreamReason) out.upstreamReason = error.upstreamReason
+    if (typeof error.validationUrl === 'string' && error.validationUrl) out.validationUrl = error.validationUrl
+    if (typeof error.appealUrl === 'string' && error.appealUrl) out.appealUrl = error.appealUrl
     if (error.explain) out.explain = error.explain
     if (error.localError === true) out.localError = true
     if (error.contentRejected === true) out.contentRejected = true
@@ -876,6 +885,70 @@ function parseProviderResultHeader(headers) {
   }
 }
 
+// Provider metadata can arrive in the header and in multiple body frames.
+// Once the worker reports failure, a later partial/success record cannot erase it.
+function mergeStreamProviderResult(previous, next) {
+  if (!previous) return next
+  if (!next) return previous
+  const merged = { ...previous, ...next }
+  if (ABNORMAL_FINISH_REASONS.has(String(previous.finish_reason || '').toUpperCase())) {
+    merged.finish_reason = previous.finish_reason
+  }
+  if (previous.usage && next.usage) merged.usage = { ...previous.usage, ...next.usage }
+  for (const key of ['provider_complete', 'visible_output']) {
+    if (previous[key] === false || next[key] === false) merged[key] = false
+  }
+  return merged
+}
+
+function assertStreamCompleted({ protocolEnded, protocolInvalid = false, providerResult, localStop, timing, usage }) {
+  if (
+    !protocolInvalid &&
+    providerResult?.provider_complete !== false &&
+    (localStop || protocolEnded || providerResult?.provider_complete === true)
+  )
+    return
+  const err = fail(
+    502,
+    'gemini_inference_invalid_output',
+    protocolInvalid
+      ? 'Upstream returned a contradictory completion marker.'
+      : providerResult?.provider_complete === false
+        ? 'Upstream reported an incomplete response.'
+        : 'Upstream stream ended without a completion marker.',
+  )
+  err.upstreamReason = 'incomplete_stream'
+  err.timing = timing.snapshot()
+  err.usage = usage
+  throw err
+}
+
+// Provider usage records may be sparse; absent counters are not zero deltas.
+function overlayProviderUsage(previous, providerResult) {
+  const normalized = usageFromProviderResult(providerResult)
+  if (!normalized) return previous
+  if (!previous) return normalized
+  const usage = { ...previous }
+  const raw = providerResult.usage
+  for (const key of ['input_tokens', 'output_tokens']) {
+    if (raw[key] != null) usage[key] = normalized[key]
+  }
+  if (raw.cache_read_input_tokens != null) {
+    usage.cache_read_tokens = normalized.cache_read_tokens
+    usage.cache_read_input_tokens = normalized.cache_read_input_tokens
+  }
+  if ((raw.cache_creation_input_tokens ?? raw.cached_write_tokens ?? raw.cachedWriteTokens) != null) {
+    usage.cache_creation_input_tokens = normalized.cache_creation_input_tokens
+  }
+  if (raw.thinking_tokens != null) usage.reasoning_tokens = normalized.reasoning_tokens
+  usage.total_tokens =
+    (usage.input_tokens || 0) +
+    (usage.output_tokens || 0) +
+    (usage.cache_read_tokens || 0) +
+    (usage.cache_creation_input_tokens || 0)
+  return usage
+}
+
 function usageFromProviderResult(pr) {
   const u = pr?.usage
   if (!u || typeof u !== 'object') return null
@@ -1194,6 +1267,13 @@ async function consumePassthroughStreamResponse(
   let protocolIncomplete = false
   let anthropicStopReason = ''
   let anthropicMessageStop = false
+  let anthropicStopFrame = null
+  let responsesDone = false
+  let chatDone = false
+  let chatFinishSeen = false
+  let responsesTerminal = false
+  let protocolInvalid = false
+  let wireAbnormalFinish = null
   let sawChunk = false
   let committed = false
   let firstThinkingAt = 0
@@ -1207,6 +1287,7 @@ async function consumePassthroughStreamResponse(
   const pendingFrames = []
   const terminalFrames = []
   const anthropicBlocks = new Map()
+  const anthropicClosedBlocks = new Set()
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
@@ -1216,6 +1297,7 @@ async function consumePassthroughStreamResponse(
   const responsesSuppressedOutputIndices = new Set()
   const responsesToolNamesByIdx = new Map()
   const responsesOutputItems = []
+  const responsesOutputCollector = createResponsesOutputCollector()
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
   let chatCreated = null
   const chatToolCallsByIdx = new Map()
@@ -1255,6 +1337,7 @@ async function consumePassthroughStreamResponse(
   let contentTruncated = false
   let acceptedToolCount = 0
   let sawChatUsageChunk = false
+  let sawGeminiUsage = false
 
   const clipVisiblePiece = (piece) => {
     if (contentTruncated || !piece) return ''
@@ -1355,40 +1438,62 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const trackResponsesOutput = (action) => {
+    try {
+      return action()
+    } catch {
+      streamError ||= {
+        status: 502,
+        code: 'gemini_inference_invalid_output',
+        message: 'Inconsistent Responses output item.',
+      }
+      return null
+    }
+  }
+
+  const parseNativePayload = (dataText) => {
+    try {
+      const payload = JSON.parse(dataText)
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload
+    } catch {}
+    // Retain the first explicit failure and never expose malformed upstream data.
+    streamError ||= {
+      status: 502,
+      code: 'gemini_inference_invalid_output',
+      message: 'Invalid JSON object in upstream SSE frame.',
+    }
+    return null
+  }
+
   const handleFrame = (rawFrame) => {
     const trimmedFrame = String(rawFrame || '')
     if (!trimmedFrame.trim()) return
     const { eventName, dataText } = parseRawSseFrameMeta(trimmedFrame)
     if (eventName === 'kin_provider_result') {
-      if (dataText) {
-        try {
-          const parsed = JSON.parse(dataText)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            providerResult = parsed
-            if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
-              providerResponseId = parsed.response_id.trim()
-            }
-            meta = {
-              conversationId:
-                typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
-              awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
-            }
-            const prUsage = usageFromProviderResult(parsed)
-            if (prUsage) usage = prUsage
-          }
-        } catch {}
+      const parsed = parseNativePayload(dataText)
+      if (!parsed) return
+      providerResult = mergeStreamProviderResult(providerResult, parsed)
+      if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
+        providerResponseId = parsed.response_id.trim()
       }
+      meta = {
+        conversationId:
+          typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
+        awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
+      }
+      usage = overlayProviderUsage(usage, parsed)
+      return
+    }
+
+    if ((!dataText || dataText === '[DONE]') && (eventName === 'error' || eventName === 'response.failed')) {
+      parseNativePayload(dataText)
       return
     }
 
     if (wireProtocol === 'anthropic') {
       if (!dataText || dataText === '[DONE]') return
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error') {
         if (!streamError) {
@@ -1590,6 +1695,7 @@ async function consumePassthroughStreamResponse(
       }
       if (evType === 'content_block_stop') {
         const idx = Number(payload?.index ?? 0)
+        anthropicClosedBlocks.add(idx)
         const tracked = anthropicBlocks.get(idx)
         if (tracked?.type === 'suppressed') return
         if (tracked?.tc && tracked.tc._partialJson) {
@@ -1670,8 +1776,8 @@ async function consumePassthroughStreamResponse(
       }
       if (evType === 'message_stop') {
         anthropicMessageStop = true
+        anthropicStopFrame = wireFrame
         sawFinish = true
-        pushDownstreamFrame(wireFrame, { isTerminal: true })
         return
       }
       pushDownstreamFrame(wireFrame)
@@ -1681,16 +1787,12 @@ async function consumePassthroughStreamResponse(
     if (wireProtocol === 'openai-responses') {
       if (!dataText) return
       if (dataText === '[DONE]') {
+        responsesDone = true
         sawFinish = true
-        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
         return
       }
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error' || evType === 'response.failed') {
         if (!streamError) {
@@ -1805,6 +1907,7 @@ async function consumePassthroughStreamResponse(
         const delta = clipVisiblePiece(rawDelta)
         if (!delta) return
         collectedText += delta
+        trackResponsesOutput(() => responsesOutputCollector.text(payload, delta))
         const substantive = delta.trim().length > 0
         if (substantive) {
           sawVisibleText = true
@@ -1817,6 +1920,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.output_text.done') {
         const rawDone = typeof payload?.text === 'string' ? payload.text : ''
         const doneText = contentTruncated ? collectedText : rawDone
+        trackResponsesOutput(() => responsesOutputCollector.text(payload, doneText, true))
         if (doneText.trim()) {
           sawVisibleText = true
           if (!collectedText) collectedText = doneText
@@ -1849,6 +1953,13 @@ async function consumePassthroughStreamResponse(
         const outIdx = payload?.output_index
         if (Number.isInteger(outIdx) && responsesSuppressedOutputIndices.has(outIdx)) return
         let frameToSend = wireFrame
+        const field = evType.startsWith('response.function_call_arguments') ? 'arguments' : 'input'
+        const done = evType.endsWith('.done')
+        const piece = done ? payload?.[field] : payload?.delta
+        if (typeof piece === 'string') {
+          const tracked = trackResponsesOutput(() => responsesOutputCollector.arguments(payload, field, piece, done))
+          if (tracked) sanitizeResponsesItem(tracked, outIdx)
+        }
         const tName = Number.isInteger(outIdx) ? responsesToolNamesByIdx.get(outIdx) || '' : ''
         if (evType === 'response.function_call_arguments.done' && typeof payload?.arguments === 'string' && tName) {
           const restoredArgs = restoreJsonStr(tName, payload.arguments)
@@ -1869,6 +1980,11 @@ async function consumePassthroughStreamResponse(
         const outIdx = Number.isInteger(payload?.output_index) ? payload.output_index : null
         const res = sanitizeResponsesItem(payload?.item, outIdx)
         if (res.kind === 'suppressed') return
+        if (contentTruncated && payload?.item?.type === 'message') {
+          if (outIdx != null) responsesSuppressedOutputIndices.add(outIdx)
+          return
+        }
+        trackResponsesOutput(() => responsesOutputCollector.record(res.item, outIdx))
         const frameToSend =
           res.item !== payload?.item ? formatRespFrame(evType, { ...payload, item: res.item }) : wireFrame
         if (res.kind === 'reasoning') {
@@ -1878,10 +1994,6 @@ async function consumePassthroughStreamResponse(
         if (res.kind === 'tool') {
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           pushDownstreamFrame(frameToSend, { substantive: true })
-          return
-        }
-        if (contentTruncated && payload?.item?.type === 'message') {
-          if (outIdx != null) responsesSuppressedOutputIndices.add(outIdx)
           return
         }
         pushDownstreamFrame(frameToSend)
@@ -1899,7 +2011,12 @@ async function consumePassthroughStreamResponse(
             content: item.content.map((p) => (typeof p?.text === 'string' ? { ...p, text: collectedText } : p)),
           }
         }
-        if (item && typeof item === 'object') responsesOutputItems.push(item)
+        if (
+          item &&
+          typeof item === 'object' &&
+          trackResponsesOutput(() => responsesOutputCollector.record(item, outIdx, true)) === false
+        )
+          responsesOutputItems.push(item)
         const frameToSend = item !== payload?.item ? formatRespFrame(evType, { ...payload, item }) : wireFrame
         if (res.kind === 'reasoning') {
           pushDownstreamFrame(frameToSend, { isThinking: true })
@@ -1926,9 +2043,24 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.completed' || evType === 'response.incomplete') {
         sawFinish = true
         let resp = payload?.response
+        const validTerminal =
+          (evType === 'response.completed' && resp?.status === 'completed') ||
+          (evType === 'response.incomplete' && resp?.status === 'incomplete')
+        protocolInvalid ||= !validTerminal
+        let terminalEvent = evType
         let frameToSend = wireFrame
         if (resp && typeof resp === 'object') {
           let respChanged = false
+          if (validTerminal && contentTruncated) {
+            if (enforcedStopSequence) {
+              terminalEvent = 'response.completed'
+              resp = { ...resp, status: 'completed', incomplete_details: null }
+            } else if (stopReason === 'length') {
+              terminalEvent = 'response.incomplete'
+              resp = { ...resp, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }
+            }
+            respChanged = true
+          }
           if (Array.isArray(resp.output)) {
             const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
@@ -1964,7 +2096,7 @@ async function consumePassthroughStreamResponse(
             respChanged = true
           }
           if (respChanged) {
-            frameToSend = formatRespFrame(evType, { ...payload, response: resp })
+            frameToSend = formatRespFrame(terminalEvent, { ...payload, type: terminalEvent, response: resp })
           }
           responsesObject = resp
           if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
@@ -1988,10 +2120,10 @@ async function consumePassthroughStreamResponse(
           const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
           if (!enforcedStopSequence && contentTruncated && stopReason === 'length') {
             finishReason = 'MAX_TOKENS'
-          } else if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
+          } else if (terminalEvent === 'response.incomplete' && incReason === 'max_output_tokens') {
             stopReason = 'length'
             finishReason = 'MAX_TOKENS'
-          } else if (evType === 'response.incomplete' && incReason === 'content_filter') {
+          } else if (terminalEvent === 'response.incomplete' && incReason === 'content_filter') {
             stopReason = 'filter'
             finishReason = 'SAFETY'
           } else if (!enforcedStopSequence) {
@@ -2000,7 +2132,10 @@ async function consumePassthroughStreamResponse(
           }
           timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
         }
-        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
+        responsesTerminal =
+          (terminalEvent === 'response.completed' && resp?.status === 'completed') ||
+          (terminalEvent === 'response.incomplete' && resp?.status === 'incomplete')
+        protocolComplete = terminalEvent === 'response.completed' && resp?.status === 'completed'
         protocolIncomplete ||= !protocolComplete
         pushDownstreamFrame(frameToSend, { isTerminal: true })
         return
@@ -2012,6 +2147,7 @@ async function consumePassthroughStreamResponse(
     if (wireProtocol === 'openai-chat') {
       if (!dataText) return
       if (dataText === '[DONE]') {
+        chatDone = true
         sawFinish = true
         if (includeUsage === true && !sawChatUsageChunk && usage) {
           const pTok = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0)
@@ -2035,15 +2171,10 @@ async function consumePassthroughStreamResponse(
           sawChatUsageChunk = true
           pushDownstreamFrame(`data: ${JSON.stringify(synthUsageChunk)}\n\n`, { isTerminal: true })
         }
-        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
         return
       }
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error' || (payload?.error && typeof payload.error === 'object')) {
         if (!streamError) {
@@ -2253,6 +2384,7 @@ async function consumePassthroughStreamResponse(
 
         let effectiveChoiceFinish = choice?.finish_reason
         if (typeof effectiveChoiceFinish === 'string' && effectiveChoiceFinish) {
+          chatFinishSeen = true
           if (enforcedStopSequence) {
             effectiveChoiceFinish = 'stop'
           } else if (contentTruncated && stopReason === 'length') {
@@ -2340,6 +2472,7 @@ async function consumePassthroughStreamResponse(
     if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) reportedModel = chunk.modelVersion.trim()
     const rawUsage = chunk.usageMetadata ?? chunk.usage_metadata
     if (rawUsage && typeof rawUsage === 'object') {
+      sawGeminiUsage = true
       const promptTokens = Number(rawUsage.promptTokenCount ?? rawUsage.prompt_token_count ?? 0)
       const cachedTokens = Number(rawUsage.cachedContentTokenCount ?? rawUsage.cached_content_token_count ?? 0)
       const cacheWriteTokens = Number(
@@ -2451,6 +2584,7 @@ async function consumePassthroughStreamResponse(
         cand.finishReason &&
         cand.finishReason !== 'FINISH_REASON_UNSPECIFIED'
       ) {
+        if (ABNORMAL_FINISH_REASONS.has(cand.finishReason.toUpperCase())) wireAbnormalFinish ||= cand.finishReason
         let effectiveGemFinish = cand.finishReason
         if (enforcedStopSequence) effectiveGemFinish = 'STOP'
         else if (contentTruncated && stopReason === 'length') effectiveGemFinish = 'MAX_TOKENS'
@@ -2518,6 +2652,19 @@ async function consumePassthroughStreamResponse(
     }
     signal?.throwIfAborted()
     splitter.flush()
+    signal?.throwIfAborted()
+  } catch (err) {
+    // Only an expected transport close after our own early stop is benign.
+    // Never swallow parser/tool-contract failures or client cancellation.
+    if (
+      signal?.aborted ||
+      (!streamError &&
+        (!contentTruncated || !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(err?.code)))
+    ) {
+      err.timing = timing.snapshot()
+      err.usage = usage
+      throw err
+    }
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
@@ -2529,7 +2676,28 @@ async function consumePassthroughStreamResponse(
     throw err
   }
 
+  const protocolEnded =
+    wireProtocol === 'anthropic'
+      ? anthropicMessageStop && Boolean(anthropicStopReason)
+      : wireProtocol === 'openai-chat'
+        ? chatDone && chatFinishSeen
+        : wireProtocol === 'openai-responses'
+          ? responsesTerminal
+          : sawFinish
+  assertStreamCompleted({ protocolEnded, protocolInvalid, providerResult, localStop: contentTruncated, timing, usage })
+
   const effectiveFinish = String(providerResult?.finish_reason || finishReason || '').toUpperCase()
+  if (!protocolEnded && !contentTruncated && providerResult?.provider_complete === true) {
+    // Provider completion can substitute for a missing wire terminal, but its
+    // explicit length/filter reason must survive downstream normalization.
+    if (['MAX_TOKENS', 'MAX_OUTPUT_TOKENS', 'LENGTH'].includes(effectiveFinish)) {
+      stopReason = 'length'
+      finishReason = wireProtocol === 'openai-chat' ? 'length' : 'MAX_TOKENS'
+    } else if (['SAFETY', 'CONTENT_FILTER', 'REFUSAL'].includes(effectiveFinish)) {
+      stopReason = 'filter'
+      finishReason = wireProtocol === 'openai-chat' ? 'content_filter' : 'SAFETY'
+    }
+  }
   const hasVisibleOutput =
     sawVisibleText ||
     enforcedStopSequence ||
@@ -2537,13 +2705,16 @@ async function consumePassthroughStreamResponse(
     sawImage ||
     providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
-  const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
+  const abnormalReason = wireAbnormalFinish || (ABNORMAL_FINISH_REASONS.has(effectiveFinish) ? effectiveFinish : null)
+  const abnormalFinish = Boolean(abnormalReason) && toolCalls.length === 0
   if (
     !abnormalFinish &&
     !providerIncomplete &&
     toolContract.required &&
+    !(wireProtocol === 'openai-responses' && responsesObject?.status === 'incomplete') &&
+    !(wireProtocol === 'anthropic' && anthropicStopReason === 'pause_turn') &&
     toolCalls.length === 0 &&
-    (stopReason === 'stop' || (!sawFinish && collectedText))
+    stopReason === 'stop'
   ) {
     throw toolFailure('gemini_tool_call_required', FAILURES.gemini_tool_call_required[1])
   }
@@ -2552,7 +2723,7 @@ async function consumePassthroughStreamResponse(
       502,
       'gemini_inference_invalid_output',
       abnormalFinish
-        ? `Upstream terminated abnormally (${effectiveFinish}) without usable output.`
+        ? `Upstream terminated abnormally (${abnormalReason}) without usable output.`
         : FAILURES.gemini_inference_invalid_output[1],
     )
     err.timing = timing.snapshot()
@@ -2562,11 +2733,11 @@ async function consumePassthroughStreamResponse(
 
   if (wantStream) {
     flushCommit()
-    for (const tf of terminalFrames) onRawSseFrame?.(tf)
   }
 
+  const synthesizeTerminal = wantStream && !protocolEnded
   let passthroughJson = null
-  if (!wantStream) {
+  if (!wantStream || (synthesizeTerminal && wireProtocol === 'openai-responses')) {
     if (wireProtocol === 'anthropic') {
       const content = []
       const sortedIndices = [...anthropicBlocks.keys()].sort((a, b) => a - b)
@@ -2627,29 +2798,37 @@ async function consumePassthroughStreamResponse(
           model: responsesObject.model || reportedModel || model,
         }
       } else {
-        const output = responsesOutputItems.length
-          ? responsesOutputItems
-          : [
-              ...(collectedText
-                ? [
-                    {
-                      id: `msg_${crypto.randomBytes(8).toString('hex')}`,
-                      type: 'message',
-                      status: 'completed',
-                      role: 'assistant',
-                      content: [{ type: 'output_text', text: collectedText, annotations: [] }],
-                    },
-                  ]
-                : []),
-              ...toolCalls.map((tc, i) => ({
-                id: `fc_${crypto.randomBytes(6).toString('hex')}`,
-                type: 'function_call',
-                status: 'completed',
-                call_id: tc.id || `call_${i}`,
-                name: tc.name,
-                arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
-              })),
-            ]
+        const tracked = [...responsesOutputCollector.result(), ...responsesOutputItems].map((item) => ({
+          ...item,
+          ...(item.status === 'in_progress' ? { status: stopReason === 'length' ? 'incomplete' : 'completed' } : {}),
+          ...(item.type === 'function_call' && typeof item.arguments === 'string'
+            ? { arguments: restoreJsonStr(item.name, item.arguments) }
+            : {}),
+        }))
+        const output = [
+          ...tracked,
+          ...(collectedText && !tracked.some((item) => item.type === 'message')
+            ? [
+                {
+                  id: `msg_${crypto.randomBytes(8).toString('hex')}`,
+                  type: 'message',
+                  status: stopReason === 'length' ? 'incomplete' : 'completed',
+                  role: 'assistant',
+                  content: [{ type: 'output_text', text: collectedText, annotations: [] }],
+                },
+              ]
+            : []),
+          ...toolCalls
+            .filter((tc) => !tracked.some((item) => (item.call_id || item.id) === tc.id))
+            .map((tc, i) => ({
+              id: `fc_${crypto.randomBytes(6).toString('hex')}`,
+              type: 'function_call',
+              status: 'completed',
+              call_id: tc.id || `call_${i}`,
+              name: tc.name,
+              arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
+            })),
+        ]
         const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
         const totalOut = usage?.output_tokens || 0
         passthroughJson = {
@@ -2659,6 +2838,9 @@ async function consumePassthroughStreamResponse(
           status:
             !enforcedStopSequence && (stopReason === 'length' || stopReason === 'filter') ? 'incomplete' : 'completed',
           model: reportedModel || model,
+          ...(!enforcedStopSequence && (stopReason === 'length' || stopReason === 'filter')
+            ? { incomplete_details: { reason: stopReason === 'length' ? 'max_output_tokens' : 'content_filter' } }
+            : {}),
           output,
           output_text: collectedText,
           usage: {
@@ -2723,8 +2905,10 @@ async function consumePassthroughStreamResponse(
             message,
             finish_reason: enforcedStopSequence
               ? 'stop'
-              : finishReason ||
-                (chatLegacyFunction ? 'function_call' : effectiveChatTools.length ? 'tool_calls' : 'stop'),
+              : stopReason === 'length'
+                ? 'length'
+                : finishReason ||
+                  (chatLegacyFunction ? 'function_call' : effectiveChatTools.length ? 'tool_calls' : 'stop'),
           },
         ],
         usage: {
@@ -2763,6 +2947,129 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  if (synthesizeTerminal) {
+    // Only reached after completion was proven by a local stop or provider
+    // result. A bare EOF must never manufacture a successful terminal.
+    const sse = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    if (wireProtocol === 'anthropic') {
+      for (const [index, block] of anthropicBlocks) {
+        if (block.type !== 'suppressed' && !anthropicClosedBlocks.has(index)) {
+          terminalFrames.push(sse('content_block_stop', { index }))
+        }
+      }
+      if (!anthropicStopReason)
+        terminalFrames.push(
+          sse('message_delta', {
+            delta: {
+              stop_reason: enforcedStopSequence
+                ? 'stop_sequence'
+                : stopReason === 'length'
+                  ? 'max_tokens'
+                  : stopReason === 'filter'
+                    ? 'refusal'
+                    : toolCalls.length
+                      ? 'tool_use'
+                      : 'end_turn',
+              stop_sequence: matchedStopSeq,
+            },
+            usage: {
+              input_tokens: usage?.input_tokens || 0,
+              output_tokens: usage?.output_tokens || 0,
+              ...(usage?.cache_read_input_tokens ? { cache_read_input_tokens: usage.cache_read_input_tokens } : {}),
+            },
+          }),
+        )
+    } else if (wireProtocol === 'openai-chat') {
+      if (!chatFinishSeen)
+        terminalFrames.push(
+          `data: ${JSON.stringify({
+            id: chatId,
+            object: 'chat.completion.chunk',
+            model: reportedModel || model,
+            choices: [
+              {
+                index: 0,
+                delta: {},
+                finish_reason:
+                  stopReason === 'length'
+                    ? 'length'
+                    : stopReason === 'filter'
+                      ? 'content_filter'
+                      : chatLegacyFunction
+                        ? 'function_call'
+                        : toolCalls.length
+                          ? 'tool_calls'
+                          : 'stop',
+              },
+            ],
+          })}\n\n`,
+        )
+      if (includeUsage === true && !sawChatUsageChunk && usage) {
+        const input = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0)
+        const output = usage.output_tokens || 0
+        terminalFrames.push(
+          `data: ${JSON.stringify({
+            id: chatId,
+            object: 'chat.completion.chunk',
+            model: reportedModel || model,
+            choices: [],
+            usage: {
+              prompt_tokens: input,
+              completion_tokens: output,
+              total_tokens: input + output,
+              ...(usage.cache_read_tokens ? { prompt_tokens_details: { cached_tokens: usage.cache_read_tokens } } : {}),
+              ...(usage.reasoning_tokens
+                ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+                : {}),
+            },
+          })}\n\n`,
+        )
+      }
+    } else if (wireProtocol === 'openai-responses') {
+      if (stopReason === 'length') passthroughJson.incomplete_details = { reason: 'max_output_tokens' }
+      if (stopReason === 'filter') passthroughJson.incomplete_details = { reason: 'content_filter' }
+      terminalFrames.push(
+        sse(passthroughJson.status === 'incomplete' ? 'response.incomplete' : 'response.completed', {
+          response: passthroughJson,
+        }),
+      )
+    } else {
+      terminalFrames.push(
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [] },
+              finishReason: stopReason === 'length' ? 'MAX_TOKENS' : stopReason === 'filter' ? 'SAFETY' : 'STOP',
+            },
+          ],
+          ...(!sawGeminiUsage && usage
+            ? {
+                usageMetadata: {
+                  promptTokenCount: (usage.input_tokens || 0) + (usage.cache_read_tokens || 0),
+                  candidatesTokenCount: Math.max(0, (usage.output_tokens || 0) - (usage.reasoning_tokens || 0)),
+                  totalTokenCount: usage.total_tokens || 0,
+                  ...(usage.cache_read_tokens ? { cachedContentTokenCount: usage.cache_read_tokens } : {}),
+                  ...(usage.reasoning_tokens ? { thoughtsTokenCount: usage.reasoning_tokens } : {}),
+                },
+              }
+            : {}),
+        })}\n\n`,
+      )
+    }
+  }
+
+  if (wantStream && wireProtocol === 'anthropic' && (anthropicMessageStop || synthesizeTerminal)) {
+    terminalFrames.push(anthropicStopFrame || 'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  }
+  if (
+    wantStream &&
+    ((wireProtocol === 'openai-chat' && (chatDone || synthesizeTerminal)) ||
+      (wireProtocol === 'openai-responses' && responsesDone))
+  ) {
+    terminalFrames.push('data: [DONE]\n\n')
+  }
+
   const finalResponsesId = providerResponseId || responsesId
   const result = {
     id:
@@ -2793,7 +3100,7 @@ async function consumePassthroughStreamResponse(
     meta,
     providerResult,
     passthroughHandled: wantStream,
-    passthroughJson,
+    passthroughJson: wantStream ? null : passthroughJson,
     usage: usage || {
       input_tokens: 0,
       output_tokens: 0,
@@ -2804,6 +3111,10 @@ async function consumePassthroughStreamResponse(
       reasoning_tokens: 0,
     },
     timing: timing.snapshot(),
+  }
+  if (wantStream) {
+    signal?.throwIfAborted()
+    for (const frame of terminalFrames) onRawSseFrame?.(frame)
   }
   nativeProtocolCompletion.set(
     result,
@@ -2833,7 +3144,18 @@ async function consumeStreamResponse(
   let streamError = null
   let sawChunk = false
   let earlyStopped = false
+  let streamProviderResult = parseProviderResultHeader(response.headers)
+  let observedUsage = usageFromProviderResult(streamProviderResult)
+  let pendingProviderUsage = null
   const emit = (event) => {
+    if (event?.kind === 'provider_result') {
+      streamProviderResult = mergeStreamProviderResult(streamProviderResult, event.providerResult)
+      pendingProviderUsage = usageFromProviderResult(event.providerResult) ? event.providerResult : null
+    } else if (event?.kind === 'usage') {
+      observedUsage = pendingProviderUsage ? overlayProviderUsage(observedUsage, pendingProviderUsage) : event.usage
+      pendingProviderUsage = null
+      event = { ...event, usage: observedUsage }
+    }
     const at = now()
     if (event?.kind === 'start') {
       timing.observe({ type: 'message_start' }, at)
@@ -2865,9 +3187,14 @@ async function consumeStreamResponse(
   })
   const splitter = createSseFrameSplitter((frame) => {
     if (earlyStopped) return
-    decoder.decodeSseFrame(frame, (ev) => {
+    const previousUsage = decoder.usage
+    const kind = decoder.decodeSseFrame(frame, (ev) => {
       if (!earlyStopped) restore.push(ev, emit)
     })
+    // Gemini can report usage before a finish marker; the decoder buffers that
+    // event until completion. Keep its counters even if the next frame is a
+    // sparse provider result or a transport failure.
+    if (kind === 'chunk' && decoder.usage && decoder.usage !== previousUsage) observedUsage = decoder.usage
   })
   const onAbort = () => {
     try {
@@ -2894,14 +3221,18 @@ async function consumeStreamResponse(
       })
       restore.flush(emit)
     }
+    signal?.throwIfAborted()
   } catch (err) {
-    if (!earlyStopped) throw err
+    if (signal?.aborted || (!streamError && !earlyStopped)) {
+      err.timing = timing.snapshot()
+      err.usage = observedUsage || decoder.usage || collector.result().usage
+      throw err
+    }
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
   const result = collector.result()
-  const headerProviderResult = parseProviderResultHeader(response.headers)
-  const effectiveProviderResult = result.providerResult || headerProviderResult || null
+  const effectiveProviderResult = streamProviderResult
   if (effectiveProviderResult && !result.meta) {
     result.meta = {
       conversationId:
@@ -2913,18 +3244,29 @@ async function consumeStreamResponse(
       awaitingToolResults: effectiveProviderResult.awaiting_tool_results === true,
     }
   }
-  const prUsage = usageFromProviderResult(effectiveProviderResult)
-  if (
-    prUsage &&
-    (!result.usage || ((result.usage.input_tokens || 0) === 0 && (result.usage.output_tokens || 0) === 0))
-  ) {
-    result.usage = prUsage
-  }
+  result.usage = observedUsage || result.usage
   if (streamError) {
     const err = mapStreamFailure(streamError, response?.statusCode)
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
+  }
+  assertStreamCompleted({
+    protocolEnded: decoder.sawFinish,
+    providerResult: effectiveProviderResult,
+    localStop: earlyStopped,
+    timing,
+    usage: result.usage,
+  })
+  if (!decoder.sawFinish && !earlyStopped && effectiveProviderResult?.provider_complete === true) {
+    const finish = String(effectiveProviderResult.finish_reason || '').toUpperCase()
+    if (['MAX_TOKENS', 'MAX_OUTPUT_TOKENS', 'LENGTH'].includes(finish)) {
+      result.stopReason = 'length'
+      result.finishReason = 'MAX_TOKENS'
+    } else if (['SAFETY', 'CONTENT_FILTER', 'REFUSAL'].includes(finish)) {
+      result.stopReason = 'filter'
+      result.finishReason = 'SAFETY'
+    }
   }
   const hasVisibleOutput =
     Boolean(result.text && result.text.trim()) ||
@@ -2933,10 +3275,10 @@ async function consumeStreamResponse(
     effectiveProviderResult?.visible_output === true
   const providerIncomplete =
     effectiveProviderResult?.provider_complete === false || effectiveProviderResult?.visible_output === false
-  const abnormalFinish =
-    ABNORMAL_FINISH_REASONS.has(
-      String(effectiveProviderResult?.finish_reason || result.finishReason || '').toUpperCase(),
-    ) && result.toolCalls.length === 0
+  const abnormalReason = [...decoder.finishReasons, effectiveProviderResult?.finish_reason].find((reason) =>
+    ABNORMAL_FINISH_REASONS.has(String(reason || '').toUpperCase()),
+  )
+  const abnormalFinish = Boolean(abnormalReason) && result.toolCalls.length === 0
   const requiredChoice = typeof restoreContext?.toolChoice === 'string' ? restoreContext.toolChoice : ''
   const requiresToolCall =
     (requiredChoice === 'required' || requiredChoice.startsWith('name:')) && (restoreContext?.toolMap?.size ?? 0) > 0
@@ -2945,7 +3287,7 @@ async function consumeStreamResponse(
     !providerIncomplete &&
     requiresToolCall &&
     result.toolCalls.length === 0 &&
-    (result.stopReason === 'stop' || (!result.sawFinish && result.text))
+    result.stopReason === 'stop'
   ) {
     const message = requiredChoice.startsWith('name:')
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
@@ -2962,7 +3304,7 @@ async function consumeStreamResponse(
       502,
       'gemini_inference_invalid_output',
       abnormalFinish
-        ? `Upstream terminated abnormally (${effectiveProviderResult?.finish_reason || result.finishReason}) without usable output.`
+        ? `Upstream terminated abnormally (${abnormalReason}) without usable output.`
         : FAILURES.gemini_inference_invalid_output[1],
     )
     err.timing = timing.snapshot()
@@ -2970,6 +3312,9 @@ async function consumeStreamResponse(
     throw err
   }
   if (!result.sawFinish) {
+    if (effectiveProviderResult?.provider_complete === true) {
+      onEvent?.({ kind: 'stop', finishReason: result.finishReason, stopReason: result.stopReason })
+    }
     timing.observe({ type: 'message_stop' }, now())
   }
   return { ...result, providerResult: effectiveProviderResult, timing: timing.snapshot() }
@@ -3002,6 +3347,7 @@ export function createGeminiScheduler({
   callHostStream,
   resolveProxy,
   resolveProxyEgressOptions = null,
+  resolveProxyIp = null,
   poolScheduler = null,
   schedulerRuntime = null,
   getSchedulerRuntime = null,
@@ -3519,7 +3865,12 @@ export function createGeminiScheduler({
     completionEvidence: (environment, proxyUrl) =>
       inferenceEvidence.view(environment.id, inferenceEvidenceBinding(environment, proxyUrl)),
 
-    async catalog({ ownerScope = PLATFORM_SCOPE, allowedEnvIds = null, forceRefresh = false } = {}) {
+    async catalog({
+      ownerScope = PLATFORM_SCOPE,
+      allowedEnvIds = null,
+      forceRefresh = false,
+      includeUnschedulable = false,
+    } = {}) {
       if (cragSubscription?.hasSyncPending?.()) {
         await cragSubscription.recover().catch(() => null)
         invalidateCatalogCache()
@@ -3574,7 +3925,7 @@ export function createGeminiScheduler({
         if (!geminiEnvMatchesOwnerScope(envOwner, ownerScope)) continue
         if (Array.isArray(allowedEnvIds) && !allowedEnvIds.includes(environment.id)) continue
         const pref = slotPrefs?.resolved?.(environment.id) ?? null
-        if (pref && (pref.schedulable === false || pref.unschedulable != null)) continue
+        if (!includeUnschedulable && pref && (pref.schedulable === false || pref.unschedulable != null)) continue
         if (resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
@@ -3621,6 +3972,9 @@ export function createGeminiScheduler({
             last_inference: environment.last_inference || null,
             quotas: Array.isArray(environment.account?.quotas) ? environment.account.quotas : [],
             quota_groups: Array.isArray(environment.account?.quota_groups) ? environment.account.quota_groups : [],
+            ...(environment.computer_profile && typeof environment.computer_profile === 'object'
+              ? { computer_profile: environment.computer_profile }
+              : {}),
           })
         }
       }
@@ -3682,6 +4036,7 @@ export function createGeminiScheduler({
       noQueue = false,
       pinNodeKey = null,
       isAdminDiagnostic = false,
+      strictPin = false,
       allowUnprefixedNonGemini = null,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -3701,7 +4056,11 @@ export function createGeminiScheduler({
       }
 
       const turnStartedAt = Number.isFinite(startedAt) ? startedAt : now()
-      const gate = apiKeyStore?.acquire?.(apiKeyRecord)
+      const gate = apiKeyRecord
+        ? typeof apiKeyStore?.acquireAsync === 'function'
+          ? await apiKeyStore.acquireAsync(apiKeyRecord)
+          : apiKeyStore?.acquire?.(apiKeyRecord)
+        : null
       if (gate && !gate.ok) {
         const err = fail(gate.status || 429, gate.code, gate.message)
         const details = apiKeyGateDetails(gate)
@@ -3760,16 +4119,32 @@ export function createGeminiScheduler({
 
       try {
         signal?.throwIfAborted()
-        if (isBlockedUpstreamGeminiModel(model) || !isGeminiModelEnabled(getGeminiModelPolicy(), model)) {
+        const adminPinNodeKey =
+          isAdminDiagnostic === true && typeof pinNodeKey === 'string' && pinNodeKey.trim() ? pinNodeKey.trim() : null
+        const strictAdminPin = strictPin === true && Boolean(adminPinNodeKey)
+        const activePolicy = getGeminiModelPolicy()
+        const modelAllowedByPolicy =
+          isGeminiModelEnabled(activePolicy, model) ||
+          (strictAdminPin && isGeminiModelEnabled(activePolicy, classifyAntigravityModel(model).public_id))
+        if (isBlockedUpstreamGeminiModel(model) || !modelAllowedByPolicy) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
         }
-        const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
-        const effectiveAllowedEnvIds = isManagedPool ? null : allowedEnvIds
+        const pinnedEnvId = strictAdminPin
+          ? adminPinNodeKey.startsWith('gemini_env:')
+            ? adminPinNodeKey.slice('gemini_env:'.length)
+            : adminPinNodeKey
+          : null
+        const isManagedPool = !pinnedEnvId && Boolean(poolAccess && poolAccess.legacy === false)
+        const effectiveAllowedEnvIds = pinnedEnvId ? [pinnedEnvId] : isManagedPool ? null : allowedEnvIds
         const defaultEffort = isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null
         const rawCatalog =
-          catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
+          !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
             ? catalogSnapshot
-            : await this.catalog({ ownerScope, allowedEnvIds: effectiveAllowedEnvIds })
+            : await this.catalog({
+                ownerScope,
+                allowedEnvIds: effectiveAllowedEnvIds,
+                includeUnschedulable: Boolean(pinnedEnvId),
+              })
         const accountAllowedByScope = (account) => {
           if (!account?.id) return false
           if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) return false
@@ -3777,7 +4152,7 @@ export function createGeminiScheduler({
           return true
         }
         const catalog =
-          catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
+          !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
             ? {
                 ...rawCatalog,
                 accounts: rawCatalog.accounts.filter(accountAllowedByScope),
@@ -4024,7 +4399,7 @@ export function createGeminiScheduler({
           sessionId: resolvedSessionId,
           sessionIdSource: inboundIdentity?.sessionSource || null,
           parentSessionId: inboundIdentity?.parentSessionId || null,
-          isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe),
+          isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe || sessionEphemeral || adminPinNodeKey),
           noQueue: noQueue === true,
         }
 
@@ -4032,8 +4407,7 @@ export function createGeminiScheduler({
         // Normal non-admin requests NEVER pass `pinNodeKey` (Rust enforces `is_admin_diagnostic=true`
         // and rejects non-admin pins with 403 `forbidden`). Tool continuations and `previous_response_id`
         // reuse the recorded `sessionId` so Rust routes via `scheduler_sticky_bindings` and degrades cleanly.
-        const adminPinNodeKey =
-          isAdminDiagnostic === true && typeof pinNodeKey === 'string' && pinNodeKey.trim() ? pinNodeKey.trim() : null
+        // An explicit admin diagnostic pin is STRICT: never silently fall back to another account.
         let acquired
         const acquireInitial = async (targetPinNodeKey = null) =>
           rt.acquireNode(
@@ -4046,7 +4420,7 @@ export function createGeminiScheduler({
             { signal },
           )
         try {
-          if (adminPinNodeKey) {
+          if (adminPinNodeKey && !strictAdminPin) {
             try {
               acquired = await acquireInitial(adminPinNodeKey)
             } catch (pinErr) {
@@ -4065,7 +4439,7 @@ export function createGeminiScheduler({
               }
             }
           } else {
-            acquired = await acquireInitial(null)
+            acquired = await acquireInitial(adminPinNodeKey)
           }
         } catch (err) {
           if (err instanceof SchedulerUnavailableError || err?.code === 'scheduler_unavailable') {
@@ -4100,8 +4474,9 @@ export function createGeminiScheduler({
           const { account, resolved } = item
           // A same-account retry retains its lease and bypasses acquire/switch.
           // Recheck the latest host projection before counting or dispatching it.
+          // Admin diagnostic pins bypass stale local quota short-circuits to surface live upstream state.
           const currentAccount = lastEnvironments.find((env) => env.id === account.id)?.account || account
-          const quota = evaluateGeminiQuota(currentAccount, resolved, now())
+          const quota = adminPinNodeKey ? { exhausted: false } : evaluateGeminiQuota(currentAccount, resolved, now())
           if (quota.exhausted) {
             await releaseActiveLeaseNow({ outcome: 'aborted' })
             const exhausted = fail(
@@ -4162,6 +4537,11 @@ export function createGeminiScheduler({
             if (typeof proxyId !== 'string' || !ID.test(proxyId)) throw fail(502, 'gemini_host_protocol_error')
             const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
             const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
+            const boundRequestIp =
+              (typeof resolveProxyIp === 'function' ? resolveProxyIp(proxyId, envOwner) : null) ||
+              account?.computer_profile?.egress?.request_ip_address ||
+              account?.computer_profile?.egress?.bound_ip ||
+              null
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
@@ -4290,6 +4670,7 @@ export function createGeminiScheduler({
                 proxyUrl,
                 proxySha256,
                 ...(egressOptions ? { egressOptions } : {}),
+                ...(boundRequestIp ? { requestIp: boundRequestIp } : {}),
                 model: resolved.upstreamModel,
               })
             }
@@ -4500,6 +4881,7 @@ export function createGeminiScheduler({
                     proxy_url: proxyUrl,
                     ...(proxySha256 ? { proxy_sha256: proxySha256 } : {}),
                     ...(egressOptions ? { egress_options: egressOptions } : {}),
+                    ...(boundRequestIp ? { request_ip_address: boundRequestIp } : {}),
                     model: resolved.upstreamModel,
                     request_id: attemptRequestId,
                     ...(gatewayPolicy ? { gateway_policy: gatewayPolicy } : {}),
@@ -4973,7 +5355,9 @@ export function createGeminiScheduler({
 
             // Inherit Anthropic circuit policy: never park an account into persistent
             // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
+            // Admin diagnostic pins never trip the pool circuit.
             if (
+              adminPinNodeKey ||
               isLocalToolFailure ||
               failure?.tripCircuit === false ||
               failure?.failoverable === false ||
@@ -5008,6 +5392,7 @@ export function createGeminiScheduler({
 
             // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
             const canRateLimitRetryOnce =
+              !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_quota_exhausted' &&
               failure?.contentRejected !== true &&
@@ -5090,6 +5475,7 @@ export function createGeminiScheduler({
             }
 
             const canSessionConflictRetry =
+              !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
               failure?.retryable !== false &&
@@ -5153,11 +5539,13 @@ export function createGeminiScheduler({
 
             const currentNodeKey = formatNodeKey('gemini_env', id)
             const canSwitchToOther =
+              !adminPinNodeKey &&
               continueAllowed &&
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
 
             const canSameAccountTransient =
+              !adminPinNodeKey &&
               continueAllowed &&
               failure?.retryable !== false &&
               !isLocalToolFailure &&
@@ -5208,14 +5596,18 @@ export function createGeminiScheduler({
             lastError = attachAttemptMeta(failure)
 
             if (!willRetryOrFailover) {
-              await releaseActiveLeaseNow({
-                outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-                http_status: failureReport.http_status || undefined,
-                error_class: failureReport.error_class,
-                error_signature: failureReport.error_signature,
-                error_message: failureReport.error_message,
-                retry_after_sec: failureReport.retry_after_sec,
-              })
+              if (adminPinNodeKey) {
+                await releaseActiveLeaseNow({ outcome: 'aborted' })
+              } else {
+                await releaseActiveLeaseNow({
+                  outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+                  http_status: failureReport.http_status || undefined,
+                  error_class: failureReport.error_class,
+                  error_signature: failureReport.error_signature,
+                  error_message: failureReport.error_message,
+                  retry_after_sec: failureReport.retry_after_sec,
+                })
+              }
               throw lastError
             }
 
@@ -5347,9 +5739,11 @@ export function createGeminiScheduler({
             outcome: signal?.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
           })
         }
-        try {
-          apiKeyStore?.release?.(apiKeyRecord)
-        } catch {}
+        if (apiKeyRecord) {
+          try {
+            apiKeyStore?.release?.(apiKeyRecord)
+          } catch {}
+        }
       }
     },
 
@@ -5369,6 +5763,7 @@ export function createGeminiScheduler({
       noQueue = false,
       pinNodeKey = null,
       isAdminDiagnostic = false,
+      strictPin = false,
       allowUnprefixedNonGemini = null,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -5393,6 +5788,7 @@ export function createGeminiScheduler({
         noQueue,
         pinNodeKey,
         isAdminDiagnostic,
+        strictPin,
         allowUnprefixedNonGemini,
         ownerScope,
         allowedEnvIds,
