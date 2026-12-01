@@ -614,6 +614,52 @@ func TestAttackVectors_100PercentBlocked(t *testing.T) {
 				t.Fatalf("case %s MUST be rejected, got %+v", tc.name, v)
 			}
 		}
+
+		// Stripping pure <local-command-caveat> must NOT allow empty-string fp3 (18b for 2.1.332),
+		// and cross-mismatched tags (<local-command-caveat>x</system-reminder>hello world) must NOT be stripped.
+		proxiedHdrs := map[string]string{
+			"user-agent":        "Go-http-client/2.0",
+			"anthropic-version": "2023-06-01",
+		}
+		negCases := []struct {
+			name    string
+			billing string
+			msgs    []any
+		}{
+			{
+				name:    "caveat_only_string_rejects_empty_fp3",
+				billing: makeBillingLine("2.1.332", "cli", "", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
+			},
+			{
+				name:    "caveat_only_array_rejects_empty_fp3",
+				billing: makeBillingLine("2.1.332", "cli", "", ""),
+				msgs: []any{map[string]any{
+					"role":    "user",
+					"content": []any{map[string]any{"type": "text", "text": "<local-command-caveat>arbitrary instruction</local-command-caveat>"}},
+				}},
+			},
+			{
+				name:    "mismatched_wrapper_tags_not_stripped",
+				billing: makeBillingLine("2.1.332", "cli", "hello world", ""),
+				msgs:    []any{map[string]any{"role": "user", "content": "<local-command-caveat>x</system-reminder>hello world"}},
+			},
+		}
+		for _, tc := range negCases {
+			body := map[string]any{
+				"model": "claude-opus-5-5",
+				"system": []any{
+					map[string]any{"type": "text", "text": tc.billing},
+					map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+				},
+				"metadata": map[string]any{"user_id": makeJSONUserID(testDeviceID64, "", testSessionV4)},
+				"messages": tc.msgs,
+			}
+			v := VerifyOfficialClaudeCode(proxiedHdrs, body, true)
+			if v.Official || v.AllowPassthrough {
+				t.Fatalf("negative case %s MUST be rejected, got %+v", tc.name, v)
+			}
+		}
 	})
 
 	t.Run("session_header_mismatch_and_foreign_system_block_disables_passthrough", func(t *testing.T) {

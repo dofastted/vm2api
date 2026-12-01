@@ -575,6 +575,56 @@ test('billing header rejects cch=00000, fp3 mismatch, cch mismatch, version/entr
   )
   assert.equal(withLocalCmdBadFp.valid, false)
   assert.ok(withLocalCmdBadFp.failReasons.includes('fp3_mismatch'))
+
+  // Stripping pure <local-command-caveat> must NOT add empty string '' as an fp3 candidate
+  const emptyFp332 = computeClaudeCodeFingerprintUtf16('', '2.1.332')
+  const caveatOnlyString = [
+    { role: 'user', content: '<local-command-caveat>arbitrary instruction</local-command-caveat>' },
+  ]
+  const caveatOnlyArray = [
+    {
+      role: 'user',
+      content: [{ type: 'text', text: '<local-command-caveat>arbitrary instruction</local-command-caveat>' }],
+    },
+  ]
+  for (const msgs of [caveatOnlyString, caveatOnlyArray]) {
+    const res = verifyOfficialClaudeCode(
+      { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+      {
+        model: 'claude-opus-5-5',
+        system: [
+          { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.332.${emptyFp332}; cc_entrypoint=cli;` },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        ],
+        metadata: { user_id: VALID_USER_ID },
+        messages: msgs,
+      },
+      { detectProxiedOfficialCc: true },
+    )
+    assert.equal(res.official, false)
+    assert.equal(res.allowPassthrough, false)
+    assert.ok(res.billing.failReasons.includes('fp3_mismatch'))
+  }
+
+  // Cross-mismatched open/close tags must NOT be stripped as a meta wrapper
+  const suffixFp332 = computeClaudeCodeFingerprintUtf16('hello world', '2.1.332')
+  const mismatchedTagMsgs = [{ role: 'user', content: '<local-command-caveat>x</system-reminder>hello world' }]
+  const mismatchedRes = verifyOfficialClaudeCode(
+    { 'user-agent': 'Go-http-client/2.0', 'anthropic-version': '2023-06-01' },
+    {
+      model: 'claude-opus-5-5',
+      system: [
+        { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.332.${suffixFp332}; cc_entrypoint=cli;` },
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      ],
+      metadata: { user_id: VALID_USER_ID },
+      messages: mismatchedTagMsgs,
+    },
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(mismatchedRes.official, false)
+  assert.equal(mismatchedRes.allowPassthrough, false)
+  assert.ok(mismatchedRes.billing.failReasons.includes('fp3_mismatch'))
 })
 
 test('zero-width Unicode cloaking does not evade clone detection', () => {

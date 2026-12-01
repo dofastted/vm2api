@@ -50,11 +50,11 @@ const USER_ID_MAX_BYTES = 512
 
 const INVISIBLE_UNICODE_RE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFEFF]/g
 const META_WRAPPER_BLOCK_RE =
-  /<(?:system-reminder|local-command-caveat)>[\s\S]*?<\/(?:system-reminder|local-command-caveat)>/gi
+  /<system-reminder>[\s\S]*?<\/system-reminder>|<local-command-caveat>[\s\S]*?<\/local-command-caveat>/gi
 const LEADING_META_WRAPPERS_RE =
-  /^(?:\s*<(?:system-reminder|local-command-caveat)>[\s\S]*?<\/(?:system-reminder|local-command-caveat)>\s*)+/i
+  /^(?:\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>|<local-command-caveat>[\s\S]*?<\/local-command-caveat>)\s*)+/i
 const LOCAL_COMMAND_TRANSCRIPT_BLOCK_RE =
-  /<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr)>[\s\S]*?<\/(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr)>/gi
+  /<command-name>[\s\S]*?<\/command-name>|<command-message>[\s\S]*?<\/command-message>|<command-args>[\s\S]*?<\/command-args>|<local-command-stdout>[\s\S]*?<\/local-command-stdout>|<local-command-stderr>[\s\S]*?<\/local-command-stderr>/gi
 
 /** Strict case-sensitive PascalCase built-in tool allowlist for CC 2.1.321–2.1.332. */
 export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
@@ -611,6 +611,11 @@ function candidateFirstUserTexts(messages) {
     if (typeof val !== 'string') return
     if (!out.includes(val)) out.push(val)
   }
+  const addCand = (val) => {
+    add(val)
+    const stripped = stripLeadingMetaWrappers(val)
+    if (stripped && stripped !== val) add(stripped)
+  }
 
   let sawFirstUser = false
   for (const msg of messages) {
@@ -618,10 +623,7 @@ function candidateFirstUserTexts(messages) {
     const content = msg.content
     if (!sawFirstUser) {
       sawFirstUser = true
-      const rawFirst = firstTextFromMessage(msg)
-      add(rawFirst)
-      const stripped = stripLeadingMetaWrappers(rawFirst)
-      if (stripped !== rawFirst) add(stripped)
+      addCand(firstTextFromMessage(msg))
       if (Array.isArray(content)) {
         let sawNonMetaBlock = false
         for (const block of content) {
@@ -635,16 +637,12 @@ function candidateFirstUserTexts(messages) {
           if (isMetaWrapperOnly(text)) continue
           if (!sawNonMetaBlock) {
             sawNonMetaBlock = true
-            add(text)
-            const s = stripLeadingMetaWrappers(text)
-            if (s !== text) add(s)
+            addCand(text)
             if (!isLocalCommandTranscriptOnly(text)) break
             continue
           }
           if (!isLocalCommandTranscriptOnly(text)) {
-            add(text)
-            const s = stripLeadingMetaWrappers(text)
-            if (s !== text) add(s)
+            addCand(text)
             break
           }
         }
@@ -653,9 +651,7 @@ function candidateFirstUserTexts(messages) {
     // Also check first non-isMeta / non-reminder user message
     const first = firstTextFromMessage(msg)
     if (first && !isMetaWrapperOnly(first)) {
-      add(first)
-      const stripped = stripLeadingMetaWrappers(first)
-      if (stripped !== first) add(stripped)
+      addCand(first)
       break
     }
   }
