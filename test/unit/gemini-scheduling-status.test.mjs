@@ -2107,3 +2107,183 @@ test('L2-16: pre-dispatch Gemini quota exhaustion switches via rt.switchNode and
   assert.deepEqual(dispatchCalls, ['env-b'])
   assert.deepEqual(unitCircuitCalls, [])
 })
+
+test('ACP overrides validation, direct-client capability passthrough, decoupled attemptRequestId, post-canon admission, and Rust permanent_unschedulable SSOT', async () => {
+  const { resolveTargetAcpCapabilities } = await import('../../src/lib/gemini/direct-client.mjs')
+
+  // 1. routing-config acp_overrides validation & merge
+  validateGeminiRoutingPatch({
+    gemini: {
+      acp_overrides: {
+        extra_allowed_body_keys: ['custom_flag'],
+        max_acp_prompt_text_bytes: 180_000,
+        prompt_overflow_policy: 'truncate',
+        extra_decodable_text_mimes: ['application/x-custom-log'],
+      },
+    },
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { acp_overrides: { prompt_overflow_policy: 'drop' } } }), {
+    code: 'invalid_gemini_acp_overrides',
+  })
+  assert.throws(
+    () => validateGeminiRoutingPatch({ gemini: { acp_overrides: { extra_decodable_text_mimes: ['image/svg+xml'] } } }),
+    { code: 'invalid_gemini_acp_overrides' },
+  )
+  const mergedRouting = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, {
+    acp_overrides: { extra_allowed_body_keys: ['custom_flag'], prompt_overflow_policy: 'reject' },
+  })
+  assert.deepEqual(mergedRouting.acp_overrides.extra_allowed_body_keys, ['custom_flag'])
+  assert.equal(mergedRouting.acp_overrides.prompt_overflow_policy, 'reject')
+
+  // 2. direct-client capability normalization & resolveTargetAcpCapabilities
+  const normalizedCaps = normalizeTargetCapabilities(['internal_wire_protocol_v1'], {
+    internal_wire_protocols: ['anthropic', 'gemini'],
+    acp_admission_v1: true,
+    kernel_version: '0.6.4',
+    agy_version: '1.5.20',
+    min_agy_version: '1.5.20',
+    agy_version_compatible: true,
+    acp_spec_sha256: 'a'.repeat(64),
+    max_acp_prompt_text_bytes: 190_000,
+    prompt_overflow_policy: 'truncate',
+    extra_allowed_body_keys: ['vendor_ext'],
+  })
+  const acpCaps = resolveTargetAcpCapabilities({ protocolCapabilities: normalizedCaps.protocolCapabilities })
+  assert.equal(acpCaps.kernel_version, '0.6.4')
+  assert.equal(acpCaps.agy_version, '1.5.20')
+  assert.equal(acpCaps.agy_version_compatible, true)
+  assert.equal(acpCaps.prompt_overflow_policy, 'truncate')
+  assert.deepEqual(acpCaps.extra_allowed_body_keys, ['vendor_ext'])
+
+  // 3. 409 session conflict classifies as request_protocol with circuit: false
+  const conflictPolicy = classifyGeminiFailure({ code: 'gemini_session_conflict', upstreamStatus: 409 })
+  assert.equal(conflictPolicy.circuit, false)
+  assert.equal(conflictPolicy.schedulerErrorClass, 'request_protocol')
+
+  // 4. K4 decoupled attemptRequestId + post-canonicalization admission check + Rust permanent_unschedulable SSOT
+  const envs = [makeEnv('env-live')]
+  const seenWorkerReqIds = []
+  let liveOverride = null
+  const rt = {
+    ...makeMockGeminiRuntime(),
+    liveNodeState(nodeKey) {
+      if (nodeKey === 'gemini_env:env-live' && liveOverride) {
+        return {
+          node_key: nodeKey,
+          in_cooldown: false,
+          cooldown_until_ms: 0,
+          cooldown_left_ms: 0,
+          cooldown_reason: null,
+          probe_in_flight: false,
+          ...liveOverride,
+        }
+      }
+      return null
+    },
+  }
+  let routingAcpOverrides = { prompt_overflow_policy: 'truncate', max_acp_prompt_text_bytes: null }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: rt,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      seenWorkerReqIds.push(payload.request_id)
+      return okSse('ok')
+    },
+    getRoutingConfig: () => ({
+      gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { acp_overrides: routingAcpOverrides }),
+    }),
+  })
+
+  // Identical client requestId across two dispatches MUST mint distinct worker request_ids (never collide 409)
+  await scheduler.stream({
+    model: 'gemini-4-neon-high',
+    requestId: 'client-duplicate-x-request-id',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'first' }] }] },
+  })
+  await scheduler.stream({
+    model: 'gemini-4-neon-high',
+    requestId: 'client-duplicate-x-request-id',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'second' }] }] },
+  })
+  assert.equal(seenWorkerReqIds.length, 2)
+  assert.notEqual(seenWorkerReqIds[0], 'client-duplicate-x-request-id')
+  assert.notEqual(seenWorkerReqIds[1], 'client-duplicate-x-request-id')
+  assert.notEqual(seenWorkerReqIds[0], seenWorkerReqIds[1])
+  assert.match(seenWorkerReqIds[0], /^gem_[a-f0-9]{24}$/)
+
+  // Post-canonicalization admission catches folded mid-turn system reminder pushing user turn over reject limit
+  routingAcpOverrides = { prompt_overflow_policy: 'reject', max_acp_prompt_text_bytes: 16_384 }
+  const beforeRejectCount = seenWorkerReqIds.length
+  const midSystemOverflowBody = {
+    model: 'gemini-4-neon-high',
+    messages: [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: 'ack' },
+      { role: 'system', content: 'R'.repeat(16_300) },
+      { role: 'user', content: 'U'.repeat(500) },
+    ],
+  }
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon-high',
+        inboundProtocol: 'openai-chat',
+        rawInboundBody: midSystemOverflowBody,
+      }),
+    (err) => err?.status === 400 && err?.details?.reason === 'prompt_part_too_long' && err?.tripCircuit === false,
+  )
+  assert.equal(seenWorkerReqIds.length, beforeRejectCount, 'post-canon 400 must not dispatch to worker')
+
+  // Non-permanent schedulable=false (e.g. env_not_ready, operator schedulable_false) must NOT be misclassified as permanent
+  for (const nonPermReason of ['env_not_ready', 'schedulable_false']) {
+    liveOverride = {
+      schedulable: false,
+      permanent_unschedulable: false,
+      permanent_reason: null,
+      unschedulable_reason: nonPermReason,
+    }
+    const nonPermRest = scheduler.environmentRestriction('env-live')
+    assert.equal(nonPermRest.restriction, null, `${nonPermReason} must not produce a permanent restriction`)
+    assert.equal(nonPermRest.liveUnschedulable, null, `${nonPermReason} must not set liveUnschedulable`)
+  }
+
+  // Rust permanent_unschedulable surfaces cleanly in environmentRestriction and panel environmentView
+  liveOverride = {
+    schedulable: false,
+    permanent_unschedulable: true,
+    permanent_reason: 'permanent_ban',
+    unschedulable_reason: 'permanent_ban',
+  }
+  const rest = scheduler.environmentRestriction('env-live')
+  assert.equal(rest.restriction?.reason, 'permanent_ban')
+  assert.equal(rest.restriction?.permanent, true)
+  assert.equal(rest.liveUnschedulable?.reason, 'permanent_ban')
+  assert.equal(rest.circuit, null)
+
+  const panelHandle = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async () => ({}),
+    proxyPool: () => ({ snapshot: () => ({ proxies: [{ id: 'px-env-live', url: 'socks5h://127.0.0.1:1080' }] }) }),
+    geminiScheduler: scheduler,
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+  })
+  const listRes = await panelHandle(
+    { method: 'GET', url: '/api/panel/gemini', headers: {} },
+    { setHeader() {} },
+    '/api/panel/gemini',
+  )
+  assert.equal(listRes.status, 200)
+  const projected = listRes.body?.data?.environments?.[0]
+  assert.equal(projected?.schedulable, false)
+  assert.equal(projected?.unschedulable_reason, 'permanent_ban')
+  assert.equal(projected?.restriction?.permanent, true)
+  assert.equal(projected?.circuit, undefined)
+})

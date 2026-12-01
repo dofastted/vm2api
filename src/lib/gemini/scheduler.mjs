@@ -18,6 +18,7 @@ import {
   restoreAgyBridgeToolArgs,
   validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
+import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import { canonicalizeInboundForAntigravity } from './prompt-normalizer.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
 import {
@@ -49,6 +50,7 @@ import {
   extractCragErrorFields,
   mapCragWorkerError,
   prepareDirectNativeTurnBody,
+  resolveTargetAcpCapabilities,
   targetSupportsAcpAdmission,
   targetSupportsCleanAcpText,
   targetSupportsProviderResult,
@@ -535,6 +537,13 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   return err
 }
 
+function buildAttemptRequestId(baseId, attempts) {
+  const raw = String(baseId || '').trim() || `gem_${crypto.randomBytes(12).toString('hex')}`
+  if (attempts <= 1) return raw.slice(0, 128)
+  const suffix = `_a${attempts}`
+  return `${raw.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`
+}
+
 function mapStreamFailure(streamError, fallbackHttpStatus = null) {
   if (streamError?.localError === true) {
     const localCode = Object.hasOwn(FAILURES, streamError.code) ? streamError.code : 'gemini_inference_invalid_output'
@@ -556,6 +565,12 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
       ? {
           ...streamError.rawPayload,
           ...(preferredCode && Object.hasOwn(FAILURES, preferredCode) ? { code: preferredCode } : {}),
+          ...(typeof streamError?.retryable === 'boolean' ? { retryable: streamError.retryable } : {}),
+          ...(typeof streamError?.failoverable === 'boolean' ? { failoverable: streamError.failoverable } : {}),
+          ...(typeof streamError?.worker_code === 'string' ? { worker_code: streamError.worker_code } : {}),
+          ...(Number.isInteger(streamError?.upstream_status) ? { upstream_status: streamError.upstream_status } : {}),
+          ...(streamError?.content_rejected === true ? { content_rejected: true } : {}),
+          ...(Number.isInteger(streamError?.retry_after_ms) ? { retry_after_ms: streamError.retry_after_ms } : {}),
         }
       : {
           ...(preferredCode ? { code: preferredCode } : {}),
@@ -3797,8 +3812,27 @@ export function createGeminiScheduler({
     },
 
     environmentRestriction(envId, ts = now()) {
-      if (!envId) return { restriction: null, circuit: null }
+      if (!envId) return { restriction: null, circuit: null, liveUnschedulable: null }
       const live = resolveSchedulerRuntime()?.liveNodeState?.(formatNodeKey('gemini_env', envId), ts) || null
+      if (live?.permanent_unschedulable === true) {
+        const reason = live.permanent_reason || live.unschedulable_reason || 'permanent_unschedulable'
+        return {
+          restriction: {
+            reason,
+            text:
+              reason === 'permanent_ban' || reason === 'account_suspended' || reason === 'account_tos_disabled'
+                ? '账号永久不可调度'
+                : '不可调度',
+            until: null,
+            permanent: true,
+          },
+          circuit: null,
+          liveUnschedulable: {
+            reason,
+            permanent: true,
+          },
+        }
+      }
       if (live?.in_cooldown) {
         return {
           restriction: {
@@ -3807,12 +3841,17 @@ export function createGeminiScheduler({
             until: live.cooldown_until_ms || null,
           },
           circuit: null,
+          liveUnschedulable: null,
         }
       }
       if (live?.probe_in_flight) {
-        return { restriction: { reason: 'probe_in_flight', text: '探测恢复中', until: null }, circuit: null }
+        return {
+          restriction: { reason: 'probe_in_flight', text: '探测恢复中', until: null },
+          circuit: null,
+          liveUnschedulable: null,
+        }
       }
-      return { restriction: null, circuit: null }
+      return { restriction: null, circuit: null, liveUnschedulable: null }
     },
 
     clearRestriction(envId) {
@@ -4390,6 +4429,8 @@ export function createGeminiScheduler({
         }
         let antigravityAdmissionChecked = false
         const canonicalCache = new Map()
+        const acpOverrides = policy?.acp_overrides || null
+        const baseAcpPolicy = resolveEffectiveAgyAcpPolicy({ routingOverrides: acpOverrides })
         const allOAuthCandidates = dispatchAccounts.every(({ account }) => account.auth_method !== 'api_key')
         if (
           allOAuthCandidates &&
@@ -4401,6 +4442,7 @@ export function createGeminiScheduler({
             validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
               ir: parsedIr,
               continuationBinding,
+              acpPolicy: baseAcpPolicy,
             })
             antigravityAdmissionChecked = true
           } catch (admErr) {
@@ -4452,6 +4494,9 @@ export function createGeminiScheduler({
         // Security: mint an unpredictable per-dispatch UUIDv4 for Rust scheduler idempotency;
         // never reuse client-controlled X-Request-Id (`requestId`) as Rust's acquire key.
         const schedulerRequestId = crypto.randomUUID()
+        // K4 hygiene: decouple worker-facing X-Request-Id from client-supplied requestId so client
+        // retries with duplicate X-Request-Id never trigger HTTP 409 request_id collisions in CRAGGemini.
+        const workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
         const baseAcquireParams = {
           requestId: schedulerRequestId,
           originPoolId: resolvedOriginPoolId,
@@ -4682,6 +4727,8 @@ export function createGeminiScheduler({
                   validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
                     ir: parsedIr,
                     continuationBinding,
+                    targetAccountId: id,
+                    acpPolicy: baseAcpPolicy,
                   })
                   antigravityAdmissionChecked = true
                 } catch (admErr) {
@@ -4768,10 +4815,7 @@ export function createGeminiScheduler({
             attemptConversationId = outboundConversationId
             if (outboundConversationId) lastConversationId = outboundConversationId
 
-            const attemptSuffix = attempts === 1 ? '' : `_a${attempts}`
-            const attemptRequestId = attemptSuffix
-              ? `${String(requestId || '').slice(0, Math.max(1, 128 - attemptSuffix.length))}${attemptSuffix}`
-              : String(requestId || '').slice(0, 128)
+            const attemptRequestId = buildAttemptRequestId(workerRequestIdBase, attempts)
             const proxySha256 = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : undefined
             const gatewayPolicy =
               typeof getRoutingConfig === 'function'
@@ -4808,6 +4852,14 @@ export function createGeminiScheduler({
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
             const effectiveSessionEphemeral =
               supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
+            const targetAcpCaps = target === 'antigravity' ? resolveTargetAcpCapabilities(directTarget) : null
+            const effectiveTargetAcpPolicy =
+              target === 'antigravity'
+                ? resolveEffectiveAgyAcpPolicy({
+                    routingOverrides: acpOverrides,
+                    targetProtocolCapabilities: targetAcpCaps,
+                  })
+                : baseAcpPolicy
 
             let canonicalized = null
             if (
@@ -4818,7 +4870,8 @@ export function createGeminiScheduler({
               typeof rawInboundBody === 'object' &&
               !Array.isArray(rawInboundBody)
             ) {
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}`
+              const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
@@ -4826,11 +4879,29 @@ export function createGeminiScheduler({
                   headers: inboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,
+                  acpOverrides,
+                  targetProtocolCapabilities: targetAcpCaps,
                   model: resolved.upstreamModel,
                   publicModel: resolved.publicId,
                   resolvedModel: resolved,
                 })
                 canonicalCache.set(canonKey, canonicalized)
+              }
+              // Post-canonicalization admission check: accounts for folded `<system-reminder>` and decoded
+              // inline text attachments, enforces `continuationBinding.accountId === id`, and honors the
+              // target worker's effective `prompt_overflow_policy` (`truncate` vs `reject`).
+              try {
+                validateAntigravityTargetAdmission(inboundProtocol, canonicalized.body, {
+                  routeModel: model || resolved?.publicId || null,
+                  continuationBinding,
+                  targetAccountId: id,
+                  acpPolicy: effectiveTargetAcpPolicy,
+                })
+              } catch (admErr) {
+                admErr.retryable = false
+                admErr.failoverable = false
+                admErr.tripCircuit = false
+                throw admErr
               }
             }
 
