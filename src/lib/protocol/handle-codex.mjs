@@ -907,6 +907,18 @@ export async function handleCodexProtocol({
       const clientErr = clientBlockErrorOf(decision)
       return json(res, clientErr.status, clientErr.body)
     }
+    if (decision.intercept && !logBag.intercept) logBag.intercept = decision.intercept
+    if (decision.action === 'downgrade' && decision.route) {
+      logBag.risk_route = decision.route
+    }
+    if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
+      logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
+    }
+    if (decision.jev_passed) {
+      logBag._jevPassed = true
+      if (decision.jev_state) logBag._jevPassState = decision.jev_state
+      if (decision.scores) logBag._jevPassScores = decision.scores
+    }
   }
 
   const preCheck = validateCodexPreconditions({
@@ -1662,11 +1674,19 @@ export async function handleCodexProtocol({
           logBag._riskPolicy || null,
           logBag._riskPunishment,
         )
+        logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code
+        logBag.error_message = logBag.error_message || result?.body?.error?.message || error.body.error.message
         logBag.upstream_status = result?.status ?? null
         if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
-        if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        if (protocol === 'anthropic.messages') {
+          res.write(buildAnthropicSseError(error.body.error))
+        } else if (protocol === 'openai.responses') {
+          const { code, message, param = null } = error.body.error
+          res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param })}\n\n`)
+        } else {
+          res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        }
         return res.end()
       }
 

@@ -15,6 +15,7 @@ import {
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
   isUpstream400Reason,
+  isUpstreamSessionBlockReason,
   matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
@@ -843,6 +844,12 @@ export function observeUpstreamRisk({
   return reason
 }
 
+export function refusalSessionBlockDecision(reason, classifier = null) {
+  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
+  if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
+  return { block: true }
+}
+
 export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
   if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
     const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
@@ -1119,12 +1126,13 @@ export async function evaluateProtocolIntercept({
     }
     const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
     if (banned) {
-      const tempJevBan = banned.subject_kind === 'device' && isJevReason(banned.reason) && !!banned.expires_at
+      const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
       const error = tempJevBan
         ? makePolicyOverloadError({ requestId, retryAfterSec: retryAfterFromExpiry(banned.expires_at, now) })
         : refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
+      const subjectLabel = banned.subject_kind === 'session' ? '此会话' : '此设备'
       const errorMessage = tempJevBan
-        ? `此设备因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
+        ? `${subjectLabel}因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
         : error.body.error.message
       return reject({
         kind: 'device',

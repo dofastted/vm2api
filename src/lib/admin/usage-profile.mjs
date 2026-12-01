@@ -5,7 +5,7 @@
  * Persona, probes, health cache, and every other switch stay untouched.
  */
 import { saveDistillRules } from '../core/distill-detect.mjs'
-import { applyRefusalGuardPatch } from '../core/refusal-guard.mjs'
+import { applyRefusalGuardPatch, refusalGuardPolicy } from '../core/refusal-guard.mjs'
 import { DEFAULT_TIER_POLICIES } from '../pool/quota-tiers.mjs'
 import { OPENAI_QUOTA_DEFAULTS } from '../pool/openai-quota-policy.mjs'
 import { applyJevPatch, POLICY_NOUL } from '../protocol/jev-intercept.mjs'
@@ -81,6 +81,10 @@ export function riskPatchForProfile(mode) {
       enabled: !personal,
       similarity_enabled: !personal,
       device_block_enabled: !personal,
+      session_block_enabled: !personal,
+      risk_audit: {
+        block_system_prompt_rewrite: !personal,
+      },
     },
   }
 }
@@ -105,7 +109,14 @@ export async function applyUsageProfile({ mode, persistRouting, settings, distil
     err.code = 'invalid_profile'
     throw err
   }
-  const refusal = applyRefusalGuardPatch(settings, risk.refusal)
+  const currentRefusal = refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+  const refusal = applyRefusalGuardPatch(settings, {
+    ...risk.refusal,
+    risk_audit: {
+      ...currentRefusal.risk_audit,
+      ...risk.refusal.risk_audit,
+    },
+  })
   if (!refusal.ok) {
     const err = new Error(refusal.problems.join('；'))
     err.code = 'invalid_profile'

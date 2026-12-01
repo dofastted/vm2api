@@ -2568,7 +2568,8 @@ test('JEV distill hit blocks session for 10m without device ban or borderline ex
     assert.equal(Date.parse(s1Ban?.expires_at), start + 600_000)
     assert.equal(devices.findBan({ principal: '', deviceId: devId }, start + 1_000), null)
 
-    // Within 10m: same session and its sub-agent are blocked immediately before JEV.
+    // Within 10m: same session and its sub-agent are blocked immediately before JEV
+    // with the same disguised HTTP 429 pool_overloaded payload as the first hop.
     const blockedRetry = await runProtocolIntercept({
       inbound: userBody('normal follow up'),
       headers: headers(s1, { 'x-claude-code-agent-id': 'agent-sub-distill' }),
@@ -2582,8 +2583,32 @@ test('JEV distill hit blocks session for 10m without device ban or borderline ex
     })
     assert.equal(blockedRetry.action, 'block')
     assert.equal(blockedRetry.final_state, 'refusal_session')
-    assert.equal(blockedRetry.error.status, 400)
-    assert.match(blockedRetry.error.body.error.message, /临时封禁/)
+    assert.equal(blockedRetry.error.status, 429)
+    assert.equal(blockedRetry.error.body.error.code, 'pool_overloaded')
+    assert.equal(blockedRetry.error.retryAfterSec, 480)
+    assert.doesNotMatch(JSON.stringify(blockedRetry.error.body), /临时封禁|jev:distill/)
+    assert.match(blockedRetry.errorMessage, /^此会话因 jev:distill 临时封禁至/)
+
+    // Permanent JEV session ban (expires_at === null) still returns HTTP 400 (not 429 disguise).
+    const permSession = 'eeeeeeee-3333-4333-8333-333333333333'
+    devices.recordViolation(
+      { principal: '', deviceId: '', sessionId: permSession },
+      { requestId: 'req-perm-jev-session', reason: 'jev:usage_policy', steps: [0], now: start },
+    )
+    const blockedPermSession = await runProtocolIntercept({
+      inbound: userBody('follow up on permanent jev session ban'),
+      headers: { 'x-claude-code-session-id': permSession },
+      policy,
+      jev,
+      devices,
+      sessions,
+      fetchImpl: async () => assert.fail('permanently banned session must not call JEV'),
+      requestId: 'req-perm-jev-session-retry',
+      now: start + 120_000,
+    })
+    assert.equal(blockedPermSession.action, 'block')
+    assert.equal(blockedPermSession.final_state, 'refusal_session')
+    assert.equal(blockedPermSession.error.status, 400)
 
     // Within 10m: another session on the same device is NOT banned.
     const otherSession = await runProtocolIntercept({

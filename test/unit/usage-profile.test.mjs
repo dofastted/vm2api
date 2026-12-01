@@ -51,6 +51,8 @@ test('personal opens VM limits and drops every risk gate', () => {
   assert.equal(risk.refusal.enabled, false)
   assert.equal(risk.refusal.similarity_enabled, false)
   assert.equal(risk.refusal.device_block_enabled, false)
+  assert.equal(risk.refusal.session_block_enabled, false)
+  assert.equal(risk.refusal.risk_audit.block_system_prompt_rewrite, false)
 })
 
 test('relay restores the shipped quota and risk defaults only', () => {
@@ -73,12 +75,26 @@ test('relay restores the shipped quota and risk defaults only', () => {
   assert.equal(risk.jev.hard_regex_enabled, true)
   assert.equal(risk.jev.safety_threshold, 0.5)
   assert.equal(risk.refusal.enabled, true)
+  assert.equal(risk.refusal.session_block_enabled, true)
+  assert.equal(risk.refusal.risk_audit.block_system_prompt_rewrite, true)
 })
 
 test('applyUsageProfile writes routing, distill, and risk settings', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-profile-'))
   const distillFile = path.join(dir, 'distill-rules.json')
-  const settings = memorySettings()
+  const settings = memorySettings({
+    risk_audit_policy: {
+      ban_steps: [5, 30, 0],
+      blocked_tools: [{ name: 'forbidden_tool', message: 'blocked by custom policy' }],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: ['custom upstream refusal'],
+      downgrade_pool: 'pool_1234abcd',
+      downgrade_endpoint: 'ep_custom',
+      downgrade_model: 'claude-haiku-4-5',
+      route_margin: 0.2,
+      model_margin: 0.1,
+    },
+  })
   const seen = []
   try {
     const applied = await applyUsageProfile({
@@ -95,7 +111,13 @@ test('applyUsageProfile writes routing, distill, and risk settings', async () =>
     assert.equal(seen[0].quota.block_on_5h, false)
     assert.equal(loadDistillRules(distillFile).enabled, false)
     assert.equal(readJevConfig((key, fallback) => settings.get(key, fallback)).hard_regex_enabled, false)
-    assert.equal(refusalGuardPolicy((key, fallback) => settings.get(key, fallback)).enabled, false)
+    const personalPolicy = refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+    assert.equal(personalPolicy.enabled, false)
+    assert.equal(personalPolicy.session_block_enabled, false)
+    assert.equal(personalPolicy.risk_audit.block_system_prompt_rewrite, false)
+    assert.deepEqual(personalPolicy.risk_audit.ban_steps, [5, 30, 0])
+    assert.equal(personalPolicy.risk_audit.downgrade_pool, 'pool_1234abcd')
+    assert.equal(personalPolicy.risk_audit.blocked_tools.length, 1)
 
     await applyUsageProfile({
       mode: 'relay',
@@ -108,7 +130,12 @@ test('applyUsageProfile writes routing, distill, and risk settings', async () =>
     })
     assert.equal(loadDistillRules(distillFile).enabled, true)
     assert.equal(readJevConfig((key, fallback) => settings.get(key, fallback)).hard_regex_enabled, true)
-    assert.equal(refusalGuardPolicy((key, fallback) => settings.get(key, fallback)).enabled, true)
+    const relayPolicy = refusalGuardPolicy((key, fallback) => settings.get(key, fallback))
+    assert.equal(relayPolicy.enabled, true)
+    assert.equal(relayPolicy.session_block_enabled, true)
+    assert.equal(relayPolicy.risk_audit.block_system_prompt_rewrite, true)
+    assert.deepEqual(relayPolicy.risk_audit.ban_steps, [5, 30, 0])
+    assert.equal(relayPolicy.risk_audit.downgrade_pool, 'pool_1234abcd')
     assert.equal(seen[1].tiers.pro.max_concurrency, 2)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })

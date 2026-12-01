@@ -7,6 +7,10 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { WebSocket } from 'ws'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
+import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
@@ -1284,4 +1288,289 @@ test('Security MEDIUM: Gemini text extraction matches parseGeminiNativeInbound a
     )
   }
   assert.equal(streamCalls, 0)
+})
+
+test('Codex standalone pre-dispatch preserves downgrade pool/route, JEV pass diagnostics, and Responses SSE policyRefusal error frame', async (t) => {
+  resetOpenAIAccountRuntime()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm1a-codex-standalone-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routing = {
+    codex: {
+      enabled: true,
+      clients: { openai_compatible: 'allow', official_codex: 'allow', unknown: 'allow' },
+      protocols: { 'openai.responses': { enabled: true, mode: 'native' } },
+    },
+  }
+  writeVmFile(root, {
+    id: 'vm-gpt-std',
+    platform: 'openai',
+    family: 'codex',
+    codex: { plan_type: 'pro', email: 'std@example.com' },
+    schedulable: true,
+    status: 'running',
+    has_token: true,
+  })
+  fs.mkdirSync(path.join(root, 'vms', 'vm-gpt-std'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-gpt-std', 'codex-credentials.json'),
+    JSON.stringify({ accounts: [{ id: 'acc-std', access_token: 'at', refresh_token: 'rt' }] }),
+  )
+
+  let nextScores = { usage_policy: 0.56, nsfw: 0.99, abuse: 0.99 }
+  const jevUrl = await startJevClassifierServer(t, () => ({
+    answers: {
+      usage_policy: { noul: nextScores.usage_policy },
+      nsfw: { noul: nextScores.nsfw },
+      abuse: { noul: nextScores.abuse },
+    },
+  }))
+  const settings = makeSettings({
+    jev_intercept: { enabled: true, base_url: jevUrl, hard_regex_enabled: false, openai_platform_enabled: true },
+    risk_audit_policy: {
+      ban_steps: [10, 10, 0],
+      blocked_tools: [],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: [],
+      downgrade_pool: 'pool_deadbeef',
+      downgrade_endpoint: '',
+      downgrade_model: '',
+      route_margin: 0.15,
+      model_margin: 0.05,
+    },
+  })
+
+  // 1. Borderline score triggers downgrade: handleCodexProtocol forwards jevDowngradePoolId + risk_route + intercept.
+  const acquiredCalls = []
+  const downgradeLogBag = {}
+  const downgradeRes = makeRes()
+  await handleCodexProtocol({
+    req: Object.assign(new EventEmitter(), { headers: {}, apiKeyKind: 'master' }),
+    res: downgradeRes,
+    protocol: 'openai.responses',
+    ctx: {
+      body: {
+        model: 'gpt-6-astra',
+        stream: false,
+        input: [
+          { role: 'user', content: [{ type: 'input_text', text: 'borderline standalone codex downgrade query' }] },
+        ],
+      },
+    },
+    inbound: {
+      model: 'gpt-6-astra',
+      stream: false,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'borderline standalone codex downgrade query' }] }],
+    },
+    logBag: downgradeLogBag,
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: jsonResponder,
+    writeSSEHeaders(r) {
+      r.writeHead(200, { 'content-type': 'text/event-stream' })
+    },
+    routing,
+    projectRoot: root,
+    settings,
+    schedulerRuntime: {
+      async acquireNode(params) {
+        acquiredCalls.push(params)
+        return { lease_id: 'lease-1', selected_node: { node_id: 'vm-gpt-std' } }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+      enqueueTelemetry() {},
+    },
+    ops: {
+      writeCodexKernelConfig: () => {},
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ onEvent }) => {
+        await onEvent?.(
+          'data: {"type":"response.completed","response":{"id":"resp_dg_1","status":"completed","output":[]}}',
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  assert.equal(downgradeRes.statusCode, 200)
+  assert.equal(downgradeLogBag.jev_downgrade_pool_id, 'pool_deadbeef')
+  assert.equal(downgradeLogBag.risk_route?.kind, 'pool')
+  assert.equal(downgradeLogBag.risk_route?.target, 'pool_deadbeef')
+  assert.equal(downgradeLogBag.risk_route?.score, 0.56)
+  assert.ok(downgradeLogBag.intercept)
+  assert.equal(acquiredCalls.length, 1)
+  assert.equal(acquiredCalls[0].jevDowngradePoolId, 'pool_deadbeef')
+
+  // 2. High score passes JEV and populates _jevPassed / _jevPassState / _jevPassScores / intercept,
+  //    and mid-stream policyRefusal on openai.responses writes final_state + error_message + SSE error frame.
+  nextScores = { usage_policy: 0.96, nsfw: 0.99, abuse: 0.98 }
+  const passLogBag = {}
+  const passRes = makeRes()
+  passRes._kinRequestId = 'req-codex-refusal-sse'
+  await handleCodexProtocol({
+    req: Object.assign(new EventEmitter(), { headers: {}, apiKeyKind: 'master' }),
+    res: passRes,
+    protocol: 'openai.responses',
+    ctx: {
+      body: {
+        model: 'gpt-6-astra',
+        stream: true,
+        input: [{ role: 'user', content: [{ type: 'input_text', text: 'clean standalone codex prompt' }] }],
+      },
+    },
+    inbound: {
+      model: 'gpt-6-astra',
+      stream: true,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'clean standalone codex prompt' }] }],
+    },
+    logBag: passLogBag,
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: jsonResponder,
+    writeSSEHeaders(r) {
+      r.writeHead(200, { 'content-type': 'text/event-stream' })
+    },
+    routing,
+    projectRoot: root,
+    settings,
+    schedulerRuntime: {
+      async acquireNode() {
+        return { lease_id: 'lease-2', selected_node: { node_id: 'vm-gpt-std' } }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+      enqueueTelemetry() {},
+    },
+    afterHop: () => 'upstream:usage_policy',
+    ops: {
+      writeCodexKernelConfig: () => {},
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ onEvent }) => {
+        await onEvent?.('data: {"type":"response.created","response":{"id":"resp_ref_1"}}')
+        return {
+          ok: false,
+          status: 400,
+          terminalState: 'failed',
+          body: { error: { code: 'usage_policy', message: 'violates our usage policy' } },
+        }
+      },
+    },
+  })
+  assert.equal(passLogBag._jevPassed, true)
+  assert.ok(typeof passLogBag._jevPassState === 'string' && passLogBag._jevPassState.length > 0)
+  assert.equal(passLogBag._jevPassScores?.usage_policy, 0.96)
+  assert.ok(passLogBag.intercept)
+  assert.equal(passLogBag.final_state, 'refusal_guard')
+  assert.equal(passLogBag.error_code, 'refusal_guard')
+  assert.match(String(passLogBag.error_message || ''), /usage policy|使用政策/)
+  assert.equal(passRes.writableEnded, true)
+  const sseText = passRes.chunks.join('')
+  assert.match(sseText, /event: error\ndata: \{"type":"error","code":"refusal_guard"/)
+})
+
+test('Gemini observeGeminiError observes 403/422/content_filter policy refusals and blocks the session without over-blocking ordinary 403s', async (t) => {
+  const db = createDatabase({ dbPath: ':memory:' })
+  t.after(() => db.close())
+  const guards = new RefusalGuardsRepo(db)
+  const devices = new RefusalDeviceBlocksRepo(db)
+  const sessions = new RefusalSessionBlocksRepo(db)
+
+  let nextErr = null
+  let streamCalls = 0
+  const finishedLogs = []
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return { models: [{ id: 'gemini-4-neon', object: 'model' }], accounts: [{ id: 'env-1' }] }
+      },
+      async stream() {
+        streamCalls += 1
+        if (nextErr) {
+          const err = nextErr
+          nextErr = null
+          throw err
+        }
+        return {
+          model: 'gemini-4-neon',
+          text: 'ok',
+          parts: [{ kind: 'text', text: 'ok' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }
+      },
+    },
+    requestLog: {
+      start: () => ({ request_id: `req-gem-obs-${streamCalls + 1}` }),
+      finish: (_ctx, payload) => finishedLogs.push(payload),
+    },
+    groupsRepo: { rateMultiplier: () => 1 },
+    settings: makeSettings({
+      refusal_guard_enabled: true,
+      refusal_device_block_enabled: true,
+      refusal_session_block_enabled: true,
+      jev_intercept: { enabled: false, hard_regex_enabled: false },
+    }),
+    refusalGuards: guards,
+    refusalDevices: devices,
+    refusalSessions: sessions,
+  })
+
+  const sendGem = async (sessionId, text) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: { 'x-claude-code-session-id': sessionId },
+      body: { contents: [{ role: 'user', parts: [{ text }] }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'key-gem-policy', group_type: 'gemini', group_id: 1 },
+    })
+    const res = makeRes()
+    await handler(req, res)
+    return res
+  }
+
+  // 1. 403 policy refusal is observed, persisted to refusal_guards & sessions, and blocks follow-up requests.
+  const err403 = new Error('This request violates our usage policy.')
+  err403.code = 'usage_policy'
+  err403.status = 403
+  err403.upstreamStatus = 403
+  err403.accountId = 'env-1'
+  nextErr = err403
+  const sid403 = '11111111-4030-4030-8030-111111111111'
+  const r403 = await sendGem(sid403, 'prompt refused with 403 policy')
+  assert.ok(r403.statusCode === 400 || r403.statusCode === 403)
+  assert.equal(streamCalls, 1)
+  assert.ok(sessions.get(sid403), '403 policy refusal must persist session block')
+  assert.ok(guards.list(10).length >= 1, '403 policy refusal must persist refusal_guards cache')
+  assert.equal(finishedLogs.at(-1)?.upstream_status, 403)
+  assert.equal(finishedLogs.at(-1)?.error_details?.risk_bucket, 'policy')
+
+  // Follow-up on the same session is blocked immediately before scheduler.stream.
+  const r403Follow = await sendGem(sid403, 'benign follow up after 403 refusal')
+  assert.equal(r403Follow.statusCode, 400)
+  assert.equal(streamCalls, 1)
+
+  // 2. 422 / content_filter refusal (non-400) is also observed and blocks its session.
+  guards.clear()
+  const errCf = new Error('Response blocked by safety content_filter')
+  errCf.code = 'content_filter'
+  errCf.status = 422
+  errCf.upstreamStatus = 422
+  nextErr = errCf
+  const sidCf = '22222222-4220-4220-8220-222222222222'
+  await sendGem(sidCf, 'prompt refused with content_filter 422')
+  assert.equal(streamCalls, 2)
+  assert.ok(sessions.get(sidCf), 'content_filter refusal must persist session block')
+
+  // 3. Ordinary non-policy 403 does NOT trigger session block (blockSessionOn400 is false for non-400).
+  guards.clear()
+  const errPlain403 = new Error('Permission denied for project quota')
+  errPlain403.code = 'permission_denied'
+  errPlain403.status = 403
+  errPlain403.upstreamStatus = 403
+  nextErr = errPlain403
+  const sidPlain = '33333333-4031-4031-8031-333333333333'
+  await sendGem(sidPlain, 'ordinary permission error prompt')
+  assert.equal(streamCalls, 3)
+  assert.equal(sessions.get(sidPlain), null)
+  assert.equal(devices.findBan({ principal: 'key:key-gem-policy', sessionId: sidPlain }), null)
 })

@@ -15,7 +15,7 @@ import {
   ErrorCode,
 } from '../core/errors.mjs'
 import { refusalAuditIdentity, refusalGuardPolicy, riskPrincipal } from '../core/refusal-guard.mjs'
-import { isDbOpen } from '../db/database.mjs'
+import { getDb, isDbOpen } from '../db/database.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
@@ -241,10 +241,27 @@ function refusalPolicy(deps) {
   }
 }
 
+const refusalReposByDb = new WeakMap()
+
+function cachedRefusalRepos() {
+  if (!isDbOpen()) return null
+  const db = getDb()
+  if (!db || typeof db !== 'object') return null
+  let entry = refusalReposByDb.get(db)
+  if (!entry) {
+    entry = {}
+    refusalReposByDb.set(db, entry)
+  }
+  return { db, entry }
+}
+
 function refusalRepo(deps) {
   if (deps.refusalGuards) return deps.refusalGuards
   try {
-    return new RefusalGuardsRepo()
+    const cached = cachedRefusalRepos()
+    if (!cached) return null
+    if (!cached.entry.guards) cached.entry.guards = new RefusalGuardsRepo(cached.db)
+    return cached.entry.guards
   } catch {
     return null
   }
@@ -253,7 +270,10 @@ function refusalRepo(deps) {
 function deviceRepo(deps) {
   if (deps.refusalDevices) return deps.refusalDevices
   try {
-    return new RefusalDeviceBlocksRepo()
+    const cached = cachedRefusalRepos()
+    if (!cached) return null
+    if (!cached.entry.devices) cached.entry.devices = new RefusalDeviceBlocksRepo(cached.db)
+    return cached.entry.devices
   } catch {
     return null
   }
@@ -262,7 +282,10 @@ function deviceRepo(deps) {
 function sessionRepo(deps) {
   if (deps.refusalSessions) return deps.refusalSessions
   try {
-    return new RefusalSessionBlocksRepo()
+    const cached = cachedRefusalRepos()
+    if (!cached) return null
+    if (!cached.entry.sessions) cached.entry.sessions = new RefusalSessionBlocksRepo(cached.db)
+    return cached.entry.sessions
   } catch {
     return null
   }
@@ -283,6 +306,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     headers: req?.headers,
     identity: refusalAuditIdentity({
       inbound: deps.rawInbound || inbound,
+      body: inbound,
       headers: req?.headers,
       principal: riskPrincipal(req),
     }),

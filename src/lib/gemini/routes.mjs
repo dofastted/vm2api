@@ -82,8 +82,12 @@ import {
   rewritePoolErrorForClient,
   sanitizeClientLicenseInvalidError,
 } from '../core/errors.mjs'
-import { resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
-import { observeUpstreamRisk } from '../protocol/intercept-gate.mjs'
+import { refusalPreview, refusalSessionId, resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  invalidateRiskBanCache,
+  observeUpstreamRisk,
+  refusalSessionBlockDecision,
+} from '../protocol/intercept-gate.mjs'
 import {
   clientBlockErrorOf,
   isTrustedGateDecision,
@@ -4796,7 +4800,6 @@ export function createGeminiPublicHandler({
       if (!error || controller.signal.aborted) return
       const isContentRejected = error.code === 'gemini_content_rejected' || error.contentRejected === true
       const upstreamStatus = Number(error.upstreamStatus) || 0
-      if (upstreamStatus !== 400 && !isContentRejected) return
       const observedResult = isContentRejected
         ? {
             ok: false,
@@ -4814,10 +4817,14 @@ export function createGeminiPublicHandler({
             ok: false,
             status: upstreamStatus,
             upstreamStatus,
+            ...(error.finalState ? { finalState: error.finalState } : {}),
+            ...(error.stopReason ? { stopReason: error.stopReason } : {}),
             body: {
               error: {
                 code: typeof error.code === 'string' ? error.code : 'gemini_upstream_error',
                 message: String(error.message || ''),
+                ...(typeof error.upstreamCode === 'string' ? { upstream_code: error.upstreamCode } : {}),
+                ...(typeof error.upstreamType === 'string' ? { type: error.upstreamType } : {}),
               },
             },
           }
@@ -4830,10 +4837,32 @@ export function createGeminiPublicHandler({
         result: observedResult,
         logBag,
         requestId: activeLogCtx?.request_id || '',
+        blockSessionOn400: !isContentRejected && upstreamStatus === 400,
       })
       if (reason) {
         logBag.risk_upstream_reason = reason
         logBag.risk_request_id = activeLogCtx?.request_id || ''
+      }
+      const sessionBlock = refusalSessionBlockDecision(reason, logBag.classifier)
+      if (sessionBlock.skipped) logBag.risk_session_block_skipped = sessionBlock.skipped
+      if (sessionBlock.block && geminiRiskState.policy?.session_block_enabled !== false) {
+        const sessionId =
+          refusalSessionId({ inbound: body, body, headers: req.headers }) || geminiIdentity.sessionId || ''
+        if (sessionId) {
+          try {
+            geminiRiskState.sessions?.block?.({
+              sessionId,
+              requestId: activeLogCtx?.request_id || '',
+              accountId: error.accountId || null,
+              model: error.upstreamModel || targetModel || body?.model || '',
+              preview: refusalPreview(body, body),
+              reason: 'upstream_refusal',
+            })
+            invalidateRiskBanCache({ kind: 'session', db: geminiRiskState.sessions?.db || null })
+          } catch {
+            /* the refusal itself still goes back to the caller */
+          }
+        }
       }
     }
 
