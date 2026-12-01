@@ -17,6 +17,7 @@ import {
 } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope } from './tool-result-prune-cache.mjs'
 import {
+  isUpstreamSessionBlockReason,
   refusalAuditIdentity,
   refusalGuardPolicy,
   refusalPreview,
@@ -305,7 +306,7 @@ import {
  * refused.
  */
 export function refusalSessionBlockDecision(reason, classifier = null) {
-  if (reason !== 'upstream:usage_policy' && reason !== 'upstream:flagged_session') return { block: false }
+  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
   if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
   return { block: true }
 }
@@ -726,7 +727,7 @@ export function createHandleProtocol(deps) {
     const policyRefusal =
       !opaqueCrag429 && logBag.risk_upstream_reason && logBag.risk_upstream_reason !== 'upstream:billing_refusal'
     const mapped = policyRefusal
-      ? upstreamRiskClientError(logBag.risk_upstream_reason, logBag.risk_request_id)
+      ? upstreamRiskClientError(logBag.risk_upstream_reason, logBag.risk_request_id, logBag._riskPolicy || null)
       : strictPassthrough
         ? passthroughUpstreamError(result?.status || 503, result?.body, result?.headers || {})
         : rewritePoolErrorForClient(
@@ -1161,7 +1162,7 @@ export function createHandleProtocol(deps) {
   }
 
   /** An upstream content refusal ends the caller session for good (own switch, default on). */
-  function blockRefusedSession({ inbound, body, headers, result, requestId, policy, sessions }) {
+  function blockRefusedSession({ inbound, body, headers, result, requestId, policy, sessions, reason = null }) {
     if (policy?.session_block_enabled === false) return
     const sessionId = refusalSessionId({ inbound, body, headers })
     if (!sessionId) return
@@ -1172,7 +1173,7 @@ export function createHandleProtocol(deps) {
         accountId: result?.accountId || null,
         model: body?.model || inbound?.model || '',
         preview: refusalPreview(body, inbound),
-        reason: 'upstream_refusal',
+        reason: reason || 'upstream_refusal',
       })
       invalidateRiskBanCache({ kind: 'session', db: sessions?.db || null })
     } catch {
@@ -2263,11 +2264,13 @@ export function createHandleProtocol(deps) {
           requestId: logCtx.request_id,
           policy: riskState.policy,
           sessions: riskState.sessions,
+          reason,
         })
       }
       if (reason) {
         logBag.risk_upstream_reason = reason
         logBag.risk_request_id = logCtx.request_id
+        logBag._riskPolicy = riskState.policy
       }
       return reason
     }

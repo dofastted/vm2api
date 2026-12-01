@@ -9,17 +9,23 @@ import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-b
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import {
+  DEFAULT_COMMERCIAL_400_PRESET,
   REFUSAL_SESSION_BLOCK_SETTING,
+  SESSION_BLOCK_COPY_PRESETS,
+  SESSION_BLOCK_COPY_SCENARIOS,
   UPSTREAM_400_CATEGORIES,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
   applyRefusalGuardPatch,
   classifyUpstream400,
   matchRefusalSession,
+  refusalGuardError,
   refusalGuardPolicy,
   refusalSessionId,
+  resolveSessionBlockCopy,
   upstream400CategoryFromReason,
   upstream400ReasonFor,
+  upstreamRiskReason,
 } from '../../src/lib/core/refusal-guard.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -29,6 +35,7 @@ import {
   observeUpstreamRisk,
   recordUpstream400SessionBlock,
   runProtocolIntercept,
+  upstreamRiskClientError,
 } from '../../src/lib/protocol/intercept-gate.mjs'
 
 const SESSION = '2a3dcf96-1acf-47e6-b905-6ad739f8a010'
@@ -830,5 +837,198 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
     assert.equal(noSessBan, null)
     assert.equal(noSessBag.error_details.upstream_400_category, 'context_too_long')
     assert.equal(noSessBag.error_details.upstream_400_action, 'no_session')
+  })
+})
+
+test('upstreamRiskReason distinguishes flagged_session, api_error_refusal, unable_to_respond, and usage_policy while blocking all four sessions', async () => {
+  const { refusalSessionBlockDecision } = await import('../../src/lib/protocol/handle-protocol.mjs')
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: { error: { type: 'api_error', message: 'This session has been flagged' } },
+    }),
+    'upstream:flagged_session',
+  )
+  assert.equal(
+    upstreamRiskReason({ status: 400, body: { error: { type: 'api_error', message: 'API Error: refusal' } } }),
+    'upstream:api_error_refusal',
+  )
+  assert.equal(upstreamRiskReason({ status: 200, body: { stop_reason: 'refusal' } }), 'upstream:api_error_refusal')
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: {
+        error: {
+          type: 'invalid_request_error',
+          message: 'Claude Code is unable to respond to this request, which appears to violate our Usage Policy',
+        },
+      },
+    }),
+    'upstream:unable_to_respond',
+  )
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: { error: { type: 'api_error', message: 'API Error: this request violates our Usage Policy' } },
+    }),
+    'upstream:usage_policy',
+  )
+
+  const classifier = { purpose: 'auto_mode_classifier' }
+  for (const reason of [
+    'upstream:flagged_session',
+    'upstream:api_error_refusal',
+    'upstream:unable_to_respond',
+    'upstream:usage_policy',
+  ]) {
+    assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: true })
+    assert.deepEqual(refusalSessionBlockDecision(reason, classifier), {
+      block: false,
+      skipped: 'auto_mode_classifier',
+    })
+  }
+})
+
+test('blocked-session retries return gentle per-reason copy by default and switch to 5 selectable commercial-400 presets when enabled', async () => {
+  assert.equal(SESSION_BLOCK_COPY_PRESETS.length, 5)
+  for (const preset of SESSION_BLOCK_COPY_PRESETS) {
+    assert.ok(preset.id && preset.label && preset.description)
+    for (const scenario of SESSION_BLOCK_COPY_SCENARIOS) {
+      assert.ok(
+        typeof preset.messages[scenario.id] === 'string' && preset.messages[scenario.id].trim().length > 0,
+        `preset ${preset.id} missing scenario ${scenario.id}`,
+      )
+    }
+  }
+
+  // Commercial 400 notice defaults OFF.
+  const defaultPolicy = refusalGuardPolicy()
+  assert.equal(defaultPolicy.risk_audit.commercial_400_notice_enabled, false)
+  assert.equal(defaultPolicy.risk_audit.commercial_400_preset, DEFAULT_COMMERCIAL_400_PRESET)
+
+  // Validation via applyRefusalGuardPatch.
+  const settings = memorySettings()
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: { ...defaultPolicy.risk_audit, commercial_400_notice_enabled: 'yes' },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: { ...defaultPolicy.risk_audit, commercial_400_preset: 'nonexistent_preset' },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: {
+        ...defaultPolicy.risk_audit,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'bilingual',
+      },
+    }).ok,
+    true,
+  )
+  const loaded = refusalGuardPolicy(settings.get)
+  assert.equal(loaded.risk_audit.commercial_400_notice_enabled, true)
+  assert.equal(loaded.risk_audit.commercial_400_preset, 'bilingual')
+
+  // Default OFF: blocked session retries return tailored gentle copy per upstream reason.
+  await withDb(async (db) => {
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const headers = { 'x-claude-code-session-id': SESSION }
+    const inbound = req('follow-up after upstream block')
+
+    const cases = [
+      ['upstream:flagged_session', /Anthropic 标记/, 'flagged_session'],
+      ['upstream:api_error_refusal', /封禁当前会话和设备/, 'api_error_refusal'],
+      ['upstream:unable_to_respond', /封锁当前会话/, 'unable_to_respond'],
+    ]
+    for (const [reason, pattern, scenario] of cases) {
+      sessions.clear()
+      sessions.block({ sessionId: SESSION, requestId: `r-${scenario}`, reason })
+      const decision = await evaluateProtocolIntercept({
+        inbound,
+        body: inbound,
+        headers,
+        policy: defaultPolicy,
+        sessions,
+        requestId: `retry-${scenario}`,
+      })
+      assert.equal(decision.action, 'block')
+      assert.equal(decision.error.status, 400)
+      assert.match(decision.error.body.error.message, pattern)
+      assert.equal(decision.error.body.error.details.session_block_scenario, scenario)
+      assert.equal(decision.error.body.error.details.copy_preset, undefined)
+    }
+
+    // Commercial 400 notice ON with `commercial_warn` preset returns the commercial 400 warning copy.
+    const commercialPolicy = {
+      ...defaultPolicy,
+      risk_audit: {
+        ...defaultPolicy.risk_audit,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'commercial_warn',
+      },
+    }
+    const start = Date.parse('2026-12-01T10:00:00.000Z')
+    const identity = { deviceId: 'dev-comm-1', sessionId: SESSION, principal: 'user:comm' }
+    devices.blockSession(identity, {
+      requestId: 'req-tp-1',
+      reason: upstream400ReasonFor('third_party_client'),
+      ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+      now: start,
+    })
+    const commercialDecision = await evaluateProtocolIntercept({
+      inbound,
+      body: inbound,
+      headers,
+      identity,
+      policy: commercialPolicy,
+      devices,
+      requestId: 'req-tp-2',
+      now: start + 5_000,
+    })
+    assert.equal(commercialDecision.action, 'block')
+    assert.equal(commercialDecision.error.status, 400)
+    assert.match(commercialDecision.error.body.error.message, /我们的自动化检测系统发现您的账号有异常调用行为/)
+    assert.match(commercialDecision.error.body.error.message, /仅限 Claude Code 分组/)
+    assert.equal(commercialDecision.error.body.error.details.copy_preset, 'commercial_warn')
+    assert.equal(commercialDecision.error.body.error.details.session_block_scenario, 'third_party_client')
+    const sanitized = sanitizeErrorDetailsForLog(commercialDecision.errorDetails, { status: 400 })
+    assert.equal(sanitized.copy_preset, 'commercial_warn')
+    assert.equal(sanitized.session_block_scenario, 'third_party_client')
+
+    // Switching preset to `gentle` or `bilingual` updates output immediately without touching DB rows.
+    const gentleCopy = resolveSessionBlockCopy({
+      reason: 'upstream:flagged_session',
+      policy: {
+        ...defaultPolicy,
+        risk_audit: {
+          ...defaultPolicy.risk_audit,
+          commercial_400_notice_enabled: true,
+          commercial_400_preset: 'gentle',
+        },
+      },
+    })
+    assert.equal(gentleCopy.presetId, 'gentle')
+    assert.match(gentleCopy.message, /温馨提示/)
+
+    const bilingualErr = refusalGuardError(
+      'req-bi',
+      { kind: 'session', row: { reason: 'upstream:api_error_refusal' } },
+      loaded,
+    )
+    assert.match(bilingualErr.body.error.message, /API Error refusal/)
+    assert.equal(bilingualErr.body.error.details.copy_preset, 'bilingual')
+
+    // Immediate upstreamRiskClientError also honors commercial_400_notice_enabled.
+    const immediateDefault = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-1', defaultPolicy)
+    assert.match(immediateDefault.body.error.message, /Unable to Respond/)
+    const immediateCommercial = upstreamRiskClientError('upstream:flagged_session', 'req-imm-2', commercialPolicy)
+    assert.match(immediateCommercial.body.error.message, /自动化检测系统/)
+    assert.equal(immediateCommercial.body.error.details.copy_preset, 'commercial_warn')
   })
 })
