@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.11.29-codex-kernel-0.4.10",
-  "crag_release": "payload-2026.11.30-crag-4.0.5",
+  "crag_release": "payload-2026.12.01-crag-5.0.0",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -175,15 +175,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v4.0.5-crag-v2",
-      "size": 930640,
-      "sha256": "82ae424e6221e0918cbe5e93fe7fa253f85d0a59957e200f40f4fb788bb67f3e"
+      "asset": "crag-v2-amd64-v5.0.0-crag-v2",
+      "size": 820488,
+      "sha256": "258203f1db12d2a14fcc2b71857d2ad881b31e2044705ab94fc92c233ac44166"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v4.0.5-crag-v2.payload.enc",
-      "size": 12066284,
-      "sha256": "c3e47808444c5818a594890dc69fc768b716c8937cc3ef1a96f7323418bd9c28"
+      "asset": "crag-v2-amd64-v5.0.0-crag-v2.payload.enc",
+      "size": 8904956,
+      "sha256": "0f14a8d8ddac81e33750d716d9787dc1c6e7fa9c83ca0bcbf03c14e9a1061c7a"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -193,21 +193,21 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v4.0.5-manifest.json",
-      "size": 3109,
-      "sha256": "48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667"
+      "asset": "crag-v2-amd64-v5.0.0-manifest.json",
+      "size": 3000,
+      "sha256": "fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
-      "size": 15748,
-      "sha256": "ee7ca2fce548bc4b35ad4236c9a36d76d38e55315cb5175faec454952582e731"
+      "size": 15874,
+      "sha256": "1f5cce1c9491f03ceeeffcafa80db4bcbff8f5042fa86ef344c97bcf3b62062d"
     },
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 169916088,
-      "sha256": "fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763"
+      "size": 166711241,
+      "sha256": "0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632"
     }
   ]
 }

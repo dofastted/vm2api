@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.000 — 2026-12-01 · 默认钉选 CRAG 5.0.0（授权字段 AAD 绑定与兼容桥），版本号进入 1.5 线
+
+- **版本号**：按你的指示，从含 CRAG 5.0.0 与 CRAGGemini 0.5 的版本起，vm2api 版本号进入 `1.5.x`，补丁位三位补零（`1.5.000`、`1.5.001`…；仓库历史上本来就有 `v1.4.005` 这类补零 tag）。我核对过：`release.yml` 只校验 tag 等于 `VERSION`；`install.sh` 的 tag 正则 `^v[0-9]+\.[0-9]+\.[0-9]+$` 和按 `sort -k2,2n -k3,3n` 取最新 tag 都认 `1.5.000`；面板与前端的版本比较用 `Number.parseInt(x, 10)`，`1.5.000` 大于 `1.4.329`、`1.5.001` 大于 `1.5.000`。CRAGGemini 0.5.11 已在 1.4.326 钉选。
+- **钉选 CRAG v5.0.0，并发布对应的 payload release `payload-2026.12.01-crag-5.0.0`（#2371，作者 dofastted）**：
+  - **背景**：内核 5.0.0 已构建好，也已经在 `ph24` 的 KVM 槽上线（据内核仓指引），但 GitHub 上没有对应的 payload release，新装和面板“从 Release 装”仍拉 4.0.5。
+  - **5.0.0 是什么**（据内核仓 `docs/CRAG-5.0.0-GUIDE.md`，我没有审内核源码）：4.0.5 业务线 + 授权字段 AAD 绑定与兼容桥（`Claims::version`：1 = legacy AAD，2 = bound AAD；`crag-auth` 默认签 legacy，存量授权不设失效日，不需要用户重兑）+ crate 级定向 VMP + fat LTO；`kernel_generation=5`；密钥零轮换（issuer `9dbb4bc2…b902`、payload `835451e2…333a` 与 4.0.5 相同）。
+  - **改动**（读自合并后的代码）：`deploy/payload.json` 的 `crag_release` 改为 `payload-2026.12.01-crag-5.0.0`，并更新 5 条会变的记录（`crag-v2` 加载器、`crag-v2.payload.enc`、`manifest.json`、`unpack-note.md`、`crag-v2-licensed-amd64.tar.gz`）的资产名 / 大小 / sha256；`CRAG_PINNED_RELEASES` 新增 5.0.0 为推荐条目，4.0.5 改标“历史·建议改用 5.0.0”。claude 2.1.321、LICENSE、公钥、`kernel.json.example`、`LICENSES.txt`、`kin-kernel-crag` 与 4.0.5 逐字节相同。新增一条测试：加载器 / 加密载荷 / manifest 三个带版本号的资产名必须和 `crag_release` 的版本一致（原有测试只比对 tag、tarball、manifest 摘要，漏改一个资产名拦不住）。
+  - **payload release**：`payload-2026.12.01-crag-5.0.0` 是 prerelease、`--latest=false`，12 个资产，和 4.0.5 同一组合；先建草稿，12 个资产在 GitHub 上的大小 / 状态 / sha256 与本地逐个相等才公开。**没有覆写任何已发布的 payload 资产**，4.0.5 及更早的 release 原样保留。
+  - **验证**：同一份归档解包后 `crag-v2 --version` = `5.0.0-native-v4`，GLIBC 最高 2.34，`manifest.sha256` 8 项逐项相符，`verifyCragV2Tree ok:true`，换错 payload / issuer 密钥 id 被拒；按 `fetch-payload.mjs` 默认路径同样的公开下载 URL，`payload.json` 里 11 条 CRAG 记录逐个下载，大小与 sha256 11/11 相符；Node 22 容器加真实 `kin-scheduler`，`npm run test:ci` 13 个文件 233/233，`kernel-catalog` 48/48；八处手破（大小 / 摘要各改一位、`crag_release` 退回、资产名漏改、4.0.5 仍标“推荐”等）各被测试拦下。
+  - **运行环境证据（每种一行）**：KVM 客机（`ph24`，`crag-debian13`）——据内核仓指引与你的说明，7/7 个 KVM 槽经 `restart_crag` 热重载到 5.0.0 且健康，**我没有登录核对**；Docker 槽——没有运行证据；custom-os 客机——没有运行证据；新装 / 面板安装 / `install.sh upgrade` 拉包路径——只验证了公开下载，没有真正跑安装流程。
+  - **已知边界**：
+    - **默认升级会把活跃 CRAG 槽同步到 5.0.0**：`install.sh` 的 `SYNC_WRAP` 默认为 1（见 LESSONS 里 4.0.0 那次的记录）。在没有 Docker / custom-os 运行证据的环境，升级前请先用金丝雀槽确认。
+    - **授权兼容边界**：vm2api 的 `crag-license.mjs` 只认授权 `version 1`（旧 AAD）。`crag-auth` 默认签 legacy，所以现在兼容；**在 vm2api 支持 version 2 之前，不要把 `crag-auth` 的 `CRAG_WRAP_DEFAULT` 切成 `bound`，也不要让客户端带 `x-crag-wrap: 2` 去换新授权**，否则 vm2api 会拒绝这些授权（`CRAGL1` / `CRAGS1`）。内核仓指引称“`CRAGS1` 席位签发固定 bound”，但源码里固定 Bound 的入口只在测试里，HTTP 入口按 `x-crag-wrap` 选档，我没有用真实 `crag-auth` 实例核对，未证实。
+    - 载荷的实际解密与授权激活需要 vault 里的密钥，我没有碰；依据是摘要链、`verifyCragV2Tree` 和你的 `ph24` 验证。
+    - 内核仓里的 5.0.0 源码 release（`v5.0.0`）仍未打。
+- 部署说明：含 `deploy/payload.json` 变更（仅 `crag_release` 与 5 条 CRAG 记录）；零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。是否部署到 `ph24` 由维护者决定，本发布不部署；升级时的 `SYNC_WRAP` 影响见上。
+
 ## 1.4.329 — 2026-12-01 · Gemini 换号失败后，attempt 记录写入真实结局并打日志
 
 - **`switchNode` 失败且请求随即失败退出时，把结局写回那条 attempt 记录，并打一条结构化日志（#2366，Refs #2289；作者 dofastted，Codex 施工、我评审并退回过一次）**：
