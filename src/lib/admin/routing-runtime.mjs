@@ -702,9 +702,9 @@ export function createRoutingRuntime(ctx) {
       draft.vm = normalizeVmConfig(next)
     }
     if (body.oauth && Object.hasOwn(body.oauth, 'captcha_solver')) {
-      routingConfig.oauth = {
-        ...(routingConfig.oauth || {}),
-        captcha_solver: mergeCaptchaSolverConfig(routingConfig.oauth?.captcha_solver, body.oauth.captcha_solver),
+      draft.oauth = {
+        ...(draft.oauth || {}),
+        captcha_solver: mergeCaptchaSolverConfig(draft.oauth?.captcha_solver, body.oauth.captcha_solver),
       }
     }
     if (body.telemetry && typeof body.telemetry === 'object' && !Array.isArray(body.telemetry)) {

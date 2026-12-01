@@ -2032,3 +2032,13 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
   const merged = store.db.prepare('SELECT duration_ms FROM usage_logs WHERE request_id = ?').get(parentRow.request_id)
   assert.ok(Number(merged.duration_ms) >= baseDur + 50, 'DB fallback merge must add continuation duration')
 })
+
+test('server shutdown drains requestLog.close() after flushWrites() and before closeCacheRuntime()', () => {
+  const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const flushIdx = serverSrc.indexOf('flushWrites()')
+  const closeLogIdx = serverSrc.indexOf('requestLog?.close?.()')
+  const closeCacheIdx = serverSrc.indexOf('closeCacheRuntime()', flushIdx)
+  assert.ok(flushIdx > 0, 'server.mjs shutdown must call flushWrites()')
+  assert.ok(closeLogIdx > flushIdx, 'server.mjs shutdown must drain requestLog.close() after flushWrites()')
+  assert.ok(closeCacheIdx > closeLogIdx, 'server.mjs shutdown must drain requestLog.close() before closeCacheRuntime()')
+})
