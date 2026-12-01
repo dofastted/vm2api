@@ -31,7 +31,11 @@ import {
   twoFactorStatus,
   verifyTwoFactorCode,
 } from '../core/panel-2fa.mjs'
-import { loadDistillRules, saveDistillRules, validateDistillPatch } from '../core/distill-detect.mjs'
+import {
+  loadDistillRulesFromSettings,
+  saveDistillRulesToSettings,
+  validateDistillPatch,
+} from '../core/distill-detect.mjs'
 import {
   applyRefusalGuardPatch,
   refusalGuardPolicy,
@@ -47,7 +51,7 @@ import {
   publicJevConfig,
   publicJevKeys,
   readJevConfig,
-  resumeJevKeys,
+  resumePausedJevKeys,
 } from '../protocol/jev-intercept.mjs'
 import { invalidateRiskBanCache } from '../protocol/intercept-gate.mjs'
 import { JevUsageRepo } from '../db/repos/jev-usage-repo.mjs'
@@ -1347,11 +1351,13 @@ export function createPanelHandler(ctx) {
   }
 
   function distillFile() {
-    return path.join(cfg.paths.root, 'config', 'distill-rules.json')
+    const base = cfg?.paths?.root || cfg?.paths?.project
+    return base ? path.join(base, 'config', 'distill-rules.json') : null
   }
 
-  function reloadDistill() {
-    cfg.distill = loadDistillRules(distillFile())
+  async function reloadDistill() {
+    const file = distillFile()
+    cfg.distill = await loadDistillRulesFromSettings(resolvePanelDb(), null, file ? { file } : {})
     return cfg.distill
   }
 
@@ -8596,7 +8602,7 @@ export function createPanelHandler(ctx) {
         )
       }
       if (req.method === 'GET' && p === '/api/panel/distill') {
-        return json(res, 200, panel.ok(reloadDistill()))
+        return json(res, 200, panel.ok(await reloadDistill()))
       }
       if (req.method === 'PUT' && p === '/api/panel/distill') {
         const body = await readBody(req, 256 * 1024)
@@ -8612,7 +8618,8 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        cfg.distill = saveDistillRules(distillFile(), body)
+        const file = distillFile()
+        cfg.distill = await saveDistillRulesToSettings(resolvePanelDb(), body, null, file ? { file } : {})
         return json(res, 200, panel.ok(cfg.distill))
       }
       if (req.method === 'GET' && p === '/api/panel/refusal-guards') {
@@ -8726,7 +8733,31 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok(refusalGuardSnapshot()))
       }
       if (req.method === 'GET' && p === '/api/panel/protocol-entry') {
-        return json(res, 200, panel.ok(requestLog.protocolEntryStats()))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const load = async () => {
+          const statsData =
+            typeof requestLog?.protocolEntryStatsAsync === 'function'
+              ? await requestLog.protocolEntryStatsAsync()
+              : requestLog.protocolEntryStats()
+          return panel.ok(statsData)
+        }
+        let dashboard = null
+        try {
+          dashboard = getCacheRuntime()?.dashboard || null
+        } catch {}
+        const payload =
+          dashboard && typeof dashboard.getOrSetSWR === 'function'
+            ? await dashboard.getOrSetSWR(
+                'panel',
+                {
+                  ep: 'protocol-entry',
+                  scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
+                },
+                load,
+                { freshTtlMs: 15_000, ttlMs: 60_000, bypass },
+              )
+            : await load()
+        return sendCachedJson(req, res, 200, payload)
       }
       if (req.method === 'GET' && p === '/api/panel/jev-usage') {
         if (panelIdentity(req).role !== 'admin')
@@ -8751,7 +8782,12 @@ export function createPanelHandler(ctx) {
           throw error
         }
         const settings = new SettingsRepo()
-        const keys = repo.configuredKeys(publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback))))
+        const configured = publicJevKeys(readJevConfig((key, fallback) => settings.get(key, fallback)))
+        const bypass = url.searchParams.get('refresh') === '1'
+        const keys =
+          typeof repo.configuredKeysAsync === 'function'
+            ? await repo.configuredKeysAsync(configured, { bypass })
+            : repo.configuredKeys(configured)
         return json(
           res,
           200,
@@ -8846,7 +8882,7 @@ export function createPanelHandler(ctx) {
           })
         }
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))
-        const resumed = resumeJevKeys(stored, fingerprint)
+        const resumed = await resumePausedJevKeys(stored, fingerprint)
         const rawKeys = publicJevKeys(stored)
         let keys = rawKeys
         if (rawKeys.length) {

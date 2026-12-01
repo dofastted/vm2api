@@ -17,6 +17,7 @@ import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/da
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
 import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
@@ -707,8 +708,10 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       pricing_model: 'claude-opus-4-1',
     })
 
+    fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
+    const panelCfg = { paths: { root: dir, project: dir, data: dir }, limits: { max_body_bytes: 1024 * 1024 } }
     const handler = createPanelHandler({
-      cfg: { paths: { project: dir, data: dir }, limits: { max_body_bytes: 1024 * 1024 } },
+      cfg: panelCfg,
       getDb: () => db,
       apiKeyStore,
       panelUsers,
@@ -971,6 +974,67 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     assert.equal(delDev.statusCode, 200)
     assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, false)
     assert.equal((await cacheClient.get('risk:bans:session:sess-2')).hit, false)
+
+    // 8. GET /api/panel/protocol-entry uses protocolEntryStatsAsync + DashboardCache SWR ('panel', 15s/60s) + ETag/304 + refresh=1 bypass
+    let protoAsyncCalls = 0
+    const origProtoAsync = requestLog.protocolEntryStatsAsync.bind(requestLog)
+    requestLog.protocolEntryStatsAsync = async (opts) => {
+      protoAsyncCalls += 1
+      return origProtoAsync(opts)
+    }
+    const protoSwrCalls = []
+    const origProtoSwr = dashCache.getOrSetSWR.bind(dashCache)
+    dashCache.getOrSetSWR = (ns, key, loader, opts) => {
+      if (key?.ep === 'protocol-entry') protoSwrCalls.push({ ns, opts })
+      return origProtoSwr(ns, key, loader, opts)
+    }
+    try {
+      const pe1 = await call('GET', '/api/panel/protocol-entry', { auth: adminAuth })
+      assert.equal(pe1.statusCode, 200)
+      assert.equal(pe1.body.ok, true)
+      assert.equal(protoAsyncCalls, 1)
+      assert.equal(protoSwrCalls.length, 1)
+      assert.equal(protoSwrCalls[0].ns, 'panel')
+      assert.equal(protoSwrCalls[0].opts.freshTtlMs, 15_000)
+      assert.equal(protoSwrCalls[0].opts.ttlMs, 60_000)
+      assert.ok(pe1.getHeader('etag'))
+
+      const pe304 = await call('GET', '/api/panel/protocol-entry', {
+        auth: adminAuth,
+        headers: { 'if-none-match': pe1.getHeader('etag') },
+      })
+      assert.equal(pe304.statusCode, 304)
+      assert.equal(protoAsyncCalls, 1, 'second protocol-entry call within fresh window must hit SWR cache')
+
+      const peBypass = await call('GET', '/api/panel/protocol-entry?refresh=1', { auth: adminAuth })
+      assert.equal(peBypass.statusCode, 200)
+      assert.equal(protoAsyncCalls, 2, 'refresh=1 must bypass protocol-entry SWR cache')
+    } finally {
+      requestLog.protocolEntryStatsAsync = origProtoAsync
+      dashCache.getOrSetSWR = origProtoSwr
+    }
+
+    // 9. PUT /api/panel/distill & GET /api/panel/distill persist to DB settings['distill_rules'] SSOT and sync cfg.distill
+    const putDistill = await call('PUT', '/api/panel/distill', {
+      auth: adminAuth,
+      body: { enabled: true, needles: ['panel-ssot-needle-01'] },
+    })
+    assert.equal(putDistill.statusCode, 200)
+    assert.equal(putDistill.body.ok, true)
+    assert.ok(putDistill.body.data.needles.includes('panel-ssot-needle-01'))
+    assert.ok(panelCfg.distill?.needles?.includes('panel-ssot-needle-01'))
+
+    const storedDistill = new SettingsRepo(db).get('distill_rules')
+    assert.ok(storedDistill && Array.isArray(storedDistill.needles))
+    assert.ok(storedDistill.needles.includes('panel-ssot-needle-01'))
+
+    // Even if local cfg.distill is cleared and local file is removed, GET /api/panel/distill reloads from DB SSOT
+    panelCfg.distill = null
+    fs.rmSync(path.join(dir, 'config', 'distill-rules.json'), { force: true })
+    const getDistill = await call('GET', '/api/panel/distill', { auth: adminAuth })
+    assert.equal(getDistill.statusCode, 200)
+    assert.ok(getDistill.body.data.needles.includes('panel-ssot-needle-01'))
+    assert.ok(panelCfg.distill?.needles?.includes('panel-ssot-needle-01'))
   } finally {
     closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })

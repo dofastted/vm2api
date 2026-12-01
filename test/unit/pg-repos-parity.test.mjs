@@ -85,7 +85,7 @@ function approxEqual(a, b, eps = 1e-6, label = '') {
  * Execute the full 22-repository scenario against any `db` (SQLite or PgSyncDb)
  * and return a normalized snapshot of every assertion & query output.
  */
-function runAll22ReposScenario(db) {
+async function runAll22ReposScenario(db, { pgPool = null } = {}) {
   const now = '2026-06-15T10:00:00.000Z'
   const oldTs = '2025-01-01T00:00:00.000Z'
   const snap = {}
@@ -528,8 +528,9 @@ function runAll22ReposScenario(db) {
     nearestScore: near?.score,
   }
 
-  // 16. RefusalDeviceBlocksRepo (exercises BEGIN IMMEDIATE + risk_device_aliases!)
+  // 16. RefusalDeviceBlocksRepo (exercises BEGIN IMMEDIATE + risk_device_aliases + blockSession permanent protection + expiry GC!)
   const devBlocks = new RefusalDeviceBlocksRepo(db)
+  const nowMs = Date.parse(now)
   const viol = devBlocks.recordViolation(
     { principal: 'key_p1', deviceId: 'dev-abc', machineId: 'mach-xyz', sessionId: 'sess-ban-1' },
     {
@@ -537,18 +538,43 @@ function runAll22ReposScenario(db) {
       fingerprint: 'fp_parity_1',
       reason: 'policy_violation',
       steps: [15, 60, 0],
-      now: Date.parse(now),
+      now: nowMs,
     },
   )
   const foundBan = devBlocks.findBan(
     { principal: 'key_p1', deviceId: 'dev-abc', machineId: 'mach-xyz', sessionId: 'sess-ban-1' },
-    Date.parse(now) + 1000,
+    nowMs + 1000,
   )
+  // Permanent session ban must never be downgraded to temporary 10m block by blockSession
+  const permAfterTemp = devBlocks.blockSession(
+    { principal: 'key_p1', deviceId: 'dev-abc', sessionId: 'sess-ban-1' },
+    { requestId: 'req_400_perm', reason: 'upstream_400:unknown', ttlMs: 10 * 60_000, now: nowMs + 2000 },
+  )
+  // Temporary session ban visible before expiry, filtered out by list/count after expiry, and removed by pruneExpired
+  devBlocks.blockSession(
+    { principal: 'key_p1', sessionId: 'sess-temp-exp' },
+    { requestId: 'req_400_temp', reason: 'upstream_400:tool_pair_broken', ttlMs: 60_000, now: nowMs },
+  )
+  const beforeExpIso = new Date(nowMs + 5_000).toISOString()
+  const afterExpIso = new Date(nowMs + 120_000).toISOString()
+  const countBeforeExp = devBlocks.count(beforeExpIso)
+  const listBeforeExpLen = devBlocks.list(200, beforeExpIso).length
+  const countAfterExp = devBlocks.count(afterExpIso)
+  const listAfterExpLen = devBlocks.list(200, afterExpIso).length
+  const prunedDevices = await devBlocks.pruneExpired(afterExpIso, 100)
   snap.devBlocks = {
-    count: devBlocks.count(),
+    count: devBlocks.count(beforeExpIso),
     violatedKind: viol?.subject_kind,
     foundBanKind: foundBan?.subject_kind,
     foundViolations: foundBan?.violations,
+    permKeptNullExpires: permAfterTemp?.expires_at ?? null,
+    permKeptReason: permAfterTemp?.reason ?? null,
+    countBeforeExp,
+    listBeforeExpLen,
+    countAfterExp,
+    listAfterExpLen,
+    prunedDevices,
+    permSurvivedPrune: devBlocks.get(permAfterTemp.device_id)?.expires_at === null,
   }
 
   // 17. RefusalSessionBlocksRepo
@@ -567,15 +593,16 @@ function runAll22ReposScenario(db) {
     hits: sessBlocks.get('sess-blocked-1')?.hit_count,
   }
 
-  // 18. JevUsageRepo (exercises ON CONFLICT(period) DO UPDATE SET col=jev_usage_totals.col+excluded.col!)
-  const jev = new JevUsageRepo(db, { now: () => Date.parse(now) })
+  // 18. JevUsageRepo (exercises PG batch UNNEST flush, ON CONFLICT(period) DO UPDATE, tuple cursor list, configuredKeysAsync & pruneOldEvents!)
+  const jev = new JevUsageRepo(db, { now: () => nowMs, pgPool, batchSize: 10, flushIntervalMs: 60_000 })
+  const jevKeyFp = 'aabbccddeeff'
   jev.record({
-    id: 'jev_p1',
+    id: '11111111-1111-4111-8111-111111111101',
     created_at: now,
     request_id: 'req_p1',
     provider: 'anthropic',
     model: 'claude-sonnet-4-5',
-    key_fingerprint: 'kf_parity_1',
+    key_fingerprint: jevKeyFp,
     http_status: 200,
     outcome: 'success',
     duration_ms: 300,
@@ -587,12 +614,12 @@ function runAll22ReposScenario(db) {
     pricing_basis: 'catalog',
   })
   jev.record({
-    id: 'jev_p2',
+    id: '11111111-1111-4111-8111-111111111102',
     created_at: now,
     request_id: 'req_p2',
     provider: 'anthropic',
     model: 'claude-sonnet-4-5',
-    key_fingerprint: 'kf_parity_1',
+    key_fingerprint: jevKeyFp,
     http_status: 429,
     outcome: 'error',
     duration_ms: 150,
@@ -603,13 +630,50 @@ function runAll22ReposScenario(db) {
     output_nano_usd_per_token: 15000,
     pricing_basis: 'catalog',
   })
+  jev.record({
+    id: '11111111-1111-4111-8111-111111111103',
+    created_at: oldTs,
+    request_id: 'req_p_old_jev',
+    provider: 'anthropic',
+    model: 'claude-sonnet-4-5',
+    key_fingerprint: jevKeyFp,
+    http_status: 200,
+    outcome: 'success',
+    duration_ms: 100,
+    input_tokens: 100,
+    output_tokens: 50,
+    estimated_cost_nano_usd: 1_000_000,
+    input_nano_usd_per_token: 3000,
+    output_nano_usd_per_token: 15000,
+    pricing_basis: 'catalog',
+  })
+  await jev.flush()
   const jevOv = jev.overview()
-  const jevSt = jev.configuredKeyStatuses([{ key_fingerprint: 'kf_parity_1' }])
+  const jevSt = jev.configuredKeyStatuses([{ key_fingerprint: jevKeyFp }])
+  const jevPage1 = jev.list({ limit: 1, key_fingerprint: jevKeyFp })
+  const jevPage2 = jev.list({
+    limit: 10,
+    cursor_created_at: jevPage1.next_cursor.created_at,
+    cursor_id: jevPage1.next_cursor.id,
+    key_fingerprint: jevKeyFp,
+  })
+  const jevCfgSync = jev.configuredKeys([{ key_fingerprint: jevKeyFp }])
+  const jevCfgAsync = await jev.configuredKeysAsync([{ key_fingerprint: jevKeyFp }], { bypass: true })
+  assert.deepEqual(jevCfgAsync, jevCfgSync, 'JevUsageRepo configuredKeysAsync must match configuredKeys')
+  const jevPruned = await jev.pruneOldEvents(now)
+  const jevAfterPrune = jev.list({ limit: 10, key_fingerprint: jevKeyFp })
+  await jev.close()
   snap.jev = {
     allRequests: jevOv.total.requests,
     allSuccess: jevOv.total.successful,
     allCostNano: jevOv.total.estimated_cost_nano_usd,
     latestStatus: jevSt[0]?.status,
+    page1Id: jevPage1.rows[0]?.id,
+    page1HasMore: jevPage1.has_more,
+    page2Ids: jevPage2.rows.map((r) => r.id),
+    configuredKeys: jevCfgSync,
+    prunedEvents: jevPruned.eventsDeleted,
+    remainingAfterPrune: jevAfterPrune.rows.length,
   }
 
   // 19. BackupRepo
@@ -728,9 +792,27 @@ function runAll22ReposScenario(db) {
     total_cost: 0.004,
     actual_cost: 0.004,
   })
+  usage.insertSummary({
+    request_id: 'req_p_block',
+    ts: now,
+    method: 'POST',
+    path: '/v1/messages',
+    protocol: 'anthropic',
+    api_key_id: 'key_p1',
+    owner_user_id: 'usr_p1',
+    model: 'claude-sonnet-4-5',
+    status: 400,
+    final_state: 'distill_blocked',
+    error_code: 'distill_blocked',
+    error_message: 'distill needle hit',
+    duration_ms: 5,
+  })
   usage.insertDebug('req_p1', now, { request_id: 'req_p1', payload: { msg: 'hello debug' } })
   const debugFetched = usage.getDebug('req_p1')
   const totalsBeforeCleanup = usage.totals()
+  const protoSync = usage.protocolEntryStats({ since: '2026-06-14T00:00:00.000Z' })
+  const protoAsync = await usage.protocolEntryStatsAsync({ since: '2026-06-14T00:00:00.000Z' })
+  assert.deepEqual(protoAsync, protoSync, 'UsageLogsRepo protocolEntryStatsAsync must match protocolEntryStats')
   const aggDay = usage.aggregate({ bucket: 'day' })
   const aggHour = usage.aggregate({ bucket: 'hour' })
   const qRes = usage.query({ status: 'error', limit: 10 })
@@ -797,6 +879,7 @@ function runAll22ReposScenario(db) {
     archiveTokens: Number(archiveRow?.total_tokens || 0),
     archiveCost: Number(Number(archiveRow?.total_cost || 0).toFixed(6)),
     remainingCount: usage.count(),
+    protoEntry: protoSync,
   }
 
   // 23. ThinkingOwnerStore (CREATE TABLE BIGINT + json_each + INSERT OR IGNORE + UPDATE refresh)
@@ -832,11 +915,11 @@ test('Tier 2: All 22 repositories + ThinkingOwnerStore produce identical behavio
 
     // Run on SQLite
     const sqliteDb = openDatabase({ dataDir: tmpDir, driver: 'sqlite', pooled: false })
-    const sqliteSnap = runAll22ReposScenario(sqliteDb)
+    const sqliteSnap = await runAll22ReposScenario(sqliteDb)
     closeDatabase()
 
     // Run on PostgreSQL
-    const pgSnap = runAll22ReposScenario(pgSyncDb)
+    const pgSnap = await runAll22ReposScenario(pgSyncDb, { pgPool })
 
     // Deep-compare every single repository section!
     assert.deepEqual(pgSnap.settings, sqliteSnap.settings, 'SettingsRepo mismatch')
