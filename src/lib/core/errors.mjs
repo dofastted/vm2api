@@ -672,7 +672,10 @@ export function sanitizeErrorToken(value, maxLen = 128) {
 export function sanitizeErrorSummary(value, maxLen = 200) {
   if (typeof value !== 'string') return null
   const cleaned = value
-    .replace(/(?:Bearer|sk-(?:ant|kin|vm)-|AIza|eyJ)[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/(\b(?:api[_-]?key|x-api-key)["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1[REDACTED]')
+    .replace(/(?:Bearer|\bsk-|\bAIza|\beyJ)[A-Za-z0-9._-]+/gi, '[REDACTED]')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

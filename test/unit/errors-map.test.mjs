@@ -1198,7 +1198,39 @@ test('sleepWithAbort settles even when nothing else keeps the event loop alive',
   assert.ok(out.elapsed >= 30, `expected to wait for the delay, waited ${out.elapsed}ms`)
 })
 
-test('CRAGGemini 503 queue_full/memory_pressure preserves root cause, metadata retryable/failoverable, and worker slot_busy scope', async () => {
+test('slot_busy redacts credentials from root cause and log details', () => {
+  for (const credential of [
+    'Bearer opaque.token~+/value==',
+    'bEaReR\tother-token',
+    'socks5h://proxy-user:proxy-pass@proxy.example:1080',
+    'https://proxy-user:p%40ss@proxy.example:443',
+    'api_key=opaque-api-secret',
+    'api-key: another-api-secret',
+    '"apiKey":"json-api-secret"',
+    'x-api-key: header-api-secret',
+    'sk-proj-project-secret',
+    'sk-ant-api03-anthropic-secret',
+    'AIzaGoogle-secret',
+  ]) {
+    const message = `queue full ${credential}`
+    const classified = classify503Subcategory({ status: 503, code: 'slot_busy', message })
+    assert.match(classified.rootCause, /queue full/)
+    assert.match(classified.rootCause, /\[REDACTED\]/)
+    assert.doesNotMatch(
+      classified.rootCause,
+      /opaque|other-token|proxy-user|proxy-pass|p%40ss|api-secret|project-secret|anthropic-secret|Google-secret/,
+    )
+    const body = { error: { code: 'slot_busy', message } }
+    const mapped = mapUpstreamError(503, body)
+    assert.equal(mapped.status, 529)
+    assert.equal(mapped.body.error.details, undefined)
+    assert.doesNotMatch(JSON.stringify(mapped.body), /opaque|proxy-user|api-secret/)
+    const logged = extractErrorLogFields({ status: 503, body }, mapped)
+    assert.equal(logged.error_details.root_cause, classified.rootCause)
+  }
+})
+
+test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worker scheduling scope', async (t) => {
   const { mapCragWorkerError } = await import('../../src/lib/gemini/direct-client.mjs')
   const { createGeminiPublicHandler } = await import('../../src/lib/gemini/routes.mjs')
   const { createGeminiScheduler } = await import('../../src/lib/gemini/scheduler.mjs')
@@ -1249,141 +1281,169 @@ test('CRAGGemini 503 queue_full/memory_pressure preserves root cause, metadata r
   assert.equal(memPressure.retryable, false)
   assert.equal(memPressure.failoverable, false)
 
-  // 3. Scheduler classifies local 503 `gemini_operation_busy` (with upstreamStatus=503, retryable=false,
-  //    failoverable=true) as `scope: 'worker'` (NO upstream cooldown) and skips futile same_account_retry.
-  const completedAttempts = []
-  const baseRt = createMockSchedulerRuntime()
-  const runtime = {
-    ...baseRt,
-    async acquireNode() {
-      return {
-        lease_id: 'lease-busy-a',
-        selected_node: { node_type: 'gemini_env', node_id: 'env-busy-a', node_key: 'gemini_env:env-busy-a' },
-        explain: { affinity: { why: 'score' } },
-      }
-    },
-    async switchNode(leaseId) {
-      return {
-        lease_id: `${leaseId}-b`,
-        selected_node: { node_type: 'gemini_env', node_id: 'env-busy-b', node_key: 'gemini_env:env-busy-b' },
-        explain: { affinity: { why: 'failover' } },
-      }
-    },
-  }
-  const directClient = {
-    async resolveTarget({ id }) {
-      return {
-        kind: 'session',
-        socketPath: `/tmp/${id}.sock`,
-        token: 't'.repeat(32),
-        envId: id,
-        accountRoute: true,
-        capabilities: [...FULL_GEMINI_CAPABILITIES, 'acp_admission_v1', 'error_failoverable_v1'],
-        protocolCapabilities: {
-          internal_wire_protocols: ['raw', 'gemini', 'anthropic'],
-          acp_admission_v1: true,
-          error_failoverable_v1: true,
-        },
-      }
-    },
-    async openDirectStream() {
-      return {
-        ok: false,
-        fallback: false,
-        error: mapCragWorkerError(503, {
-          error: {
-            code: 503,
-            message: 'account reached max_live_acp_sessions_per_account (20) with no idle sessions to evict',
-            status: 'UNAVAILABLE',
-            details: [
-              {
-                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                reason: 'queue_full',
-                metadata: { retryable: false, failoverable: true },
-              },
-            ],
+  // Local worker failures must precede generic 503/529 overload policy for both busy and unavailable workers.
+  for (const status of [503, 529]) {
+    for (const [workerCode, failoverable] of [
+      ['queue_full', true],
+      ['memory_pressure', true],
+      ['memory_pressure', false],
+    ]) {
+      await t.test(`${status} ${workerCode} failoverable=${failoverable}`, async () => {
+        const completedAttempts = []
+        const switches = []
+        const circuitFailures = []
+        const baseRt = createMockSchedulerRuntime()
+        const runtime = {
+          ...baseRt,
+          async acquireNode() {
+            return {
+              lease_id: 'lease-busy-a',
+              selected_node: { node_type: 'gemini_env', node_id: 'env-busy-a', node_key: 'gemini_env:env-busy-a' },
+              explain: { affinity: { why: 'score' } },
+            }
           },
-        }),
-      }
-    },
-    async cancelDirectTurn() {},
-    invalidate() {},
-  }
-  const scheduler = createGeminiScheduler({
-    schedulerRuntime: runtime,
-    directClient,
-    attemptsRepo: {
-      start() {},
-      complete(_reqId, attemptNo, res) {
-        completedAttempts.push({ attemptNo, ...res })
-      },
-    },
-    callHost: async (op) => {
-      if (op === 'list') {
-        return {
-          payload_state: 'installed',
-          environments: ['env-busy-a', 'env-busy-b'].map((id) => ({
-            id,
-            proxy_id: `px-${id}`,
-            auth_state: 'authorized',
-            auth_method: 'oauth',
-            max_concurrency: 2,
-            models_discovered: true,
-            models: ['gemini-4-neon'],
-            capabilities: [...FULL_GEMINI_CAPABILITIES],
-          })),
+          async switchNode(payload) {
+            switches.push(payload)
+            return {
+              lease_id: `${payload.release_lease_id}-b`,
+              selected_node: { node_type: 'gemini_env', node_id: 'env-busy-b', node_key: 'gemini_env:env-busy-b' },
+              explain: { affinity: { why: 'failover' } },
+            }
+          },
         }
-      }
-      throw new Error(`unexpected host op: ${op}`)
-    },
-    callHostStream: async () => {
-      throw new Error('should use directClient')
-    },
-    resolveProxy: (id) => `socks5h://127.0.0.1:1080#${id}`,
-  })
-  const handler = createGeminiPublicHandler({
-    json: (res, status, body) => {
-      res.statusCode = status
-      res.payload = body
-    },
-    readBody: async (req) => req.body,
-    scheduler,
-  })
-  const res = {
-    statusCode: 200,
-    headers: {},
-    payload: null,
-    setHeader(k, v) {
-      this.headers[k.toLowerCase()] = v
-    },
-    writeHead(s) {
-      this.statusCode = s
-    },
-    write() {},
-    end() {},
-    once() {},
+        const directClient = {
+          async resolveTarget({ id }) {
+            return {
+              kind: 'session',
+              socketPath: `/tmp/${id}.sock`,
+              token: 't'.repeat(32),
+              envId: id,
+              accountRoute: true,
+              capabilities: [...FULL_GEMINI_CAPABILITIES, 'acp_admission_v1', 'error_failoverable_v1'],
+              protocolCapabilities: {
+                internal_wire_protocols: ['raw', 'gemini', 'anthropic'],
+                acp_admission_v1: true,
+                error_failoverable_v1: true,
+              },
+            }
+          },
+          async openDirectStream() {
+            return {
+              ok: false,
+              fallback: false,
+              error: mapCragWorkerError(status, {
+                error: {
+                  code: status,
+                  message: 'account reached max_live_acp_sessions_per_account (20) with no idle sessions to evict',
+                  status: 'UNAVAILABLE',
+                  details: [
+                    {
+                      '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                      reason: workerCode,
+                      metadata: { retryable: false, failoverable },
+                    },
+                  ],
+                },
+              }),
+            }
+          },
+          async cancelDirectTurn() {},
+          invalidate() {},
+        }
+        const scheduler = createGeminiScheduler({
+          schedulerRuntime: runtime,
+          poolScheduler: {
+            unitCircuit: {
+              stateOf: () => ({ state: 'closed' }),
+              recordFailure: (key) => circuitFailures.push(key),
+              recordSuccess() {},
+              releaseProbe() {},
+            },
+          },
+          directClient,
+          attemptsRepo: {
+            start() {},
+            complete(_reqId, attemptNo, res) {
+              completedAttempts.push({ attemptNo, ...res })
+            },
+          },
+          callHost: async (op) => {
+            if (op === 'list') {
+              return {
+                payload_state: 'installed',
+                environments: ['env-busy-a', 'env-busy-b'].map((id) => ({
+                  id,
+                  proxy_id: `px-${id}`,
+                  auth_state: 'authorized',
+                  auth_method: 'oauth',
+                  max_concurrency: 2,
+                  models_discovered: true,
+                  models: ['gemini-4-neon'],
+                  capabilities: [...FULL_GEMINI_CAPABILITIES],
+                })),
+              }
+            }
+            throw new Error(`unexpected host op: ${op}`)
+          },
+          callHostStream: async () => {
+            throw new Error('should use directClient')
+          },
+          resolveProxy: (id) => `socks5h://127.0.0.1:1080#${id}`,
+        })
+        const handler = createGeminiPublicHandler({
+          json: (res, status, body) => {
+            res.statusCode = status
+            res.payload = body
+          },
+          readBody: async (req) => req.body,
+          scheduler,
+        })
+        const res = {
+          statusCode: 200,
+          headers: {},
+          payload: null,
+          setHeader(k, v) {
+            this.headers[k.toLowerCase()] = v
+          },
+          writeHead(s) {
+            this.statusCode = s
+          },
+          write() {},
+          end() {},
+          once() {},
+        }
+        await handler(
+          {
+            method: 'POST',
+            url: '/v1beta/models/gemini-4-neon:generateContent',
+            headers: {},
+            apiKeyKind: 'managed',
+            apiKeyRecord: { id: 'key-busy-503', group_type: 'gemini' },
+            body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+            once() {},
+          },
+          res,
+        )
+        assert.deepEqual(
+          completedAttempts.map((attempt) => attempt.action),
+          failoverable ? ['failover', 'stop'] : ['stop'],
+        )
+        for (const attempt of completedAttempts) {
+          assert.equal(attempt.upstreamStatus, status)
+          assert.equal(attempt.errorScope, failoverable ? 'worker' : 'request')
+          assert.equal(attempt.cooldownUntil, null)
+        }
+        assert.equal(switches.length, failoverable ? 1 : 0)
+        for (const payload of switches) {
+          assert.equal(payload.failure.http_status, status)
+          assert.equal(payload.failure.error_class, 'server5xx')
+          assert.equal(
+            payload.failure.error_signature,
+            workerCode === 'queue_full' ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable',
+          )
+        }
+        assert.deepEqual(circuitFailures, [])
+      })
+    }
   }
-  await handler(
-    {
-      method: 'POST',
-      url: '/v1beta/models/gemini-4-neon:generateContent',
-      headers: {},
-      apiKeyKind: 'managed',
-      apiKeyRecord: { id: 'key-busy-503', group_type: 'gemini' },
-      body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
-      once() {},
-    },
-    res,
-  )
-  assert.equal(
-    completedAttempts.length,
-    2,
-    `expected exactly 2 attempts (1 failover + stop, 0 futile same_account_retry), got ${JSON.stringify(completedAttempts)}`,
-  )
-  assert.equal(completedAttempts[0].action, 'failover')
-  assert.equal(completedAttempts[0].errorScope, 'worker')
-  assert.equal(completedAttempts[0].cooldownUntil, null)
-  assert.equal(completedAttempts[1].action, 'stop')
-  assert.equal(completedAttempts[1].errorScope, 'worker')
-  assert.equal(completedAttempts[1].cooldownUntil, null)
 })

@@ -1463,6 +1463,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         const { text, isError } = extractFunctionResponseText(fr.response)
         const images = []
         const extraFiles = []
+        const textAttachments = []
         let mergedText = text
         if (Array.isArray(fr.parts)) {
           for (const nested of fr.parts) {
@@ -1476,6 +1477,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
               }
               const decodedText = decodeInlineTextMediaOrThrow(item)
               if (decodedText !== null) {
+                if (decodedText) textAttachments.push(decodedText)
                 if (decodedText) mergedText = mergedText.trim() ? `${mergedText}\n\n${decodedText}` : decodedText
               } else if (item.kind === 'image') images.push(item)
               else extraFiles.push(item)
@@ -1489,6 +1491,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
               if (item.kind === 'image') images.push(item)
               else extraFiles.push(item)
             } else if (typeof nested.text === 'string' && nested.text && !nested.thought) {
+              textAttachments.push(nested.text)
               mergedText = mergedText.trim() ? `${mergedText}\n\n${nested.text}` : nested.text
             }
           }
@@ -1501,6 +1504,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
           isError,
           images,
           files: extraFiles,
+          textAttachments,
           rawResponse: isPlainObject(fr.response) ? fr.response : null,
         })
       } else if (isPlainObject(part.inlineData)) {
@@ -3958,6 +3962,12 @@ export function buildGeminiRequest(
         }
         if (p.callId) fr.id = ag ? p.callId.replace(/[^a-zA-Z0-9_-]/g, '_') : p.callId
         parts.push({ functionResponse: fr })
+        // A structured response bypasses merged text, so emit its attachments separately.
+        if (isPlainObject(p.rawResponse) && Object.keys(p.rawResponse).length > 0) {
+          for (const text of p.textAttachments || []) {
+            parts.push({ text: ag ? sanitizeAgText(text) : text })
+          }
+        }
         for (const media of mediaAttachments) {
           if (media.data) parts.push({ inlineData: { mimeType: media.mediaType, data: media.data } })
           else if (media.url) {

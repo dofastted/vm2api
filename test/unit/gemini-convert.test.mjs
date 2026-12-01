@@ -2554,6 +2554,26 @@ test('C5 inline text media: decodes UTF-8 text inlineData to text parts, enforce
     agParts.some((p) => p.inlineData && p.inlineData.mimeType !== 'image/png'),
     false,
   )
+  for (const target of ['antigravity', 'gemini']) {
+    for (const response of [{ ok: true }, { output: 'done' }, { error: 'failed' }, {}]) {
+      const body = structuredClone(gemBody)
+      body.contents[2].parts[0].functionResponse.response = response
+      body.contents[2].parts[0].functionResponse.parts.push({ text: 'tool attachment note' })
+      const built = buildGeminiRequest(parseInboundToGemini('gemini', body), { target, escapeSlashes: false })
+      const parts = built.contents.flatMap((content) => content.parts)
+      const toolResponse = parts.find((part) => part.functionResponse).functionResponse.response
+      if (Object.keys(response).length) assert.deepEqual(toolResponse, response, target)
+      const outboundText = parts
+        .flatMap(
+          (part) =>
+            part.text ?? Object.values(part.functionResponse?.response || {}).filter((v) => typeof v === 'string'),
+        )
+        .join('\n')
+      assert.equal(outboundText.split(jsonText).length - 1, 1, `${target}: tool text attachment emitted once`)
+      assert.equal(outboundText.split('tool attachment note').length - 1, 1, `${target}: nested text emitted once`)
+      assert.deepEqual(body.contents[2].parts[0].functionResponse.response, response)
+    }
+  }
 
   // Native wire passthrough canonicalizer also converts text inlineData to text parts and stays idempotent
   const canon1 = canonicalizeInboundForAntigravity('gemini', gemBody, {
