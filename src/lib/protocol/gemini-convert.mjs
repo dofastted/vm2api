@@ -3895,6 +3895,10 @@ function reconcileIrToolCallPairing(rawIr) {
       let matched = null
       if (!part._autoId && rawId && openById.has(rawId)) {
         matched = openById.get(rawId)
+      } else if (!part._autoId && rawId && seenIds.has(rawId)) {
+        // A consumed exact ID cannot claim a different outstanding call by name or position.
+        nextParts.push(part)
+        continue
       } else if (normName && openByName.has(normName) && openByName.get(normName).length > 0) {
         matched = openByName.get(normName)[0]
       } else if (rawId && openById.has(rawId)) {

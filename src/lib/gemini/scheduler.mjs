@@ -25,6 +25,7 @@ import {
   clampEffortToSupported,
   getGeminiModelPolicy,
   getGeminiPolicyAliasMap,
+  isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
   isGeminiSeriesId,
   resolveGeminiDefaultEffort,
@@ -37,6 +38,7 @@ import {
   collapseAntigravityModels,
   indexAccountModelCatalog,
   isBlockedUpstreamGeminiModel,
+  resolveGeminiModelAlias,
   resolveUpstreamModel,
   sortEfforts,
 } from './model-catalog.mjs'
@@ -3983,12 +3985,15 @@ export function createGeminiScheduler({
       const publicModels = new Map()
       const activeModelPolicy = getGeminiModelPolicy()
       for (const account of accounts) {
-        const collapsed = collapseAntigravityModels(account.models, {
-          catalogIndex: account.catalogIndex,
-          isEnabled: (publicId) => isGeminiModelEnabled(activeModelPolicy, publicId),
-        })
+        const collapsed = collapseAntigravityModels(
+          account.models.filter((id) => isGeminiModelEnabled(activeModelPolicy, id)),
+          {
+            catalogIndex: account.catalogIndex,
+            isEnabled: (publicId) => isGeminiCatalogModelEnabled(activeModelPolicy, publicId),
+          },
+        )
         for (const entry of collapsed) {
-          if (!isGeminiModelEnabled(activeModelPolicy, entry.publicId)) continue
+          if (!isGeminiCatalogModelEnabled(activeModelPolicy, entry.publicId)) continue
           let agg = publicModels.get(entry.publicId)
           if (!agg) {
             agg = {
@@ -4001,7 +4006,7 @@ export function createGeminiScheduler({
           }
           if (entry.has_bare) agg.hasBare = true
           for (const tier of entry.supported_efforts || []) {
-            agg.efforts.add(tier)
+            if (isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort: tier })) agg.efforts.add(tier)
           }
         }
       }
@@ -4163,7 +4168,7 @@ export function createGeminiScheduler({
         const strictAdminPin = strictPin === true && Boolean(adminPinNodeKey)
         const activePolicy = getGeminiModelPolicy()
         const modelAllowedByPolicy =
-          isGeminiModelEnabled(activePolicy, model) ||
+          isGeminiModelEnabled(activePolicy, model, { effort: requestedEffort }) ||
           (strictAdminPin && isGeminiModelEnabled(activePolicy, classifyAntigravityModel(model).public_id))
         if (isBlockedUpstreamGeminiModel(model) || !modelAllowedByPolicy) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
@@ -4203,16 +4208,18 @@ export function createGeminiScheduler({
             : rawCatalog
         const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
         const resolveAccountCandidate = (account) => {
-          const pre = resolveUpstreamModel(model, account.models, {
+          const enabledModels = account.models.filter((id) => isGeminiModelEnabled(activeModelPolicy, id))
+          const pre = resolveUpstreamModel(model, enabledModels, {
             allowUnprefixedNonGemini: allowUnprefixed,
             catalogIndex: account.catalogIndex,
             requestedEffort,
             thinkingDisabled: effectiveThinkingDisabled,
             aliasMap: policyAliasMap,
           })
-          if (!pre) return null
+          if (!pre || !isGeminiModelEnabled(activeModelPolicy, pre.upstreamModel, { effort: pre.resolvedEffort }))
+            return null
           if (!isGeminiSeriesId(pre.publicId)) return pre
-          const collapsed = collapseAntigravityModels(account.models, {
+          const collapsed = collapseAntigravityModels(enabledModels, {
             catalogIndex: account.catalogIndex,
           })
           const collapsedEntry = collapsed.find((entry) => entry.publicId === pre.publicId) || null
@@ -4224,7 +4231,7 @@ export function createGeminiScheduler({
             policy: activeModelPolicy,
             availableTiers,
           })
-          return resolveUpstreamModel(model, account.models, {
+          const resolved = resolveUpstreamModel(model, enabledModels, {
             allowUnprefixedNonGemini: allowUnprefixed,
             catalogIndex: account.catalogIndex,
             requestedEffort,
@@ -4232,6 +4239,10 @@ export function createGeminiScheduler({
             thinkingDisabled: effectiveThinkingDisabled,
             aliasMap: policyAliasMap,
           })
+          return resolved &&
+            isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort })
+            ? resolved
+            : null
         }
         const matchedAccounts = []
         for (const account of catalog.accounts) {
@@ -4451,7 +4462,7 @@ export function createGeminiScheduler({
           ownerScope,
           allowedNodeKeys,
           nodeTypes: ['gemini_env'],
-          model: String(model || ''),
+          model: resolveGeminiModelAlias(model, { aliasMap: policyAliasMap }),
           requestedEffort,
           modelFamily: inferModelFamily(model, 'google'),
           protocol: 'google.gemini',

@@ -17,7 +17,10 @@ function matchesModel(quotaModel, resolved) {
   return [resolved.upstreamModel, resolved.publicId].some((id) => {
     if (!id) return false
     const model = modelSpec(id)
-    return quota.base === model.base && (!quota.impliedEffort || quota.impliedEffort === model.impliedEffort)
+    return (
+      quota.base === model.base &&
+      (!quota.impliedEffort || quota.impliedEffort === (model.impliedEffort || resolved.resolvedEffort))
+    )
   })
 }
 

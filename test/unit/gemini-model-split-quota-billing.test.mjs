@@ -24,6 +24,11 @@ import {
 } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { resolvePoolAccessForKey, filterModelsForPoolAccess } from '../../src/lib/admin/key-scope.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
+import { keyAllowsModel } from '../../src/lib/admin/key-models.mjs'
 import { FULL_GEMINI_CAPABILITIES, NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 
 function makeRes() {
@@ -83,6 +88,292 @@ function sseResponse(frames, { statusCode = 200, contentType = 'text/event-strea
   })
   return stream
 }
+
+function setup2453(t, models = ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-high'], policyModels = null) {
+  const store = policyModels
+    ? { gemini_model_policy: { version: 1, seed_version: 2, source: 'panel', models: policyModels } }
+    : {}
+  setGeminiModelPolicyTestHooks({ settings: { get: (k, d) => store[k] ?? d, set: (k, v) => (store[k] = v) } })
+  t.after(() => setGeminiModelPolicyTestHooks(null))
+  const env = {
+    id: 'env-2453',
+    proxy_id: 'px',
+    auth_state: 'authorized',
+    auth_method: 'api_key',
+    models_discovered: true,
+    models,
+    capabilities: [...FULL_GEMINI_CAPABILITIES],
+  }
+  const calls = []
+  const acquires = []
+  const runtime = createMockSchedulerRuntime()
+  const acquireNode = runtime.acquireNode.bind(runtime)
+  runtime.acquireNode = (params, options) => {
+    acquires.push(params)
+    return acquireNode(params, options)
+  }
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op) => (op === 'list' ? { payload_state: 'installed', environments: [env] } : env),
+    callHostStream: async (_op, payload) => {
+      calls.push(payload)
+      return sseResponse([
+        'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler,
+    apiKeyStore: { users: { getById: () => ({ id: 7, role: 'admin' }) } },
+  })
+  return { env, calls, acquires, scheduler, handler }
+}
+
+test('R1 explicit Gemini effort rejects an account exposing only another tier', async (t) => {
+  for (const [requested, available] of [
+    ['low', 'high'],
+    ['high', 'low'],
+  ]) {
+    const { scheduler } = setup2453(t, [`gemini-4-hydrogen-${available}`])
+    for (const options of [{}, { thinkingDisabled: true }, { requestedEffort: available }, { allowUnprefixed: true }]) {
+      await assert.rejects(
+        scheduler.stream({ model: `gemini-4-hydrogen-${requested}`, prompt: 'hi', stream: false, ...options }),
+        { code: 'gemini_model_unavailable' },
+      )
+    }
+    await assert.rejects(
+      scheduler.stream({ model: 'gemini-4-hydrogen', requestedEffort: requested, prompt: 'hi', stream: false }),
+      { code: 'gemini_model_unavailable' },
+    )
+    assert.equal(
+      (await scheduler.stream({ model: 'gemini-4-hydrogen', prompt: 'hi', stream: false })).account_id,
+      'env-2453',
+    )
+  }
+})
+
+test('R3 disabled legacy tier is rejected by dispatch and absent from catalog efforts', async (t) => {
+  const { scheduler } = setup2453(t, undefined, {
+    'gemini-4-hydrogen': { enabled: true },
+    'gemini-4-hydrogen-high': { enabled: false },
+  })
+  for (const params of [{ model: 'gemini-4-hydrogen-high' }, { model: 'gemini-4-hydrogen', requestedEffort: 'high' }]) {
+    await assert.rejects(scheduler.stream({ ...params, prompt: 'hi', stream: false }), {
+      code: 'gemini_model_unavailable',
+    })
+  }
+  const cat = await scheduler.catalog()
+  assert.deepEqual(cat.models.find((m) => m.id === 'gemini-4-hydrogen').capabilities.supported_efforts, ['low'])
+  const ok = await scheduler.stream({ model: 'gemini-4-hydrogen-low', prompt: 'hi', stream: false })
+  assert.equal(ok.account_id, 'env-2453')
+  const { scheduler: bare } = setup2453(t, ['gemini-4-hydrogen'], {
+    'gemini-4-hydrogen': { enabled: true, params: { default_effort: 'high' } },
+    'gemini-4-hydrogen-high': { enabled: false },
+  })
+  await assert.rejects(bare.stream({ model: 'gemini-4-hydrogen', requestedEffort: 'high', prompt: 'hi' }), {
+    code: 'gemini_model_unavailable',
+  })
+  const defaulted = await bare.stream({ model: 'gemini-4-hydrogen', prompt: 'hi' })
+  assert.equal(defaulted.account_id, 'env-2453')
+  assert.equal((await bare.catalog()).models[0].capabilities.supported_efforts.includes('high'), false)
+  const { scheduler: disabledOnly } = setup2453(t, ['gemini-4-hydrogen-high'], {
+    'gemini-4-hydrogen': { enabled: true },
+    'gemini-4-hydrogen-high': { enabled: false },
+  })
+  assert.deepEqual((await disabledOnly.catalog()).models, [])
+  const { scheduler: tierOnly } = setup2453(t, ['gemini-4-hydrogen-high'], {
+    'gemini-4-hydrogen': { enabled: false },
+    'gemini-4-hydrogen-high': { enabled: true },
+  })
+  assert.equal((await tierOnly.catalog()).models[0]?.id, 'gemini-4-hydrogen')
+  assert.equal((await tierOnly.stream({ model: 'gemini-4-hydrogen-high', prompt: 'hi' })).account_id, 'env-2453')
+})
+
+test('R4 public all-key handler dispatches a saved panel alias', async (t) => {
+  const { handler, calls, acquires } = setup2453(t, undefined, {
+    'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast'] },
+    'gemini-4-hydrogen-high': { enabled: true, aliases: ['premium'] },
+  })
+  for (const [model, upstream, dispatch] of [
+    ['h-fast', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen'],
+    ['premium', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-high'],
+  ]) {
+    const res = makeRes()
+    await handler(
+      makeReq({
+        url: '/v1/chat/completions',
+        groupType: 'all',
+        body: { model, messages: [{ role: 'user', content: 'hi' }] },
+      }),
+      res,
+    )
+    assert.equal(res.statusCode, 200, res.bodyText())
+    assert.equal(calls.at(-1).model, upstream)
+    assert.equal(acquires.at(-1).model, dispatch)
+  }
+})
+
+test('R4 runtime explain uses alias eligibility and legacy effort quota on bare accounts', async (t) => {
+  const { env } = setup2453(t, undefined, {
+    'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast'], params: { default_effort: 'high' } },
+  })
+  const runtime = createSchedulerRuntime({
+    client: { controllerEpoch: '1', explain: async (request) => request },
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: { listEnvironments: () => [env] },
+  })
+  t.after(() => runtime.shutdown({ drain: false }))
+  runtime.buildConfigSnapshot()
+  const params = { apiKeyKind: 'master', nodeTypes: ['gemini_env'], model: 'h-fast', protocol: 'google.gemini' }
+  const explained = await runtime.explainDispatch(params)
+  assert.notDeepEqual(explained.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  assert.equal(explained.model, 'gemini-4-hydrogen')
+  env.models = ['gemini-4-hydrogen']
+  env.account = {
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00Z' }],
+  }
+  runtime.buildConfigSnapshot()
+  const high = await runtime.explainDispatch({ ...params, requestedEffort: 'high' })
+  assert.deepEqual(high.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  const defaultHigh = await runtime.explainDispatch(params)
+  assert.deepEqual(defaultHigh.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+})
+
+test('R4 runtime default effort follows the base policy behind an alias on tiered accounts', async (t) => {
+  const { env } = setup2453(t, undefined, {
+    'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast'], params: { default_effort: 'high' } },
+  })
+  env.account = {
+    quotas: [{ model: 'gemini-4-hydrogen-high', remaining_fraction: 0, reset_at: '2099-01-01T00:00:00Z' }],
+  }
+  const runtime = createSchedulerRuntime({
+    client: { controllerEpoch: '1', explain: async (request) => request },
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: { listEnvironments: () => [env] },
+  })
+  t.after(() => runtime.shutdown({ drain: false }))
+  runtime.buildConfigSnapshot()
+  const params = { apiKeyKind: 'master', nodeTypes: ['gemini_env'], model: 'h-fast', protocol: 'google.gemini' }
+  const aliasDefault = await runtime.explainDispatch(params)
+  assert.deepEqual(aliasDefault.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+  const low = await runtime.explainDispatch({ ...params, requestedEffort: 'low' })
+  assert.notDeepEqual(low.api_key_scope.allowed_node_keys, ['__no_eligible_node__'])
+})
+
+test('R4 primary protocol and count_tokens recognize panel aliases on all keys', async (t) => {
+  setup2453(t, undefined, { 'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast'] } })
+  let routed = 0
+  const { handleProtocol } = createHandleProtocol({
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1048576 },
+      paths: {},
+    },
+    requireAuth: () => true,
+    readBody: async (req) => req.body,
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    requestLog: { start: () => ({ request_id: 'alias-2453', t0: Date.now() }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfig: { failover: {} },
+    handleGeminiPublic: async (_req, res) => {
+      routed++
+      jsonResponder(res, 200, { ok: true })
+    },
+  })
+  const body = { model: 'h-fast', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }
+  const res = makeRes()
+  await handleProtocol(
+    makeReq({ url: '/v1/messages', groupType: 'all', body }),
+    res,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  assert.equal(routed, 1, res.bodyText())
+  const counted = makeRes()
+  await handleUserCountTokens(makeReq({ url: '/v1/messages/count_tokens', groupType: 'all', body }), counted, {
+    json: jsonResponder,
+    requireAuth: () => true,
+    readBody: async () => body,
+    cfg: { limits: { max_body_bytes: 1048576 } },
+    getPoolScheduler: () => {
+      throw new Error('alias must use Gemini token counting')
+    },
+  })
+  assert.equal(counted.statusCode, 200, counted.bodyText())
+  assert.ok(counted.jsonBody().input_tokens > 0)
+})
+
+test('R4 real pool access accepts a saved panel alias', (t) => {
+  const { env } = setup2453(t, undefined, { 'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast'] } })
+  const pool = {
+    id: 'pool-2453',
+    enabled: true,
+    members: [{ node_type: 'gemini_env', node_id: env.id, enabled: true }],
+  }
+  const access = (model) =>
+    resolvePoolAccessForKey({
+      apiKeyKind: 'managed',
+      key: { id: 'key-2453', group_type: 'all', default_pool_id: pool.id },
+      poolsRepo: { get: () => pool, listBindingsByKey: () => [] },
+      geminiEnvs: [env],
+      model,
+    })
+  assert.equal(access('gemini-4-hydrogen-high').ok, true)
+  const alias = access('h-fast')
+  assert.equal(alias.ok, true, JSON.stringify(alias))
+  assert.deepEqual(alias.allowedGeminiEnvIds, [env.id])
+})
+
+test('R5 legacy tier allowlist keeps base catalog and legacy detail in public handlers and pools', async (t) => {
+  const { handler, env } = setup2453(t)
+  for (const url of ['/v1/models', '/v1beta/models', '/v1beta/models/gemini-4-hydrogen-high']) {
+    const req = makeReq({ method: 'GET', url, groupType: 'all' })
+    req.apiKeyRecord.allowed_models = ['gemini-4-hydrogen-high']
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200, `${url}: ${res.bodyText()}`)
+    const body = res.jsonBody()
+    assert.equal(
+      url === '/v1/models'
+        ? body.data?.[0]?.id
+        : url === '/v1beta/models'
+          ? body.models?.[0]?.baseModelId
+          : body.baseModelId,
+      'gemini-4-hydrogen',
+      url,
+    )
+  }
+  for (const legacy of [true, false]) {
+    const filtered = filterModelsForPoolAccess(
+      { data: [{ id: 'gemini-4-hydrogen' }, { id: 'gemini-4-neon' }] },
+      {
+        ok: true,
+        legacy,
+        allowedModels: ['gemini-4-hydrogen-high'],
+        allowedMembers: [{ node_type: 'gemini_env', node_id: env.id }],
+      },
+      { geminiEnvs: [env] },
+    )
+    assert.deepEqual(
+      filtered.data.map((m) => m.id),
+      ['gemini-4-hydrogen'],
+    )
+  }
+  assert.equal(keyAllowsModel(['gemini-4-hydrogen-high'], 'gemini-4-hydrogen'), false)
+  assert.equal(keyAllowsModel(['gemini-4-hydrogen-high'], 'gemini-4-hydrogen-low'), false)
+})
 
 test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag- prefix boundary', () => {
   const gem = classifyAntigravityModel('gemini-4-neon')

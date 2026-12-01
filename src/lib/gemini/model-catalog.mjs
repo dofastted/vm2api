@@ -155,6 +155,17 @@ export function lowestEffortFromTiers(tiers) {
   return sortEfforts(tiers)[0] || ''
 }
 
+export function inferDefaultGoogleEfforts(baseId, thinkingMode) {
+  const lower = String(baseId || '').toLowerCase()
+  if (thinkingMode === 'none') return []
+  if (thinkingMode === 'budget') {
+    return /flash/i.test(lower) ? ['minimal', 'low', 'medium', 'high'] : ['low', 'medium', 'high']
+  }
+  if (/(?:hydrogen|neon)/i.test(lower)) return ['low', 'medium', 'high', 'xhigh']
+  if (/^gemini-3(?:\.1)?-flash/i.test(lower)) return ['minimal', 'low', 'medium', 'high']
+  return ['low', 'medium', 'high']
+}
+
 function clampEffortToAvailable(targetEffort, availableEfforts) {
   const sorted = sortEfforts(availableEfforts)
   if (!sorted.length) return ''
@@ -360,8 +371,11 @@ export function resolveGeminiModelAlias(rawId, { aliasMap = null } = {}) {
   if (!s) return ''
   const tail = s.includes('/') ? s.split('/').filter(Boolean).pop() || s : s
   const lower = tail.toLowerCase()
+  // Real model namespaces retain their routing identity even if a panel alias collides.
+  if (/^(?:gemini-|ag-|claude-|gpt-|chatgpt-|codex|o[134](?:-|$))/i.test(tail)) return s
   if (aliasMap && typeof aliasMap === 'object' && Object.hasOwn(aliasMap, lower) && aliasMap[lower]) {
-    return String(aliasMap[lower])
+    const target = aliasMap[lower]
+    return typeof target === 'string' ? target : target.effort ? `${target.id}-${target.effort}` : target.id
   }
   return Object.hasOwn(GEMINI_MODEL_ALIASES, lower) ? GEMINI_MODEL_ALIASES[lower] : s
 }
@@ -371,10 +385,10 @@ export function resolveGeminiModelAlias(rawId, { aliasMap = null } = {}) {
  * Only `gemini-*`, `ag-*`, and known Gemini aliases (`nano-banana-2`) match;
  * bare `claude-*` / `gpt-*` stay on native VM pools.
  */
-export function isAntigravityRoutedModel(model) {
+export function isAntigravityRoutedModel(model, { aliasMap = null } = {}) {
   if (typeof model !== 'string') return false
   const stripped = model.trim().split('/').filter(Boolean).pop() || ''
-  const lower = stripped.toLowerCase()
+  const lower = resolveGeminiModelAlias(stripped, { aliasMap }).toLowerCase()
   return (
     lower.startsWith('gemini-') || lower.startsWith(ANTIGRAVITY_PREFIX) || Object.hasOwn(GEMINI_MODEL_ALIASES, lower)
   )
@@ -535,12 +549,7 @@ function parseInboundRequestModel(rawRequested, aliasMap = null) {
       }
     }
   }
-  const aliasKey = work.toLowerCase()
-  if (aliasMap && typeof aliasMap === 'object' && Object.hasOwn(aliasMap, aliasKey) && aliasMap[aliasKey]) {
-    work = String(aliasMap[aliasKey])
-  } else if (Object.hasOwn(GEMINI_MODEL_ALIASES, aliasKey)) {
-    work = GEMINI_MODEL_ALIASES[aliasKey]
-  }
+  work = resolveGeminiModelAlias(work, { aliasMap })
   return { raw, work, parenEffort, parenDisabled }
 }
 
@@ -626,11 +635,31 @@ export function resolveUpstreamModel(
     if (!bucket) return null
 
     const impliedEffort = parsed.parenEffort || abs.effort || inheritedEffort
-    const explicitEffort = optExplicitEffort || impliedEffort
+    let explicitEffort = impliedEffort || optExplicitEffort
     const availableTiers = sortEfforts([...bucket.tieredByEffort.keys()])
 
     if (availableTiers.length > 0) {
       const lowestTier = availableTiers[0]
+      const modelTiers = sortEfforts([...inferDefaultGoogleEfforts(bucket.baseId, 'level'), ...availableTiers])
+      // Normalize levels absent from the model's capability table, never levels merely absent on this account.
+      if (explicitEffort && !modelTiers.includes(explicitEffort)) {
+        explicitEffort = clampEffortToAvailable(explicitEffort, modelTiers)
+      }
+
+      if (explicitEffort) {
+        const tierHit = bucket.tieredByEffort.get(explicitEffort)
+        if (!tierHit) return null
+        return {
+          publicId: bucket.baseId,
+          upstreamModel: tierHit.id,
+          provider: tierHit.provider,
+          owned_by: tierHit.owned_by,
+          quotaGroup: tierHit.quota_group,
+          resolvedEffort: isDisabled ? 'off' : explicitEffort,
+          supportedEfforts: availableTiers,
+          upstreamIsTiered: true,
+        }
+      }
 
       if (isDisabled) {
         if (bucket.bareHit) {
@@ -653,21 +682,6 @@ export function resolveUpstreamModel(
           owned_by: lowestHit.owned_by,
           quotaGroup: lowestHit.quota_group,
           resolvedEffort: 'off',
-          supportedEfforts: availableTiers,
-          upstreamIsTiered: true,
-        }
-      }
-
-      if (explicitEffort) {
-        const clamped = clampEffortToAvailable(explicitEffort, availableTiers)
-        const tierHit = bucket.tieredByEffort.get(clamped)
-        return {
-          publicId: bucket.baseId,
-          upstreamModel: tierHit.id,
-          provider: tierHit.provider,
-          owned_by: tierHit.owned_by,
-          quotaGroup: tierHit.quota_group,
-          resolvedEffort: clamped,
           supportedEfforts: availableTiers,
           upstreamIsTiered: true,
         }
@@ -755,6 +769,7 @@ export function resolveUpstreamModel(
 
   const directGoogle = tryResolveGoogleWithPreviewFallback(parsed.work)
   if (directGoogle) return directGoogle
+  if (isGoogleGeminiBase(parsed.work)) return null
 
   const workCanonical = canonicalizeAntigravityClaudeSlug(parsed.work)
   const candidateWorks =

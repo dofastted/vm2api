@@ -27,6 +27,7 @@ import {
   extractImpliedModelEffort,
   getGeminiModelPolicy,
   getGeminiPolicyAliasMap,
+  isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
   isGeminiSeriesId,
   resolveCanonicalGeminiModelId,
@@ -954,18 +955,21 @@ function environmentView(
     if (isBlockedUpstreamGeminiModel(rawId)) return false
     const hint = envCatalogIdx.get(rawId) || null
     const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
-    return isGeminiModelEnabled(activeModelPolicy, classified.public_id)
+    return (
+      isGeminiModelEnabled(activeModelPolicy, rawId) &&
+      isGeminiCatalogModelEnabled(activeModelPolicy, classified.public_id)
+    )
   }
   const collapseEnvModelList = (rawList) => {
-    const collapsed = collapseAntigravityModels(rawList, {
+    const collapsed = collapseAntigravityModels(rawList.filter(filterEnabledEnvModel), {
       catalogIndex: envCatalogIdx,
-      isEnabled: (publicId) => isGeminiModelEnabled(activeModelPolicy, publicId),
+      isEnabled: (publicId) => isGeminiCatalogModelEnabled(activeModelPolicy, publicId),
     })
     const visible = []
     const seen = new Set()
     const modelEfforts = {}
     for (const entry of collapsed) {
-      if (!isGeminiModelEnabled(activeModelPolicy, entry.publicId)) continue
+      if (!isGeminiCatalogModelEnabled(activeModelPolicy, entry.publicId)) continue
       const isGoogle = entry.provider === 'google' || isGeminiSeriesId(entry.publicId)
       const displayId = isGoogle ? entry.publicId : entry.raw_models?.[0] || entry.publicId
       if (!displayId || seen.has(displayId)) continue
@@ -981,7 +985,9 @@ function environmentView(
           modelEfforts[entry.publicId] = { supported_efforts: [], default_effort: 'off' }
         } else if (entry.has_bare) {
           const policyEfforts = sortEfforts(policyRow?.capabilities?.supported_efforts || [])
-          const supportedEfforts = sortEfforts([...policyEfforts, ...discovered])
+          const supportedEfforts = sortEfforts([...policyEfforts, ...discovered]).filter((tier) =>
+            isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort: tier }),
+          )
           const defaultEffort =
             resolveGeminiDefaultEffort(entry.publicId, {
               policy: activeModelPolicy,
@@ -3358,7 +3364,10 @@ export function createGeminiPanelHandler({
           if (environment.auth_state !== 'authorized' || environment.oauth_imported === true) {
             throw hostError('gemini_environment_not_ready', 409)
           }
-          if (!resolved || !isGeminiModelEnabled(activeModelPolicy, resolved.publicId)) {
+          if (
+            !resolved ||
+            !isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort })
+          ) {
             throw hostError('gemini_model_unavailable', 409)
           }
           const started = startPanelLoopbackTestRun({
@@ -3371,7 +3380,11 @@ export function createGeminiPanelHandler({
           })
           return ok({ run_id: started.run_id })
         }
-        if (rawEnvModels.length > 0 && (!resolved || !isGeminiModelEnabled(activeModelPolicy, resolved.publicId))) {
+        if (
+          rawEnvModels.length > 0 &&
+          (!resolved ||
+            !isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort }))
+        ) {
           throw hostError('gemini_model_unavailable', 409)
         }
         const result = await callHost('test-chat', {
@@ -4188,6 +4201,7 @@ function findCatalogModel(models, requestedId, { allowUnprefixedNonGemini = fals
   const canonical = String(
     resolveCanonicalGeminiModelId(raw, { policy: activePolicy })?.canonicalId || '',
   ).toLowerCase()
+  if (!isGeminiModelEnabled(activePolicy, raw)) return null
   if (!canonical || canonical === wantLower) return null
   return list.find((m) => String(m?.id || '').toLowerCase() === canonical) || null
 }
@@ -4671,7 +4685,11 @@ export function createGeminiPublicHandler({
     logBag.session_id = inboundSessionId || THIRD_PARTY_CLIENT_SESSION_ID
     logBag.outbound_session_id = inboundSessionId
 
-    if (keyGroupType === 'all' && !panelDiagnostics && !isAntigravityRoutedModel(targetModel)) {
+    if (
+      keyGroupType === 'all' &&
+      !panelDiagnostics &&
+      !isAntigravityRoutedModel(targetModel, { aliasMap: getGeminiPolicyAliasMap() })
+    ) {
       const msg = 'All-access keys must address Antigravity non-Gemini models with the ag- prefix.'
       logBag.error_code = 'gemini_model_unavailable'
       logBag.error_message = msg

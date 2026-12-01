@@ -18,6 +18,33 @@ const resolve = (id) =>
   )
 const gemini = resolve('gemini-4-hydrogen')
 
+test('R6 bare account model still observes legacy effort quota exhaustion', () => {
+  const data = {
+    models: ['gemini-4-hydrogen'],
+    quotas: [
+      {
+        model: 'gemini-4-hydrogen-high',
+        remaining_fraction: 0,
+        reset_at: '2099-01-01T00:00:00Z',
+      },
+    ],
+  }
+  for (const id of ['gemini-4-hydrogen-high', 'gemini-4-hydrogen(high)']) {
+    const resolved = resolveUpstreamModel(id, data.models)
+    assert.equal(resolved.resolvedEffort, 'high')
+    assert.equal(evaluateGeminiQuota(data, resolved, now).exhausted, true, id)
+  }
+  assert.equal(
+    evaluateGeminiQuota(data, resolveUpstreamModel('gemini-4-hydrogen', data.models, { requestedEffort: 'high' }), now)
+      .exhausted,
+    true,
+  )
+  assert.equal(
+    evaluateGeminiQuota(data, resolveUpstreamModel('gemini-4-hydrogen-low', data.models), now).exhausted,
+    false,
+  )
+})
+
 test('group quota gates both windows, aliases and Argon while isolating Claude/GPT', () => {
   for (const period of ['5h', 'weekly']) {
     const data = account(window(`gemini-${period}`), window(`gemini-${period === '5h' ? 'weekly' : '5h'}`, 0.5))

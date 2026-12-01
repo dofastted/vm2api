@@ -47,6 +47,39 @@ import {
   validateAntigravityTargetAdmission,
 } from '../../src/lib/protocol/gemini-convert.mjs'
 
+test('R7 duplicate exact tool result cannot steal another same-name call', () => {
+  for (const withName of [true, false]) {
+    const ir = parseInboundToGemini('openai-chat', {
+      model: 'gemini-4-hydrogen',
+      messages: [
+        { role: 'user', content: 'lookup both' },
+        {
+          role: 'assistant',
+          tool_calls: [
+            { id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{"q":1}' } },
+            { id: 'c2', type: 'function', function: { name: 'lookup', arguments: '{"q":2}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c1', ...(withName ? { name: 'lookup' } : {}), content: 'A' },
+        { role: 'tool', tool_call_id: 'c1', ...(withName ? { name: 'lookup' } : {}), content: 'A-duplicate' },
+        { role: 'tool', tool_call_id: 'c2', ...(withName ? { name: 'lookup' } : {}), content: 'B-real' },
+      ],
+    })
+    const results = ir.messages.flatMap((m) => m.parts).filter((p) => p.kind === 'tool_result')
+    assert.equal(results.find((p) => p.callId === 'c2')?.text, 'B-real', 'IR c2 keeps its actual result')
+    for (const target of ['gemini', 'antigravity']) {
+      const wire = buildGeminiRequest(ir, { target })
+      const responses = wire.contents
+        .flatMap((m) => m.parts)
+        .filter((p) => p.functionResponse)
+        .map((p) => p.functionResponse)
+      assert.equal(responses.filter((p) => p.id === 'c2').length, 1)
+      assert.match(JSON.stringify(responses.find((p) => p.id === 'c2')), /B-real/)
+      assert.doesNotMatch(JSON.stringify(responses.find((p) => p.id === 'c2')), /A-duplicate/)
+    }
+  }
+})
+
 test('geminiCamelCase converts proto keys while preserving caller-owned payloads', () => {
   const input = {
     system_instruction: { parts: [{ text: 'be helpful' }] },

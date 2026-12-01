@@ -66,6 +66,114 @@ function makeMemorySettings(initial = {}) {
   }
 }
 
+test('R2 v2 panel migration preserves saved medium through reload and discovery', () => {
+  const settings = makeMemorySettings({
+    gemini_model_policy: {
+      version: 1,
+      seed_version: 2,
+      source: 'panel',
+      models: {
+        'gemini-4-hydrogen': { id: 'gemini-4-hydrogen', enabled: true, params: { default_effort: 'medium' } },
+        'gemini-4-neon': { id: 'gemini-4-neon', enabled: true },
+      },
+    },
+  })
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    for (const pol of [loadGeminiModelPolicy(), loadGeminiModelPolicy({ force: true })]) {
+      assert.equal(pol.models['gemini-4-hydrogen'].params.default_effort, 'medium', 'saved medium')
+      assert.equal(pol.models['gemini-4-neon'].params.default_effort, 'low', 'absent value uses low')
+    }
+    syncGeminiIdsIntoPolicy(['gemini-4-hydrogen-low', 'gemini-4-hydrogen-high'])
+    assert.equal(getGeminiModelPolicy().models['gemini-4-hydrogen'].params.default_effort, 'medium')
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})
+
+test('R3 legacy tier migration preserves each ID enabled state across save reload and sync', () => {
+  const fixture = [
+    ['gemini-4-hydrogen', '', true],
+    ['gemini-4-hydrogen-low', 'low', true],
+    ['gemini-4-hydrogen-high', 'high', false],
+    ['gemini-4-hydrogen-extra-high', 'xhigh', false],
+    ['gemini-4-neon', '', false],
+    ['gemini-4-neon-high', 'high', true],
+    ['gemini-4-carbon-low', 'low', false],
+    ['gemini-4-carbon-high', 'high', true],
+  ]
+  const settings = makeMemorySettings({
+    gemini_model_policy: {
+      version: 1,
+      seed_version: 2,
+      source: 'panel',
+      models: Object.fromEntries(fixture.map(([id, , enabled]) => [id, { id, enabled }])),
+    },
+  })
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    const check = (pol) => {
+      for (const [id, effort, enabled] of fixture) {
+        assert.equal(isGeminiModelEnabled(pol, id), enabled, `${id} (${effort}) enabled`)
+        if (effort) assert.equal(resolveCanonicalGeminiModelId(id).impliedEffort, effort)
+      }
+    }
+    check(loadGeminiModelPolicy())
+    check(saveGeminiModelPolicy(getGeminiModelPolicy()))
+    check(loadGeminiModelPolicy({ force: true }))
+    syncGeminiIdsIntoPolicy(fixture.map(([id]) => id))
+    check(getGeminiModelPolicy())
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})
+
+test('R4 legacy tier aliases retain their effort with and without a base row', () => {
+  for (const withBase of [true, false]) {
+    const settings = makeMemorySettings({
+      gemini_model_policy: {
+        version: 1,
+        seed_version: 2,
+        source: 'panel',
+        models: {
+          ...(withBase
+            ? { 'gemini-4-hydrogen': { enabled: true, aliases: ['h-fast', 'claude-sonnet-4-6', 'gemini-4-neon'] } }
+            : {}),
+          'gemini-4-hydrogen-high': { enabled: true, aliases: ['premium'] },
+          'gemini-4-hydrogen-low': { enabled: false, aliases: ['disabled-tier'] },
+        },
+      },
+    })
+    setGeminiModelPolicyTestHooks({ settings })
+    try {
+      for (const pol of [
+        loadGeminiModelPolicy(),
+        saveGeminiModelPolicy(getGeminiModelPolicy()),
+        loadGeminiModelPolicy({ force: true }),
+      ]) {
+        const aliasMap = getGeminiPolicyAliasMap(pol)
+        const resolved = resolveUpstreamModel('premium', ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-high'], {
+          aliasMap,
+        })
+        assert.equal(resolved?.resolvedEffort, 'high', `premium effort withBase=${withBase}`)
+        assert.equal(Object.hasOwn(aliasMap, 'disabled-tier'), false)
+        assert.equal(isAntigravityRoutedModel('claude-sonnet-4-6', { aliasMap }), false)
+        assert.equal(
+          resolveUpstreamModel('gemini-4-neon', ['gemini-4-neon', 'gemini-4-hydrogen-low'], { aliasMap })?.publicId,
+          'gemini-4-neon',
+        )
+      }
+      const disabled = getGeminiModelPolicy()
+      disabled.models['gemini-4-hydrogen'].enabled = false
+      saveGeminiModelPolicy(disabled)
+      assert.equal(Object.hasOwn(getGeminiPolicyAliasMap(), 'premium'), false)
+      assert.equal(Object.hasOwn(getGeminiPolicyAliasMap(), 'h-fast'), false)
+    } finally {
+      setGeminiModelPolicyTestHooks(null)
+    }
+  }
+})
+
 test('gemini-model-policy v3 seeds only clean base models with low default effort and accurate capabilities', () => {
   const settings = makeMemorySettings()
   setGeminiModelPolicyTestHooks({ settings })
@@ -299,13 +407,13 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v3: collapses tiered keys, merg
     const kept = loadGeminiModelPolicy({ force: true })
     assert.equal(kept.seed_version, 3)
     assert.equal(kept.models['gemini-3-flash'].enabled, true)
-    assert.equal(kept.models['gemini-3-flash'].params.default_effort, 'low')
+    assert.equal(kept.models['gemini-3-flash'].params.default_effort, 'medium')
     assert.equal(kept.models['gemini-4-neon'].enabled, false)
     assert.equal(kept.models['gemini-4-neon'].params.default_effort, 'medium')
     assert.equal(kept.models['gemini-4-neon'].params.default_effort_pinned, true)
     assert.equal(kept.models['gemini-4-carbon-high'], undefined)
     assert.equal(kept.models['gemini-4-carbon'].enabled, true)
-    assert.equal(kept.models['gemini-4-carbon'].params.default_effort, 'low')
+    assert.equal(kept.models['gemini-4-carbon'].params.default_effort, 'medium')
     assert.equal(kept.models['gemini-4-neon-disabled'], undefined)
     assert.equal(isGeminiModelEnabled(kept, 'gemini-3-flash'), true)
     assert.equal(isGeminiModelEnabled(kept, 'gemini-4-neon'), false)
@@ -779,11 +887,13 @@ test('gemini-4-carbon-high and parenthesized effort resolve cleanly across tiere
     assert.equal(parenHigh?.publicId, 'gemini-4-carbon')
     assert.equal(parenHigh?.resolvedEffort, 'high')
 
-    // xhigh/max clamps to high when carbon only exposes low/medium/high
+    // Carbon has no xhigh in the capability table; retain normalization of this invalid level.
     const clampedHigh = resolveUpstreamModel('gemini-4-carbon-xhigh', tieredCarbon)
     assert.equal(clampedHigh?.upstreamModel, 'gemini-4-carbon-high')
     assert.equal(clampedHigh?.publicId, 'gemini-4-carbon')
     assert.equal(clampedHigh?.resolvedEffort, 'high')
+    // Hydrogen supports xhigh: an account with only high cannot silently satisfy it.
+    assert.equal(resolveUpstreamModel('gemini-4-hydrogen-xhigh', ['gemini-4-hydrogen-high']), null)
 
     // 2. Account only exposes untiered base `gemini-4-carbon` -> `gemini-4-carbon-high` preserves clean publicId & resolvedEffort
     const untieredCarbon = ['gemini-4-carbon']
@@ -894,7 +1004,7 @@ test('model-catalog abstraction helpers protect 3P models, capability suffixes, 
     thinkingDisabled: true,
     requestedEffort: 'high',
   })
-  assert.equal(disabledTiered?.upstreamModel, 'gemini-4-neon-low')
+  assert.equal(disabledTiered?.upstreamModel, 'gemini-4-neon-high')
   assert.equal(disabledTiered?.resolvedEffort, 'off')
   assert.equal(disabledTiered?.upstreamIsTiered, true)
 
@@ -911,12 +1021,11 @@ test('model-catalog abstraction helpers protect 3P models, capability suffixes, 
   assert.equal(clampMinimal?.resolvedEffort, 'low')
 
   const clampMax = resolveUpstreamModel('gemini-4-neon', tieredOnly, { requestedEffort: 'max' })
-  assert.equal(clampMax?.upstreamModel, 'gemini-4-neon-high')
-  assert.equal(clampMax?.resolvedEffort, 'high')
+  assert.equal(clampMax, null)
 
   const optOverridesReq = resolveUpstreamModel('gemini-4-neon-high', tieredOnly, { requestedEffort: 'low' })
-  assert.equal(optOverridesReq?.upstreamModel, 'gemini-4-neon-low')
-  assert.equal(optOverridesReq?.resolvedEffort, 'low')
+  assert.equal(optOverridesReq?.upstreamModel, 'gemini-4-neon-high')
+  assert.equal(optOverridesReq?.resolvedEffort, 'high')
 
   // Untiered account formula
   const untiered = ['gemini-4-neon']
@@ -1101,7 +1210,7 @@ test('SSOT format profile & thinking resolver cover level/budget/adaptive/effort
     pol.models['gemini-4.5-pro'].aliases = ['g45p']
     saveGeminiModelPolicy(pol)
     const aliasMap = getGeminiPolicyAliasMap()
-    assert.equal(aliasMap.g45p, 'gemini-4.5-pro')
+    assert.deepEqual(aliasMap.g45p, { id: 'gemini-4.5-pro', effort: '' })
     assert.equal(resolveCanonicalGeminiModelId('g45p(high)').canonicalId, 'gemini-4.5-pro')
     assert.equal(resolveCanonicalGeminiModelId('g45p(high)').impliedEffort, 'high')
 

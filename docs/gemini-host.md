@@ -65,6 +65,19 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 `run_id` 绑定环境，结果只在宿主内存短暂保留。这不是公开模型网关，不接收工具、多轮历史或多模态请求。上游未返回计数时不推算用量。
 
+## 旧分档策略升级
+
+升级会把 Google 分档 ID 折叠到基础模型行，逐档开关与别名保存在该行的 `effort_overrides`。已保存的默认档位保持原值；没有保存值才使用新默认值 `low`。例如：
+
+| 升级前 ID / 设置 | 升级后基础 ID | 档位 | 启用状态 / 行为 |
+| --- | --- | --- | --- |
+| `gemini-4-hydrogen`，启用，默认 `medium` | `gemini-4-hydrogen` | 未指定 | 保持启用及默认 `medium` |
+| `gemini-4-hydrogen-low`，启用 | `gemini-4-hydrogen` | `low` | 保持启用 |
+| `gemini-4-hydrogen-high`，禁用 | `gemini-4-hydrogen` | `high` | 旧 ID 和基础 ID + 显式 `high` 都拒绝 |
+| `gemini-4-hydrogen-high`，启用，别名 `premium` | `gemini-4-hydrogen` | `high` | 别名保留 `high`，不会改选 `low` |
+
+模型能力表内的显式档位仅分配到支持该档位的账号；没有匹配账号时请求失败。模型本身不支持的档位保留既有归一化规则，例如 Carbon 的 `xhigh → high`。未指定档位时才应用默认值及账号可用档位。基础模型账号仍受旧分档额度限制。Key 白名单中的旧分档 ID 会使基础模型出现在模型目录中，推理授权仍检查请求中的原始 ID，不自动放行其他档位。
+
 ## 协议适配与原生边界
 
 | 设计项     | vm2api 行为                                                                                                          |
