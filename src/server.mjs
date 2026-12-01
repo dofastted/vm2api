@@ -220,6 +220,8 @@ import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
 import { createIntegrationHandler } from './lib/admin/integration-routes.mjs'
 import { AfoBackendModeStore } from './lib/afo/backend-mode.mjs'
 import { SupplierTagStore } from './lib/afo/supplier-tags.mjs'
+import { AfoKeyMetaStore, resolveAfoBuyerResourceScope } from './lib/afo/key-meta.mjs'
+import { GeminiMockStore } from './lib/afo/gemini-mock.mjs'
 import {
   createCragShopHandler,
   createGeminiCragShopHandler,
@@ -1438,12 +1440,21 @@ const handleKeySelf = createKeySelfHandler({
   getUsageLogs: () => requestLog.repo,
 })
 
+const afoBackendModeStore = new AfoBackendModeStore()
+const supplierTagStore = new SupplierTagStore()
+const afoKeyMetaStore = new AfoKeyMetaStore()
+const geminiMockStore = new GeminiMockStore()
+
 const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   // The public handler routes `/v1/messages` itself and answers in the Anthropic
   // shape. Rewriting req.url into the session path made the response carry
   // `id: "messages"` and changed the path the request log attributes.
   handleGeminiMessages: (req, res, opts) => handleGeminiPublic(req, res, opts),
   handleGeminiPublic: (req, res, opts) => handleGeminiPublic(req, res, opts),
+  afoBackendModeStore,
+  supplierTagStore,
+  afoKeyMetaStore,
+  geminiMockStore,
   get geminiScheduler() {
     return geminiScheduler
   },
@@ -1815,6 +1826,11 @@ const handleGeminiPublic = createGeminiPublicHandler({
   },
   cfg,
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
+  geminiOwnersRepo: geminiOwnersProxy,
+  afoBackendModeStore,
+  supplierTagStore,
+  afoKeyMetaStore,
+  geminiMockStore,
 })
 schedulerRuntime = createSchedulerRuntime({
   cfg,
@@ -1843,8 +1859,6 @@ poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
 apiScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 const integrationTokenStore = new IntegrationTokenStore()
-const afoBackendModeStore = new AfoBackendModeStore()
-const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
@@ -1854,6 +1868,8 @@ const handlePanel = createPanelHandler({
   integrationTokenStore,
   afoBackendModeStore,
   supplierTagStore,
+  afoKeyMetaStore,
+  geminiMockStore,
   cragSubscription,
   geminiCragSubscription,
   geminiOwnersRepo: geminiOwnersProxy,
@@ -2304,6 +2320,19 @@ const server = http.createServer(async (req, res) => {
       const modelOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
       const modelVms = listVms(cfg.paths.project)
       const modelApiEndpoints = apiEndpointStore.listRaw()
+      const afoModelCfg = afoBackendModeStore.getConfig()
+      const buyerModelScope =
+        req.apiKeyKind === 'managed' && req.apiKeyRecord?.id && afoModelCfg.enabled
+          ? resolveAfoBuyerResourceScope({
+              keyRecord: req.apiKeyRecord,
+              keyMeta: afoKeyMetaStore.get(req.apiKeyRecord.id),
+              backendModeStore: afoBackendModeStore,
+              supplierTagStore,
+              vms: modelVms,
+              geminiEnvs: afoModelCfg.gemini_mock ? geminiMockStore.list() : null,
+              apiEndpoints: modelApiEndpoints,
+            })
+          : null
       const modelPoolAccess = resolvePoolAccessForKey({
         key: req.apiKeyRecord || null,
         apiKeyKind: req.apiKeyKind || null,
@@ -2311,7 +2340,7 @@ const server = http.createServer(async (req, res) => {
         vms: Array.isArray(modelVms) ? modelVms : null,
         geminiOwnerMap: geminiOwnersProxy.ownerMap(),
         apiEndpoints: Array.isArray(modelApiEndpoints) ? modelApiEndpoints : null,
-        ownerScope: modelOwnerScope,
+        ownerScope: buyerModelScope ? buyerModelScope.vmOwnerScope : modelOwnerScope,
       })
       if (!modelPoolAccess.ok) {
         const status = modelPoolAccess.status || 403
@@ -2330,8 +2359,15 @@ const server = http.createServer(async (req, res) => {
         return json(res, status, makeError({ type: ErrorType.PERMISSION, code, message, status }).body)
       }
       const groupType = keyScopeFromRequest(req).group_type
-      const backend = resolveInferenceBackend(req)
+      const backend = buyerModelScope?.category === 'api' ? 'api' : resolveInferenceBackend(req)
       let apiScopeForModels = apiScheduleScope(req, groupType, apiKeyStore?.users)
+      if (buyerModelScope) {
+        apiScopeForModels = {
+          ...apiScopeForModels,
+          ownerScope: buyerModelScope.endpointOwnerScope,
+          allowedEndpointIds: buyerModelScope.allowedEndpoints,
+        }
+      }
       if (!modelPoolAccess.legacy) {
         const poolEps = modelPoolAccess.allowedEndpointIds || []
         const existingEps = apiScopeForModels.allowedEndpointIds
@@ -2367,8 +2403,9 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, p === '/v1beta/models' ? formatGoogleModelList(filtered?.data || []) : filtered)
       }
       const modelPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
-      let allowedGeminiEnvs =
-        modelPolicy?.permission_tier === 'resource'
+      let allowedGeminiEnvs = buyerModelScope
+        ? buyerModelScope.allowedGeminiEnvs
+        : modelPolicy?.permission_tier === 'resource'
           ? modelPolicy.allowed_gemini_envs
           : modelPolicy?.allowed_gemini_envs?.length
             ? modelPolicy.allowed_gemini_envs
@@ -2380,10 +2417,26 @@ const server = http.createServer(async (req, res) => {
           : [...poolEnvs]
       }
       const modelGeminiScope = {
-        ownerScope: modelOwnerScope,
+        ownerScope: buyerModelScope ? buyerModelScope.geminiOwnerScope : modelOwnerScope,
         allowedEnvIds: allowedGeminiEnvs,
       }
+      const mockEnvMatchesScope = (env) => {
+        if (!env?.id || env.auth_state !== 'authorized' || env.schedulable === false) return false
+        if (Array.isArray(modelGeminiScope.allowedEnvIds) && !modelGeminiScope.allowedEnvIds.includes(env.id)) {
+          return false
+        }
+        const os = modelGeminiScope.ownerScope
+        const owner = geminiOwnersProxy?.getOwner?.(env.id) ?? env.owner_user_id ?? null
+        if (!os || os.type === 'any') return true
+        if (os.type === 'none') return false
+        if (os.type === 'platform') return !owner
+        if (os.type === 'user') return Boolean(owner && owner === os.userId)
+        return false
+      }
       if (p === '/v1beta/models' || singleModelGet?.version === 'v1beta' || groupType === 'gemini') {
+        if (afoModelCfg.gemini_mock) {
+          return handleGeminiPublic(req, res)
+        }
         if (backend === 'all') {
           let gemModels = []
           let gemAccounts = null
@@ -2393,6 +2446,13 @@ const server = http.createServer(async (req, res) => {
             gemAccounts = Array.isArray(gemCat?.accounts) ? gemCat.accounts : null
           } catch {}
           let gemApiScope = apiScheduleScope(req, 'gemini', apiKeyStore?.users)
+          if (buyerModelScope) {
+            gemApiScope = {
+              ...gemApiScope,
+              ownerScope: buyerModelScope.endpointOwnerScope,
+              allowedEndpointIds: buyerModelScope.allowedEndpoints,
+            }
+          }
           if (!modelPoolAccess.legacy) {
             const poolEps = modelPoolAccess.allowedEndpointIds || []
             const existingEps = gemApiScope.allowedEndpointIds
@@ -2439,16 +2499,32 @@ const server = http.createServer(async (req, res) => {
       const result = await fetchWorkerModels({ groupType })
       let gemAccountsForAll = null
       if (groupType === 'all') {
-        try {
-          const gemCatalog = await geminiScheduler.catalog(modelGeminiScope)
-          gemAccountsForAll = Array.isArray(gemCatalog?.accounts) ? gemCatalog.accounts : null
-          if (Array.isArray(gemCatalog?.models) && gemCatalog.models.length) {
-            const existing = Array.isArray(result?.data) ? result.data : []
-            const seen = new Set(existing.map((m) => m?.id).filter(Boolean))
-            const extra = gemCatalog.models.filter((m) => m?.id && !seen.has(m.id))
-            if (extra.length) result.data = [...existing, ...extra]
+        if (afoModelCfg.gemini_mock) {
+          const mockEnvs = geminiMockStore.list().filter(mockEnvMatchesScope)
+          const existing = Array.isArray(result?.data) ? result.data : []
+          const seen = new Set(existing.map((m) => m?.id).filter(Boolean))
+          const extra = []
+          for (const env of mockEnvs) {
+            for (const mid of Array.isArray(env.models) ? env.models : []) {
+              if (mid && !seen.has(mid)) {
+                seen.add(mid)
+                extra.push({ id: mid, object: 'model', created: 0, owned_by: 'google-mock' })
+              }
+            }
           }
-        } catch {}
+          if (extra.length) result.data = [...existing, ...extra]
+        } else {
+          try {
+            const gemCatalog = await geminiScheduler.catalog(modelGeminiScope)
+            gemAccountsForAll = Array.isArray(gemCatalog?.accounts) ? gemCatalog.accounts : null
+            if (Array.isArray(gemCatalog?.models) && gemCatalog.models.length) {
+              const existing = Array.isArray(result?.data) ? result.data : []
+              const seen = new Set(existing.map((m) => m?.id).filter(Boolean))
+              const extra = gemCatalog.models.filter((m) => m?.id && !seen.has(m.id))
+              if (extra.length) result.data = [...existing, ...extra]
+            }
+          } catch {}
+        }
       }
       if (backend === 'all') {
         const apiCat = apiScheduler.catalog(apiScopeForModels)
@@ -2520,25 +2596,82 @@ const server = http.createServer(async (req, res) => {
     if (isGeminiPublicPath(p)) {
       if (!(await requireAuthAsync(req, res))) return
       const gemGen = req.method === 'POST' ? parseGeminiGeneratePath(p) : null
-      const backend = resolveInferenceBackend(req)
+      const afoGemCfg = afoBackendModeStore.getConfig()
+      const afoGemBuyerScope = resolveAfoBuyerResourceScope({
+        keyRecord: req.apiKeyRecord,
+        keyMeta: req.apiKeyKind === 'managed' && req.apiKeyRecord?.id ? afoKeyMetaStore.get(req.apiKeyRecord.id) : null,
+        backendModeStore: afoBackendModeStore,
+        supplierTagStore,
+        vms: listVms(cfg.paths.project),
+        geminiEnvs: afoGemCfg.gemini_mock ? geminiMockStore.list() : null,
+        apiEndpoints: apiEndpointStore?.listRaw?.() || [],
+      })
+      const backend = afoGemBuyerScope?.category === 'api' ? 'api' : resolveInferenceBackend(req)
       if (gemGen && backend === 'api') {
         return await handleProtocol(req, res, 'google.gemini', p, {
           routeModel: gemGen.model,
           routeStream: gemGen.stream,
         })
       }
+      const gemApiScope = afoGemBuyerScope
+        ? {
+            ...apiScheduleScope(req, 'gemini', apiKeyStore?.users),
+            ownerScope: afoGemBuyerScope.endpointOwnerScope,
+            allowedEndpointIds: afoGemBuyerScope.allowedEndpoints,
+          }
+        : apiScheduleScope(req, 'gemini', apiKeyStore?.users)
+      if (afoGemCfg.gemini_mock) {
+        if (gemGen && backend === 'all') {
+          const policy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
+          const gemScope = afoGemBuyerScope
+            ? {
+                ownerScope: afoGemBuyerScope.geminiOwnerScope,
+                allowedEnvIds: afoGemBuyerScope.allowedGeminiEnvs,
+              }
+            : {
+                ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+                allowedEnvIds:
+                  policy?.permission_tier === 'resource'
+                    ? policy.allowed_gemini_envs
+                    : policy?.allowed_gemini_envs?.length
+                      ? policy.allowed_gemini_envs
+                      : null,
+              }
+          const allowedSet = Array.isArray(gemScope.allowedEnvIds) ? new Set(gemScope.allowedEnvIds) : null
+          const hasOwnedMockGem = geminiMockStore.list().some((env) => {
+            if (!env?.id || env.auth_state !== 'authorized' || env.schedulable === false) return false
+            if (allowedSet && !allowedSet.has(env.id)) return false
+            if (gemScope.ownerScope?.type === 'none') return false
+            if (gemScope.ownerScope?.type === 'user') return env.owner_user_id === gemScope.ownerScope.userId
+            if (gemScope.ownerScope?.type === 'platform') return !env.owner_user_id
+            return true
+          })
+          if (!hasOwnedMockGem && apiScheduler.matchEndpoints(gemGen.model, Date.now(), gemApiScope)?.ok) {
+            return await handleProtocol(req, res, 'google.gemini', p, {
+              routeModel: gemGen.model,
+              routeStream: gemGen.stream,
+            })
+          }
+        }
+        return handleGeminiPublic(req, res)
+      }
       let preloadedGemCat = null
       if (gemGen && backend === 'all') {
         const policy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
-        const gemScope = {
-          ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
-          allowedEnvIds:
-            policy?.permission_tier === 'resource'
-              ? policy.allowed_gemini_envs
-              : policy?.allowed_gemini_envs?.length
-                ? policy.allowed_gemini_envs
-                : null,
-        }
+        const gemScope = afoGemBuyerScope
+          ? {
+              ownerScope: afoGemBuyerScope.geminiOwnerScope,
+              allowedEnvIds: afoGemBuyerScope.allowedGeminiEnvs,
+            }
+          : {
+              ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
+              allowedEnvIds:
+                policy?.permission_tier === 'resource'
+                  ? policy.allowed_gemini_envs
+                  : policy?.allowed_gemini_envs?.length
+                    ? policy.allowed_gemini_envs
+                    : null,
+            }
         let hasOwnedGemEnv = false
         try {
           const cat = await geminiScheduler.catalog(gemScope)
@@ -2547,10 +2680,7 @@ const server = http.createServer(async (req, res) => {
         } catch {
           hasOwnedGemEnv = false
         }
-        if (
-          !hasOwnedGemEnv &&
-          apiScheduler.matchEndpoints(gemGen.model, Date.now(), apiScheduleScope(req, 'gemini', apiKeyStore?.users))?.ok
-        ) {
+        if (!hasOwnedGemEnv && apiScheduler.matchEndpoints(gemGen.model, Date.now(), gemApiScope)?.ok) {
           return await handleProtocol(req, res, 'google.gemini', p, {
             routeModel: gemGen.model,
             routeStream: gemGen.stream,

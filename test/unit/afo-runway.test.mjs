@@ -1,20 +1,34 @@
 import '../fixtures/kin-computer-test-env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
+import { EventEmitter } from 'node:events'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { createIntegrationHandler } from '../../src/lib/admin/integration-routes.mjs'
 import { IntegrationTokenStore } from '../../src/lib/admin/integration-tokens.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import {
   AfoBackendModeStore,
   hasCragDebian13ErofsAssets,
   resolveDefaultAnthropicRuntime,
 } from '../../src/lib/afo/backend-mode.mjs'
 import { GeminiMockStore } from '../../src/lib/afo/gemini-mock.mjs'
+import { AfoKeyMetaStore, resolveAfoBuyerResourceScope } from '../../src/lib/afo/key-meta.mjs'
 import { parseSupplierTagInput, SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { apiKernelHealth, ensureApiKernelToken } from '../../src/lib/transport/api-kernel-client.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { patchVmRecord } from '../../src/lib/vm/vm-registry.mjs'
@@ -725,3 +739,1144 @@ test('Experimental Gemini Mock Mode serves full lifecycle on integration & panel
     h.cleanup()
   }
 })
+
+test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public inference, and indexed usage split', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-e2e-'))
+  seedKernelTemplates(project)
+  seedCragDebian13ErofsAssets(project)
+  const db = openDatabase({ dataDir: path.join(project, 'data') })
+
+  try {
+    const afoBackendModeStore = new AfoBackendModeStore({
+      db,
+      env: { VM2API_BACKEND_MODE: 'afo', VM2API_AFO_GEMINI_MOCK: '1' },
+    })
+    const supplierTagStore = new SupplierTagStore({ db })
+    const afoKeyMetaStore = new AfoKeyMetaStore({ db })
+    const geminiMockStore = new GeminiMockStore({ db })
+    const apiKeyStore = new ApiKeyStore({ db, hashSecret: 'afo-buyer-test-secret', writeBehindUsage: false })
+    const requestLog = new RequestLogStore({ db, dataDir: path.join(project, 'data'), mode: 'normal' })
+    const tokenStore = new IntegrationTokenStore({ db, hashSecret: 'afo-int-test-secret', env: {} })
+    const { token } = tokenStore.createToken({
+      name: 'afo-full',
+      scopes: [
+        'overview:read',
+        'vms:read',
+        'vms:write',
+        'credentials:write',
+        'proxies:read',
+        'proxies:write',
+        'endpoints:read',
+        'endpoints:write',
+        'keys:read',
+        'keys:write',
+      ],
+    })
+
+    // Seed 4 VMs: 2 AFO supplier VMs (sup-a, sup-b), 1 platform VM (cf-prod-1), 1 untagged other-instance tenant VM
+    const vmsDir = path.join(project, 'vms')
+    fs.mkdirSync(vmsDir, { recursive: true })
+    const seedVm = (id, ownerUserId, origin) => {
+      fs.writeFileSync(
+        path.join(vmsDir, `${id}.json`),
+        JSON.stringify({
+          id,
+          name: id,
+          status: 'running',
+          provider: 'anthropic',
+          owner_user_id: ownerUserId,
+          origin,
+          schedulable: true,
+        }),
+      )
+    }
+    seedVm('vm-a', 'sup-a', 'user_created')
+    seedVm('vm-b', 'sup-b', 'user_created')
+    seedVm('cf-prod-1', null, 'platform')
+    seedVm('other-inst-1', 'other-user-99', 'user_created')
+    supplierTagStore.set('vm', 'vm-a', { supplier_id: 'sup-a', supplier_name: 'Supplier A', external_source: 'afo' })
+    supplierTagStore.set('vm', 'vm-b', { supplier_id: 'sup-b', supplier_name: 'Supplier B', external_source: 'afo' })
+
+    const geminiOwners = new Map()
+    const geminiOwnersRepo = {
+      getOwner: (id) => geminiOwners.get(id) ?? null,
+      setOwner: (id, owner) => geminiOwners.set(id, owner),
+      remove: (id) => geminiOwners.delete(id),
+      ownerMap: () => new Map(geminiOwners),
+      listAll: () => [...geminiOwners.entries()].map(([env_id, owner_user_id]) => ({ env_id, owner_user_id })),
+    }
+    const proxyPool = new ProxyPool(project)
+    proxyPool.state = { config: { bind_limit: 5, ipv6_enabled: false }, proxies: [] }
+
+    const captureJson = (res, status, payload) => {
+      res.statusCode = status
+      res.body = payload
+      res.headersSent = true
+      return true
+    }
+
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project }, base_url: 'http://127.0.0.1:8787' },
+      routingConfig: {},
+      accountQuota: { snapshot: () => ({ accounts: [] }) },
+      stickyRouter: { snapshot: () => ({}) },
+      stats: { snapshot: () => ({}) },
+      apiKeyStore,
+      requestLog,
+      proxyPool,
+      panelUsers: { getById: () => null, getByUsername: () => null },
+      geminiOwnersRepo,
+      afoBackendModeStore,
+      supplierTagStore,
+      afoKeyMetaStore,
+      geminiMockStore,
+      integrationTokenStore: tokenStore,
+      requireAuth(req) {
+        req.panelUser = 'admin'
+        req.panelRole = 'admin'
+        req.panelUserId = 'admin-1'
+        return true
+      },
+      json: captureJson,
+      readBody,
+    })
+    const handleIntegration = createIntegrationHandler({
+      tokenStore,
+      backendModeStore: afoBackendModeStore,
+      handlePanel,
+      json: captureJson,
+      readBody,
+    })
+
+    const callInt = async (method, urlPath, body) => {
+      const req = makeReq({
+        method,
+        urlPath,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body,
+      })
+      const res = {
+        statusCode: 200,
+        headers: {},
+        headersSent: false,
+        body: null,
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v
+        },
+      }
+      await handleIntegration(req, res, new URL(`http://127.0.0.1${urlPath}`))
+      return { status: res.statusCode, body: res.body }
+    }
+
+    // 1. Standalone guard: buyer key creation must fail with 403 when backend_mode is standalone
+    const standaloneInt = createIntegrationHandler({
+      tokenStore,
+      backendModeStore: new AfoBackendModeStore({ db, env: { VM2API_BACKEND_MODE: 'standalone' } }),
+      handlePanel,
+      json: captureJson,
+      readBody,
+    })
+    {
+      const req = makeReq({
+        method: 'POST',
+        urlPath: '/api/integration/v1/api-keys',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: { name: 'bad-standalone-buyer', afo_key_role: 'buyer', afo_user_id: 'buyer-1', group_type: 'all' },
+      })
+      const res = { statusCode: 200, headers: {}, setHeader() {}, body: null }
+      await standaloneInt(req, res, new URL('http://127.0.0.1/api/integration/v1/api-keys'))
+      assert.equal(res.statusCode, 403)
+      assert.equal(res.body.error.code, 'afo_mode_required')
+    }
+
+    // 2. Buyer key pinning a platform VM (cf-prod-1) or untagged tenant VM (other-inst-1) MUST be rejected with 403
+    const badPlatPin = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'bad-plat-pin',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-1',
+      group_type: 'anthropic',
+      allowed_vms: ['cf-prod-1'],
+    })
+    assert.equal(badPlatPin.status, 403, JSON.stringify(badPlatPin.body))
+    assert.equal(badPlatPin.body.error.code, 'scope_owner_mismatch')
+
+    const badOtherPin = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'bad-other-pin',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-1',
+      group_type: 'anthropic',
+      allowed_vms: ['other-inst-1'],
+    })
+    assert.equal(badOtherPin.status, 403, JSON.stringify(badOtherPin.body))
+
+    // 3. Create valid buyer key (dynamic AFO supplier pool) + Supplier A self-test key
+    const buyerCreate = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'buyer-1-main',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-1',
+      format: 'all',
+      group_type: 'all',
+      category: 'all',
+      quota_usd: 25,
+    })
+    assert.equal(buyerCreate.status, 201, JSON.stringify(buyerCreate.body))
+    const buyerKey = buyerCreate.body.data
+    assert.equal(buyerKey.afo_key_role, 'buyer')
+    assert.equal(buyerKey.afo_user_id, 'buyer-1')
+    assert.equal(buyerKey.exclude_from_consumption, false)
+    assert.equal(buyerKey.owner_id, 'afo-buyer:buyer-1')
+    assert.equal(buyerKey.permission_tier, 'tenant')
+    assert.equal(buyerKey.quota_usd, 25)
+
+    const supSelfCreate = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'sup-a-selftest',
+      afo_key_role: 'supplier_self',
+      afo_user_id: 'sup-a',
+      permission_tier: 'tenant',
+      owner_id: 'sup-a',
+      group_type: 'all',
+      category: 'all',
+    })
+    assert.equal(supSelfCreate.status, 201, JSON.stringify(supSelfCreate.body))
+    const supSelfKey = supSelfCreate.body.data
+    assert.equal(supSelfKey.afo_key_role, 'supplier_self')
+    assert.equal(supSelfKey.exclude_from_consumption, true)
+
+    // 4. Verify live buyer scope resolution strictly includes vm-a & vm-b and excludes cf-prod-1 & other-inst-1
+    const buyerRec = apiKeyStore.getById(buyerKey.id)
+    const vmsList = [
+      { id: 'vm-a', owner_user_id: 'sup-a', provider: 'anthropic' },
+      { id: 'vm-b', owner_user_id: 'sup-b', provider: 'anthropic' },
+      { id: 'cf-prod-1', owner_user_id: null, provider: 'anthropic' },
+      { id: 'other-inst-1', owner_user_id: 'other-user-99', provider: 'anthropic' },
+    ]
+    const resolvedScope = resolveAfoBuyerResourceScope({
+      keyRecord: buyerRec,
+      keyMeta: afoKeyMetaStore.get(buyerKey.id),
+      backendModeStore: afoBackendModeStore,
+      supplierTagStore,
+      vms: vmsList,
+    })
+    assert.deepEqual(resolvedScope.allowedVms.sort(), ['vm-a', 'vm-b'])
+    assert.deepEqual(resolvedScope.allowedNodeKeys.sort(), ['claude_vm:vm-a', 'claude_vm:vm-b'])
+    assert.deepEqual(resolvedScope.vmOwnerScope, { type: 'any' })
+
+    // Fail-closed when zero AFO supplier VMs exist
+    const emptyScope = resolveAfoBuyerResourceScope({
+      keyRecord: buyerRec,
+      keyMeta: afoKeyMetaStore.get(buyerKey.id),
+      backendModeStore: afoBackendModeStore,
+      supplierTagStore,
+      vms: [{ id: 'cf-prod-1', owner_user_id: null, provider: 'anthropic' }],
+    })
+    assert.deepEqual(emptyScope.allowedVms, [])
+    assert.deepEqual(emptyScope.allowedNodeKeys, ['__no_eligible_node__'])
+    assert.deepEqual(emptyScope.vmOwnerScope, { type: 'none' })
+
+    // 5. Create 2 Mock Gemini envs (Supplier A + Supplier B) and verify Gemini Mock public inference (JSON + SSE)
+    const gA = await callInt('POST', '/api/integration/v1/gemini/environments', {
+      name: 'gem-sup-a',
+      owner_user_id: 'sup-a',
+      supplier: { supplier_id: 'sup-a', supplier_name: 'Supplier A' },
+      oauth_account: '1//0g_sup_a_refresh_token_1234567890abcd',
+    })
+    const gB = await callInt('POST', '/api/integration/v1/gemini/environments', {
+      name: 'gem-sup-b',
+      owner_user_id: 'sup-b',
+      supplier: { supplier_id: 'sup-b', supplier_name: 'Supplier B' },
+      oauth_account: '1//0g_sup_b_refresh_token_1234567890abcd',
+    })
+    assert.equal(gA.status, 200)
+    assert.equal(gB.status, 200)
+    const gAId = gA.body.data.id
+    const gBId = gB.body.data.id
+
+    const handleGeminiPublic = createGeminiPublicHandler({
+      json: captureJson,
+      readBody,
+      scheduler: { catalog: async () => ({ models: [], accounts: [] }) },
+      requestLog,
+      groupsRepo: { rateMultiplier: () => 1 },
+      apiKeyStore,
+      geminiOwnersRepo,
+      afoBackendModeStore,
+      supplierTagStore,
+      afoKeyMetaStore,
+      geminiMockStore,
+    })
+
+    const callPublicGemini = async (method, urlPath, keyRec, body) => {
+      const req = makeReq({ method, urlPath, headers: { 'content-type': 'application/json' }, body })
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = keyRec
+      let sseChunks = ''
+      const res = {
+        statusCode: 200,
+        headers: {},
+        headersSent: false,
+        body: null,
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v
+        },
+        writeHead(status, hdrs) {
+          this.statusCode = status
+          this.headersSent = true
+          for (const [k, v] of Object.entries(hdrs || {})) this.headers[k.toLowerCase()] = v
+        },
+        write(chunk) {
+          sseChunks += String(chunk)
+        },
+        end() {},
+      }
+      await handleGeminiPublic(req, res)
+      return { status: res.statusCode, headers: res.headers, body: res.body, sse: sseChunks }
+    }
+
+    // Buyer calls twice: round-robins across BOTH Supplier A and Supplier B mock Gemini envs (JSON + SSE)
+    const r1 = await callPublicGemini('POST', '/v1beta/models/gemini-2.5-pro:generateContent', buyerRec, {
+      contents: [{ role: 'user', parts: [{ text: 'Hello from real buyer 1' }] }],
+    })
+    assert.equal(r1.status, 200, JSON.stringify(r1.body))
+    assert.equal(r1.headers['x-vm2api-gemini-mock'], 'true')
+    assert.ok(r1.body.candidates[0].content.parts[0].text.includes('Hello from real buyer 1'))
+
+    const r2 = await callPublicGemini('POST', '/v1beta/models/gemini-2.5-pro:streamGenerateContent', buyerRec, {
+      contents: [{ role: 'user', parts: [{ text: 'Stream test buyer 2' }] }],
+    })
+    assert.equal(r2.status, 200)
+    assert.ok(r2.sse.includes('Stream test buyer 2'))
+    assert.deepEqual([r1.headers['x-vm2api-slot'], r2.headers['x-vm2api-slot']].sort(), [gAId, gBId].sort())
+
+    // Supplier A self-test key can ONLY hit Supplier A's env gAId (never gBId!)
+    const supSelfRec = apiKeyStore.getById(supSelfKey.id)
+    for (let i = 0; i < 3; i += 1) {
+      const rs = await callPublicGemini('POST', '/v1/chat/completions', supSelfRec, {
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: `Supplier A self test #${i}` }],
+      })
+      assert.equal(rs.status, 200, JSON.stringify(rs.body))
+      assert.equal(rs.headers['x-vm2api-slot'], gAId)
+    }
+
+    // 6. Verify GET /api/integration/v1/afo/usage accurately separates billable (buyer) vs self_use (supplier)
+    const usageAll = await callInt('GET', '/api/integration/v1/afo/usage?hours=24&include_logs=1')
+    assert.equal(usageAll.status, 200, JSON.stringify(usageAll.body))
+    const u = usageAll.body.data
+    assert.equal(u.summary.billable.requests, 2)
+    assert.equal(u.summary.self_use.requests, 3)
+    assert.equal(u.summary.total.requests, 5)
+    assert.ok(u.summary.billable.cost_usd > 0)
+    assert.ok(u.summary.self_use.cost_usd > 0)
+    assert.equal(u.recent_logs.length, 5)
+    assert.equal(u.recent_logs.filter((l) => l.is_self_use).length, 3)
+    assert.equal(u.recent_logs.filter((l) => !l.is_self_use).length, 2)
+    assert.ok(u.recent_logs.every((l) => l.supplier_id === 'sup-a' || l.supplier_id === 'sup-b'))
+    const rawUsageOwners = db.prepare('SELECT vm_owner_user_id FROM usage_logs').all()
+    assert.equal(rawUsageOwners.length, 5)
+    assert.ok(rawUsageOwners.every((r) => r.vm_owner_user_id === 'sup-a' || r.vm_owner_user_id === 'sup-b'))
+
+    // Filter by afo_user_id=buyer-1 on both /api-keys and /afo/usage
+    const buyerKeysList = await callInt('GET', '/api/integration/v1/api-keys?afo_user_id=buyer-1&refresh=1')
+    assert.equal(buyerKeysList.status, 200)
+    assert.equal(buyerKeysList.body.data.items.length, 1)
+    assert.equal(buyerKeysList.body.data.items[0].id, buyerKey.id)
+    assert.equal(buyerKeysList.body.data.items[0].requests, 2)
+    assert.equal(buyerKeysList.body.data.items[0].quota_usd, 25)
+
+    const buyerUsage = await callInt('GET', '/api/integration/v1/afo/usage?hours=24&afo_user_id=buyer-1&include_logs=1')
+    assert.equal(buyerUsage.status, 200)
+    assert.equal(buyerUsage.body.data.summary.billable.requests, 2)
+    assert.equal(buyerUsage.body.data.summary.self_use.requests, 0)
+
+    // 6b. Supplier-scoped usage MUST NOT leak foreign suppliers' or buyers' keys in by_key
+    const supAUsage = await callInt('GET', '/api/integration/v1/afo/usage?hours=24&owner_user_id=sup-a&include_logs=1')
+    assert.equal(supAUsage.status, 200)
+    assert.equal(supAUsage.body.data.summary.billable.requests, 1)
+    assert.equal(supAUsage.body.data.summary.self_use.requests, 3)
+    assert.deepEqual(
+      supAUsage.body.data.by_key.map((k) => k.api_key_id),
+      [supSelfKey.id],
+      'owner_user_id=sup-a must never leak buyer-1 or sup-b keys in by_key',
+    )
+
+    // 6c. Combined owner_user_id + api_key_id intersects strictly (buyer traffic on sup-a ONLY)
+    const combinedUsage = await callInt(
+      'GET',
+      `/api/integration/v1/afo/usage?hours=24&owner_user_id=sup-a&api_key_id=${buyerKey.id}&include_logs=1`,
+    )
+    assert.equal(combinedUsage.status, 200)
+    assert.equal(combinedUsage.body.data.summary.billable.requests, 1)
+    assert.equal(combinedUsage.body.data.summary.self_use.requests, 0)
+    assert.equal(combinedUsage.body.data.recent_logs.length, 1)
+    assert.equal(combinedUsage.body.data.recent_logs[0].vm_id, gAId)
+    assert.equal(combinedUsage.body.data.recent_logs[0].api_key_id, buyerKey.id)
+
+    // 6d. Buyer scope enforces category/group_type and explicit empty geminiEnvs, and blocks pool pins + PATCH escalation
+    const anthOnlyScope = resolveAfoBuyerResourceScope({
+      keyRecord: { ...buyerRec, group_type: 'anthropic', category: 'oauth' },
+      keyMeta: afoKeyMetaStore.get(buyerKey.id),
+      backendModeStore: afoBackendModeStore,
+      supplierTagStore,
+      vms: vmsList,
+      geminiEnvs: geminiMockStore.list(),
+    })
+    assert.deepEqual(anthOnlyScope.allowedGeminiEnvs, [])
+    const explicitEmptyGemScope = resolveAfoBuyerResourceScope({
+      keyRecord: buyerRec,
+      keyMeta: afoKeyMetaStore.get(buyerKey.id),
+      backendModeStore: afoBackendModeStore,
+      supplierTagStore,
+      vms: vmsList,
+      geminiEnvs: [],
+    })
+    assert.deepEqual(explicitEmptyGemScope.allowedGeminiEnvs, [])
+
+    const poolPinAttempt = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'buyer-bad-pool-pin',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-1',
+      vm_pool_id: 'pool_prod_forbidden',
+    })
+    assert.equal(poolPinAttempt.status, 403)
+
+    const patchEscalate = await callInt('PATCH', `/api/integration/v1/api-keys/${buyerKey.id}`, {
+      permission_tier: 'platform',
+      owner_id: '',
+    })
+    assert.ok(patchEscalate.status === 200 || patchEscalate.status === 400 || patchEscalate.status === 403)
+    const afterPatchRec = apiKeyStore.getById(buyerKey.id)
+    assert.equal(afterPatchRec.permission_tier, 'tenant')
+    assert.equal(afterPatchRec.owner_id, 'afo-buyer:buyer-1')
+
+    // 6e. Gemini Mock enforces RPM (429) and USD quota exhaustion (402) via acquire/release
+    const rpmBuyerRes = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'buyer-rpm-1',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-rpm',
+      rpm: 1,
+      quota_usd: 10,
+    })
+    assert.equal(rpmBuyerRes.status, 201)
+    const rpmRec = apiKeyStore.getById(rpmBuyerRes.body.data.id)
+    const rpmOk = await callPublicGemini('POST', '/v1beta/models/gemini-2.5-pro:generateContent', rpmRec, {
+      contents: [{ role: 'user', parts: [{ text: 'rpm 1 ok' }] }],
+    })
+    assert.equal(rpmOk.status, 200)
+    const rpmBlocked = await callPublicGemini('POST', '/v1beta/models/gemini-2.5-pro:generateContent', rpmRec, {
+      contents: [{ role: 'user', parts: [{ text: 'rpm 2 blocked' }] }],
+    })
+    assert.equal(rpmBlocked.status, 429)
+
+    const tinyQuotaRes = await callInt('POST', '/api/integration/v1/api-keys', {
+      name: 'buyer-tiny-quota',
+      afo_key_role: 'buyer',
+      afo_user_id: 'buyer-tiny',
+      quota_usd: 0.00001,
+    })
+    assert.equal(tinyQuotaRes.status, 201)
+    const tinyRec = apiKeyStore.getById(tinyQuotaRes.body.data.id)
+    const q1 = await callPublicGemini('POST', '/v1beta/models/gemini-2.5-pro:generateContent', tinyRec, {
+      contents: [{ role: 'user', parts: [{ text: 'tiny quota 1' }] }],
+    })
+    assert.equal(q1.status, 200)
+    const q2 = await callPublicGemini(
+      'POST',
+      '/v1beta/models/gemini-2.5-pro:generateContent',
+      apiKeyStore.getById(tinyRec.id),
+      { contents: [{ role: 'user', parts: [{ text: 'tiny quota 2' }] }] },
+    )
+    assert.equal(q2.status, 402)
+
+    // 7. DELETE archives afo_key_meta: active get() returns null, yet historical billable/self_use stays accurate!
+    const delSupKey = await callInt('DELETE', `/api/integration/v1/api-keys/${supSelfKey.id}`)
+    assert.equal(delSupKey.status, 200)
+    assert.equal(afoKeyMetaStore.get(supSelfKey.id), null)
+
+    const delKey = await callInt('DELETE', `/api/integration/v1/api-keys/${buyerKey.id}`)
+    assert.equal(delKey.status, 200)
+    assert.equal(afoKeyMetaStore.get(buyerKey.id), null)
+
+    // Past self-test traffic MUST STILL be self_use=3 (never retroactively flipped to billable!)
+    const usageAfterDelete = await callInt(
+      'GET',
+      '/api/integration/v1/afo/usage?hours=24&owner_user_id=sup-a&include_logs=1',
+    )
+    assert.equal(usageAfterDelete.status, 200)
+    assert.equal(usageAfterDelete.body.data.summary.self_use.requests, 3)
+    const buyerUsageAfterDelete = await callInt(
+      'GET',
+      '/api/integration/v1/afo/usage?hours=24&afo_user_id=buyer-1&include_logs=1',
+    )
+    assert.equal(buyerUsageAfterDelete.status, 200)
+    assert.equal(buyerUsageAfterDelete.body.data.summary.billable.requests, 2)
+  } finally {
+    try {
+      closeDatabase()
+    } catch {}
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('AFO integration overview light=1 skips heavy usage_logs scans and projects proxy_pool online/bound_vms', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-overview-light-'))
+  seedKernelTemplates(project)
+  const settings = memorySettings()
+  const afoBackendModeStore = new AfoBackendModeStore({ settings, env: { VM2API_BACKEND_MODE: 'afo' } })
+  const supplierTagStore = new SupplierTagStore({ settings })
+  const tokenStore = new IntegrationTokenStore({ settings, hashSecret: 'ov-light-secret', env: {} })
+  const { token } = tokenStore.createToken({ name: 'afo', scopes: ['overview:read', 'vms:read', 'proxies:read'] })
+
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(project, 'vms', 'vm-light-1.json'),
+    JSON.stringify({ id: 'vm-light-1', name: 'light-1', platform: 'anthropic', status: 'running', schedulable: true }),
+  )
+
+  const proxyPool = new ProxyPool(project)
+  proxyPool.state = {
+    config: { bind_limit: 5, ipv6_enabled: false },
+    proxies: [
+      {
+        id: 'px-1',
+        enabled: true,
+        status: 'ok',
+        bind_limit: 5,
+        bound_vm_ids: ['vm-light-1'],
+        scheme: 'socks5',
+        host: '198.51.100.1',
+        port: 1080,
+      },
+      {
+        id: 'px-2',
+        enabled: true,
+        status: 'dead',
+        bind_limit: 5,
+        bound_vm_ids: [],
+        scheme: 'socks5',
+        host: '198.51.100.2',
+        port: 1080,
+      },
+    ],
+  }
+
+  let totalsCalls = 0
+  let billingCalls = 0
+  let windowCalls = 0
+  const spyRequestLog = {
+    totals() {
+      totalsCalls += 1
+      return { requests: 999 }
+    },
+    async totalsAsync() {
+      totalsCalls += 1
+      return { requests: 999 }
+    },
+    billingStats() {
+      billingCalls += 1
+      return { today: { requests: 1, total_cost: 0.1 }, total: { requests: 1, total_cost: 0.1 }, accounts: [] }
+    },
+    async billingStatsAsync() {
+      billingCalls += 1
+      return { today: { requests: 1, total_cost: 0.1 }, total: { requests: 1, total_cost: 0.1 }, accounts: [] }
+    },
+    windowStats() {
+      windowCalls += 1
+      return { requests: 1 }
+    },
+    async windowStatsAsync() {
+      windowCalls += 1
+      return { requests: 1 }
+    },
+  }
+
+  const captureJson = (res, status, payload) => {
+    res.statusCode = status
+    res.body = payload
+    res.headersSent = true
+    return true
+  }
+
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project }, base_url: 'http://127.0.0.1:8787' },
+    routingConfig: {},
+    accountQuota: { snapshot: () => ({ accounts: [{ vm_id: 'vm-light-1', requests: 7 }] }) },
+    stickyRouter: { stats: () => ({ active_sessions: 1 }) },
+    stats: { requests: 7, inflight: 0 },
+    requestLog: spyRequestLog,
+    proxyPool,
+    afoBackendModeStore,
+    supplierTagStore,
+    integrationTokenStore: tokenStore,
+    requireAuth(req) {
+      req.panelUser = 'admin'
+      req.panelRole = 'admin'
+      return true
+    },
+    json: captureJson,
+    readBody,
+  })
+  const handleIntegration = createIntegrationHandler({
+    tokenStore,
+    backendModeStore: afoBackendModeStore,
+    handlePanel,
+    json: captureJson,
+    readBody,
+  })
+
+  try {
+    const callInt = async (urlPath) => {
+      const req = makeReq({ method: 'GET', urlPath, headers: { authorization: `Bearer ${token}` } })
+      const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+      await handleIntegration(req, res, new URL(`http://127.0.0.1${urlPath}`))
+      return { status: res.statusCode, body: res.body }
+    }
+
+    // 1. light=1 MUST skip totals(), billingStats(), and windowStats() while returning real VM & proxy counts
+    const lightRes = await callInt('/api/integration/v1/overview?light=1&refresh=1')
+    assert.equal(lightRes.status, 200, JSON.stringify(lightRes.body))
+    assert.equal(totalsCalls, 0, 'light=1 overview must not scan usage_logs totals()')
+    assert.equal(billingCalls, 0, 'light=1 overview must not scan usage_logs billingStats()')
+    assert.equal(windowCalls, 0, 'light=1 overview must not scan usage_logs windowStats()')
+    assert.equal(lightRes.body.data.summary.vm_count, 1)
+    assert.equal(lightRes.body.data.summary.account_count, 1)
+    assert.equal(lightRes.body.data.vms.length, 1)
+    assert.equal(lightRes.body.data.proxy_pool.total, 2)
+    assert.equal(lightRes.body.data.proxy_pool.online, 1)
+    assert.equal(lightRes.body.data.proxy_pool.offline, 1)
+    assert.equal(lightRes.body.data.proxy_pool.bound_vms, 1)
+
+    // 2. Standard /overview (non-light) MUST STILL skip unused db_totals scan
+    const stdRes = await callInt('/api/integration/v1/overview?refresh=1')
+    assert.equal(stdRes.status, 200, JSON.stringify(stdRes.body))
+    assert.equal(totalsCalls, 0, '/api/integration/v1/overview must never scan unused db_totals')
+    assert.equal(billingCalls, 1)
+    assert.equal(windowCalls, 1)
+    assert.equal(stdRes.body.data.summary.vm_count, 1)
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+const unixTest = process.platform === 'win32' ? test.skip : test
+
+unixTest(
+  'FormatAPI (format="api") buyer & supplier keys route through api-kernel to mock upstream HTTP server and split billable vs self_use in queryAfoUsage',
+  async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-api-e2e-'))
+    const dataDir = path.join(project, 'data')
+    const runDir = path.join(dataDir, 'run')
+    fs.mkdirSync(dataDir, { recursive: true })
+    fs.mkdirSync(runDir, { recursive: true })
+    seedKernelTemplates(project)
+    fs.writeFileSync(path.join(project, 'routing.json'), JSON.stringify({}))
+
+    // 1. Local mock upstream Anthropic HTTP server returning real SSE + token usage
+    const upstreamRequests = []
+    const upstreamSrv = http.createServer(async (req, res) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      upstreamRequests.push({
+        url: req.url,
+        apiKey: req.headers['x-api-key'] || req.headers.authorization || '',
+        model: parsed.model,
+      })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const events = [
+        {
+          type: 'message_start',
+          message: {
+            id: `msg_api_e2e_${upstreamRequests.length}`,
+            type: 'message',
+            role: 'assistant',
+            content: [],
+            model: parsed.model || 'claude-sonnet-4-5',
+            usage: { input_tokens: 1200, output_tokens: 0 },
+          },
+        },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'api-kernel-ok' } },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn' },
+          usage: { output_tokens: 400 },
+        },
+        { type: 'message_stop' },
+      ]
+      res.end(events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(''))
+    })
+    await new Promise((resolve) => upstreamSrv.listen(0, '127.0.0.1', resolve))
+    const upstreamBaseUrl = `http://127.0.0.1:${upstreamSrv.address().port}`
+
+    // 2. Real Go `kin-api-kernel` daemon listening on api-kernel.sock with X-Kin-Internal-Token auth
+    //    (falls back to token-authenticated socket forwarder only if neither prebuilt binary nor `go` exists)
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+    const apiKernelSock = path.join(runDir, 'api-kernel.sock')
+    const apiKernelTokenPath = path.join(runDir, 'api-kernel.token')
+    const kernelToken = ensureApiKernelToken(apiKernelTokenPath)
+    let kernelProc = null
+    let kernelSrv = null
+    let usingRealApiKernel = false
+
+    let kernelBin = path.join(repoRoot, 'bin', 'kin-api-kernel')
+    if (!fs.existsSync(kernelBin)) {
+      const builtBin = path.join(project, 'kin-api-kernel-test')
+      try {
+        execFileSync('go', ['build', '-o', builtBin, './cmd/kin-api-kernel'], {
+          cwd: path.join(repoRoot, 'api-kernel'),
+          stdio: 'pipe',
+          timeout: 60_000,
+        })
+        kernelBin = builtBin
+      } catch {
+        kernelBin = ''
+      }
+    }
+    if (kernelBin && fs.existsSync(kernelBin)) {
+      kernelProc = spawn(kernelBin, ['-socket', apiKernelSock, '-token', kernelToken], {
+        stdio: 'pipe',
+        windowsHide: true,
+      })
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline) {
+        const h = await apiKernelHealth({ paths: { project, data: dataDir } }, { timeoutMs: 300 })
+        if (h.ok) {
+          usingRealApiKernel = true
+          break
+        }
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      if (!usingRealApiKernel) {
+        try {
+          kernelProc.kill('SIGTERM')
+        } catch {}
+        kernelProc = null
+      }
+    }
+    if (!usingRealApiKernel) {
+      kernelSrv = http.createServer(async (req, res) => {
+        if (req.headers['x-kin-internal-token'] !== kernelToken) {
+          res.writeHead(401, { 'content-type': 'application/json' })
+          return res.end(JSON.stringify({ error: { message: 'unauthorized' } }))
+        }
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const target = new URL(env.url)
+        const fwd = http.request(
+          {
+            hostname: target.hostname,
+            port: target.port,
+            path: target.pathname + target.search,
+            method: env.method || 'POST',
+            headers: env.headers || {},
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode || 200, upRes.headers)
+            upRes.pipe(res)
+          },
+        )
+        fwd.on('error', (err) => {
+          res.writeHead(502, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: err.message } }))
+        })
+        if (env.body) fwd.write(env.body)
+        fwd.end()
+      })
+      await new Promise((resolve) => kernelSrv.listen(apiKernelSock, resolve))
+    }
+
+    const db = openDatabase({ dataDir })
+    try {
+      const afoBackendModeStore = new AfoBackendModeStore({ db, env: { VM2API_BACKEND_MODE: 'afo' } })
+      const supplierTagStore = new SupplierTagStore({ db })
+      const afoKeyMetaStore = new AfoKeyMetaStore({ db })
+      const apiKeyStore = new ApiKeyStore({ db, hashSecret: 'api-e2e-key-secret', writeBehindUsage: false })
+      const apiEndpointStore = new ApiEndpointStore({ db })
+      const requestLog = new RequestLogStore({ db, dataDir, mode: 'normal' })
+      const tokenStore = new IntegrationTokenStore({
+        db,
+        hashSecret: 'api-e2e-secret',
+        env: {},
+      })
+      const { token } = tokenStore.createToken({
+        name: 'afo-api-e2e',
+        scopes: ['overview:read', 'endpoints:read', 'endpoints:write', 'keys:read', 'keys:write'],
+      })
+
+      const mockSchedRt = createMockSchedulerRuntime()
+      const apiScheduler = new ApiScheduler({ schedulerRuntime: mockSchedRt })
+      apiScheduler.acquire = async (requestedModel, opts = {}) => {
+        const picked = apiScheduler.matchEndpoints(requestedModel, Date.now(), opts)
+        if (!picked?.ok) return picked
+        const acquired = await (opts.schedulerRuntime || mockSchedRt).acquireNode({
+          ...opts,
+          nodeTypes: ['api_endpoint'],
+          allowedNodeKeys: [`api_endpoint:${picked.endpoint.id}`],
+          model: requestedModel,
+        })
+        return {
+          ...picked,
+          leaseId: acquired.lease_id,
+          leaseTtlMs: acquired.lease_ttl_ms,
+          nodeKey: acquired.selected_node.node_key,
+          resolvedPoolId: acquired.resolved_pool_id,
+        }
+      }
+
+      const captureJson = (res, status, payload) => {
+        res.statusCode = status
+        res.body = payload
+        res.headersSent = true
+        return true
+      }
+
+      const handlePanel = createPanelHandler({
+        cfg: { paths: { project, data: dataDir }, base_url: 'http://127.0.0.1:8787' },
+        routingConfig: {},
+        accountQuota: { snapshot: () => ({ accounts: [] }) },
+        stickyRouter: { snapshot: () => ({}) },
+        stats: { snapshot: () => ({}) },
+        apiKeyStore,
+        apiEndpointStore,
+        apiScheduler,
+        requestLog,
+        afoBackendModeStore,
+        supplierTagStore,
+        afoKeyMetaStore,
+        integrationTokenStore: tokenStore,
+        requireAuth(req) {
+          req.panelUser = 'admin'
+          req.panelRole = 'admin'
+          return true
+        },
+        json: captureJson,
+        readBody,
+      })
+
+      const handleIntegration = createIntegrationHandler({
+        tokenStore,
+        backendModeStore: afoBackendModeStore,
+        handlePanel,
+        json: captureJson,
+        readBody,
+      })
+
+      const callInt = async (method, urlPath, body) => {
+        const req = makeReq({
+          method,
+          urlPath,
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body,
+        })
+        const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+        await handleIntegration(req, res, new URL(`http://127.0.0.1${urlPath}`))
+        return { status: res.statusCode, body: res.body }
+      }
+
+      // 3. Create Supplier A AFO-tagged API endpoint + non-AFO platform endpoint (must stay isolated!)
+      const supEpRes = await callInt('POST', '/api/integration/v1/api-endpoints', {
+        name: 'sup-a-anthropic-api',
+        kind: 'custom',
+        protocol: 'anthropic',
+        base_url: upstreamBaseUrl,
+        models: [{ name: 'claude-sonnet-4-5', alias: 'claude-sonnet-4-5' }],
+        api_key_entries: [{ api_key: 'sk-ant-supplier-a-secret' }],
+        owner_user_id: 'sup-a',
+        supplier: { supplier_id: 'sup-a', supplier_name: 'Supplier A', external_source: 'afo' },
+      })
+      assert.equal(supEpRes.status, 201, JSON.stringify(supEpRes.body))
+      const supEpId = supEpRes.body.data.id
+
+      const platformEp = apiEndpointStore.create({
+        name: 'platform-only-api',
+        kind: 'custom',
+        protocol: 'anthropic',
+        base_url: 'http://127.0.0.1:1',
+        models: [
+          { name: 'claude-sonnet-4-5', alias: 'claude-sonnet-4-5' },
+          { name: 'platform-secret-model', alias: 'platform-secret-model' },
+        ],
+        api_key_entries: [{ api_key: 'sk-ant-platform-forbidden' }],
+      })
+      apiScheduler.reload(apiEndpointStore.listRaw())
+
+      // 4. Create BOTH buyer format="api" key AND supplier_self format="api" key via /api/integration/v1/api-keys
+      //    Plus verify format="api" <-> category="oauth" contradiction & PATCH/panel consistency.
+      const badComboRes = await callInt('POST', '/api/integration/v1/api-keys', {
+        name: 'buyer-api-oauth-conflict',
+        category: 'oauth',
+        afo_key_role: 'buyer',
+        afo_user_id: 'buyer-api-1',
+        format: 'api',
+      })
+      assert.equal(badComboRes.status, 400, JSON.stringify(badComboRes.body))
+      assert.equal(badComboRes.body.error.code, 'invalid_afo_key_meta')
+
+      const buyerApiKeyRes = await callInt('POST', '/api/integration/v1/api-keys', {
+        name: 'buyer-api-key',
+        category: 'api',
+        group_type: 'all',
+        quota_usd: 50,
+        afo_key_role: 'buyer',
+        afo_user_id: 'buyer-api-1',
+        exclude_from_consumption: false,
+        format: 'api',
+        dynamic_afo_pool: true,
+      })
+      assert.equal(buyerApiKeyRes.status, 201, JSON.stringify(buyerApiKeyRes.body))
+      assert.equal(buyerApiKeyRes.body.data.format, 'api')
+      assert.equal(buyerApiKeyRes.body.data.category, 'api')
+      assert.equal(buyerApiKeyRes.body.data.afo_key_role, 'buyer')
+
+      // PATCH attempting to revert a format="api" key to category="oauth" must fail with 400 invalid_afo_key_meta
+      const badPatchRes = await callInt('PATCH', `/api/integration/v1/api-keys/${buyerApiKeyRes.body.data.id}`, {
+        category: 'oauth',
+      })
+      assert.equal(badPatchRes.status, 400, JSON.stringify(badPatchRes.body))
+      assert.equal(badPatchRes.body.error.code, 'invalid_afo_key_meta')
+
+      // PATCH converting an oauth/anthropic buyer key to format="api" (omitting category) must auto-switch category="api"
+      const oauthKeyRes = await callInt('POST', '/api/integration/v1/api-keys', {
+        name: 'buyer-upgrade-to-api',
+        afo_key_role: 'buyer',
+        afo_user_id: 'buyer-api-patch',
+        format: 'anthropic',
+      })
+      assert.equal(oauthKeyRes.status, 201, JSON.stringify(oauthKeyRes.body))
+      assert.equal(oauthKeyRes.body.data.category, 'oauth')
+      const upgradedRes = await callInt('PATCH', `/api/integration/v1/api-keys/${oauthKeyRes.body.data.id}`, {
+        format: 'api',
+      })
+      assert.equal(upgradedRes.status, 200, JSON.stringify(upgradedRes.body))
+      assert.equal(upgradedRes.body.data.format, 'api')
+      assert.equal(upgradedRes.body.data.category, 'api')
+
+      // Direct admin POST /api/panel/api-keys with format="api" (omitting category) also auto-defaults category="api"
+      const directPanelReq = makeReq({
+        method: 'POST',
+        urlPath: '/api/panel/api-keys',
+        headers: { 'content-type': 'application/json' },
+        body: {
+          name: 'panel-direct-api-format',
+          afo_key_role: 'buyer',
+          afo_user_id: 'buyer-panel-direct',
+          format: 'api',
+        },
+      })
+      directPanelReq.apiKeyKind = 'master'
+      const directPanelRes = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+      await handlePanel(directPanelReq, directPanelRes, new URL('http://127.0.0.1/api/panel/api-keys'))
+      assert.equal(directPanelRes.statusCode, 201, JSON.stringify(directPanelRes.body))
+      assert.equal(directPanelRes.body.item.category, 'api')
+      assert.equal(directPanelRes.body.item.format, 'api')
+
+      const supplierApiKeyRes = await callInt('POST', '/api/integration/v1/api-keys', {
+        name: 'sup-a-api-selftest',
+        permission_tier: 'resource',
+        owner_id: 'sup-a',
+        category: 'api',
+        group_type: 'all',
+        allowed_endpoints: [supEpId],
+        afo_key_role: 'supplier_self',
+        afo_user_id: 'sup-a',
+        exclude_from_consumption: true,
+        format: 'api',
+      })
+      assert.equal(supplierApiKeyRes.status, 201, JSON.stringify(supplierApiKeyRes.body))
+      assert.equal(supplierApiKeyRes.body.data.format, 'api')
+      assert.equal(supplierApiKeyRes.body.data.category, 'api')
+      assert.equal(supplierApiKeyRes.body.data.exclude_from_consumption, true)
+
+      // Also verify direct buyer format="api" WITHOUT explicit category auto-defaults category="api"
+      const implicitCatRes = await callInt('POST', '/api/integration/v1/api-keys', {
+        name: 'buyer-api-implicit-cat',
+        afo_key_role: 'buyer',
+        afo_user_id: 'buyer-api-2',
+        format: 'api',
+      })
+      assert.equal(implicitCatRes.status, 201, JSON.stringify(implicitCatRes.body))
+      assert.equal(implicitCatRes.body.data.category, 'api')
+      assert.equal(implicitCatRes.body.data.format, 'api')
+
+      // Verify buyer scope strictly resolves to AFO supplier endpoint ONLY (never platformEp or VMs)
+      const buyerRec = apiKeyStore.getById(buyerApiKeyRes.body.data.id)
+      const supRec = apiKeyStore.getById(supplierApiKeyRes.body.data.id)
+      const upgradedRec = apiKeyStore.getById(oauthKeyRes.body.data.id)
+      const buyerScope = resolveAfoBuyerResourceScope({
+        keyRecord: buyerRec,
+        keyMeta: afoKeyMetaStore.get(buyerRec.id),
+        backendModeStore: afoBackendModeStore,
+        supplierTagStore,
+        vms: [{ id: 'vm-a', owner_user_id: 'sup-a', provider: 'anthropic' }],
+        apiEndpoints: apiEndpointStore.listRaw(),
+      })
+      assert.equal(buyerScope.category, 'api')
+      assert.deepEqual(buyerScope.allowedVms, [])
+      assert.deepEqual(buyerScope.allowedEndpoints, [supEpId])
+      assert.ok(!buyerScope.allowedEndpoints.includes(platformEp.id))
+
+      // Verify apiScheduler.catalog under buyerScope exposes ONLY AFO supplier models (never platform-secret-model)
+      // and fails closed (empty catalog) when no AFO endpoints exist.
+      const buyerCatalog = apiScheduler.catalog({
+        groupType: 'all',
+        ownerScope: buyerScope.endpointOwnerScope,
+        allowedEndpointIds: buyerScope.allowedEndpoints,
+      })
+      const buyerCatalogIds = buyerCatalog.data.map((m) => m.id)
+      assert.deepEqual(buyerCatalogIds, ['claude-sonnet-4-5'])
+      const emptyScope = resolveAfoBuyerResourceScope({
+        keyRecord: buyerRec,
+        keyMeta: afoKeyMetaStore.get(buyerRec.id),
+        backendModeStore: afoBackendModeStore,
+        supplierTagStore,
+        vms: [],
+        apiEndpoints: [platformEp],
+      })
+      assert.deepEqual(emptyScope.allowedEndpoints, [])
+      assert.equal(emptyScope.endpointOwnerScope.type, 'none')
+      const emptyCatalog = apiScheduler.catalog({
+        groupType: 'all',
+        ownerScope: emptyScope.endpointOwnerScope,
+        allowedEndpointIds: emptyScope.allowedEndpoints,
+      })
+      assert.deepEqual(emptyCatalog.data, [])
+
+      // 5. Execute real Anthropic /v1/messages inference through createHandleProtocol -> api-kernel -> mock upstream HTTP
+      const { handleProtocol } = createHandleProtocol({
+        cfg: {
+          paths: { project, data: dataDir },
+          limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 10_000 },
+          intercept: { rules: [] },
+          rewrite: { enabled: false, rules: [] },
+        },
+        getRoutingConfig: () => ({}),
+        routingConfigPath: path.join(project, 'routing.json'),
+        requestLog,
+        apiKeyStore,
+        apiScheduler,
+        apiEndpointStore,
+        groupsRepo: { rateMultiplier: () => 1 },
+        stats: { requests: 0, errors: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+        afoBackendModeStore,
+        supplierTagStore,
+        afoKeyMetaStore,
+        schedulerRuntime: mockSchedRt,
+        requireAuth: () => true,
+        readBody: async (req) => req._parsedBody,
+        json: (res, status, body) => {
+          res.statusCode = status
+          res.body = body
+          res.headersSent = true
+          res.writableEnded = true
+          res.emit('finish')
+          return true
+        },
+        writeSSEHeaders: () => {},
+      })
+
+      const callAnthropic = async (keyRec, promptText) => {
+        const req = makeReq({
+          method: 'POST',
+          urlPath: '/v1/messages',
+          headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        })
+        req.apiKeyKind = 'managed'
+        req.apiKeyRecord = keyRec
+        req._parsedBody = {
+          model: 'claude-sonnet-4-5',
+          max_tokens: 64,
+          stream: false,
+          messages: [{ role: 'user', content: promptText }],
+        }
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.headers = {}
+        res.headersSent = false
+        res.writableEnded = false
+        res.body = null
+        res.setHeader = (k, v) => {
+          res.headers[k.toLowerCase()] = v
+        }
+        res.getHeader = (k) => res.headers[k.toLowerCase()]
+        res.write = () => {}
+        res.end = () => {
+          res.headersSent = true
+          res.writableEnded = true
+          res.emit('finish')
+        }
+        await handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+        return { status: res.statusCode, body: res.body }
+      }
+
+      const buyerResp = await callAnthropic(buyerRec, 'hello buyer api-kernel')
+      assert.equal(buyerResp.status, 200, JSON.stringify(buyerResp.body))
+      const upgradedResp = await callAnthropic(upgradedRec, 'hello patched format=api buyer')
+      assert.equal(upgradedResp.status, 200, JSON.stringify(upgradedResp.body))
+      const supResp = await callAnthropic(supRec, 'hello supplier api-kernel self-test')
+      assert.equal(supResp.status, 200, JSON.stringify(supResp.body))
+
+      assert.equal(upstreamRequests.length, 3)
+      assert.ok(upstreamRequests.every((r) => r.apiKey === 'sk-ant-supplier-a-secret'))
+
+      // 6. Verify usage_logs attribution (vm_id = supEpId, vm_owner_user_id = sup-a) & buyer key quota_usd_used > 0
+      const rows = db
+        .prepare('SELECT vm_id, vm_owner_user_id, api_key_id, input_tokens, output_tokens, total_cost FROM usage_logs')
+        .all()
+      assert.equal(rows.length, 3)
+      for (const r of rows) {
+        assert.equal(r.vm_id, supEpId)
+        assert.equal(r.vm_owner_user_id, 'sup-a')
+        assert.equal(r.input_tokens, 1200)
+        assert.equal(r.output_tokens, 400)
+        assert.ok(Number(r.total_cost) > 0, `expected total_cost > 0, got ${r.total_cost}`)
+      }
+      const updatedBuyerKey = apiKeyStore.getById(buyerRec.id)
+      assert.ok(updatedBuyerKey.quota_used > 0, `expected buyer key quota_used > 0, got ${updatedBuyerKey.quota_used}`)
+
+      // 7. Verify GET /api/integration/v1/afo/usage cleanly splits billable (buyers) vs self_use (supplier)
+      const usageRes = await callInt('GET', '/api/integration/v1/afo/usage?hours=24&owner_user_id=sup-a&include_logs=1')
+      assert.equal(usageRes.status, 200, JSON.stringify(usageRes.body))
+      const u = usageRes.body.data
+      assert.equal(u.summary.billable.requests, 2)
+      assert.equal(u.summary.self_use.requests, 1)
+      assert.equal(u.summary.total.requests, 3)
+      assert.ok(u.summary.billable.cost_usd > 0)
+      assert.ok(u.summary.self_use.cost_usd > 0)
+      assert.equal(u.by_resource.length, 1)
+      assert.equal(u.by_resource[0].resource_id, supEpId)
+      assert.equal(u.by_resource[0].kind, 'endpoint')
+      assert.equal(u.by_resource[0].billable.requests, 2)
+      assert.equal(u.by_resource[0].self_use.requests, 1)
+      assert.equal(u.by_supplier.length, 1)
+      assert.equal(u.by_supplier[0].supplier_id, 'sup-a')
+      assert.equal(u.by_supplier[0].billable.requests, 2)
+      assert.equal(u.by_supplier[0].self_use.requests, 1)
+      assert.equal(u.recent_logs.length, 3)
+      assert.equal(u.recent_logs.filter((l) => l.is_self_use).length, 1)
+      assert.equal(u.recent_logs.filter((l) => !l.is_self_use).length, 2)
+    } finally {
+      try {
+        closeDatabase()
+      } catch {}
+      if (kernelProc) {
+        try {
+          kernelProc.kill('SIGTERM')
+        } catch {}
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 1500)
+          kernelProc.once('exit', () => {
+            clearTimeout(t)
+            resolve()
+          })
+        })
+      }
+      if (kernelSrv) {
+        await new Promise((resolve) => kernelSrv.close(resolve))
+      }
+      await new Promise((resolve) => upstreamSrv.close(resolve))
+      fs.rmSync(project, { recursive: true, force: true })
+    }
+  },
+)

@@ -783,6 +783,20 @@ async function prefetchCodexObservabilityAsync(vms = [], { fresh = false } = {})
   }
 }
 
+function raceWithTimeout(promise, timeoutMs, fallback = null) {
+  if (!timeoutMs || timeoutMs <= 0) return promise
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs)
+      timer.unref?.()
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 export async function buildDashboard({
   cfg,
   accountQuota,
@@ -795,6 +809,11 @@ export async function buildDashboard({
   clusterNodes = [],
   supplierTagStore = null,
   bypass = false,
+  light = false,
+  includeDbTotals = !light,
+  includeBilling = !light,
+  includeOps = !light,
+  dbQueryTimeoutMs = 0,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
   // panel read paths never perform synchronous DB writes.
@@ -806,8 +825,13 @@ export async function buildDashboard({
   const opsSince = new Date(Date.now() - 3600_000).toISOString()
 
   // Launch independent async I/O in parallel so panel reads never serialize or block the event loop.
-  const dbTotalsPromise = readDashboardTotalsAsync(requestLog, { bypass })
-  const opsWindowPromise = readWindowStatsAsync(requestLog, { since: opsSince, bypass })
+  // Lightweight mode (or integration overview) skips full-table `usage_logs` totals scans.
+  const dbTotalsPromise = includeDbTotals
+    ? raceWithTimeout(readDashboardTotalsAsync(requestLog, { bypass }), dbQueryTimeoutMs, null)
+    : Promise.resolve(null)
+  const opsWindowPromise = includeOps
+    ? raceWithTimeout(readWindowStatsAsync(requestLog, { since: opsSince, bypass }), dbQueryTimeoutMs, null)
+    : Promise.resolve(null)
   const stickyStatsPromise = readStickyStatsAsync(stickyRouter, { includeSessions: false, bypass })
   const [liveById, snap, codexObs] = await Promise.all([
     collectLivePanelCredentials(cfg.paths.project, listed),
@@ -858,13 +882,19 @@ export async function buildDashboard({
   const proxy_pool = summarizeProxyPool(proxyPool)
 
   const [rawBilling, dbTotals, opsWindow, stickyStats] = await Promise.all([
-    (async () => {
-      try {
-        return await panelBillingStatsAsync(requestLog, accountQuota, vms, snap, { bypass })
-      } catch {
-        return null
-      }
-    })(),
+    includeBilling
+      ? raceWithTimeout(
+          (async () => {
+            try {
+              return await panelBillingStatsAsync(requestLog, accountQuota, vms, snap, { bypass })
+            } catch {
+              return null
+            }
+          })(),
+          dbQueryTimeoutMs,
+          null,
+        )
+      : Promise.resolve(null),
     dbTotalsPromise,
     opsWindowPromise,
     stickyStatsPromise,

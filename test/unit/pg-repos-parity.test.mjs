@@ -65,6 +65,10 @@ import { createCragShopHandler } from '../../src/lib/admin/crag-shop.mjs'
 import { BackupService } from '../../src/lib/admin/backup-service.mjs'
 import { encodeSignature, refusalSignature } from '../../src/lib/core/refusal-similarity.mjs'
 import { isUniqueConstraintError } from '../../src/lib/db/pg/sql-compat.mjs'
+import { AfoBackendModeStore } from '../../src/lib/afo/backend-mode.mjs'
+import { SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
+import { AfoKeyMetaStore } from '../../src/lib/afo/key-meta.mjs'
+import { queryAfoUsage } from '../../src/lib/afo/usage-query.mjs'
 
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
@@ -1212,6 +1216,335 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     assert.equal(codexRepo.get('vm-codex-parity-renamed')?.plan_type, 'pro')
   } finally {
     await closeDatabaseAsync().catch(() => {})
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
+    await adminPool.end()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+function runAfoStoresAndUsageScenario(db, now = new Date()) {
+  const ts1 = new Date(now.getTime() - 20 * 60_000).toISOString()
+  const ts2 = new Date(now.getTime() - 10 * 60_000).toISOString()
+  const ts3 = new Date(now.getTime() - 5 * 60_000).toISOString()
+  const ts4 = new Date(now.getTime() - 2 * 60_000).toISOString()
+
+  // 1. AfoBackendModeStore persistence & update round-trip
+  const modeStore = new AfoBackendModeStore({ db, env: {} })
+  const initialMode = modeStore.getConfig()
+  const updatedMode = modeStore.updateConfig({
+    mode: 'afo',
+    panel_url: 'https://afo.vm2api.org/',
+    gemini_mock: true,
+    allow_external_owner_ids: true,
+  })
+  const reloadedMode = new AfoBackendModeStore({ db, env: {} }).getView()
+
+  // 2. SupplierTagStore across vm / gemini / endpoint + aggregateCatalog
+  const tagStore = new SupplierTagStore({ db })
+  tagStore.set('vm', 'vm-sup-a', {
+    supplier_id: 'sup-a',
+    supplier_name: 'Supplier Alpha',
+    supplier_tier: 'gold',
+    external_source: 'afo',
+  })
+  tagStore.set('gemini', 'gem-sup-b', {
+    supplier_id: 'sup-b',
+    supplier_name: 'Supplier Beta',
+    external_source: 'afo',
+  })
+  tagStore.set('endpoint', 'ep-sup-a', {
+    supplier_id: 'sup-a',
+    supplier_name: 'Supplier Alpha',
+    external_source: 'afo',
+  })
+  const vms = [{ id: 'vm-sup-a', name: 'claude-a', owner_user_id: 'sup-a', status: 'running' }]
+  const geminiEnvs = [{ id: 'gem-sup-b', name: 'gemini-b', owner_user_id: 'sup-b', status: 'ready' }]
+  const apiEndpoints = [{ id: 'ep-sup-a', name: 'api-a', owner_user_id: 'sup-a', protocol: 'anthropic' }]
+  const catalog = new SupplierTagStore({ db }).aggregateCatalog({ vms, geminiEnvs, apiEndpoints })
+
+  // 3. AfoKeyMetaStore active + format="api" + archive attribution
+  const keyMetaStore = new AfoKeyMetaStore({ db })
+  keyMetaStore.set('key-buyer-1', {
+    role: 'buyer',
+    afo_user_id: 'buyer-1',
+    exclude_from_consumption: false,
+    format: 'api',
+    dynamic_afo_pool: true,
+  })
+  keyMetaStore.set('key-sup-a-self', {
+    role: 'supplier_self',
+    afo_user_id: 'sup-a',
+    exclude_from_consumption: true,
+    format: 'api',
+    dynamic_afo_pool: false,
+  })
+  keyMetaStore.set('key-sup-a-deleted', {
+    role: 'supplier_self',
+    afo_user_id: 'sup-a',
+    exclude_from_consumption: true,
+    format: 'anthropic',
+    dynamic_afo_pool: false,
+  })
+  keyMetaStore.archive('key-sup-a-deleted')
+  const reloadedKeyMeta = new AfoKeyMetaStore({ db })
+  const activeDeleted = reloadedKeyMeta.get('key-sup-a-deleted')
+  const archivedMap = reloadedKeyMeta.getAllMap({ includeArchived: true })
+
+  // 4. Seed usage_logs across VM, Gemini (`gemini:` prefix), and API endpoint
+  const usageRepo = new UsageLogsRepo(db)
+  usageRepo.insertSummary({
+    request_id: 'req_afo_1',
+    ts: ts1,
+    method: 'POST',
+    path: '/v1/messages',
+    protocol: 'anthropic.messages',
+    model: 'claude-sonnet-4-5',
+    status: 200,
+    duration_ms: 420,
+    api_key_kind: 'managed',
+    api_key_id: 'key-buyer-1',
+    vm_id: 'ep-sup-a',
+    vm_owner_user_id: 'sup-a',
+    input_tokens: 1000,
+    output_tokens: 300,
+    cache_read_tokens: 50,
+    cache_creation_tokens: 10,
+    total_cost: 0.0125,
+    actual_cost: 0.0125,
+  })
+  usageRepo.insertSummary({
+    request_id: 'req_afo_2',
+    ts: ts2,
+    method: 'POST',
+    path: '/v1/messages',
+    protocol: 'anthropic.messages',
+    model: 'claude-sonnet-4-5',
+    status: 200,
+    duration_ms: 210,
+    api_key_kind: 'managed',
+    api_key_id: 'key-sup-a-self',
+    vm_id: 'ep-sup-a',
+    vm_owner_user_id: 'sup-a',
+    input_tokens: 400,
+    output_tokens: 100,
+    total_cost: 0.004,
+    actual_cost: 0.004,
+  })
+  usageRepo.insertSummary({
+    request_id: 'req_afo_3',
+    ts: ts3,
+    method: 'POST',
+    path: '/v1/messages',
+    protocol: 'anthropic.messages',
+    model: 'claude-sonnet-4-5',
+    status: 500,
+    duration_ms: 150,
+    api_key_kind: 'managed',
+    api_key_id: 'key-sup-a-deleted',
+    vm_id: 'vm-sup-a',
+    vm_owner_user_id: 'sup-a',
+    input_tokens: 200,
+    output_tokens: 0,
+    total_cost: 0.001,
+    actual_cost: 0.001,
+    error_code: 'upstream_500',
+  })
+  usageRepo.insertSummary({
+    request_id: 'req_afo_4',
+    ts: ts4,
+    method: 'POST',
+    path: '/v1beta/models/gemini-2.5-pro:generateContent',
+    protocol: 'gemini.generateContent',
+    model: 'gemini-2.5-pro',
+    status: 200,
+    duration_ms: 80,
+    api_key_kind: 'managed',
+    api_key_id: 'key-buyer-1',
+    vm_id: 'gemini:gem-sup-b',
+    vm_owner_user_id: 'sup-b',
+    input_tokens: 600,
+    output_tokens: 200,
+    total_cost: 0.006,
+    actual_cost: 0.006,
+  })
+
+  const usageAll = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: { hours: 24, include_logs: '1', limit: '20' },
+  })
+  const usageBuyer = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: { hours: 24, afo_user_id: 'buyer-1', include_logs: '1' },
+  })
+  const usageSupA = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: { hours: 24, owner_user_id: 'sup-a', include_logs: '1' },
+  })
+  const usageDaySince = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: { since: new Date(now.getTime() - 12 * 60_000).toISOString(), bucket: 'day', include_logs: '1' },
+  })
+  const usageCombined = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: {
+      hours: 24,
+      owner_user_id: 'sup-a',
+      api_key_id: 'key-buyer-1',
+      vm_id: 'vm-sup-a,ep-sup-a',
+      include_logs: '1',
+    },
+  })
+  const usageEmpty = queryAfoUsage({
+    db,
+    supplierTagStore: new SupplierTagStore({ db }),
+    afoKeyMetaStore: reloadedKeyMeta,
+    vms,
+    geminiEnvs,
+    apiEndpoints,
+    query: { hours: 24, owner_user_id: 'nonexistent-supplier', include_logs: '1' },
+  })
+
+  // 5. Mutation lifecycle parity: archive -> re-activate, remove key meta, remove supplier tag
+  keyMetaStore.set('key-sup-a-deleted', {
+    role: 'supplier_self',
+    afo_user_id: 'sup-a',
+    exclude_from_consumption: true,
+    format: 'api',
+    dynamic_afo_pool: false,
+  })
+  const reactivatedFormat = new AfoKeyMetaStore({ db }).get('key-sup-a-deleted')?.format ?? null
+  keyMetaStore.remove('key-sup-a-self')
+  const removedActive = new AfoKeyMetaStore({ db }).get('key-sup-a-self')
+  tagStore.remove('endpoint', 'ep-sup-a')
+  const removedTag = new SupplierTagStore({ db }).get('endpoint', 'ep-sup-a')
+
+  const normalizeUsage = (u) => ({
+    summary: u.summary,
+    by_resource: [...u.by_resource].sort((a, b) => a.resource_id.localeCompare(b.resource_id)),
+    by_supplier: [...u.by_supplier].sort((a, b) => a.supplier_id.localeCompare(b.supplier_id)),
+    by_key: [...u.by_key].sort((a, b) => a.api_key_id.localeCompare(b.api_key_id)),
+    series: u.series,
+    recent_logs: u.recent_logs.map((l) => ({
+      request_id: l.request_id,
+      vm_id: l.vm_id,
+      resource_kind: l.resource_kind,
+      supplier_id: l.supplier_id,
+      api_key_id: l.api_key_id,
+      is_self_use: l.is_self_use,
+      status: l.status,
+      total_tokens: l.total_tokens,
+      cost_usd: l.cost_usd,
+    })),
+  })
+
+  return {
+    initialEnabled: initialMode.enabled,
+    updatedBackendMode: updatedMode.backend_mode,
+    reloadedMode: {
+      backend_mode: reloadedMode.backend_mode,
+      panel_url: reloadedMode.afo_mode.panel_url,
+      gemini_mock: reloadedMode.afo_mode.gemini_mock,
+    },
+    catalog: [...catalog]
+      .map((c) => ({
+        supplier_id: c.supplier_id,
+        supplier_name: c.supplier_name,
+        vm_count: c.vm_count,
+        gemini_count: c.gemini_count,
+        endpoint_count: c.endpoint_count,
+      }))
+      .sort((a, b) => a.supplier_id.localeCompare(b.supplier_id)),
+    activeDeleted,
+    buyerFormat: reloadedKeyMeta.get('key-buyer-1')?.format,
+    archivedDeletedSelfUse: archivedMap.get('key-sup-a-deleted')?.exclude_from_consumption,
+    reactivatedFormat,
+    removedActive,
+    removedTag,
+    usageAll: normalizeUsage(usageAll),
+    usageBuyer: normalizeUsage(usageBuyer),
+    usageSupA: normalizeUsage(usageSupA),
+    usageDaySince: normalizeUsage(usageDaySince),
+    usageCombined: normalizeUsage(usageCombined),
+    usageEmpty: normalizeUsage(usageEmpty),
+  }
+}
+
+test('Tier 2 AFO Parity: AfoBackendModeStore, SupplierTagStore, AfoKeyMetaStore, and queryAfoUsage (SQLite === PG18)', {
+  skip: !PG_URL && 'VM2API_TEST_PG_URL not set',
+}, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-afo-pg-parity-'))
+  const schema = `parity_afo_${crypto.randomBytes(4).toString('hex')}`
+  const adminPool = createPgPool(resolvePgConfig({ connectionString: PG_URL }), { maxOverride: 2 })
+  await adminPool.query(`CREATE SCHEMA "${schema}"`)
+
+  let pgPool = null
+  let pgSyncDb = null
+  try {
+    const schemaUrl = withSchemaUrl(PG_URL, schema)
+    const pgCfg = resolvePgConfig({ connectionString: schemaUrl })
+    pgPool = createPgPool(pgCfg, { maxOverride: 4 })
+    await applyPgMigrations(pgPool)
+    pgSyncDb = await createPgSyncDb(pgCfg)
+
+    const fixedNow = new Date()
+    const sqliteDb = openDatabase({ dataDir: tmpDir, driver: 'sqlite', pooled: false })
+    const sqliteSnap = runAfoStoresAndUsageScenario(sqliteDb, fixedNow)
+    closeDatabase()
+
+    const pgSnap = runAfoStoresAndUsageScenario(pgSyncDb, fixedNow)
+
+    // Sanity check expected business totals first
+    assert.equal(sqliteSnap.updatedBackendMode, 'afo')
+    assert.equal(sqliteSnap.buyerFormat, 'api')
+    assert.equal(sqliteSnap.activeDeleted, null)
+    assert.equal(sqliteSnap.archivedDeletedSelfUse, true)
+    assert.equal(sqliteSnap.usageAll.summary.billable.requests, 2)
+    assert.equal(sqliteSnap.usageAll.summary.self_use.requests, 2)
+    assert.equal(sqliteSnap.usageBuyer.summary.billable.requests, 2)
+    assert.equal(sqliteSnap.usageBuyer.summary.self_use.requests, 0)
+    assert.equal(sqliteSnap.usageSupA.summary.billable.requests, 1)
+    assert.equal(sqliteSnap.usageSupA.summary.self_use.requests, 2)
+    assert.equal(sqliteSnap.usageDaySince.summary.total.requests, 3)
+    assert.equal(sqliteSnap.usageCombined.summary.total.requests, 1)
+    assert.equal(sqliteSnap.usageCombined.summary.billable.requests, 1)
+    assert.equal(sqliteSnap.usageEmpty.summary.total.requests, 0)
+    assert.equal(sqliteSnap.reactivatedFormat, 'api')
+    assert.equal(sqliteSnap.removedActive, null)
+    assert.equal(sqliteSnap.removedTag, null)
+
+    // Strict SQLite === PostgreSQL 18 parity
+    assert.deepEqual(pgSnap, sqliteSnap)
+  } finally {
+    try {
+      closeDatabase()
+    } catch {}
+    if (pgSyncDb) pgSyncDb.close()
+    if (pgPool) await pgPool.end()
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
     await adminPool.end()
     fs.rmSync(tmpDir, { recursive: true, force: true })

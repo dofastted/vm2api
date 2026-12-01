@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 import { getDb, isDbOpen } from '../db/database.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { normalizeOwnerId } from '../admin/resource-owner.mjs'
+import { calculateCost } from '../admin/pricing.mjs'
 import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
 import { parseGeminiDisplayName, parseGeminiScheduleLevel } from '../gemini/slot-prefs.mjs'
 import { attachSupplierFields } from './supplier-tags.mjs'
@@ -713,5 +714,502 @@ export function createGeminiMockPanelHandler({
     }
 
     return fail(404, 'not_found')
+  }
+}
+
+function ownerMatchesGeminiScope(ownerUserId, ownerScope) {
+  const owner = normalizeOwnerId(ownerUserId)
+  if (!ownerScope || ownerScope.type === 'any') return true
+  if (ownerScope.type === 'none') return false
+  if (ownerScope.type === 'platform') return owner === null
+  if (ownerScope.type === 'user') return owner !== null && owner === normalizeOwnerId(ownerScope.userId)
+  return false
+}
+
+function extractPromptText(body, protocol) {
+  if (!body || typeof body !== 'object') return ''
+  if (protocol === 'gemini' && Array.isArray(body.contents)) {
+    const parts = []
+    for (const c of body.contents) {
+      if (!Array.isArray(c?.parts)) continue
+      for (const p of c.parts) {
+        if (typeof p?.text === 'string' && p.text.trim()) parts.push(p.text.trim())
+      }
+    }
+    return parts.join(' ').slice(0, 400)
+  }
+  if (Array.isArray(body.messages)) {
+    const parts = []
+    for (const m of body.messages) {
+      if (typeof m?.content === 'string' && m.content.trim()) {
+        parts.push(m.content.trim())
+      } else if (Array.isArray(m?.content)) {
+        for (const blk of m.content) {
+          if (typeof blk?.text === 'string' && blk.text.trim()) parts.push(blk.text.trim())
+        }
+      }
+    }
+    return parts.join(' ').slice(0, 400)
+  }
+  if (typeof body.input === 'string') return body.input.trim().slice(0, 400)
+  if (typeof body.prompt === 'string') return body.prompt.trim().slice(0, 400)
+  return ''
+}
+
+function estimateTokens(text, floor = 12) {
+  const s = String(text || '').trim()
+  if (!s) return floor
+  return Math.max(floor, Math.ceil(s.length / 3.5))
+}
+
+function parseMockGoogleGeneratePath(pathname) {
+  const m = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/.exec(String(pathname || ''))
+  if (!m) return null
+  return { model: decodeURIComponent(m[1]), stream: m[2] === 'streamGenerateContent' }
+}
+
+function parseMockModelGetPath(pathname) {
+  let m = /^\/v1beta\/models\/([^/:]+)$/.exec(String(pathname || ''))
+  if (m) return { version: 'v1beta', model: decodeURIComponent(m[1]) }
+  m = /^\/v1\/models\/([^/:]+)$/.exec(String(pathname || ''))
+  if (m) return { version: 'v1', model: decodeURIComponent(m[1]) }
+  return null
+}
+
+function mockProtocolError(protocol, status, code, message) {
+  if (protocol === 'gemini') {
+    return { error: { code: status, message, status: code.toUpperCase() } }
+  }
+  if (protocol === 'anthropic') {
+    return { type: 'error', error: { type: code, message } }
+  }
+  return { error: { message, type: 'invalid_request_error', code } }
+}
+
+function writeSseEvent(res, eventName, dataObj) {
+  if (eventName) res.write(`event: ${eventName}\n`)
+  res.write(`data: ${typeof dataObj === 'string' ? dataObj : JSON.stringify(dataObj)}\n\n`)
+}
+
+/**
+ * Experimental public inference handler for Gemini Mock Mode (`afo_mode.gemini_mock === true`).
+ *
+ * Serves real `/v1beta/models/*`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`,
+ * and `/v1/responses` traffic against mock Gemini environments with strict owner/buyer
+ * scope isolation, real `usage_logs` recording, and `apiKeyStore.recordUsage(...)`.
+ */
+export function createGeminiMockPublicHandler({
+  mockStore,
+  geminiOwnersRepo = null,
+  requestLog = null,
+  groupsRepo = null,
+  apiKeyStore = null,
+  json,
+  readBody,
+}) {
+  let rrCursor = 0
+
+  const eligibleMockEnvs = ({ ownerScope, allowedEnvIds = null } = {}) => {
+    const allowedSet = Array.isArray(allowedEnvIds) ? new Set(allowedEnvIds) : null
+    return mockStore.list().filter((env) => {
+      if (!env?.id) return false
+      if (env.auth_state !== 'authorized' || env.schedulable === false) return false
+      if (allowedSet && !allowedSet.has(env.id)) return false
+      const owner = geminiOwnersRepo?.getOwner?.(env.id) ?? env.owner_user_id ?? null
+      return ownerMatchesGeminiScope(owner, ownerScope)
+    })
+  }
+
+  return async function handleGeminiMockPublic(
+    req,
+    res,
+    { ownerScope = null, allowedEnvIds = null, logBag: externalLogBag = null, logCtx: externalLogCtx = null } = {},
+  ) {
+    res.setHeader?.('Cache-Control', 'no-store')
+    res.setHeader?.('X-VM2API-Gemini-Mock', 'true')
+    const url = new URL(req.url || '/v1beta/models', 'http://127.0.0.1')
+
+    // GET model catalog endpoints
+    const singleGet = req.method === 'GET' ? parseMockModelGetPath(url.pathname) : null
+    if (
+      req.method === 'GET' &&
+      (['/v1beta/models', '/v1/models', '/models', '/v1/gemini/sessions'].includes(url.pathname) || singleGet)
+    ) {
+      const envs = eligibleMockEnvs({ ownerScope, allowedEnvIds })
+      const modelSet = new Set()
+      for (const env of envs) {
+        const list = Array.isArray(env.models) && env.models.length ? env.models : DEFAULT_MOCK_GEMINI_MODELS
+        for (const m of list) modelSet.add(m)
+      }
+      const models = [...modelSet].sort()
+      if (singleGet) {
+        if (!models.includes(singleGet.model)) {
+          return json(
+            res,
+            404,
+            mockProtocolError(
+              singleGet.version === 'v1beta' ? 'gemini' : 'openai-chat',
+              404,
+              'gemini_model_unavailable',
+              `Model not found: ${singleGet.model}`,
+            ),
+          )
+        }
+        return json(
+          res,
+          200,
+          singleGet.version === 'v1beta'
+            ? {
+                name: `models/${singleGet.model}`,
+                displayName: singleGet.model,
+                supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+              }
+            : { id: singleGet.model, object: 'model', created: 0, owned_by: 'google-mock' },
+        )
+      }
+      if (url.pathname === '/v1beta/models') {
+        return json(res, 200, {
+          models: models.map((id) => ({
+            name: `models/${id}`,
+            displayName: id,
+            supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+          })),
+        })
+      }
+      return json(res, 200, {
+        object: 'list',
+        data: models.map((id) => ({ id, object: 'model', created: 0, owned_by: 'google-mock' })),
+      })
+    }
+
+    const google = parseMockGoogleGeneratePath(url.pathname)
+    const messages = url.pathname === '/v1/messages' || url.pathname === '/messages'
+    const chat = url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions'
+    const responses = url.pathname === '/v1/responses' || url.pathname === '/responses'
+    if (req.method !== 'POST' || !(google || messages || chat || responses)) {
+      return json(res, 404, { error: { code: 'not_found', message: 'not found' } })
+    }
+
+    const protocol = google ? 'gemini' : messages ? 'anthropic' : chat ? 'openai-chat' : 'openai-responses'
+    const logProtocol =
+      protocol === 'gemini'
+        ? 'google.gemini'
+        : protocol === 'anthropic'
+          ? 'anthropic.messages'
+          : protocol === 'openai-responses'
+            ? 'openai.responses'
+            : 'openai.chat'
+
+    const ownLogCtx =
+      !externalLogBag && requestLog?.start
+        ? requestLog.start(req, { protocol: logProtocol, pathName: url.pathname })
+        : null
+    const startedAt = externalLogCtx?.t0 || ownLogCtx?.t0 || Date.now()
+    const logBag = externalLogBag || {}
+    let ownLogFlushed = false
+    const finishOwnLog = (statusCode) => {
+      if (!ownLogCtx || ownLogFlushed) return
+      ownLogFlushed = true
+      try {
+        const groupId = req.apiKeyRecord?.group_id ?? 1
+        requestLog.finish(ownLogCtx, {
+          status: statusCode ?? (res.statusCode || 200),
+          api_key_kind: req.apiKeyKind || null,
+          api_key_id: req.apiKeyRecord?.id || null,
+          user_id: req.apiKeyRecord?.user_id ?? null,
+          group_id: groupId,
+          rate_multiplier: groupsRepo?.rateMultiplier?.(groupId) ?? 1,
+          ...logBag,
+        })
+      } catch {}
+    }
+
+    let body = req.body
+    if (body == null) {
+      try {
+        body = await readBody(req, 4 * 1024 * 1024)
+      } catch {
+        logBag.error_code = 'invalid_json'
+        logBag.error_message = 'Invalid JSON request body.'
+        logBag.final_state = 'failed'
+        json(res, 400, mockProtocolError(protocol, 400, 'invalid_json', 'Invalid JSON request body.'))
+        finishOwnLog(400)
+        return
+      }
+    }
+
+    const requestedModel = String(google?.model || body?.model || DEFAULT_MOCK_GEMINI_MODELS[0]).trim()
+    const stream = google ? google.stream : Boolean(body?.stream)
+    logBag.model = requestedModel
+    logBag.requested_model = requestedModel
+    logBag.upstream_model = requestedModel
+    logBag.stream = stream
+
+    const managedKey = req.apiKeyKind === 'managed' && req.apiKeyRecord ? req.apiKeyRecord : null
+    let acquiredManagedKey = false
+    if (managedKey && (typeof apiKeyStore?.acquireAsync === 'function' || typeof apiKeyStore?.acquire === 'function')) {
+      const gate =
+        typeof apiKeyStore.acquireAsync === 'function'
+          ? await apiKeyStore.acquireAsync(managedKey)
+          : apiKeyStore.acquire(managedKey)
+      if (!gate?.ok) {
+        const status = Number(gate?.status) || 429
+        const code = String(gate?.code || 'api_key_rate_limit')
+        const message = String(gate?.message || 'API key limit exceeded')
+        logBag.error_code = code
+        logBag.error_message = message
+        logBag.final_state = 'failed'
+        logBag.attempt_count = 0
+        if (gate?.retry_after) res.setHeader?.('Retry-After', String(gate.retry_after))
+        json(res, status, mockProtocolError(protocol, status, code, message))
+        finishOwnLog(status)
+        return
+      }
+      acquiredManagedKey = true
+    }
+
+    try {
+      const candidates = eligibleMockEnvs({ ownerScope, allowedEnvIds })
+      if (candidates.length === 0) {
+        logBag.error_code = 'gemini_no_available_account'
+        logBag.error_message = 'No authorized mock Gemini environment available in key scope.'
+        logBag.final_state = 'failed'
+        logBag.attempt_count = 0
+        json(
+          res,
+          503,
+          mockProtocolError(
+            protocol,
+            503,
+            'gemini_no_available_account',
+            'No authorized mock Gemini environment available in key scope.',
+          ),
+        )
+        finishOwnLog(503)
+        return
+      }
+
+      const selected = candidates[rrCursor % candidates.length]
+      rrCursor = (rrCursor + 1) >>> 0
+      const selectedOwner = geminiOwnersRepo?.getOwner?.(selected.id) ?? selected.owner_user_id ?? null
+      const promptText = extractPromptText(body, protocol)
+      const replyText = `[gemini-mock:${selected.id}:${requestedModel}] ${promptText ? `Ack: ${promptText.slice(0, 140)}` : 'Mock inference completed.'}`
+
+      const inputTokens = estimateTokens(promptText, 16)
+      const outputTokens = estimateTokens(replyText, 24)
+      const totalTokens = inputTokens + outputTokens
+      const usageObj = { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens }
+
+      let officialCost = 0
+      let inputCost = 0
+      let outputCost = 0
+      let priceSource = 'gemini_mock'
+      try {
+        const c = calculateCost(usageObj, requestedModel)
+        if (c?.known && Number.isFinite(c.total_cost)) {
+          officialCost = c.total_cost
+          inputCost = Number(c.input_cost) || 0
+          outputCost = Number(c.output_cost) || 0
+          priceSource = c.source || 'catalog'
+        }
+      } catch {}
+      if (!officialCost) {
+        // Fallback realistic Gemini 2.5 Pro approximate pricing ($1.25/M in, $10/M out)
+        inputCost = Math.round(((inputTokens * 1.25) / 1_000_000) * 1e8) / 1e8
+        outputCost = Math.round(((outputTokens * 10) / 1_000_000) * 1e8) / 1e8
+        officialCost = Math.round((inputCost + outputCost) * 1e8) / 1e8
+      }
+      const groupId = req.apiKeyRecord?.group_id ?? 1
+      const rateMultiplier = groupsRepo?.rateMultiplier?.(groupId) ?? 1
+      const actualCost = Math.round(officialCost * rateMultiplier * 1e8) / 1e8
+      const finishedIso = nowIso()
+      const durationMs = Math.max(1, Date.now() - startedAt)
+
+      logBag.vm_id = selected.id
+      logBag.vm_owner_user_id = selectedOwner
+      logBag.account_id = selected.account?.email || selected.id
+      logBag.final_account_id = selected.account?.email || selected.id
+      logBag.usage_account_id = selected.id
+      logBag.usage = usageObj
+      logBag.input_tokens = inputTokens
+      logBag.output_tokens = outputTokens
+      logBag.input_cost = inputCost
+      logBag.output_cost = outputCost
+      logBag.total_cost = officialCost
+      logBag.actual_cost = actualCost
+      logBag.pricing_model = requestedModel
+      logBag.price_source = priceSource
+      logBag.price_version = 'mock-1'
+      logBag.via = 'gemini_mock'
+      logBag.upstream_type = 'gemini_mock'
+      logBag.final_state = 'completed'
+      logBag.attempt_count = 1
+      logBag.duration_ms = durationMs
+      logBag.stop_reason = 'stop'
+
+      try {
+        mockStore.save({
+          ...selected,
+          last_inference: {
+            state: 'completed',
+            model: requestedModel,
+            started_at: new Date(startedAt).toISOString(),
+            finished_at: finishedIso,
+            error_code: null,
+          },
+          updated_at: finishedIso,
+        })
+      } catch {}
+
+      if (managedKey && apiKeyStore?.recordUsage) {
+        try {
+          apiKeyStore.recordUsage(managedKey, usageObj, {
+            model: requestedModel,
+            rateMultiplier,
+            officialCost,
+          })
+        } catch {}
+      }
+
+      res.setHeader?.('X-VM2API-Slot', selected.id)
+      const msgId = `gmock_${crypto.randomBytes(8).toString('hex')}`
+
+      if (stream) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store',
+          Connection: 'keep-alive',
+          'X-VM2API-Gemini-Mock': 'true',
+          'X-VM2API-Slot': selected.id,
+        })
+        if (protocol === 'gemini') {
+          writeSseEvent(res, null, {
+            candidates: [
+              {
+                content: { role: 'model', parts: [{ text: replyText }] },
+                finishReason: 'STOP',
+                index: 0,
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: inputTokens,
+              candidatesTokenCount: outputTokens,
+              totalTokenCount: totalTokens,
+            },
+            modelVersion: requestedModel,
+          })
+        } else if (protocol === 'anthropic') {
+          writeSseEvent(res, 'message_start', {
+            type: 'message_start',
+            message: {
+              id: msgId,
+              type: 'message',
+              role: 'assistant',
+              model: requestedModel,
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: inputTokens, output_tokens: 0 },
+            },
+          })
+          writeSseEvent(res, 'content_block_start', {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          })
+          writeSseEvent(res, 'content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: replyText },
+          })
+          writeSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 0 })
+          writeSseEvent(res, 'message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: outputTokens },
+          })
+          writeSseEvent(res, 'message_stop', { type: 'message_stop' })
+        } else {
+          const created = Math.floor(Date.now() / 1000)
+          writeSseEvent(res, null, {
+            id: msgId,
+            object: 'chat.completion.chunk',
+            created,
+            model: requestedModel,
+            choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }],
+          })
+          writeSseEvent(res, null, {
+            id: msgId,
+            object: 'chat.completion.chunk',
+            created,
+            model: requestedModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: inputTokens, completion_tokens: outputTokens, total_tokens: totalTokens },
+          })
+          res.write('data: [DONE]\n\n')
+        }
+        res.end()
+        finishOwnLog(200)
+        return
+      }
+
+      if (protocol === 'gemini') {
+        json(res, 200, {
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: replyText }] },
+              finishReason: 'STOP',
+              index: 0,
+            },
+          ],
+          usageMetadata: {
+            promptTokenCount: inputTokens,
+            candidatesTokenCount: outputTokens,
+            totalTokenCount: totalTokens,
+          },
+          modelVersion: requestedModel,
+        })
+      } else if (protocol === 'anthropic') {
+        json(res, 200, {
+          id: msgId,
+          type: 'message',
+          role: 'assistant',
+          model: requestedModel,
+          content: [{ type: 'text', text: replyText }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+        })
+      } else if (protocol === 'openai-responses') {
+        json(res, 200, {
+          id: msgId,
+          object: 'response',
+          status: 'completed',
+          model: requestedModel,
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: replyText }],
+            },
+          ],
+          usage: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens },
+        })
+      } else {
+        json(res, 200, {
+          id: msgId,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: requestedModel,
+          choices: [{ index: 0, message: { role: 'assistant', content: replyText }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: inputTokens, completion_tokens: outputTokens, total_tokens: totalTokens },
+        })
+      }
+      finishOwnLog(200)
+    } finally {
+      if (acquiredManagedKey && apiKeyStore?.release) {
+        try {
+          apiKeyStore.release(managedKey)
+        } catch {}
+      }
+    }
   }
 }

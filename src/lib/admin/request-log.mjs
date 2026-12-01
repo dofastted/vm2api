@@ -1375,7 +1375,7 @@ export class RequestLogStore {
     const classified = classifyRequestError(summary)
     if (classified?.error_class) summary.error_class = classified.error_class
 
-    summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
+    summary.vm_owner_user_id = extra.vm_owner_user_id ?? this._resolveVmOwner(extra.vm_id)
 
     this._finishLive(ctx.request_id, {
       ...summary,
