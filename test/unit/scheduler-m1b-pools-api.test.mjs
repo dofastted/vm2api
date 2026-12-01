@@ -1139,3 +1139,79 @@ test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabi
     h.cleanup()
   }
 })
+
+test('DELETE /api/panel/scheduler/sticky clears Node StickyRouter, advances slotEpoch, and clears issuedTools replay', async () => {
+  const { StickyRouter } = await import('../../src/lib/pool/sticky-router.mjs')
+  const { createIssuedToolReplay, getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sticky-del-sync-'))
+  try {
+    const vmsDir = path.join(dir, 'vms')
+    fs.mkdirSync(vmsDir, { recursive: true })
+    fs.writeFileSync(path.join(vmsDir, 'vm-crag-1.json'), JSON.stringify(SAMPLE_VMS[0], null, 2))
+    const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+    const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+    const stickyRouter = new StickyRouter({ dataDir: dir, config: { sticky: { enabled: true } } })
+    const replay = createIssuedToolReplay()
+    const pool = repo.insert({ id: 'pool_sticky_sync', name: 'Sticky Sync Pool', provider_scope: 'anthropic' })
+    repo.setMembers(pool.id, [{ node_type: 'claude_vm', node_id: 'vm-crag-1' }])
+
+    const sessionId = '99999999-8888-4777-8666-555555555555'
+    const cKey = stickyRouter.canonicalSessionKey(sessionId)
+    stickyRouter.bind(cKey, {
+      accountId: 'acct-sticky-1',
+      vmId: 'vm-crag-1',
+      sessionId,
+      deviceId: 'd'.repeat(64),
+    })
+    assert.ok(stickyRouter.resolve(cKey))
+
+    const now = Date.now()
+    repo.upsertStickyBinding({
+      scope_kind: 'session',
+      pool_id: pool.id,
+      model_family: 'claude',
+      identity_id: sessionId,
+      session_id: sessionId,
+      machine_id: 'd'.repeat(64),
+      node_type: 'claude_vm',
+      node_id: 'vm-crag-1',
+      bound_at_ms: now,
+      last_seen_ms: now,
+      expires_at_ms: now + 60_000,
+    })
+
+    const replayScope = JSON.stringify(['key1', sessionId, 'claude-sonnet-5-5', 'acct-sticky-1', 0])
+    const prefix = [{ role: 'user', content: 'run tool' }]
+    const issued = [
+      { type: 'tool_use', id: 'toolu_01AaBbCcDdEeFfGgHhIiJjKk', name: 'Bash', input: { cmd: 'pwd' }, caller: 'model' },
+    ]
+    replay.remember(replayScope, prefix, issued)
+    assert.equal(replay.stats().scopes, 1)
+    const epochBefore = getSlotSessionEpoch({ sessionId, vmId: 'vm-crag-1' })
+
+    const handler = createSchedulerPoolsHandler({
+      getDb: () => apiKeyStore.db,
+      getVms: () => [SAMPLE_VMS[0]],
+      cfg: { paths: { project: dir, data: dir } },
+      apiKeyStore,
+      stickyRouter,
+      json: (_res, status, payload) => ({ status, body: payload }),
+      readBody,
+    })
+    const req = makeRequest('DELETE', `/api/panel/scheduler/sticky?session_id=${sessionId}`)
+    const u = new URL(`http://localhost/api/panel/scheduler/sticky?session_id=${sessionId}`)
+    const res = await handler(req, {}, u.pathname, u)
+    assert.equal(res.status, 200)
+    assert.equal(res.body.ok, true)
+    assert.equal(stickyRouter.resolve(cKey), null, 'Node StickyRouter session entry must be cleared immediately')
+    assert.ok(
+      getSlotSessionEpoch({ sessionId, vmId: 'vm-crag-1' }) > epochBefore,
+      'slotEpoch must advance on sticky delete',
+    )
+    assert.equal(replay.stats().scopes, 0, 'issuedTools replay scope for deleted session must be purged')
+
+    apiKeyStore.db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

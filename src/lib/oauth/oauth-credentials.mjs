@@ -23,6 +23,14 @@ import {
 import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { validTimezone } from '../core/timezone.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
+import {
+  deriveSlotMachineProfile,
+  ensureVmSlotMachineProfile,
+  toPublicSlotMachineProfile,
+} from '../identity/slot-machine-profile.mjs'
 
 const credentialRefreshTail = new Map()
 const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
@@ -498,6 +506,9 @@ export function readWorkerCredentialFile(homeDir) {
         auth_scheme: doc.authScheme || doc.auth_scheme || oauth.authScheme || oauth.auth_scheme,
       }),
       _token_version: oauth.kinGeneration || oauth.kin_generation || null,
+      ...(doc.machineProfile || doc.machine_profile
+        ? { machine_profile: toPublicSlotMachineProfile(doc.machineProfile || doc.machine_profile) }
+        : {}),
     }
   } catch {
     return null
@@ -634,14 +645,231 @@ export function sealWorkerCredentialFile(homeDir) {
   return { sealed: true, path: file }
 }
 
+function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {}) {
+  const explicit = options?.machineProfile || options?.machine_profile || cred?.machineProfile || cred?.machine_profile
+  if (explicit && typeof explicit === 'object') {
+    return toPublicSlotMachineProfile(explicit)
+  }
+  const identity = flattenOauthIdentity(cred)
+  const nextUuid = String(identity.account_uuid || cred?.account_uuid || cred?.accountUuid || '').trim()
+  const nextEmail = String(identity.email || cred?.email || '')
+    .trim()
+    .toLowerCase()
+  const file = slotWorkerCredentialPath(homeDir)
+  if (file) {
+    try {
+      const prevDoc = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const prevUuid = String(prevDoc?.claudeAiOauth?.accountUuid || prevDoc?.claudeAiOauth?.account_uuid || '').trim()
+      const prevMp = prevDoc?.machineProfile || prevDoc?.machine_profile
+      if (prevMp && typeof prevMp === 'object' && (!nextUuid || !prevUuid || prevUuid === nextUuid)) {
+        return toPublicSlotMachineProfile(prevMp)
+      }
+    } catch {}
+  }
+  if (homeDir) {
+    try {
+      const slotDir = path.dirname(path.resolve(homeDir))
+      const vmsDir = path.dirname(slotDir)
+      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
+        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
+        if (fs.existsSync(vmPath)) {
+          const vmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const vmUuid = String(vmDoc?.claude?.account_uuid || vmDoc?.account_uuid || '').trim()
+          if (vmDoc?.machine_profile && (!nextUuid || !vmUuid || vmUuid === nextUuid)) {
+            return toPublicSlotMachineProfile(vmDoc.machine_profile)
+          }
+        }
+      }
+    } catch {}
+  }
+  if (nextUuid || nextEmail) {
+    return toPublicSlotMachineProfile(
+      deriveSlotMachineProfile({
+        accountUuid: nextUuid,
+        email: nextEmail,
+        orgUuid: identity.org_uuid || cred?.org_uuid || cred?.orgUuid || '',
+      }),
+    )
+  }
+  return null
+}
+
+/**
+ * Dual-write Claude CLI onboarding + 64-hex `userID` / `machineID` into both
+ * `cli-home/.claude.json` and `cli-home/.claude/.claude.json` without exposing email.
+ */
+export function syncSlotClaudeProfileJson(
+  homeDir,
+  vm = null,
+  { workDir = '/run/kin/work', containerHome = '/home/kincli', wipeAccountState = false } = {},
+) {
+  if (!homeDir) return { wrote: false }
+  assertSafeSlotCredentialPaths(homeDir)
+  const configDir = path.join(homeDir, '.claude')
+  const privileged = typeof process.getuid === 'function' && process.getuid() === 0
+  const owner = runtimeFileOwner(vm)
+  const created = fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  const homeStat = lstatOrNull(homeDir)
+  if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) return { wrote: false }
+  if (created && privileged) {
+    try {
+      fs.chownSync(homeDir, owner.uid, owner.gid)
+    } catch {}
+  }
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  if (privileged) {
+    try {
+      fs.chownSync(configDir, owner.uid, owner.gid)
+    } catch {}
+  }
+  const mp = vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null
+  const deviceId = isHexDeviceId(mp?.device_id)
+    ? mp.device_id
+    : isHexDeviceId(vm?.fingerprint?.device_id) && mp
+      ? vm.fingerprint.device_id
+      : ''
+  const machineId = isHexDeviceId(mp?.machine_id) ? mp.machine_id : deviceId
+  const accountUuid = String(vm?.claude?.account_uuid || vm?.account_uuid || '').trim()
+  const orgUuid = String(vm?.claude?.org_uuid || vm?.org_uuid || '').trim()
+
+  let wroteAny = false
+  for (const file of [path.join(configDir, '.claude.json'), path.join(homeDir, '.claude.json')]) {
+    let doc = {}
+    let mode = 0o600
+    let uid = privileged ? owner.uid : null
+    let gid = privileged ? owner.gid : null
+    let existed = false
+    try {
+      const st = lstatOrNull(file)
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) continue
+        existed = true
+        mode = st.mode & 0o777
+        uid = st.uid
+        gid = st.gid
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        doc = wipeAccountState ? {} : parsed
+      }
+    } catch {
+      continue
+    }
+
+    let changed = !existed || wipeAccountState
+    if (doc.hasCompletedOnboarding !== true) {
+      doc.hasCompletedOnboarding = true
+      changed = true
+    }
+    if (typeof doc.theme !== 'string' || !doc.theme) {
+      doc.theme = 'dark'
+      changed = true
+    }
+    if (deviceId && doc.userID !== deviceId) {
+      doc.userID = deviceId
+      changed = true
+    }
+    if (machineId && doc.machineID !== machineId) {
+      doc.machineID = machineId
+      changed = true
+    }
+    if (accountUuid) {
+      const prevAcct = doc.oauthAccount && typeof doc.oauthAccount === 'object' ? doc.oauthAccount : {}
+      const nextAcct = {
+        accountUuid,
+        ...(orgUuid ? { organizationUuid: orgUuid } : {}),
+      }
+      if (
+        prevAcct.accountUuid !== nextAcct.accountUuid ||
+        (nextAcct.organizationUuid || '') !== (prevAcct.organizationUuid || '') ||
+        Object.hasOwn(prevAcct, 'emailAddress') ||
+        Object.hasOwn(prevAcct, 'email')
+      ) {
+        doc.oauthAccount = nextAcct
+        changed = true
+      }
+    } else if (wipeAccountState && Object.hasOwn(doc, 'oauthAccount')) {
+      delete doc.oauthAccount
+      changed = true
+    }
+    if (deleteSlotCredentialEmailKeys(doc)) changed = true
+
+    if (!doc.projects || typeof doc.projects !== 'object' || Array.isArray(doc.projects)) {
+      doc.projects = {}
+      changed = true
+    }
+    for (const folder of [workDir, containerHome].filter(Boolean)) {
+      const current = doc.projects[folder]
+      const project = current && typeof current === 'object' && !Array.isArray(current) ? current : {}
+      if (project.hasTrustDialogAccepted === true) continue
+      project.hasTrustDialogAccepted = true
+      doc.projects[folder] = project
+      changed = true
+    }
+    if (!changed) continue
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmp, `${JSON.stringify(doc)}\n`, { mode })
+    if (uid != null) {
+      try {
+        fs.chownSync(tmp, uid, gid)
+      } catch {}
+    }
+    fs.renameSync(tmp, file)
+    wroteAny = true
+  }
+  return { wrote: wroteAny, userID: deviceId || null, machineID: machineId || null }
+}
+
+/**
+ * Wipe per-account session, continuation, and telemetry caches inside `vms/<id>`
+ * on account swap, credential clear, or full slot reset.
+ */
+export function wipeSlotSessionAndTelemetryState(slotDir) {
+  if (!slotDir) return { removed: [] }
+  const slotStat = lstatOrNull(slotDir)
+  if (!slotStat || slotStat.isSymbolicLink() || !slotStat.isDirectory()) return { removed: [] }
+  const targets = [
+    ['run', 'work', '.crag-sessions'],
+    ['cli-home', '.claude', 'crag-v3-continuations'],
+    ['run', 'telemetry-upload.log'],
+    ['cli-home', '.claude', 'telemetry'],
+  ]
+  const removed = []
+  for (const segments of targets) {
+    let current = slotDir
+    let safe = true
+    for (let i = 0; i < segments.length - 1; i++) {
+      current = path.join(current, segments[i])
+      const st = lstatOrNull(current)
+      if (!st) {
+        safe = false
+        break
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        safe = false
+        break
+      }
+    }
+    if (!safe) continue
+    const leaf = path.join(current, segments[segments.length - 1])
+    const leafStat = lstatOrNull(leaf)
+    if (!leafStat) continue
+    try {
+      fs.rmSync(leaf, { recursive: true, force: true })
+      removed.push(segments.join('/'))
+    } catch {}
+  }
+  return { removed }
+}
+
 /** Write slot credentials.json for imports and worker-owned credential updates. */
 
-export function writeWorkerCredentialFile(homeDir, cred) {
+export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
   assertSafeSlotCredentialPaths(homeDir)
   const mode = credentialModeFromOauth(cred)
   const authScheme = resolveAuthScheme({ mode, auth_scheme: cred.auth_scheme || cred.authScheme })
+  const publicProfile = resolveCredentialPublicMachineProfile(homeDir, cred, options)
   if (mode === 'apikey') {
     const apiKey = String(cred.api_key || cred.apiKey || cred.access_token || cred.accessToken || '').trim()
     if (!apiKey) return null
@@ -659,6 +887,7 @@ export function writeWorkerCredentialFile(homeDir, cred) {
           apiKey,
           baseUrl: cred.base_url || cred.baseUrl || 'https://api.anthropic.com',
         },
+        ...(publicProfile ? { machineProfile: publicProfile } : {}),
       },
       { mode: 0o600 },
     )
@@ -710,7 +939,15 @@ export function writeWorkerCredentialFile(homeDir, cred) {
   try {
     if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
   } catch {}
-  atomicWriteJson(file, { type: mode, authScheme, kinGeneration: generation, claudeAiOauth: oauth }, { mode: 0o600 })
+  const doc = {
+    type: mode,
+    authScheme,
+    kinGeneration: generation,
+    claudeAiOauth: oauth,
+    ...(publicProfile ? { machineProfile: publicProfile } : {}),
+  }
+  stripSlotCredentialEmail(doc)
+  atomicWriteJson(file, doc, { mode: 0o600 })
   chownSlotCredentialFile(homeDir, file)
   sealSlotCredentialFile(file)
   ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
@@ -822,7 +1059,11 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
   return vm
 }
 
-export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operatorImport = false } = {}) {
+export function persistOauthToVm(
+  vmPath,
+  cred,
+  { acceptLiveGrant = false, operatorImport = false, forceReseed = false } = {},
+) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   const prev = vm.claude || {}
@@ -881,6 +1122,20 @@ export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operat
     vm.claude.has_refresh = false
   } else {
     delete vm.claude.has_api_key
+  }
+  if (!isCodexVm(vm) && (vm.claude.account_uuid || vm.claude.email || vm.machine_profile)) {
+    const { profile } = ensureVmSlotMachineProfile(
+      vm,
+      {
+        accountUuid: vm.claude.account_uuid || null,
+        email: vm.claude.email || null,
+        orgUuid: vm.claude.org_uuid || null,
+        timezoneHint: validTimezone(vm.proxy?.geo?.timezone) || validTimezone(vm.timezone) || undefined,
+      },
+      { forceReseed },
+    )
+    if (!vm.timezone && profile?.timezone) vm.timezone = profile.timezone
+    if (!vm.locale && profile?.locale) vm.locale = profile.locale
   }
   if (prevRevoked && !rotated && !acceptLiveGrant) {
     vm.claude.refresh_error = prev.refresh_error || 'oauth_revoked'

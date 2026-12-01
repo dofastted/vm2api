@@ -18,6 +18,11 @@ import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../
 import { vmNodeId } from '../cluster/placement.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
 import { resolveWorkstationProfile } from '../identity/workstation-profile.mjs'
+import {
+  buildTelemetryIdentityFromProfile,
+  deriveSlotMachineProfile,
+  toPublicSlotMachineProfile,
+} from '../identity/slot-machine-profile.mjs'
 import { cacheTtlFromRouting, normalizeCacheTtl } from '../protocol/cache-ttl.mjs'
 import { thinkingDisplayMode } from '../protocol/thinking.mjs'
 import { getModelPolicy } from '../protocol/model-policy.mjs'
@@ -63,6 +68,7 @@ import {
   chownSlotRuntimeFile,
   replaceSlotOwnedFile,
   runtimeFileOwner,
+  syncSlotClaudeProfileJson,
 } from '../oauth/oauth-credentials.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotClaudeDir, slotHome } from '../vm/slot-identity.mjs'
@@ -1413,68 +1419,10 @@ function kernelConfigText(config) {
 }
 
 function acceptNativeClaudeSetup(homeDir, workDir, vm) {
-  // CLAUDE_CONFIG_DIR points at ~/.claude, so the TUI reads ~/.claude/.claude.json.
-  // ~/.claude.json is a different file. Create the one the CLI opens when it is
-  // missing; otherwise a completed home file still leaves the welcome screen up.
-  // Root must hand a new 0700 dir to the slot user, or kincli cannot read it.
-  const configDir = path.join(homeDir, '.claude')
-  const privileged = typeof process.getuid === 'function' && process.getuid() === 0
-  const owner = runtimeFileOwner(vm)
-  const created = fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
-  const home = fs.lstatSync(homeDir)
-  if (!home.isDirectory()) return
-  if (created && privileged) fs.chownSync(homeDir, owner.uid, owner.gid)
-  ensureHostPrivateDir(configDir, { uid: owner.uid, gid: owner.gid, privileged })
-  for (const file of [path.join(configDir, '.claude.json'), path.join(homeDir, '.claude.json')]) {
-    let doc = {}
-    let mode = 0o600
-    let uid = privileged ? owner.uid : null
-    let gid = privileged ? owner.gid : null
-    let existed = false
-    try {
-      const st = fs.lstatSync(file)
-      if (st.isSymbolicLink() || !st.isFile()) continue
-      existed = true
-      mode = st.mode & 0o777
-      uid = st.uid
-      gid = st.gid
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-      doc = parsed
-    } catch (error) {
-      if (error?.code !== 'ENOENT') continue
-    }
-    let changed = !existed
-    if (doc.hasCompletedOnboarding !== true) {
-      doc.hasCompletedOnboarding = true
-      changed = true
-    }
-    if (typeof doc.theme !== 'string' || !doc.theme) {
-      doc.theme = 'dark'
-      changed = true
-    }
-    if (!doc.projects || typeof doc.projects !== 'object' || Array.isArray(doc.projects)) {
-      doc.projects = {}
-      changed = true
-    }
-    for (const folder of [workDir, slotHome(vm)]) {
-      const current = doc.projects[folder]
-      const project = current && typeof current === 'object' && !Array.isArray(current) ? current : {}
-      if (project.hasTrustDialogAccepted === true) continue
-      project.hasTrustDialogAccepted = true
-      doc.projects[folder] = project
-      changed = true
-    }
-    if (!changed) continue
-    const tmp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(tmp, `${JSON.stringify(doc)}\n`, { mode })
-    if (uid != null) {
-      try {
-        fs.chownSync(tmp, uid, gid)
-      } catch {}
-    }
-    fs.renameSync(tmp, file)
-  }
+  syncSlotClaudeProfileJson(homeDir, vm, {
+    workDir,
+    containerHome: slotHome(vm),
+  })
 }
 
 function writeKernelJsonAtomically(configPath, config, vm) {
@@ -1588,8 +1536,30 @@ export function writeKernelConfig(
           ...(shmProfile ? { shmProfile } : {}),
         }
       : null
-  const tz = String(timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || '').trim()
-  const loc = String(locale || target.locale || target.fingerprint?.locale || previous.locale || '').trim()
+  const activeMachineProfile =
+    !host.native &&
+    !isCodexVm(record) &&
+    (target.machine_profile || target.claude?.account_uuid || target.claude?.email)
+      ? target.machine_profile && typeof target.machine_profile === 'object'
+        ? target.machine_profile
+        : deriveSlotMachineProfile({
+            accountUuid: target.claude?.account_uuid || '',
+            email: target.claude?.email || '',
+            orgUuid: target.claude?.org_uuid || '',
+            timezoneHint: timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || undefined,
+          })
+      : null
+  const tz = String(
+    timezone ||
+      target.timezone ||
+      target.fingerprint?.timezone ||
+      previous.timezone ||
+      activeMachineProfile?.timezone ||
+      '',
+  ).trim()
+  const loc = String(
+    locale || target.locale || target.fingerprint?.locale || previous.locale || activeMachineProfile?.locale || '',
+  ).trim()
   const defaultCacheTtl = routing != null ? cacheTtlFromRouting(routing) : normalizeCacheTtl(previous.default_cache_ttl)
   const thinkingDisplay =
     routing != null
@@ -1711,27 +1681,55 @@ export function writeKernelConfig(
           privileged,
         })
       }
-      if (!resolvedClaude.headlessBridge) acceptNativeClaudeSetup(homeDir, '/run/kin/work', vm)
+      if (!resolvedClaude.headlessBridge) {
+        acceptNativeClaudeSetup(
+          homeDir,
+          '/run/kin/work',
+          activeMachineProfile ? { ...target, machine_profile: activeMachineProfile } : target,
+        )
+      }
     }
     if (
       config.telemetry &&
       isTelemetryEnabled(defaultSeedPolicy(target.seed_policy || {})) &&
       (!host.bakedKernel || kind !== 'kvm')
     ) {
-      const workstation = resolveWorkstationProfile(target)
+      if (activeMachineProfile) {
+        config.telemetry = {
+          ...config.telemetry,
+          enabled: true,
+          ...(activeMachineProfile.os_family === 'linux' ? { dmi_dir: '/etc/kin-dmi' } : {}),
+          identity: {
+            enabled: true,
+            ...buildTelemetryIdentityFromProfile(activeMachineProfile),
+          },
+        }
+      } else {
+        const workstation = resolveWorkstationProfile(target)
+        config.telemetry = {
+          ...config.telemetry,
+          enabled: true,
+          dmi_dir: '/etc/kin-dmi',
+          identity: {
+            enabled: true,
+            linux_kernel: workstation.linux_kernel,
+            linux_distro_id: workstation.linux_distro_id,
+            linux_distro_version: workstation.linux_distro_version,
+            shell: workstation.shell,
+            terminal: workstation.terminal,
+            package_managers: workstation.package_managers,
+          },
+        }
+      }
+    }
+  }
+
+  if (activeMachineProfile) {
+    config.machine_profile = toPublicSlotMachineProfile(activeMachineProfile)
+    if (config.telemetry && !config.telemetry.identity) {
       config.telemetry = {
         ...config.telemetry,
-        enabled: true,
-        dmi_dir: '/etc/kin-dmi',
-        identity: {
-          enabled: true,
-          linux_kernel: workstation.linux_kernel,
-          linux_distro_id: workstation.linux_distro_id,
-          linux_distro_version: workstation.linux_distro_version,
-          shell: workstation.shell,
-          terminal: workstation.terminal,
-          package_managers: workstation.package_managers,
-        },
+        identity: buildTelemetryIdentityFromProfile(activeMachineProfile),
       }
     }
   }

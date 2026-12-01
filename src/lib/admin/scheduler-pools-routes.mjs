@@ -6,6 +6,7 @@
  * Byte-level contract aligned with `web/src/features/pools/api.ts`,
  * `web/src/types/panel-pools.ts`, and PRD v4 (§4.2, §6.3, §7.3 D1-D4).
  */
+import path from 'node:path'
 import { computeEtag, matchesEtag } from '../cache/cache-client.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { DB_INSTANCE_ID, getDb as getPrimaryDb, isDbOpen } from '../db/database.mjs'
@@ -19,6 +20,7 @@ import {
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -28,11 +30,12 @@ import {
   parseNodeKey,
   resolveVirtualPoolId,
 } from '../scheduler/scheduler-runtime.mjs'
+import { triggerRustKernelSlotReset } from '../transport/rust-kernel-client.mjs'
 import { vmCliHomePath } from '../vm/execution-context.mjs'
 import { effectiveSlotCount } from '../vm/slot-capacity.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
-import { listVms } from '../vm/vm-registry.mjs'
+import { getVm, listVms } from '../vm/vm-registry.mjs'
 import { resolvePoolAccessForKey } from './key-scope.mjs'
 import { panelIdentity } from './panel-acl.mjs'
 import * as panel from './panel-api.mjs'
@@ -977,6 +980,7 @@ export function createSchedulerPoolsHandler({
   geminiSlotPrefs = null,
   geminiOwnersRepo = null,
   schedulerRuntime = null,
+  stickyRouter = null,
   writeSSEHeaders = null,
   json,
   readBody,
@@ -984,6 +988,7 @@ export function createSchedulerPoolsHandler({
   const resolveDb = () => (typeof getDb === 'function' ? getDb() : apiKeyStore?.db)
   const resolveRouting = () => (typeof getRouting === 'function' ? getRouting() || {} : {})
   const resolveRuntime = () => (typeof schedulerRuntime === 'function' ? schedulerRuntime() : schedulerRuntime)
+  const resolveStickyRouter = () => (typeof stickyRouter === 'function' ? stickyRouter() : stickyRouter)
   const cacheScopeOf = (db) => {
     if (db && isDbOpen() && db === getPrimaryDb()) {
       return db.engine === 'postgres' ? 'pg' : db[DB_INSTANCE_ID] || 'sqlite'
@@ -1962,10 +1967,149 @@ export function createSchedulerPoolsHandler({
             error: { message: '删除粘性绑定至少需要一个过滤条件', code: 'sticky_filter_required' },
           })
         }
+        const matchedBindings = []
+        if (rt && typeof rt.querySticky === 'function' && !filter.allowAll) {
+          try {
+            const live = await rt.querySticky(filter)
+            if (Array.isArray(live?.bindings)) matchedBindings.push(...live.bindings)
+          } catch {}
+        }
+        try {
+          const rows = repo.queryStickyBindings({
+            ...filter,
+            includeExpired: true,
+          })
+          if (Array.isArray(rows)) matchedBindings.push(...rows)
+        } catch {}
+
+        const purgeGatewayStickyAndSlotState = () => {
+          const sessionIds = new Set()
+          const machineIds = new Set()
+          const vmIds = new Set()
+          const claudeVmIds = new Set()
+
+          if (filter.session_id) sessionIds.add(String(filter.session_id).trim())
+          if (filter.machine_id) machineIds.add(String(filter.machine_id).trim())
+          if (
+            filter.node_id &&
+            (!filter.node_type || filter.node_type === 'claude_vm' || filter.node_type === 'codex_vm')
+          ) {
+            vmIds.add(String(filter.node_id).trim())
+            if (!filter.node_type || filter.node_type === 'claude_vm') {
+              claudeVmIds.add(String(filter.node_id).trim())
+            }
+          }
+          if (filter.node_key) {
+            try {
+              const parsed = parseNodeKey(filter.node_key)
+              if (parsed?.node_id && (parsed.node_type === 'claude_vm' || parsed.node_type === 'codex_vm')) {
+                vmIds.add(String(parsed.node_id).trim())
+                if (parsed.node_type === 'claude_vm') claudeVmIds.add(String(parsed.node_id).trim())
+              }
+            } catch {}
+          }
+          for (const binding of matchedBindings) {
+            if (!binding || typeof binding !== 'object') continue
+            if (binding.session_id) sessionIds.add(String(binding.session_id).trim())
+            if (binding.machine_id) machineIds.add(String(binding.machine_id).trim())
+            const nType = binding.node_type || null
+            const nId = binding.node_id || null
+            if (nId && (!nType || nType === 'claude_vm' || nType === 'codex_vm')) {
+              vmIds.add(String(nId).trim())
+              if (!nType || nType === 'claude_vm') claudeVmIds.add(String(nId).trim())
+            }
+          }
+
+          const sr = resolveStickyRouter()
+          if (sr) {
+            try {
+              const activeSessions = sr.stats?.({ includeSessions: true })?.sessions || {}
+              if (filter.allowAll) {
+                for (const [key, ent] of Object.entries(activeSessions)) {
+                  if (ent?.session_id) sessionIds.add(String(ent.session_id).trim())
+                  if (ent?.vm_id) {
+                    vmIds.add(String(ent.vm_id).trim())
+                    claudeVmIds.add(String(ent.vm_id).trim())
+                  }
+                  sr.unbind?.(key)
+                }
+              } else {
+                for (const vmId of vmIds) {
+                  if (!filter.session_id && !filter.machine_id) {
+                    sr.unbindByAccount?.({ vmId })
+                  }
+                }
+                for (const sid of sessionIds) {
+                  const ck = sr.canonicalSessionKey?.(sid)
+                  if (ck) sr.unbind?.(ck)
+                }
+                for (const mid of machineIds) {
+                  const dk = sr.canonicalDeviceKey?.(mid)
+                  if (dk) sr.unbind?.(dk)
+                }
+                for (const [key, ent] of Object.entries(activeSessions)) {
+                  if (!ent || typeof ent !== 'object') continue
+                  const hitSession = ent.session_id && sessionIds.has(String(ent.session_id).trim())
+                  const hitDevice = ent.device_id && machineIds.has(String(ent.device_id).trim())
+                  const hitVm =
+                    !filter.session_id && !filter.machine_id && ent.vm_id && vmIds.has(String(ent.vm_id).trim())
+                  if (hitSession || hitDevice || hitVm) {
+                    if (ent.session_id) sessionIds.add(String(ent.session_id).trim())
+                    if (ent.vm_id) {
+                      vmIds.add(String(ent.vm_id).trim())
+                      claudeVmIds.add(String(ent.vm_id).trim())
+                    }
+                    sr.unbind?.(key)
+                  }
+                }
+              }
+            } catch {}
+          }
+
+          const projectRoot = cfg?.paths?.project || null
+          if (filter.allowAll) {
+            resetSlotSessionState({ all: true })
+          } else {
+            for (const sid of sessionIds) {
+              if (sid) resetSlotSessionState({ sessionId: sid })
+            }
+            if (!filter.session_id) {
+              for (const vmId of vmIds) {
+                if (!vmId) continue
+                const vm = projectRoot ? getVm(projectRoot, vmId) : null
+                resetSlotSessionState({
+                  vmId,
+                  accountId: vm?.claude?.account_uuid || vm?.account_uuid || null,
+                })
+              }
+            }
+          }
+
+          if (projectRoot) {
+            const targetSession = filter.session_id ? String(filter.session_id).trim() : null
+            const resetVmTargets = filter.allowAll
+              ? listVms(projectRoot)
+                  .map((v) => v?.id)
+                  .filter(Boolean)
+              : [...claudeVmIds]
+            for (const vmId of resetVmTargets) {
+              try {
+                const vm = getVm(projectRoot, vmId)
+                if (!vm || isCodexVm(vm)) continue
+                triggerRustKernelSlotReset(vm, path.join(projectRoot, 'vms', vmId), {
+                  sessionId: targetSession,
+                  wipeDisk: !targetSession,
+                })
+              } catch {}
+            }
+          }
+        }
+
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
             const deleted = Number(result?.deleted) || 0
+            purgeGatewayStickyAndSlotState()
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
@@ -1980,6 +2124,7 @@ export function createSchedulerPoolsHandler({
         }
         try {
           const deleted = repo.deleteStickyBindings(filter)
+          purgeGatewayStickyAndSlotState()
           invalidatePoolsCache(['scheduler_sticky_bindings'])
           return json(res, 200, { ok: true, deleted, data: { deleted } })
         } catch (e) {

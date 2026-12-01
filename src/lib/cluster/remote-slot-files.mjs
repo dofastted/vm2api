@@ -51,6 +51,7 @@ const SEED_SETTINGS_FILES = Object.freeze([
   'cli-home/.claude/settings.json',
   'cli-home/.claude/claude.setting',
   'cli-home/.claude/kin-seed.json',
+  'cli-home/.claude/.claude.json',
 ])
 export const SLOT_FILE_SETS = Object.freeze({
   run: ['run/kernel.json', 'run/worker.json', 'run/internal.token'],

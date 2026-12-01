@@ -83,7 +83,16 @@ import {
   credentialModeOfVm,
   liveOauthToSetupToken,
 } from '../oauth/credential-mode.mjs'
-import { persistSlotAuthScheme, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
+import {
+  persistSlotAuthScheme,
+  readWorkerCredentialFile,
+  syncSlotClaudeProfileJson,
+  wipeSlotSessionAndTelemetryState,
+  writeWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
+import { triggerRustKernelSlotReset } from '../transport/rust-kernel-client.mjs'
 import {
   isSub2apiAccountExport,
   sub2apiAccountToOauth,
@@ -337,6 +346,7 @@ import { normalizeVmConfig, resolveMachineSpec, validateVmConfigPatch } from '..
 import { raiseDockerSlotMemory } from '../vm/docker-slot-memory.mjs'
 import { isKvmRuntime, RUNTIME_KVM } from '../vm/runtime-kind.mjs'
 import { hostProxyUrlForVm, slotHost } from '../vm/slot-host.mjs'
+import { slotHome } from '../vm/slot-identity.mjs'
 import { syncIpv6ProxyEgress } from '../vm/proxy-policy-runtime.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 import { initializeSlotSeedFiles, writeSlotSeedFiles } from '../vm/slot-seed.mjs'
@@ -986,6 +996,7 @@ export function createPanelHandler(ctx) {
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     schedulerRuntime: resolveSchedulerRuntime,
+    stickyRouter: () => ctx.stickyRouter,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
     readBody,
@@ -6137,11 +6148,24 @@ export function createPanelHandler(ctx) {
         return await withVmLock(vmPath, async () => {
           if (!fs.existsSync(vmPath)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const gone = await teardownSlot(prev, mode === 'traits' ? ctx.cragSubscription : null)
           if (!gone.ok) {
             return json(res, 500, { ok: false, error: { message: gone.error || 'destroy failed', code: gone.code } })
           }
           let { vm } = recreateVmFiles(cfg.paths.project, prev, { mode })
+          if (mode !== 'keep') {
+            try {
+              stickyRouter?.unbindByAccount?.({ accountId: prevAccountId, vmId: id })
+            } catch {}
+            try {
+              await resolveSchedulerRuntime()?.deleteSticky?.({
+                node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
+                node_id: id,
+              })
+            } catch {}
+            resetSlotSessionState({ vmId: id, accountId: prevAccountId })
+          }
           try {
             invalidateLiveCredentialCache()
           } catch {}
@@ -6229,6 +6253,7 @@ export function createPanelHandler(ctx) {
           }
           const prev = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           prev.id = prev.id || id
+          const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           const removed = []
           for (const file of [
@@ -6244,6 +6269,25 @@ export function createPanelHandler(ctx) {
               }
             } catch {}
           }
+          const wipedState = wipeSlotSessionAndTelemetryState(slotDir)
+          for (const rel of wipedState.removed) {
+            removed.push(path.relative(cfg.paths.project, path.join(slotDir, rel)))
+          }
+          for (const claudeJsonPath of [
+            path.join(slotDir, 'cli-home', '.claude.json'),
+            path.join(slotDir, 'cli-home', '.claude', '.claude.json'),
+          ]) {
+            try {
+              if (!fs.existsSync(claudeJsonPath)) continue
+              const parsed = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8'))
+              if (parsed && typeof parsed === 'object') {
+                delete parsed.oauthAccount
+                delete parsed.userID
+                delete parsed.machineID
+                atomicWriteJson(claudeJsonPath, parsed, { mode: 0o600 })
+              }
+            } catch {}
+          }
           const vm =
             patchVmRecord(cfg.paths.project, id, (record) => {
               record.email = null
@@ -6252,6 +6296,7 @@ export function createPanelHandler(ctx) {
               record.expires_at = null
               record.codex = {}
               record.claude = {}
+              delete record.machine_profile
               record.worker_credential = null
               record.refresh_status = null
               record.refresh_error = null
@@ -6261,6 +6306,19 @@ export function createPanelHandler(ctx) {
               applyUnschedulable(record, 'no_credential')
               return record
             }) || prev
+          try {
+            stickyRouter?.unbindByAccount?.({ accountId: prevAccountId, vmId: id })
+          } catch {}
+          try {
+            await resolveSchedulerRuntime()?.deleteSticky?.({
+              node_type: isCodexVm(prev) ? 'codex_vm' : 'claude_vm',
+              node_id: id,
+            })
+          } catch {}
+          resetSlotSessionState({ vmId: id, accountId: prevAccountId })
+          try {
+            triggerRustKernelSlotReset(prev, slotDir, { wipeDisk: true })
+          } catch {}
           try {
             invalidateLiveCredentialCache()
           } catch {}
@@ -6310,11 +6368,48 @@ export function createPanelHandler(ctx) {
         vm.locale = generated.locale
         vm.fingerprint = applyGeneratedFingerprint({}, generated)
         vm.updated_at = generated.reset_at
+        const homeDir = path.join(cfg.paths.project, 'vms', id, 'cli-home')
+        if (!isCodexVm(vm) && (vm.claude?.account_uuid || vm.claude?.email || vm.machine_profile)) {
+          const ensured = ensureVmSlotMachineProfile(
+            vm,
+            {
+              accountUuid: vm.claude?.account_uuid || vm.account_uuid || null,
+              email: vm.claude?.email || vm.email || null,
+              orgUuid: vm.claude?.org_uuid || vm.org_uuid || null,
+              timezoneHint: vm.timezone,
+            },
+            { forceReseed: true },
+          )
+          try {
+            syncSlotClaudeProfileJson(homeDir, vm, {
+              workDir: '/run/kin/work',
+              containerHome: slotHome(vm),
+              wipeAccountState: false,
+            })
+          } catch {}
+          try {
+            const liveCred = readWorkerCredentialFile(homeDir)
+            if (liveCred && ensured.profile) {
+              writeWorkerCredentialFile(homeDir, {
+                ...liveCred,
+                machineProfile: toPublicSlotMachineProfile(ensured.profile),
+              })
+            }
+          } catch {}
+          resetSlotSessionState({ vmId: id, accountId: vm.claude?.account_uuid || vm.account_uuid || null })
+        }
         atomicWriteJson(vmPath, vm, { mode: 0o600 })
         writeGuestMachineIdFile(cfg.paths.project, id, generated.guest_machine_id)
-        applyOfficialFingerprintToVm(vmPath, path.join(cfg.paths.project, 'vms', id, 'cli-home'))
+        applyOfficialFingerprintToVm(vmPath, homeDir)
         try {
           vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          if (
+            !isCodexVm(vm) &&
+            !slotHost(vm).native &&
+            fs.existsSync(path.join(cfg.paths.project, 'vms', id, 'run', 'kernel.json'))
+          ) {
+            writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig })
+          }
         } catch {}
         return json(res, 200, panel.ok({ id, fingerprint: vm.fingerprint }))
       }

@@ -153,9 +153,13 @@ export async function pushCustomKvmSlotCredentials(vm, slotDir, deps = {}) {
     }
   }
 
+  const runDir = vm?.runtime?.worker_run_dir || path.join(slotDir, 'run')
+  const hasKernelConfig = fs.existsSync(path.join(runDir, 'kernel.json'))
+  const targets = hasKernelConfig ? ['credentials', 'kernel_config'] : ['credentials']
   const synced = await syncFn(projectRoot, vm, {
     homeDir,
-    targets: ['credentials'],
+    runDir,
+    targets,
     requiredTargets: ['credentials'],
     ...(deps.client ? { client: deps.client } : {}),
     ...(deps.socketPath ? { socketPath: deps.socketPath } : {}),

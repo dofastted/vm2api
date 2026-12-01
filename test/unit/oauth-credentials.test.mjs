@@ -23,8 +23,13 @@ import {
   ensureSlotSubscriptionType,
   slotUidGidFromHomeDir,
   ensureSlotClaudeOwnership,
+  syncSlotClaudeProfileJson,
+  wipeSlotSessionAndTelemetryState,
   REFRESH_SKEW_MS,
 } from '../../src/lib/oauth/oauth-credentials.mjs'
+import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
+import { getSlotSessionEpoch } from '../../src/lib/protocol/issued-tool-replay.mjs'
+import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 
 test('needsRefresh: missing/expired/skew', () => {
   const now = 1_000_000_000_000
@@ -698,5 +703,191 @@ test('custom duration quota park (quota_24h_header) is preserved by auth healing
     assert.equal(vm.claude.temp_unschedulable_until, undefined)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('single-slot machine_profile co-dispatches in credentials.json + kernel.json, dual-writes .claude.json, and resets on account swap', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-profile-swap-'))
+  try {
+    const vmId = 'vm-swap-01'
+    const slotDir = path.join(root, 'vms', vmId)
+    const homeDir = path.join(slotDir, 'cli-home')
+    const runDir = path.join(slotDir, 'run')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(runDir, { recursive: true })
+    const vmPath = path.join(root, 'vms', `${vmId}.json`)
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: vmId,
+        status: 'running',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        proxy: { id: 'px-1', host: '127.0.0.1', port: 1080, scheme: 'socks5', url: 'socks5://127.0.0.1:1080' },
+        fingerprint: { username: 'kincli' },
+        runtime: { type: 'docker', worker_run_dir: runDir },
+        claude: {},
+      }),
+    )
+
+    const stickyUnbinds = []
+    const schedulerDeletes = []
+    const resetCalls = []
+    const restartCalls = []
+    const { commitImportedOauth } = createImportCommit({
+      cfg: { paths: { project: root } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
+      stickyRouter: {
+        unbindByAccount(arg) {
+          stickyUnbinds.push(arg)
+        },
+      },
+      schedulerRuntime: {
+        async deleteSticky(filter) {
+          schedulerDeletes.push(filter)
+          return { deleted: 1 }
+        },
+      },
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred)
+        return { ok: true, status: 200 }
+      },
+      notifyRustKernelSlotReset: async (_exec, opts) => {
+        resetCalls.push(opts)
+        return { ok: true }
+      },
+      restartRustKernel: async (_exec, opts) => {
+        restartCalls.push(opts)
+        return { ok: true }
+      },
+    })
+
+    const http = await import('node:http')
+    const sock = path.join(runDir, 'kernel.sock')
+    const tokenFile = path.join(runDir, 'internal.token')
+    fs.writeFileSync(tokenFile, 'tok-swap\n')
+    const srv = http.createServer((_req, res) => {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
+          ok: true,
+          engine: 'rust',
+          cli_pid: 99,
+          ready_slots: 1,
+          capabilities: ['slot_machine_profile_v1'],
+        }),
+      )
+    })
+    await new Promise((resolve) => srv.listen(sock, resolve))
+
+    const prevMock = process.env.KIN_CRS_MOCK
+    delete process.env.KIN_CRS_MOCK
+    let saved1
+    let epochBefore
+    try {
+      // 1. First account bind (`acct-alpha`)
+      const existing1 = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+      existing1.runtime = { ...existing1.runtime, kernel_socket: sock, worker_token_file: tokenFile }
+      fs.writeFileSync(vmPath, JSON.stringify(existing1))
+      const r1 = await commitImportedOauth({
+        vmId,
+        vmPath,
+        existing: existing1,
+        oauth: {
+          access_token: 'sk-ant-oat01-ALPHA',
+          refresh_token: 'sk-ant-ort01-ALPHA',
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          email: 'alpha.user@company.io',
+          account_uuid: 'acct-alpha-1111',
+          org_uuid: 'org-alpha-1111',
+        },
+        skipOfficialCc: true,
+      })
+      assert.equal(r1.ok, true, JSON.stringify(r1.error))
+      assert.equal(stickyUnbinds.length, 0)
+      assert.equal(restartCalls.length, 0)
+
+      saved1 = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+      assert.ok(['darwin', 'win32', 'linux'].includes(saved1.machine_profile.os_family))
+      assert.match(saved1.machine_profile.device_id, /^[0-9a-f]{64}$/)
+      assert.equal(saved1.fingerprint.username, 'kincli')
+
+      const credRaw1 = fs.readFileSync(path.join(homeDir, '.claude', 'credentials.json'), 'utf8')
+      assert.doesNotMatch(credRaw1, /alpha\.user@company\.io/i)
+      const cred1 = JSON.parse(credRaw1)
+      assert.equal(cred1.machineProfile.device_id, saved1.machine_profile.device_id)
+      assert.equal(cred1.machineProfile.stainless_os, saved1.machine_profile.stainless_os)
+      assert.equal(cred1.machineProfile.tool_id_seed, undefined)
+      assert.equal(cred1.machineProfile.session_id_seed, undefined)
+
+      for (const rel of ['.claude.json', path.join('.claude', '.claude.json')]) {
+        const cj = JSON.parse(fs.readFileSync(path.join(homeDir, rel), 'utf8'))
+        assert.equal(cj.hasCompletedOnboarding, true)
+        assert.equal(cj.userID, saved1.machine_profile.device_id)
+        assert.equal(cj.machineID, saved1.machine_profile.machine_id)
+        assert.equal(cj.oauthAccount.accountUuid, 'acct-alpha-1111')
+        assert.equal('emailAddress' in cj.oauthAccount, false)
+      }
+
+      writeKernelConfig(root, saved1, { routing: {}, publish: false })
+      const kernelCfg1 = JSON.parse(fs.readFileSync(path.join(runDir, 'kernel.json'), 'utf8'))
+      assert.equal(kernelCfg1.machine_profile.device_id, saved1.machine_profile.device_id)
+      assert.equal(kernelCfg1.telemetry.identity.platform_raw, saved1.machine_profile.os_family)
+      if (saved1.machine_profile.os_family !== 'linux') {
+        assert.equal(kernelCfg1.telemetry.dmi_dir, undefined)
+      }
+
+      // Seed stale session & telemetry artifacts before swapping to `acct-beta`
+      for (const staleRel of [
+        path.join('run', 'work', '.crag-sessions', 'sess-old.json'),
+        path.join('cli-home', '.claude', 'crag-v3-continuations', 'cont-old.json'),
+        path.join('run', 'telemetry-upload.log'),
+        path.join('cli-home', '.claude', 'telemetry', 'batch-1.json'),
+      ]) {
+        const target = path.join(slotDir, staleRel)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        fs.writeFileSync(target, 'stale')
+      }
+      epochBefore = getSlotSessionEpoch({ vmId })
+
+      // 2. Swap slot credential to `acct-beta` -> full wipe + sticky unbind + epoch bump + kernel reset/restart
+      const existing2 = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+      existing2.runtime = { ...existing2.runtime, kernel_socket: sock, worker_token_file: tokenFile }
+      fs.writeFileSync(vmPath, JSON.stringify(existing2))
+      const r2 = await commitImportedOauth({
+        vmId,
+        vmPath,
+        existing: existing2,
+        oauth: {
+          access_token: 'sk-ant-oat01-BETA',
+          refresh_token: 'sk-ant-ort01-BETA',
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+          email: 'beta.user@other.org',
+          account_uuid: 'acct-beta-2222',
+          org_uuid: 'org-beta-2222',
+        },
+        skipOfficialCc: true,
+      })
+      assert.equal(r2.ok, true, JSON.stringify(r2.error))
+    } finally {
+      await new Promise((resolve) => srv.close(resolve))
+      if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+      else process.env.KIN_CRS_MOCK = prevMock
+    }
+
+    const saved2 = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.notEqual(saved2.machine_profile.device_id, saved1.machine_profile.device_id)
+    assert.equal(fs.existsSync(path.join(slotDir, 'run', 'work', '.crag-sessions')), false)
+    assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', 'crag-v3-continuations')), false)
+    assert.equal(fs.existsSync(path.join(slotDir, 'run', 'telemetry-upload.log')), false)
+    assert.equal(fs.existsSync(path.join(slotDir, 'cli-home', '.claude', 'telemetry')), false)
+    assert.equal(stickyUnbinds.length, 1)
+    assert.equal(stickyUnbinds[0].accountId, 'acct-alpha-1111')
+    assert.equal(schedulerDeletes.length, 1)
+    assert.ok(getSlotSessionEpoch({ vmId }) > epochBefore)
+    assert.equal(resetCalls.length, 1)
+    assert.equal(restartCalls.length, 1)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })

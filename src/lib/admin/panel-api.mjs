@@ -287,35 +287,58 @@ export function publicPhysicalFeatures(vm) {
   }
   if (!vm || typeof vm !== 'object') return empty
   const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
-  const hw = fp.hardware && typeof fp.hardware === 'object' ? fp.hardware : {}
+  const mp = vm.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : {}
+  const mpHw = mp.hardware && typeof mp.hardware === 'object' ? mp.hardware : {}
+  const hw = fp.hardware && typeof fp.hardware === 'object' ? fp.hardware : mpHw
   const machine = vm.machine && typeof vm.machine === 'object' ? vm.machine : {}
   const runtime = vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}
   const specMiB = machine.memory ? memoryMiB(machine.memory) : 0
   return {
     observed_at:
-      presentText(hw.observed_at) || presentText(fp.collected_at) || presentText(runtime.identity_collected_at),
+      presentText(hw.observed_at) ||
+      presentText(mpHw.observed_at) ||
+      presentText(fp.collected_at) ||
+      presentText(runtime.identity_collected_at),
     runtime_type: vm.runtime_type || runtimeKind(vm) || null,
-    hostname: presentText(fp.hostname),
-    os_id: presentText(fp.os_id),
-    os_pretty: presentText(fp.os_pretty),
-    kernel_release: presentText(fp.guest_kernel_release) || presentText(fp.kernel_release),
-    arch: presentText(fp.stainless_arch) || presentText(fp.arch),
+    hostname:
+      presentText(fp.display_hostname) ||
+      presentText(fp.hostname) ||
+      presentText(mp.display_hostname) ||
+      presentText(mp.hostname),
+    os_id: presentText(fp.os_id) || presentText(mp.os_id),
+    os_pretty: presentText(fp.os_pretty) || presentText(mp.os_pretty),
+    kernel_release:
+      presentText(fp.guest_kernel_release) || presentText(fp.kernel_release) || presentText(mp.kernel_release),
+    arch:
+      presentText(fp.stainless_arch) || presentText(fp.arch) || presentText(mp.stainless_arch) || presentText(mp.arch),
     machine_id_present: !!(
       presentText(fp.guest_machine_id) ||
       presentText(fp.machine_id) ||
-      presentText(hw.machine_id)
+      presentText(hw.machine_id) ||
+      presentText(mp.device_id) ||
+      presentText(mp.machine_id)
     ),
-    timezone: presentText(fp.timezone) || presentText(vm.timezone),
-    locale: presentText(fp.locale) || presentText(vm.locale),
-    cpu_model: presentText(hw.cpu_model) || presentText(machine.cpu_model),
-    cpu_cores: presentInt(hw.cpu_cores) ?? presentInt(machine.vcpus),
-    memory_bytes: presentBytes(hw.memory_bytes) ?? (specMiB > 0 ? specMiB * 1024 * 1024 : null),
-    root_disk: presentText(hw.root_disk) || presentText(machine.disk_serial),
-    mac: presentText(hw.mac) || presentText(machine.mac),
-    dmi: publicDmi(hw, machine.smbios),
-    shell: presentList(hw.shell) || presentList(fp.shell),
-    package_managers: presentList(hw.package_managers) || presentList(fp.package_managers),
-    runtimes: presentList(hw.runtimes) || presentList(fp.runtimes),
+    timezone: presentText(fp.timezone) || presentText(mp.timezone) || presentText(vm.timezone),
+    locale: presentText(fp.locale) || presentText(mp.locale) || presentText(vm.locale),
+    cpu_model: presentText(hw.cpu_model) || presentText(mpHw.cpu_model) || presentText(machine.cpu_model),
+    cpu_cores: presentInt(hw.cpu_cores) ?? presentInt(mpHw.cpu_cores) ?? presentInt(machine.vcpus),
+    memory_bytes:
+      presentBytes(hw.memory_bytes) ?? presentBytes(mpHw.memory_bytes) ?? (specMiB > 0 ? specMiB * 1024 * 1024 : null),
+    root_disk: presentText(hw.root_disk) || presentText(mpHw.root_disk) || presentText(machine.disk_serial),
+    mac: presentText(hw.mac) || presentText(mpHw.mac) || presentText(machine.mac),
+    dmi: publicDmi(hw, mpHw.dmi || machine.smbios),
+    shell: presentList(hw.shell) || presentList(fp.shell) || presentList(mp.shell),
+    package_managers:
+      presentList(hw.package_managers) || presentList(fp.package_managers) || presentList(mp.package_managers),
+    runtimes: presentList(hw.runtimes) || presentList(fp.runtimes) || presentList(mp.runtimes),
+    ...(mp.os_family
+      ? {
+          os_family: presentText(mp.os_family),
+          stainless_os: presentText(mp.stainless_os),
+          os_version: presentText(mp.os_version),
+          machine_home: presentText(mp.machine_home),
+        }
+      : {}),
   }
 }
 

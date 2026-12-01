@@ -20,7 +20,13 @@ import {
 import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { callerAutoCompactWindow, defaultSeedPolicy, sanitizeInboundBody } from '../../src/lib/protocol/seed-policy.mjs'
 import { extractOpenaiUsage } from '../../src/lib/protocol/openai-usage.mjs'
-import { callRustKernel, rustKernelHealth } from '../../src/lib/transport/rust-kernel-client.mjs'
+import {
+  callRustKernel,
+  notifyRustKernelSlotReset,
+  rustKernelHealth,
+} from '../../src/lib/transport/rust-kernel-client.mjs'
+import { ensureVmSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
+import { resetSlotSessionState } from '../../src/lib/protocol/issued-tool-replay.mjs'
 import { callCodexKernel, streamCodexKernel } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
@@ -2648,4 +2654,147 @@ test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller h
     'x-client-request-id': 'creq-ok',
     'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
   })
+})
+
+test('slot machine_profile isolates x-claude-code-session-id per account/slot/epoch and gates /internal/v1/slot/reset on capability', async () => {
+  const vmA = {
+    id: 'vm-slot-a',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-a', email: 'a@example.com' },
+  }
+  const vmB = {
+    id: 'vm-slot-b',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-b', email: 'b@example.com' },
+  }
+  ensureVmSlotMachineProfile(vmA, { accountUuid: 'acct-a', email: 'a@example.com' })
+  ensureVmSlotMachineProfile(vmB, { accountUuid: 'acct-b', email: 'b@example.com' })
+
+  const callerSession = '11111111-1111-4111-8111-111111111111'
+  const parentSession = '22222222-2222-4222-8222-222222222222'
+  const reqHeaders = {
+    'user-agent': 'claude-cli/2.1.321 (external, cli)',
+    'x-app': 'cli',
+    'x-claude-code-session-id': callerSession,
+    'x-claude-code-parent-session-id': parentSession,
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 256,
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+  const makeExec = (vm) => ({
+    vmId: vm.id,
+    homeDir: `/tmp/${vm.id}-nonexistent`,
+    vm,
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'slot_machine_profile_v1'],
+    },
+  })
+
+  const envA1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const envB1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmB),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const sidA1 = envA1.envelope.headers['x-claude-code-session-id']
+  const pidA1 = envA1.envelope.headers['x-claude-code-parent-session-id']
+  const sidB1 = envB1.envelope.headers['x-claude-code-session-id']
+  assert.match(sidA1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.match(pidA1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(sidA1, callerSession)
+  assert.notEqual(pidA1, parentSession)
+  assert.notEqual(sidA1, sidB1, 'Slot A and Slot B must emit isolated outbound session IDs')
+
+  resetSlotSessionState({ sessionId: callerSession })
+  const envA2 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  assert.notEqual(
+    envA2.envelope.headers['x-claude-code-session-id'],
+    sidA1,
+    'sticky reset must rotate derived session ID',
+  )
+
+  // Capability gate on notifyRustKernelSlotReset
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-cap-'))
+  try {
+    const sock = path.join(tmp, 'kernel.sock')
+    const tok = path.join(tmp, 'internal.token')
+    fs.writeFileSync(tok, 'reset-tok\n')
+    let advertiseCap = false
+    const resetBodies = []
+    const srv = http.createServer(async (req, res) => {
+      if (req.url === '/internal/health') {
+        res.setHeader('content-type', 'application/json')
+        res.end(
+          JSON.stringify({
+            ok: true,
+            engine: 'rust',
+            ready_slots: 1,
+            capabilities: advertiseCap ? ['slot_machine_profile_v1'] : ['headless_claude_bridge_v1'],
+          }),
+        )
+        return
+      }
+      if (req.url === '/internal/v1/slot/reset') {
+        const chunks = []
+        for await (const c of req) chunks.push(c)
+        resetBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      res.statusCode = 404
+      res.end()
+    })
+    await new Promise((resolve) => srv.listen(sock, resolve))
+    try {
+      const exec = {
+        vmId: 'vm-reset-1',
+        vm: { id: 'vm-reset-1', runtime: { kernel_socket: sock, worker_token_file: tok, worker_run_dir: tmp } },
+      }
+      const skipped = await notifyRustKernelSlotReset(exec, { sessionId: 'sess-1', wipeDisk: false })
+      assert.equal(skipped.skipped, true)
+      assert.equal(skipped.reason, 'capability_missing')
+      assert.equal(resetBodies.length, 0)
+
+      advertiseCap = true
+      const sent = await notifyRustKernelSlotReset(exec, { sessionId: 'sess-1', wipeDisk: false })
+      assert.equal(sent.ok, true)
+      assert.deepEqual(resetBodies, [{ session_id: 'sess-1', wipe_disk: false }])
+    } finally {
+      await new Promise((resolve) => srv.close(resolve))
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

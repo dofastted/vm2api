@@ -21,7 +21,13 @@ import { reloadSlotReady, startSlotReady } from '../vm/slot-runtime.mjs'
 import { resolveImportProxy } from '../vm/proxy-resolve.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { importWorkerCredential, syncClaudeClientCredentials } from '../transport/go-worker-client.mjs'
-import { rustKernelHealth, rustKernelReachable, rustKernelBusy } from '../transport/rust-kernel-client.mjs'
+import {
+  notifyRustKernelSlotReset,
+  rustKernelHealth,
+  rustKernelReachable,
+  rustKernelBusy,
+} from '../transport/rust-kernel-client.mjs'
+import { restartRustKernel, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
 import {
   credentialModeFromOauth,
   canOfficialCc,
@@ -30,10 +36,14 @@ import {
 } from './credential-mode.mjs'
 import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
-import { persistOauthToVm } from './oauth-credentials.mjs'
+import { persistOauthToVm, syncSlotClaudeProfileJson, wipeSlotSessionAndTelemetryState } from './oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { scheduleOfficialCcBootstrap } from './official-cc-bootstrap.mjs'
 import { normalizeTiers } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
+import { slotHome } from '../vm/slot-identity.mjs'
+import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
 import { finishOAuthImport } from './guest-oauth-helper.mjs'
 
 export function createImportCommit(ctx) {
@@ -172,11 +182,54 @@ export function createImportCommit(ctx) {
     skipOfficialCc = false,
     fromNativeLogin = false,
   }) {
+    const prevUuid = existing.claude?.account_uuid || existing.account_uuid || null
+    const prevEmail =
+      String(existing.claude?.email || existing.email || '')
+        .trim()
+        .toLowerCase() || null
     const importedCredential = importedCredentialFromOauth(oauth, existing)
+    const nextUuid = importedCredential.account_uuid || null
+    const nextEmail =
+      String(importedCredential.email || '')
+        .trim()
+        .toLowerCase() || null
+    let accountSwapped =
+      !isCodexVm(existing) &&
+      Boolean(
+        (prevUuid && nextUuid && prevUuid !== nextUuid) ||
+          (!prevUuid && prevEmail && nextEmail && prevEmail !== nextEmail),
+      )
+    if (!isCodexVm(existing) && (nextUuid || nextEmail || existing.machine_profile)) {
+      const profileEnsured = ensureVmSlotMachineProfile(existing, {
+        accountUuid: nextUuid,
+        email: importedCredential.email || null,
+        orgUuid: importedCredential.org_uuid || null,
+        timezoneHint: existing.proxy?.geo?.timezone || existing.timezone || undefined,
+      })
+      if (profileEnsured.accountChanged && (prevUuid || prevEmail)) {
+        accountSwapped = true
+      }
+      if (profileEnsured.profile) {
+        importedCredential.machineProfile = toPublicSlotMachineProfile(profileEnsured.profile)
+      }
+    }
+    const slotDir = path.join(ctx.cfg.paths.project, 'vms', vmId)
     const workerExec = {
       vmId,
       vm: existing,
-      homeDir: path.join(ctx.cfg.paths.project, 'vms', vmId, 'cli-home'),
+      homeDir: path.join(slotDir, 'cli-home'),
+    }
+    if (accountSwapped) {
+      wipeSlotSessionAndTelemetryState(slotDir)
+    }
+    if (!isCodexVm(existing) && existing.machine_profile?.device_id) {
+      try {
+        syncSlotClaudeProfileJson(workerExec.homeDir, existing, {
+          workDir: '/run/kin/work',
+          containerHome: slotHome(existing),
+          wipeAccountState: accountSwapped,
+        })
+      } catch {}
     }
     const bound = ctx.proxyPool?.getProxyForVm?.(vmId)
     if (bound) {
@@ -237,7 +290,6 @@ export function createImportCommit(ctx) {
       }
     }
     let warmupStarted = false
-    const prevUuid = existing.claude?.account_uuid || null
     await withVmLock(vmPath, () => {
       const mode = importedCredential.mode || credentialModeFromOauth(oauth)
       const setupRegistration =
@@ -268,7 +320,6 @@ export function createImportCommit(ctx) {
       // refreshes (nextUuid === prevUuid) leave an in-flight warm-up untouched.
       try {
         const warmupCfg = normalizeWarmupConfig(routing()?.warmup)
-        const nextUuid = importedCredential.account_uuid || null
         if (warmupCfg.enabled && nextUuid && nextUuid !== prevUuid && !isCodexVm(existing)) {
           const vmRecord = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
           startWarmup(vmRecord, { targetRpm: warmupCfg.target_rpm, config: warmupCfg })
@@ -289,6 +340,37 @@ export function createImportCommit(ctx) {
         Object.assign(existing, refreshed)
       }
     })
+    workerExec.vm = existing
+    if (!isCodexVm(existing)) {
+      try {
+        syncSlotClaudeProfileJson(workerExec.homeDir, existing, {
+          workDir: '/run/kin/work',
+          containerHome: slotHome(existing),
+          wipeAccountState: false,
+        })
+      } catch {}
+      try {
+        writeSlotSeedFiles(ctx.cfg.paths.project, existing, null, { routing: routing() })
+      } catch {}
+      if (!slotHost(existing).native) {
+        try {
+          writeKernelConfig(ctx.cfg.paths.project, existing, {
+            routing: routing(),
+            publish: !fromNativeLogin,
+          })
+        } catch {}
+      }
+    }
+    if (accountSwapped) {
+      try {
+        ctx.stickyRouter?.unbindByAccount?.({ accountId: prevUuid, vmId })
+      } catch {}
+      try {
+        const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+        await rt?.deleteSticky?.({ node_type: 'claude_vm', node_id: vmId })
+      } catch {}
+      resetSlotSessionState({ vmId, accountId: prevUuid })
+    }
     if (warmupStarted) {
       try {
         const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
@@ -297,6 +379,17 @@ export function createImportCommit(ctx) {
     }
     const clientSync = await syncClaudeClientCredentials(workerExec)
     if (!clientSync.ok) return clientSync
+    if (accountSwapped && !isCodexVm(existing) && !fromNativeLogin && process.env.KIN_CRS_MOCK !== '1') {
+      const notifyReset =
+        typeof ctx.notifyRustKernelSlotReset === 'function' ? ctx.notifyRustKernelSlotReset : notifyRustKernelSlotReset
+      const restartKernel = typeof ctx.restartRustKernel === 'function' ? ctx.restartRustKernel : restartRustKernel
+      await Promise.resolve()
+        .then(() => notifyReset(workerExec, { wipeDisk: true }))
+        .catch(() => {})
+      await Promise.resolve()
+        .then(() => restartKernel(workerExec, { routing: routing(), timeoutMs: 15_000 }))
+        .catch(() => {})
+    }
     const mode = importedCredential.mode || credentialModeFromOauth(oauth)
     const ccUnsupported = !slotHost(existing).supports('official_cc')
     const skipCc = skipOfficialCc || ccUnsupported || isCodexVm(existing) || !canOfficialCc(mode)

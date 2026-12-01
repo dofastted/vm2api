@@ -17,6 +17,8 @@ import { capOutboundBody } from '../protocol/outbound-snapshot.mjs'
 import { cacheTtlFromRouting } from '../protocol/cache-ttl.mjs'
 import { ccEntrypointFromRouting, stripSubagentBilling } from '../identity/crs-persona.mjs'
 import { isPromptSpecV1Caps, sanitizePromptSpec } from '../identity/system-prompt-spec.mjs'
+import { deriveAccountSlotSessionId } from '../identity/tool-id-mapping.mjs'
+import { getSlotSessionEpoch } from '../protocol/issued-tool-replay.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
 import { canRefreshCredential, credentialModeFromOauth, isApiKeyMode } from '../oauth/credential-mode.mjs'
 import { isCrsMock, writeCrsTrace, mockCrsPayload, emitMockSse } from './crs-mock.mjs'
@@ -521,9 +523,13 @@ export function sanitizeCallerUserAgentHint(rawUa) {
  * Credentials (`authorization`, `x-api-key`, `cookie`) and hop-by-hop headers
  * are never accepted here.
  */
-export function extractCragCallerHeaders(reqHeaders, { includeUserAgent = true } = {}) {
+export function extractCragCallerHeaders(
+  reqHeaders,
+  { includeUserAgent = true, sessionIdSeed = null, vmId = null, slotEpoch = 0 } = {},
+) {
   if (!reqHeaders || typeof reqHeaders !== 'object') return undefined
   const out = {}
+  const seed = typeof sessionIdSeed === 'string' && sessionIdSeed.trim() ? sessionIdSeed.trim() : ''
   let ccCount = 0
   for (const [key, raw] of Object.entries(reqHeaders)) {
     const lower = String(key || '')
@@ -552,7 +558,16 @@ export function extractCragCallerHeaders(reqHeaders, { includeUserAgent = true }
         if (ccCount >= MAX_CALLER_CLAUDE_CODE_HEADERS) continue
         ccCount++
       }
-      out[lower] = value
+      if (seed && (lower === 'x-claude-code-session-id' || lower === 'x-claude-code-parent-session-id')) {
+        out[lower] = deriveAccountSlotSessionId({
+          sessionIdSeed: seed,
+          clientSessionId: value,
+          vmId,
+          slotEpoch,
+        })
+      } else {
+        out[lower] = value
+      }
     }
   }
   return Object.keys(out).length ? out : undefined
@@ -569,9 +584,9 @@ function headerValueCaseInsensitive(headers, targetLower) {
 
 function resolveCancelSessionId(cancelSessionId, reqHeaders, envelopeHeaders) {
   for (const candidate of [
+    headerValueCaseInsensitive(envelopeHeaders, 'x-claude-code-session-id'),
     cancelSessionId,
     headerValueCaseInsensitive(reqHeaders, 'x-claude-code-session-id'),
-    headerValueCaseInsensitive(envelopeHeaders, 'x-claude-code-session-id'),
   ]) {
     const clean = sanitizeCallerHeaderValue(candidate, 256)
     if (clean) return clean
@@ -988,8 +1003,24 @@ export function prepareWorkerPayload({
   const officialBetas = print && health?.capabilities?.includes('generation_controls_v3')
   const headlessBridge = print && isHeadlessBridgeCaps(health?.capabilities)
   const verifiedOfficial = officialTraffic === true || officialPassthrough === true || strictCrag
+  const slotSessionSeed =
+    typeof exec?.vm?.machine_profile?.session_id_seed === 'string' && exec.vm.machine_profile.session_id_seed.trim()
+      ? exec.vm.machine_profile.session_id_seed.trim()
+      : null
+  const slotVmId = exec?.vm?.id || exec?.vmId || null
+  const rawCallerSessionHeader = headerValueCaseInsensitive(reqHeaders, 'x-claude-code-session-id') || ''
+  const slotEpoch = slotSessionSeed
+    ? getSlotSessionEpoch({ vmId: slotVmId || '', sessionId: String(rawCallerSessionHeader).trim() })
+    : 0
   const callerHeaders =
-    print && verifiedOfficial ? extractCragCallerHeaders(reqHeaders, { includeUserAgent: headlessBridge }) : undefined
+    print && verifiedOfficial
+      ? extractCragCallerHeaders(reqHeaders, {
+          includeUserAgent: headlessBridge,
+          sessionIdSeed: slotSessionSeed,
+          vmId: slotVmId,
+          slotEpoch,
+        })
+      : undefined
   const nativeOwnsHeaders =
     cliHop &&
     cragPrint === true &&
@@ -1022,6 +1053,19 @@ export function prepareWorkerPayload({
       for (const [k, v] of Object.entries(callerHeaders)) {
         if (nonPassthroughHeadless && k === 'user-agent') continue
         headers[k] = v
+      }
+    } else if (slotSessionSeed) {
+      for (const hdrName of ['x-claude-code-session-id', 'x-claude-code-parent-session-id']) {
+        const existingVal = headerValueCaseInsensitive(headers, hdrName)
+        const cleanVal = sanitizeCallerHeaderValue(existingVal, 512)
+        if (cleanVal) {
+          headers[hdrName] = deriveAccountSlotSessionId({
+            sessionIdSeed: slotSessionSeed,
+            clientSessionId: cleanVal,
+            vmId: slotVmId,
+            slotEpoch,
+          })
+        }
       }
     }
     const thread = pinThreadBetas(
