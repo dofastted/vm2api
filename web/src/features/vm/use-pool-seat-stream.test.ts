@@ -40,10 +40,10 @@ describe('seat snapshot merge', () => {
     id: 'vm-1',
     seats_max: 2,
     seats_used: 2,
-    seats_grace: 1,
     queue_depth: 3,
-    conc_waiting: 2,
     inflight: 1,
+    schedule_rank: 1,
+    schedule_rank_reason: 'eligible',
   } as Vm
   const codex = { id: 'vm-2', seats_max: null, seats_used: null } as Vm
   const snap = (seats: PoolSeatSnapshot['seats']): PoolSeatSnapshot => ({
@@ -59,23 +59,23 @@ describe('seat snapshot merge', () => {
     expect(nextClaude).toMatchObject({
       seats_used: 0,
       seats_max: 2,
-      seats_grace: 0,
       seat_sessions: [],
       queue_depth: 0,
-      conc_waiting: 0,
       inflight: 0,
+      schedule_rank: null,
+      schedule_rank_reason: null,
     })
     expect(nextCodex).toBe(codex)
   })
 
-  it('applies live seat, grace, queue counts and the sessions holding those slots', () => {
+  it('applies live seat, queue, rank counts and the sessions holding those slots', () => {
     const live = {
       seats_used: 1,
       seats_max: 4,
-      seats_grace: 1,
       queue_depth: 2,
-      conc_waiting: 1,
       inflight: 0,
+      schedule_rank: 2,
+      schedule_rank_reason: 'eligible',
       sessions: [
         {
           index: 0,
@@ -107,10 +107,10 @@ describe('seat snapshot merge', () => {
     const live = {
       seats_used: 2,
       seats_max: 2,
-      seats_grace: 1,
       queue_depth: 3,
-      conc_waiting: 2,
       inflight: 1,
+      schedule_rank: 1,
+      schedule_rank_reason: 'eligible',
       sessions: seated.seat_sessions ?? undefined,
     }
     const next = mergeSeatVm(seated, snap({ 'vm-1': live }))

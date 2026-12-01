@@ -35,7 +35,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
     idle_timeout_ms: 180_000,
-    circuit_failure_threshold: 3,
+    circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
     eligibility_probe_interval_secs: 180,
     account_check_interval_secs: 300,

@@ -1868,4 +1868,26 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       click('Claude CRAG')
     }
   })
+
+  it('标签页切到后台后跳过定时目录轮询', async () => {
+    vi.useFakeTimers()
+    state.values = []
+    vi.stubGlobal('localStorage', makeStorage())
+    stubBrowserEnv()
+    ;(document as { visibilityState: string }).visibilityState = 'hidden'
+    vi.mocked(api).mockResolvedValue(catalog)
+
+    render()
+    const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+    const cleanup = catalogEffect?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(api).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(api).toHaveBeenCalledTimes(1)
+
+    if (typeof cleanup === 'function') cleanup()
+    vi.useRealTimers()
+  })
 })

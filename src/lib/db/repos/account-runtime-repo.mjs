@@ -620,6 +620,32 @@ export class AccountRuntimeRepo {
     })
   }
 
+  /** Undo a speculative hop cooldown (e.g. on Rust PoisonAbort rollback). */
+  rollbackCooldown(accountId, { vmId = null, model = null, reason = null } = {}) {
+    const current = this.get(accountId)
+    if (!current) return false
+    if (model) {
+      const models = { ...(current.model_states || {}) }
+      if (!models[model]) return false
+      if (reason && models[model].reason && models[model].reason !== reason) return false
+      delete models[model]
+      return !!this.upsert({
+        ...current,
+        vm_id: current.vm_id || vmId,
+        model_states: models,
+      })
+    }
+    if (this.isGrantRevokeCooldown(current)) return false
+    if (reason && current.cooldown_reason && current.cooldown_reason !== reason) return false
+    return !!this.upsert({
+      ...current,
+      vm_id: current.vm_id || vmId,
+      status: 'ready',
+      cooldown_until: null,
+      cooldown_reason: null,
+    })
+  }
+
   clearExpired(now = Date.now()) {
     for (const state of this.list()) {
       if (!state.vm_id) continue

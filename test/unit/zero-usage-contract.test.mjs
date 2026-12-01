@@ -158,7 +158,7 @@ for (const stream of [false, true]) {
         },
         schedulerRuntime: apiRt,
         apiScheduler: {
-          pick: pickApi,
+          matchEndpoints: pickApi,
           async acquire(requestedModel, opts = {}) {
             const picked = pickApi()
             const acquired = await (opts.schedulerRuntime || apiRt).acquireNode({

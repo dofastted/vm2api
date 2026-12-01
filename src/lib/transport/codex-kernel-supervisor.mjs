@@ -13,7 +13,6 @@ import { vmNodeId } from '../cluster/placement.mjs'
 import { assertProxyAllowed } from '../vm/proxy-policy.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
 import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
-import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
 import {
   clearCodexKernelSocketCache,
   codexKernelHealth,
@@ -57,7 +56,7 @@ export function resetCodexKernelSupervisorCachesForTests() {
 }
 
 function effectiveCodexInFlight(vmId) {
-  return Math.max(getCodexKernelInFlight(vmId), openAIRuntimeSignals(vmId).inFlight)
+  return getCodexKernelInFlight(vmId)
 }
 
 // The kernel exits only through config.proxy_url; inherited proxy variables would give it a second, unseen exit.

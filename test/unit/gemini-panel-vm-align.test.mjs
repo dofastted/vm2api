@@ -8,7 +8,6 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
-import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 
 function makeReq(method, url) {
   const req = new EventEmitter()
@@ -228,8 +227,17 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
     throw new Error(`unexpected host op: ${op}`)
   }
 
-  const unitCircuit = new UnitCircuit({ failureThreshold: 2, openMs: 60_000 })
-  const poolScheduler = { inflight: new Map(), unitCircuit }
+  // Gemini restrictions live in the Rust scheduler (#2461): the panel reads `liveNodeState` and clears it via `unrestNode`.
+  let liveNode = null
+  const unrested = []
+  const schedulerRuntime = {
+    liveNodeState: (nodeKey) => (nodeKey === 'gemini_env:gem-01' ? liveNode : null),
+    unrestNode: async (nodeKey) => {
+      unrested.push(nodeKey)
+      liveNode = null
+    },
+  }
+  const poolScheduler = { inflight: new Map() }
   const proxyPool = {
     snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
     getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
@@ -238,6 +246,7 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const geminiScheduler = createGeminiScheduler({
     callHost,
     poolScheduler,
+    schedulerRuntime,
     geminiOwnersRepo,
     slotPrefs,
   })
@@ -299,16 +308,16 @@ test('Gemini panel supports schedulable, prefs, recover, and owner with schedule
   const badLvl = await call('PATCH', '/api/panel/gemini/environments/gem-01/prefs', { schedule_level: 99 })
   assert.equal(badLvl.status, 400)
 
-  // 3. Circuit open surfaces restriction + circuit, and POST /recover resets both.
-  unitCircuit.recordFailure('gemini:gem-01')
-  unitCircuit.recordFailure('gemini:gem-01')
+  // 3. A Rust-scheduler cooldown surfaces as a restriction, and POST /recover clears it through `unrestNode`.
+  liveNode = { in_cooldown: true, cooldown_reason: 'auth_error', cooldown_until_ms: Date.now() + 60_000 }
   const listOpen = await call('GET', '/api/panel/gemini')
-  assert.equal(listOpen.body.data.environments[0].circuit?.state, 'open')
-  assert.equal(listOpen.body.data.environments[0].restriction?.reason, 'circuit_open')
+  assert.equal(listOpen.body.data.environments[0].restriction?.reason, 'auth_error')
+  assert.equal(listOpen.body.data.environments[0].circuit, undefined)
 
   const recRes = await call('POST', '/api/panel/gemini/environments/gem-01/recover', {})
   assert.equal(recRes.status, 200)
   assert.equal(recRes.body.data.cleared, true)
+  assert.deepEqual(unrested, ['gemini_env:gem-01'])
   const listRecovered = await call('GET', '/api/panel/gemini')
   assert.equal(listRecovered.body.data.environments[0].circuit, undefined)
   assert.equal(listRecovered.body.data.environments[0].restriction, undefined)

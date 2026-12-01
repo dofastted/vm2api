@@ -41,12 +41,18 @@ export function applyIntercept(rules, phase, ctx) {
   return { ...ctx, body, headers }
 }
 
+const FORBIDDEN_PATH_PARTS = new Set(['__proto__', 'constructor', 'prototype'])
+
 function setPath(obj, path, value) {
-  const parts = path.split('.')
+  const parts = String(path).split('.')
+  if (parts.some((part) => !part || FORBIDDEN_PATH_PARTS.has(part))) return
   let cur = obj
   for (let i = 0; i < parts.length - 1; i++) {
-    if (cur[parts[i]] == null || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {}
-    cur = cur[parts[i]]
+    const key = parts[i]
+    const next = cur[key]
+    if (next == null || typeof next !== 'object') cur[key] = {}
+    else cur[key] = Array.isArray(next) ? [...next] : { ...next }
+    cur = cur[key]
   }
   cur[parts[parts.length - 1]] = value
 }

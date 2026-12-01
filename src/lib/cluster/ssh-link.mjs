@@ -100,7 +100,8 @@ export function connectSsh({
         )
       }
       if (err?.level === 'client-authentication') {
-        return fail(new ClusterError(401, 'auth_failed', `SSH 认证失败（${username}@${host}）`))
+        // Not 401: the console reads a 401 from /api/panel/* as an expired panel session and redirects to login.
+        return fail(new ClusterError(422, 'auth_failed', `SSH 认证失败（${username}@${host}）`))
       }
       if (err?.level === 'client-timeout') {
         return fail(new ClusterError(504, 'ssh_timeout', `SSH 握手超时（${host}:${port}）`))

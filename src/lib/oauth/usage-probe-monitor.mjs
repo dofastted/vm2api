@@ -62,9 +62,7 @@ export function isUsageProbeTarget(vm) {
   if (!hasRefreshPresence(vm.claude) && !vm.has_refresh && !vm.has_token) return false
   const grantErr = String(vm.claude?.refresh_error || vm.refresh_error || '')
   // Skip probing revoked grants: the usage call would just 401 upstream on a dead token.
-  if (
-    /invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token/i.test(grantErr)
-  )
+  if (/invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token/i.test(grantErr))
     return false
   // A parked org-disabled slot never recovers on its own (operator-only): stop
   // probing it — each hop would just burn an upstream 403 on a dead token and
@@ -286,6 +284,10 @@ export function createUsageProbeMonitor(opts = {}) {
     inflight = (async () => {
       const started = nowFn()
       const targets = listTargets()
+      const targetIds = new Set(targets.map((vm) => vm.id))
+      for (const [id, entry] of backoff) {
+        if (!targetIds.has(id) && (!entry || entry.until <= started)) backoff.delete(id)
+      }
       const items = []
       const due = []
       const staleMs = config.stale_sec * 1000
@@ -294,13 +296,17 @@ export function createUsageProbeMonitor(opts = {}) {
         if (typeof opts.reconcile === 'function') {
           try {
             opts.reconcile(vm, account)
-          } catch {}
+          } catch (err) {
+            opts.logger?.warn?.(`[usage-probe] reconcile failed for ${vm.id}: ${err?.message || err}`)
+          }
         }
         let active = false
         if (typeof opts.isActive === 'function') {
           try {
             active = !!opts.isActive(vm, account)
-          } catch {}
+          } catch (err) {
+            opts.logger?.warn?.(`[usage-probe] isActive failed for ${vm.id}: ${err?.message || err}`)
+          }
         }
         const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active })
         if (!decision.due || typeof opts.probeOne !== 'function') {

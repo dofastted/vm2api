@@ -3,7 +3,6 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { Activity, Eye, Radio } from 'lucide-react'
-import { usedPctOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { scheduleStateLabel, seatTitle } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
@@ -24,71 +23,74 @@ import { PaneSection } from './scheduler-controls'
 type SeatRow = {
   vm: Vm
   used: number
-  grace: number
   max: number
   queued: number
-  concWaiting: number
-  /** 开新席位的预估名次；null = 满了或不在池。 */
+  /** Rust 调度器实时排序名次；null = 未入池或已排除。 */
   rank: number | null
   why: string | null
 }
 
-/** min(5h 闸 − 已用, 7d 闸 − 已用)，与后端 budgetHeadroom 同口径；没有闸配置时视为未知。 */
-function headroomOf(vm: Vm): number | null {
-  const policy = vm.quota_policy
-  if (!policy) return null
-  return Math.min(
-    policy.limit_5h * 100 - usedPctOf(vm, '5h'),
-    policy.limit_7d * 100 - usedPctOf(vm, '7d')
-  )
+const RANK_REASON_LABELS: Record<string, string> = {
+  not_schedulable: '不可调度',
+  unschedulable: '不可调度',
+  permanent_unschedulable: '不可调度',
+  node_cooldown: '冷却中',
+  cooldown: '冷却中',
+  concurrency_full: '并发已满',
+  sessions_full: '席位已满',
+  busy: '已满',
+  proxy_not_ready: '代理未就绪',
+  off_hours: '休眠时段',
+  outside_active_hours: '休眠时段',
+  host_memory_pressure: '内存告急',
+  crag_license_blocked: '授权受限',
 }
 
-/**
- * 按草稿策略复现 rankSeatCandidates 的顺序：调度等级降序 → 占用比例
- * （平衡升序 / 填充降序）→ 余量降序 → id。并发、RPM 和预算闸不在这里判，
- * 所以只是预估。
- */
-export function predictSeatOrder(vms: Vm[], strategy: string): SeatRow[] {
-  const fill = strategy === 'fill'
+function rankReasonText(
+  vm: Vm,
+  used: number,
+  max: number,
+  rank: number | null
+): string | null {
+  const raw = vm.schedule_rank_reason
+  if (raw && raw !== 'eligible') {
+    return RANK_REASON_LABELS[raw] || raw
+  }
+  if (rank != null) return null
+  const label = scheduleStateLabel(vm)
+  if (label !== '开') return `调度${label}`
+  if (max > 0 && used >= max) return '已满'
+  return null
+}
+
+/** 按 Rust `/internal/v1/live` 返回的真实排序与排除原因构建实时视图行。 */
+function liveSeatRows(vms: Vm[]): SeatRow[] {
   const rows: SeatRow[] = vms
     .filter((vm) => vm.seats_max != null)
     .map((vm) => {
       const used = Number(vm.seats_used) || 0
       const max = Number(vm.seats_max) || 0
-      const inPool = scheduleStateLabel(vm) === '开'
-      const full = used >= max
+      const rank =
+        typeof vm.schedule_rank === 'number' &&
+        Number.isFinite(vm.schedule_rank)
+          ? vm.schedule_rank
+          : null
       return {
         vm,
         used,
-        grace: Number(vm.seats_grace) || 0,
         max,
         queued: Number(vm.queue_depth) || 0,
-        concWaiting: Number(vm.conc_waiting) || 0,
-        rank: null,
-        why: !inPool ? `调度${scheduleStateLabel(vm)}` : full ? '已满' : null,
+        rank,
+        why: rankReasonText(vm, used, max, rank),
       }
     })
-  const open = rows
-    .filter((row) => row.why == null)
-    .sort((a, b) => {
-      const priority =
-        (Number(b.vm.schedule_level) || 0) - (Number(a.vm.schedule_level) || 0)
-      if (priority) return priority
-      const occ = a.used / a.max - b.used / b.max
-      if (occ) return fill ? -occ : occ
-      const room =
-        (headroomOf(b.vm) ?? Number.POSITIVE_INFINITY) -
-        (headroomOf(a.vm) ?? Number.POSITIVE_INFINITY)
-      if (room && Number.isFinite(room)) return room
-      return a.vm.id.localeCompare(b.vm.id)
-    })
-  open.forEach((row, i) => {
-    row.rank = i + 1
+  return rows.sort((a, b) => {
+    if (a.rank != null && b.rank != null)
+      return a.rank - b.rank || a.vm.id.localeCompare(b.vm.id)
+    if (a.rank != null) return -1
+    if (b.rank != null) return 1
+    return a.vm.id.localeCompare(b.vm.id)
   })
-  const rest = rows
-    .filter((row) => row.why != null)
-    .sort((a, b) => a.vm.id.localeCompare(b.vm.id))
-  return [...open, ...rest]
 }
 
 function Kpi({
@@ -126,32 +128,28 @@ function Kpi({
   )
 }
 
-/** 实时态势：席位、排队与「下一席位落点」。数据来自 VM 列表 + 席位 SSE。 */
+/** 实时态势：席位、排队与 Rust 调度器排序落点。数据来自 VM 列表 + 席位 SSE。 */
 export function PoolLivePanel({
-  strategy,
   queueMax,
 }: {
-  /** 草稿策略，用来预估开席顺序。 */
-  strategy: string
+  strategy?: string
   /** 草稿 queue_max；与运行值不同时提示保存后生效。 */
   queueMax: number
 }) {
   const list = useQuery(vmsListQueryOptions(5000))
   usePoolSeatStream()
   const rows = useMemo(
-    () => predictSeatOrder(list.data?.items || [], strategy),
-    [list.data?.items, strategy]
+    () => liveSeatRows(list.data?.items || []),
+    [list.data?.items]
   )
   const poolQueue = list.data?.pool_queue
   const totals = rows.reduce(
     (acc, row) => ({
       used: acc.used + row.used,
-      grace: acc.grace + row.grace,
       max: acc.max + row.max,
       queued: acc.queued + row.queued,
-      conc: acc.conc + row.concWaiting,
     }),
-    { used: 0, grace: 0, max: 0, queued: 0, conc: 0 }
+    { used: 0, max: 0, queued: 0 }
   )
   const outOfPool = rows.filter((row) => row.why !== null && row.why !== '已满')
   const globalDepth = poolQueue?.global_queue_depth ?? 0
@@ -220,7 +218,7 @@ export function PoolLivePanel({
                       </span>
                     </>
                   }
-                  hint={`交接 ${totals.grace} · 在池 ${rows.length - outOfPool.length}/${rows.length} 台`}
+                  hint={`在池 ${rows.length - outOfPool.length}/${rows.length} 台`}
                 >
                   <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
                     <div
@@ -233,7 +231,7 @@ export function PoolLivePanel({
                   label='VM 上排队'
                   value={totals.queued}
                   tone={totals.queued ? 'warn' : undefined}
-                  hint={`其中已有席位、只等并发 ${totals.conc}`}
+                  hint='在池内等待席位或并发'
                 />
                 <Kpi
                   label='全局排队'
@@ -317,7 +315,6 @@ export function PoolLivePanel({
                             </div>
                             <SeatCells
                               used={row.used}
-                              grace={row.grace}
                               max={row.max}
                               next={row.rank === 1}
                               size='sm'

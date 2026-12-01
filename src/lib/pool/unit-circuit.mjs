@@ -1,20 +1,13 @@
 /**
- * Per-unit circuit breaker.
+ * Per-unit circuit breaker (Gemini `gemini:<id>` scope only).
  *
- * One VM credential is one unit. Half-open admits a single probe; a second
- * caller stays out until that probe finishes. 401, model 429, and quota
- * windows must not be recorded here.
+ * One environment is one unit. Half-open admits a single probe; a second
+ * caller stays out until that probe finishes.
  *
- * State is process-local and mirrored onto account runtime `model_states.__circuit`
- * when a repo is attached. Operator `schedulable` is never toggled.
- *
- * One instance serves Claude VMs and Gemini environments (`gemini:<id>`). A scope
- * gives units under an id prefix their own threshold and open window, so
- * `gemini.pool.circuit_*` does not borrow Claude's `pool.circuit_*`. A scope
- * threshold of 0 turns that scope's circuit off.
+ * State is process-local in memory (`units` Map); Claude `UnitCircuit` and
+ * `account_runtime` (`model_states.__circuit`) persistence were retired in
+ * favor of Rust `kin-scheduler` penalties (`health.rs`).
  */
-
-const CIRCUIT_KEY = '__circuit'
 
 export class UnitCircuit {
   constructor({ repo = null, failureThreshold = 3, openMs = 30_000, now = () => Date.now() } = {}) {
@@ -26,8 +19,9 @@ export class UnitCircuit {
     this.scopes = new Map()
   }
 
-  bindRepo(repo) {
-    this.repo = repo || null
+  bindRepo(_repo) {
+    // Retired in Batch B2: UnitCircuit no longer writes account_runtime.status or __circuit to DB.
+    this.repo = null
   }
 
   configure({ failureThreshold, openMs } = {}) {
@@ -185,7 +179,7 @@ export class UnitCircuit {
 
   _ensure(accountId, now) {
     let unit = this.units.get(accountId)
-    if (!unit) unit = this._load(accountId)
+    if (!unit) unit = { state: 'closed', failures: 0, openUntil: 0, probeHeld: false }
     if (unit.state === 'open' && unit.openUntil && now >= unit.openUntil) {
       unit.state = 'half_open'
       unit.probeHeld = false
@@ -194,44 +188,8 @@ export class UnitCircuit {
     return unit
   }
 
-  _load(accountId) {
-    const blank = { state: 'closed', failures: 0, openUntil: 0, probeHeld: false }
-    try {
-      const row = this.repo?.get?.(accountId)
-      const saved = row?.model_states?.[CIRCUIT_KEY]
-      if (!saved || typeof saved !== 'object') return { ...blank }
-      return {
-        state: saved.state === 'open' || saved.state === 'half_open' ? saved.state : 'closed',
-        failures: Number(saved.failures) || 0,
-        openUntil: Number(saved.openUntil) || 0,
-        probeHeld: false,
-      }
-    } catch {
-      return { ...blank }
-    }
-  }
-
   _save(accountId, unit) {
     this.units.set(accountId, unit)
-    if (!this.repo?.get || !this.repo?.upsert) return
-    try {
-      const row = this.repo.get(accountId)
-      if (!row?.vm_id) return
-      const model_states = { ...(row.model_states || {}) }
-      model_states[CIRCUIT_KEY] = {
-        state: unit.state,
-        failures: unit.failures,
-        openUntil: unit.openUntil || 0,
-      }
-      this.repo.upsert({
-        account_id: accountId,
-        vm_id: row.vm_id,
-        model_states,
-        status: unit.state === 'open' ? 'cooldown' : row.status || 'ready',
-      })
-    } catch {
-      /* runtime row may not exist yet; memory still gates this process */
-    }
   }
 }
 

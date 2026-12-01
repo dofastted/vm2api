@@ -22,7 +22,6 @@ import { fileURLToPath } from 'node:url'
 
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { createGeminiCollector, createGeminiRestoreTransform } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { shutdownProtoFront } from '../../src/lib/transport/proto-front-client.mjs'
@@ -464,7 +463,6 @@ async function runClaudeCragCase(testCase, env) {
 }
 
 async function runCodexCase(testCase, env) {
-  resetOpenAIAccountRuntime()
   const routing = {
     codex: {
       enabled: true,

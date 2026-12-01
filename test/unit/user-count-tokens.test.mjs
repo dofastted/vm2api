@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import {
   countTokensEnabled,
   parseCountTokensBody,
@@ -12,8 +15,25 @@ import {
   resolveUsageWindows,
   sanitizeThirdPartyCountTokensBody,
 } from '../../src/lib/protocol/user-count-tokens.mjs'
-import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
 import { createUsageCache } from '../../src/lib/oauth/usage-cache.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
+
+function resolveSchedulerBin() {
+  for (const candidate of [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+    '/tmp/vm2api-sched-target/release/kin-scheduler',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
 
 function jsonCapture() {
   const calls = []
@@ -449,6 +469,7 @@ function usageDeps(root, overrides = {}) {
       requireAuth: () => true,
       projectRoot: root,
       accountQuota: { repo: { get: () => ({ unified: CLAUDE_UNIFIED }) } },
+      schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
       getPoolScheduler: () => ({
         peekAccount: async () => {
           peeks += 1
@@ -931,4 +952,390 @@ test('count_tokens resyncs and retries once on CRAG license_invalid, and masks p
   )
   assert.equal(capDiag.calls[0].status, 403)
   assert.equal(capDiag.calls[0].body.error.type, 'license_invalid')
+})
+
+test('L2-12: GET /v1/usage?platform=openai routes through Rust explainDispatch, obeys strict_pool/tenant scope, and fails closed 503 when schedulerRuntime is absent', async (t) => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for L2-12 test (set KIN_SCHEDULER_BIN)')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'l212-codex-usage-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vmsDir = path.join(root, 'vms')
+  fs.mkdirSync(vmsDir, { recursive: true })
+
+  const writeCodex = (id, { ownerUserId, primaryPct, priority = 5 }) => {
+    fs.mkdirSync(path.join(vmsDir, id), { recursive: true })
+    const vm = {
+      id,
+      name: id,
+      owner_user_id: ownerUserId,
+      platform: 'openai',
+      family: 'codex',
+      dataplane: 'wrap',
+      status: 'running',
+      schedulable: true,
+      policy: { maxConcurrency: 4, concurrencyOverride: true, priority },
+      codex: {
+        plan_type: 'plus',
+        has_access: true,
+        usage: {
+          primary_used_percent: primaryPct,
+          primary_window_minutes: 300,
+          secondary_used_percent: 12,
+          secondary_window_minutes: 10080,
+        },
+      },
+    }
+    fs.writeFileSync(path.join(vmsDir, `${id}.json`), JSON.stringify(vm))
+    fs.writeFileSync(
+      path.join(vmsDir, id, 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: `${id}-acc`, access_token: `at-${id}`, refresh_token: `rt-${id}`, chatgpt_account_id: id }],
+      }),
+    )
+    return vm
+  }
+
+  const vmA = writeCodex('codex-a', { ownerUserId: 'u1', primaryPct: 15, priority: 9 })
+  const vmB = writeCodex('codex-b', { ownerUserId: 'u1', primaryPct: 77, priority: 1 })
+  const vmOther = writeCodex('codex-other', { ownerUserId: 'u2', primaryPct: 93, priority: 10 })
+  const allVms = [vmA, vmB, vmOther]
+
+  const store = new ApiKeyStore({ dataDir: root })
+  t.after(() => {
+    try {
+      store.close?.()
+    } catch {}
+    try {
+      store.db?.close?.()
+    } catch {}
+  })
+  const poolsRepo = new SchedulerPoolsRepo(store.db)
+  poolsRepo.insert({ id: 'pool_codex_a', name: 'Codex A', provider_scope: 'openai' })
+  poolsRepo.setMembers('pool_codex_a', [{ node_type: 'codex_vm', node_id: 'codex-a' }])
+  poolsRepo.insert({ id: 'pool_codex_b', name: 'Codex B', provider_scope: 'openai' })
+  poolsRepo.setMembers('pool_codex_b', [{ node_type: 'codex_vm', node_id: 'codex-b' }])
+
+  const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'l212-rust-sched-'))
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { data: schedDir, project: root } },
+    getDb: () => poolsRepo.db,
+    getVms: () => allVms,
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(schedDir, 'run', 'scheduler.sock'),
+      tokenPath: path.join(schedDir, 'run', 'scheduler.token'),
+      capFile: path.join(schedDir, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  t.after(async () => {
+    try {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    } catch {}
+    fs.rmSync(schedDir, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.syncConfigNow('l212_init')
+  await rt.pushTelemetryNow()
+
+  // 1. Missing schedulerRuntime -> Fail-Closed 503 scheduler_unavailable
+  const capNoRt = jsonCapture()
+  await handleUserUsage(
+    {
+      url: '/v1/usage?platform=openai',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: 'k-l212-nort',
+        user_id: 'u1',
+        group_type: 'openai',
+        pool_binding_mode: 'strict_pool',
+        default_pool_id: 'pool_codex_b',
+        allowed_pool_ids: ['pool_codex_b'],
+      },
+    },
+    { setHeader() {} },
+    {
+      json: capNoRt.json,
+      requireAuth: () => true,
+      projectRoot: root,
+      poolsRepo,
+      apiKeyStore: tenantUsers,
+    },
+  )
+  assert.equal(capNoRt.calls[0].status, 503)
+  assert.equal(capNoRt.calls[0].body.error.code, 'scheduler_unavailable')
+
+  // 2. Real Rust explainDispatch honors strict_pool (picks codex-b 77% even though codex-a has higher priority 9).
+  const capStrictB = jsonCapture()
+  await handleUserUsage(
+    {
+      url: '/v1/usage?platform=openai',
+      headers: {},
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: 'k-l212-b',
+        user_id: 'u1',
+        group_type: 'openai',
+        pool_binding_mode: 'strict_pool',
+        default_pool_id: 'pool_codex_b',
+        allowed_pool_ids: ['pool_codex_b'],
+      },
+    },
+    { setHeader() {} },
+    {
+      json: capStrictB.json,
+      requireAuth: () => true,
+      projectRoot: root,
+      poolsRepo,
+      schedulerRuntime: rt,
+      apiKeyStore: tenantUsers,
+    },
+  )
+  assert.equal(capStrictB.calls[0].status, 200, JSON.stringify(capStrictB.calls[0].body))
+  assert.equal(capStrictB.calls[0].body.platform, 'openai')
+  assert.equal(capStrictB.calls[0].body.source, 'codex')
+  assert.equal(capStrictB.calls[0].body.five_hour.utilization, 77)
+
+  // 3. Static hygiene: user-count-tokens.mjs must not import or call pickCodexSlots.
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/protocol/user-count-tokens.mjs'), 'utf8')
+  assert.equal(/\bpickCodexSlots\b/.test(src), false, 'pickCodexSlots bypass must be removed from user-count-tokens')
+  assert.equal(/\bcodexUsageVm\b/.test(src), false, 'codexUsageVm bypass must be removed from user-count-tokens')
+})
+
+test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservation, official_cc_passthrough distill, and Gemini craggemini_persona_preset=zero', async (t) => {
+  const inlineBody = {
+    model: 'claude-opus-5-5',
+    system: [{ type: 'text', text: 'Caller zero system instruction.' }],
+    tools: [{ name: 'fs_read', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'system', content: 'Caller mid-turn system context.' },
+      { role: 'user', content: 'count' },
+    ],
+  }
+  const preserved = sanitizeThirdPartyCountTokensBody(inlineBody, { routing: {}, preserveSystem: true })
+  assert.deepEqual(preserved.system, inlineBody.system)
+  assert.equal(
+    preserved.messages.some((m) => m.role === 'system'),
+    true,
+  )
+  assert.deepEqual(
+    preserved.tools.map((tool) => tool.name),
+    ['mcp__fs_read'],
+  )
+  assert.equal('max_tokens' in preserved, false)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ct-l106-db-'))
+  const store = new ApiKeyStore({ dataDir: dir })
+  t.after(() => {
+    try {
+      store.close?.()
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const poolsRepo = new SchedulerPoolsRepo(store.db)
+  const vmDefault = { id: 'vm-ct-def', platform: 'anthropic', credential_mode: 'setup-token' }
+  const vmSlotZero = {
+    id: 'vm-ct-zero',
+    platform: 'anthropic',
+    credential_mode: 'setup-token',
+    persona_preset: 'zero',
+  }
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_zero',
+      name: 'Zero Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmDefault.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_pass',
+      name: 'Passthrough Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'passthrough',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmDefault.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_inh',
+      name: 'Inherit Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'inherit_global',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  )
+  poolsRepo.setMembers(
+    poolsRepo.insert({
+      id: 'pool_ct_off',
+      name: 'Official Pool',
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'official',
+      system_prompt_preset: 'official_full',
+    }).id,
+    [{ node_type: 'claude_vm', node_id: vmSlotZero.id }],
+  )
+
+  const runCt = async ({ poolId = null, vm = vmDefault, routing = {}, headers = {}, body = inlineBody, cfg = {} }) => {
+    const cap = jsonCapture()
+    let seenWorkerBody = null
+    await handleUserCountTokens(
+      {
+        headers,
+        apiKeyKind: 'managed',
+        apiKeyRecord: {
+          id: `key-${poolId || 'legacy'}`,
+          group_type: 'anthropic',
+          ...(poolId ? { pool_binding_mode: 'strict_pool', default_pool_id: poolId, allowed_pool_ids: [poolId] } : {}),
+        },
+      },
+      { setHeader() {} },
+      {
+        json: cap.json,
+        requireAuth: () => true,
+        readBody: async () => structuredClone(body),
+        cfg: { limits: { max_body_bytes: 1024 * 1024 }, paths: { project: dir }, ...cfg },
+        getRoutingConfig: () => ({ compatibility: { count_tokens: true, ...routing.compatibility }, ...routing }),
+        poolsRepo,
+        vms: [vmDefault, vmSlotZero],
+        settings: { get: (_k, fb = null) => fb },
+        poolScheduler: {
+          async peekAccount() {
+            return { ok: true, vmId: vm.id, accountId: vm.id, vm, exec: { vmId: vm.id } }
+          },
+        },
+        countTokensViaWorker: async (_exec, args) => {
+          seenWorkerBody = args.body
+          return { ok: true, status: 200, body: { input_tokens: 11 } }
+        },
+      },
+    )
+    return { res: cap.calls[0], workerBody: seenWorkerBody }
+  }
+
+  for (const [label, opts] of [
+    ['zero_inject pool', { poolId: 'pool_ct_zero', vm: vmDefault }],
+    ['passthrough pool', { poolId: 'pool_ct_pass', vm: vmDefault }],
+    ['inherit pool + slot zero', { poolId: 'pool_ct_inh', vm: vmSlotZero }],
+  ]) {
+    const out = await runCt(opts)
+    assert.equal(out.res.status, 200, label)
+    assert.deepEqual(out.workerBody.system, inlineBody.system, `${label} keeps caller system`)
+    assert.equal(
+      out.workerBody.messages.some((m) => m.role === 'system'),
+      true,
+      `${label} preserves mid-turn role=system`,
+    )
+  }
+
+  const officialOverridesSlot = await runCt({ poolId: 'pool_ct_off', vm: vmSlotZero })
+  assert.equal(officialOverridesSlot.res.status, 200)
+  assert.deepEqual(officialOverridesSlot.workerBody.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
+  assert.equal(
+    officialOverridesSlot.workerBody.messages.some((m) => m.role === 'system'),
+    false,
+  )
+
+  // Official CC + official_cc_passthrough=true with global preset=zero is governed by skip_official, NOT skip_zero
+  const sessionId = '22222222-2222-4222-8222-222222222222'
+  const ccVersion = '2.1.321'
+  const firstUserText = 'distill-sentinel-token count'
+  const fp3 = computeClaudeCodeFingerprint(firstUserText, ccVersion)
+  const officialBody = {
+    model: 'claude-sonnet-5-5',
+    system: [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=${ccVersion}.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+    ],
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    messages: [{ role: 'user', content: firstUserText }],
+    metadata: {
+      user_id: JSON.stringify({
+        device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        account_uuid: '',
+        session_id: sessionId,
+      }),
+    },
+  }
+  const officialHeaders = {
+    'user-agent': `claude-cli/${ccVersion} (external, cli)`,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219',
+    'x-app': 'cli',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v24.3.0',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': sessionId,
+  }
+  const makeDistill = (skipOfficial) => ({
+    enabled: true,
+    skip_official: skipOfficial,
+    skip_zero: true,
+    error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: 'distill blocked' },
+    hard_needles: [],
+    needles: ['distill-sentinel-token'],
+    patterns: [],
+    fingerprints: [],
+  })
+  const blockedPassthrough = await runCt({
+    body: officialBody,
+    headers: officialHeaders,
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(false) },
+  })
+  assert.equal(blockedPassthrough.res.status, 403)
+  assert.equal(blockedPassthrough.res.body.error.code, 'distill_blocked')
+
+  const allowedPassthrough = await runCt({
+    body: officialBody,
+    headers: officialHeaders,
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(true) },
+  })
+  assert.equal(allowedPassthrough.res.status, 200)
+
+  // Gemini count_tokens respects craggemini_persona_preset === 'zero' for skip_zero
+  const runGeminiCt = async (cragGemPreset) => {
+    const cap = jsonCapture()
+    await handleUserCountTokens(
+      {
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-gem-ct', group_type: 'gemini' },
+      },
+      { setHeader() {} },
+      {
+        json: cap.json,
+        requireAuth: () => true,
+        readBody: async () => ({
+          model: 'gemini-3-flash',
+          messages: [{ role: 'user', content: 'Please inspect distill-sentinel-token now' }],
+        }),
+        cfg: { limits: { max_body_bytes: 1024 * 1024 }, distill: makeDistill(false), paths: { project: dir } },
+        getRoutingConfig: () => ({
+          compatibility: { count_tokens: true, craggemini_persona_preset: cragGemPreset },
+        }),
+        poolsRepo,
+        geminiEnvs: [{ id: 'env-ct-1', enabled: true }],
+        settings: { get: (_k, fb = null) => fb },
+      },
+    )
+    return cap.calls[0]
+  }
+  assert.equal((await runGeminiCt('official_full')).status, 403)
+  assert.equal((await runGeminiCt('zero')).status, 200)
 })

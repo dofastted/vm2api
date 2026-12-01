@@ -42,6 +42,7 @@ import {
 } from './prompt-presentation'
 import { SlidingTabs } from './sliding-tabs'
 import { SystemPreview } from './system-preview'
+import { ZeroInjectConfirmDialog } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
 
@@ -67,6 +68,7 @@ export function SystemPromptWorkspace({
   const active = personaPresetFromCompat(compat)
   const [viewing, setViewing] = useState<PersonaPreset>(active)
   const [editorExpanded, setEditorExpanded] = useState(true)
+  const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   useEffect(() => {
     if (drafts || !Object.keys(compat).length) return
@@ -156,13 +158,17 @@ export function SystemPromptWorkspace({
                     type='button'
                     size='sm'
                     className='h-8 cursor-pointer text-xs'
-                    onClick={() =>
+                    onClick={() => {
+                      if (viewing === 'zero') {
+                        setZeroConfirmOpen(true)
+                        return
+                      }
                       onChange({
                         ...compat,
                         persona_preset: viewing,
                         persona_templates: personaTemplatesPayload(drafts),
                       })
-                    }
+                    }}
                   >
                     设为生效
                   </Button>
@@ -328,6 +334,18 @@ export function SystemPromptWorkspace({
           <SystemPreview preset={viewing} blocks={blocks} compat={compat} />
         </section>
       </div>
+
+      <ZeroInjectConfirmDialog
+        open={zeroConfirmOpen}
+        onOpenChange={setZeroConfirmOpen}
+        onConfirm={() =>
+          onChange({
+            ...compat,
+            persona_preset: 'zero',
+            persona_templates: personaTemplatesPayload(drafts),
+          })
+        }
+      />
     </div>
   )
 }

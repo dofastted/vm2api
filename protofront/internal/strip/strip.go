@@ -5,7 +5,6 @@
 package strip
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -848,10 +847,4 @@ func FilterCodexHeaders(headers map[string]string, body map[string]any, outbound
 		}
 	}
 	return out
-}
-
-// MustJSON helper for tests / serialization checks.
-func MustJSON(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
 }

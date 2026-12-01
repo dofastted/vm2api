@@ -436,7 +436,7 @@ function PlatformHealthCacheSection({
       setProbingTarget(model ? `${platform}:${model}` : platform)
     },
     onSuccess: (data) => {
-      queryClient.setQueryData(['panel', 'health-probe'], data)
+      queryClient.setQueryData(healthProbeQueryOptions().queryKey, data)
     },
     onSettled: () => {
       setProbingTarget(null)
@@ -526,6 +526,16 @@ function PlatformHealthCacheSection({
             {probingTarget === 'all' ? '探测中…' : '立即探测全部'}
           </Button>
         </CardHeader>
+        {status.isError && !status.data ? (
+          <CardContent className='pt-0'>
+            <p role='alert' className='text-sm text-destructive'>
+              无法读取健康缓存状态：
+              {status.error instanceof Error
+                ? status.error.message
+                : '请稍后重试'}
+            </p>
+          </CardContent>
+        ) : null}
       </Card>
 
       {PLATFORM_METAS.map((meta) => {

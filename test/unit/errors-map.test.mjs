@@ -1257,7 +1257,31 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
   assert.match(detailedSlotBusy.rootCause, /Slot worker has no free concurrency seat/)
   assert.match(detailedSlotBusy.rootCause, /max_live_acp_sessions_per_account \(20\)/)
 
-  // 2. Gemini google.rpc.Status `details[0].metadata.{retryable,failoverable}` and `memory_pressure` mapping.
+  // Last-hop `slot_busy` stays pool capacity (`529 pool_overloaded`), while HTTP 529 `kernel_unavailable`
+  // (`memory_pressure`) maps to local `503 kernel_unavailable` rather than provider 529 overload.
+  const mapped529SlotBusy = mapUpstreamError(529, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'slot_busy',
+      message: 'account reached max_live_acp_sessions_per_account (20)',
+    },
+  })
+  assert.equal(mapped529SlotBusy.status, 529)
+  assert.equal(mapped529SlotBusy.body.error.code, 'pool_overloaded')
+
+  const mapped529KernelUnavail = mapUpstreamError(529, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'kernel_unavailable',
+      message: 'memory_pressure: rss above high watermark',
+    },
+  })
+  assert.equal(mapped529KernelUnavail.status, 503)
+  assert.equal(mapped529KernelUnavail.body.error.code, 'kernel_unavailable')
+
+  // 2. Gemini google.rpc.Status `details[0].metadata.{retryable,failoverable}`, Anthropic overloaded_error wrapper, and `memory_pressure`.
   const grpcQueueFull = mapCragWorkerError(503, {
     error: {
       code: 503,
@@ -1276,6 +1300,22 @@ test('CRAGGemini 503/529 queue_full/memory_pressure preserves metadata and worke
   assert.equal(grpcQueueFull.workerCode, 'queue_full')
   assert.equal(grpcQueueFull.retryable, false)
   assert.equal(grpcQueueFull.failoverable, true)
+  assert.equal(grpcQueueFull.tripCircuit, false)
+
+  const anthropicWrappedQueueFull = mapCragWorkerError(503, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      code: 'queue_full',
+      message: 'account concurrency pool busy and queue full',
+      details: [{ reason: 'queue_full', metadata: { retryable: 'false', failoverable: 'true' } }],
+    },
+  })
+  assert.equal(anthropicWrappedQueueFull.code, 'gemini_operation_busy')
+  assert.equal(anthropicWrappedQueueFull.status, 503)
+  assert.equal(anthropicWrappedQueueFull.upstreamStatus, 503, 'local queue_full must not be mislabeled as upstream 529')
+  assert.equal(anthropicWrappedQueueFull.retryable, false)
+  assert.equal(anthropicWrappedQueueFull.failoverable, true)
 
   const memPressure = mapCragWorkerError(503, {
     code: 'memory_pressure',
