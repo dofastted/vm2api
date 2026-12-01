@@ -185,8 +185,8 @@ test('mapCragWorkerError maps tool_continuation_aborted to gemini_session_confli
   assert.equal(mapped.upstreamStatus, 409)
 })
 
-test('gemini_session_conflict does not increment unit circuit failures', async () => {
-  const { pool, accountId, calls } = makeCircuitPool()
+test('gemini_session_conflict recovers on the same account without touching the JS unit circuit', async () => {
+  const { pool, calls } = makeCircuitPool()
   const inferCalls = []
   let attempt = 0
 
@@ -211,9 +211,10 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
 
   assert.equal(turn.text, 'recovered marker')
   assert.equal(inferCalls.length, 2)
+  // Gemini no longer drives the JS unit circuit (#2461); the conflict is retried on the same account and nothing is recorded there.
   assert.deepEqual(calls.failure, [])
-  assert.equal(calls.probe.length, 1)
-  assert.equal(calls.probe[0], accountId)
+  assert.deepEqual(calls.probe, [])
+  assert.deepEqual(calls.success, [])
   assert.equal(turn.attempt_count, 2)
 })
 

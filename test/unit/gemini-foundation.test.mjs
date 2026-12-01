@@ -241,6 +241,12 @@ function makeCircuitTracker() {
   }
 }
 
+// Gemini no longer drives the JS unit circuit (#2461): each failed attempt is reported to the Rust scheduler on lease
+// release / switch, and the scheduler's error_class decides whether the node is penalised. The mock runtime records
+// those reports, so these tests assert the reported class instead of unitCircuit counters.
+const reportedFailures = (scheduler) => scheduler._mockRuntime.failures.map((entry) => entry.failure)
+const reportShape = (failure) => [failure.http_status, failure.error_class]
+
 test('full 4-protocol streaming & non-streaming end-to-end on api_key environment', async () => {
   const inferCalls = []
   const usageRecords = []
@@ -623,7 +629,7 @@ test('CRAG capability-aware admission routes rich turns away from restricted slo
   assert.equal(res6.jsonBody().error.code, 'gemini_unsupported_turn')
 })
 
-test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disconnect infer-cancel', async () => {
+test('error handling: failure reporting, pre-stream vs mid-stream errors, and disconnect infer-cancel', async () => {
   const cancels = []
   const tracker = makeCircuitTracker()
   let mode = 'http429'
@@ -713,10 +719,10 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
   assert.equal(res429.statusCode, 429)
   assert.equal(res429.jsonBody().error.code, 'gemini_quota_exhausted')
   assert.equal(tracker.calls.failure.length, 0)
-  // 429 actively retries once on the same account with restart_resume before giving up (2 probes, 0 failures).
-  assert.equal(tracker.calls.probe.length, 2)
+  assert.equal(tracker.calls.probe.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
 
-  // 2. HTTP 502 DOES record circuit breaker failure
+  // 2. HTTP 502 is reported as a server5xx fault (the class that penalises the node in the Rust scheduler)
   mode = 'http502'
   const res502 = makeRes()
   await handler(
@@ -727,7 +733,11 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
     res502,
   )
   assert.equal(res502.statusCode, 502)
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [429, 'rate_limit429'],
+    [502, 'server5xx'],
+  ])
 
   // 3. Pre-stream SSE error frame before any text returns HTTP 429 JSON (not HTTP 200 SSE!)
   mode = 'preStreamSseError'
@@ -758,7 +768,7 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
 
   // 5. Client disconnect mid-stream (after first chunk) aborts stream, triggers infer-cancel, does NOT record failure or success
   mode = 'slow'
-  const failureBeforeAbort = tracker.calls.failure.length
+  const reportedBeforeAbort = reportedFailures(scheduler).length
   const cancelsBeforeAbort = cancels.length
   const reqAbort = makeReq({
     url: '/v1/chat/completions',
@@ -771,7 +781,7 @@ test('error handling: circuit breaker, pre-stream vs mid-stream errors, and disc
   await running
   assert.equal(cancels.length, cancelsBeforeAbort + 1)
   assert.equal(cancels[cancels.length - 1].id, 'env-1')
-  assert.equal(tracker.calls.failure.length, failureBeforeAbort)
+  assert.equal(reportedFailures(scheduler).length, reportedBeforeAbort)
   assert.equal(tracker.calls.success.length, 0)
 })
 
@@ -900,7 +910,7 @@ test('Google Gemini native auth headers (x-goog-api-key and /v1beta ?key=) extra
   assert.match(redacted, /key=\*\*\*REDACTED\*\*\*/)
 })
 
-test('Google account verification ineligibility returns 403 and counts toward circuit breaker', async () => {
+test('Google account verification ineligibility returns 403 and is reported to the scheduler as auth_error', async () => {
   const tracker = makeCircuitTracker()
   const scheduler = createGeminiScheduler({
     callHost: async (op) => {
@@ -942,11 +952,12 @@ test('Google account verification ineligibility returns 403 and counts toward ci
   )
   assert.equal(res.statusCode, 403)
   assert.equal(res.jsonBody().error.code, 'gemini_account_verification_required')
-  assert.equal(tracker.calls.failure.length, 1)
+  assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[403, 'auth_error']])
 })
 
-test('Gemini 400 invalid_request, local unsupported turn, and license 403 never trip circuit breaker or failover', async () => {
+test('Gemini 400 invalid_request, local unsupported turn, and license 403 are reported as client4xx and never fail over', async () => {
   const tracker = makeCircuitTracker()
   let mode = 'http400'
   let inferCalls = 0
@@ -1017,7 +1028,7 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 never 
   assert.equal(res400.jsonBody().error.code, 'gemini_invalid_request')
   assert.equal(inferCalls, 1)
   assert.equal(tracker.calls.failure.length, 0)
-  assert.equal(tracker.calls.probe.length, 1)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[400, 'client4xx']])
 
   // 2. Local unsupported turn 400 does NOT record circuit failure.
   mode = 'unsupported'
@@ -1031,7 +1042,10 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 never 
   )
   assert.equal(resUnsupported.statusCode, 400)
   assert.equal(tracker.calls.failure.length, 0)
-  assert.equal(tracker.calls.probe.length, 2)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [400, 'client4xx'],
+    [400, 'client4xx'],
+  ])
 
   // 3. Local license 403 does NOT record circuit failure.
   mode = 'license'
@@ -1045,7 +1059,12 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 never 
   )
   assert.equal(resLicense.statusCode, 403)
   assert.equal(tracker.calls.failure.length, 0)
-  assert.equal(tracker.calls.probe.length, 3)
+  assert.deepEqual(reportedFailures(scheduler).map(reportShape), [
+    [400, 'client4xx'],
+    [400, 'client4xx'],
+    [403, 'client4xx'],
+  ])
+  assert.equal(inferCalls, 3, 'none of the three local/client failures may fail over to the second account')
 })
 
 test('Gemini public ports support /v1 native generateContent, single-model GET, /v1/models ?key= auth, and CORS headers', async () => {
@@ -2035,9 +2054,13 @@ test('Gemini mode=ANY rejects plain-text STOP without functionCall while keeping
   assert.equal(r4.statusCode, 502)
   assert.equal(r4.jsonBody().error.details[0].reason, 'gemini_tool_call_required')
 
-  // Contract violations must NOT trip the account's infrastructure circuit breaker.
+  // Contract violations are reported as request_protocol (no node penalty), never as a node fault.
+  assert.deepEqual(
+    reportedFailures(scheduler).map((failure) => failure.error_class),
+    ['request_protocol', 'request_protocol', 'request_protocol', 'request_protocol'],
+  )
   assert.equal(circuitFailures, 0)
-  assert.equal(circuitProbesReleased, 4)
+  assert.equal(circuitProbesReleased, 0)
 
   // 5. Positive control: ANY + valid functionCall -> HTTP 200 with functionCall preserved.
   nextChunks = [

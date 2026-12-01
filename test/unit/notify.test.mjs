@@ -6,7 +6,7 @@ import {
   validateNotifyRoutingPatch,
   mergeNotifyConfig,
   publicNotifyConfig,
-  publicRoutingNotify,
+  publicRoutingConfig,
   summarizePoolAvailability,
   detectPoolNotifyEvents,
   DEFAULT_NOTIFY,
@@ -62,8 +62,8 @@ test('merge keeps secrets when the panel sends empty or mask', () => {
   assert.equal(pub.telegram.bot_token_set, true)
 })
 
-test('publicRoutingNotify redacts notify secrets and keeps routing fields', () => {
-  const pub = publicRoutingNotify({
+test('publicRoutingConfig redacts notify secrets and keeps routing fields', () => {
+  const pub = publicRoutingConfig({
     concurrency: 4,
     notify: {
       enabled: true,
@@ -104,7 +104,7 @@ test('Feishu settings keep and redact credentials and allow removing the signatu
   )
   assert.equal(config.feishu.webhook, feishuWebhook)
   assert.equal(config.feishu.secret, 'test-secret')
-  assert.deepEqual(publicRoutingNotify({ notify: config }).notify.feishu, {
+  assert.deepEqual(publicRoutingConfig({ notify: config }).notify.feishu, {
     enabled: true,
     webhook: '',
     webhook_set: true,

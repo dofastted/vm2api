@@ -305,6 +305,98 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
   })
 })
 
+describe('Setup Token captcha solver routing draft', () => {
+  it('redacts status fields, preserves or replaces keys, clears explicitly, and blocks invalid pairs', () => {
+    const server = {
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    }
+    const retained = {
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://new-solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    }
+    const retainedChanged = changedRoutingSections(server, retained)
+    const retainedSave = buildRoutingSavePayload(retained, server)
+    expect(retainedChanged.has('oauth')).toBe(true)
+    expect(dirtySettingsTabLabels(retained, server)).toEqual(['协议'])
+    expect(retainedSave.body.oauth).toEqual({
+      captcha_solver: {
+        base_url: 'https://new-solver.example',
+        client_key: '',
+      },
+    })
+    expect(
+      computeSettingsBlockedReason(retained, retainedChanged)
+    ).toBeUndefined()
+    const unrelatedSave = buildRoutingSavePayload(
+      { sticky: { session_ttl_seconds: 120 } },
+      { ...server, sticky: { session_ttl_seconds: 60 } }
+    )
+    expect(unrelatedSave.body).not.toHaveProperty('oauth')
+
+    const replaced = structuredClone(retained)
+    replaced.oauth.captcha_solver.client_key = 'replacement-secret'
+    expect(buildRoutingSavePayload(replaced, server).body.oauth).toEqual({
+      captcha_solver: {
+        base_url: 'https://new-solver.example',
+        client_key: 'replacement-secret',
+      },
+    })
+
+    const cleared = {
+      oauth: {
+        captcha_solver: {
+          base_url: '',
+          client_key: '',
+          client_key_set: false,
+          clear_client_key: true,
+        },
+      },
+    }
+    expect(buildRoutingSavePayload(cleared, server).body.oauth).toEqual({
+      captcha_solver: { base_url: '', client_key: '', clear_client_key: true },
+    })
+    expect(
+      computeSettingsBlockedReason(
+        cleared,
+        changedRoutingSections(server, cleared)
+      )
+    ).toBeUndefined()
+
+    for (const captcha_solver of [
+      {
+        base_url: 'https://solver.example',
+        client_key: '',
+        client_key_set: false,
+      },
+      { base_url: 'not-a-url', client_key: 'secret', client_key_set: false },
+      {
+        base_url: 'https://user:pass@solver.example',
+        client_key: 'secret',
+        client_key_set: false,
+      },
+    ]) {
+      const draft = { oauth: { captcha_solver } }
+      expect(
+        computeSettingsBlockedReason(
+          draft,
+          changedRoutingSections(server, draft)
+        )
+      ).toBeTruthy()
+    }
+  })
+})
+
 describe('P2-09: ProtocolPane calibrated engine scope and model catalog window copy', () => {
   it('distinguishes cli-node/cli-hop from full CRAG v2 and references model catalog default window', () => {
     const html = renderToStaticMarkup(
@@ -312,6 +404,14 @@ describe('P2-09: ProtocolPane calibrated engine scope and model catalog window c
         <ProtocolPane
           compat={{}}
           inference={{}}
+          oauth={{
+            captcha_solver: {
+              base_url: 'https://solver.example',
+              client_key: '',
+              client_key_set: true,
+            },
+          }}
+          onOauthChange={() => {}}
           onCompatChange={() => {}}
           onInferenceChange={() => {}}
         />
@@ -321,6 +421,9 @@ describe('P2-09: ProtocolPane calibrated engine scope and model catalog window c
     expect(html).toContain('完整 CRAG v2 槽不按此项回收空闲会话')
     expect(html).toContain('模型目录（model catalog）')
     expect(html).toContain('4.6 / 4.7 / 5.x / Fable / Mythos')
+    expect(html).toContain('Setup Token hCaptcha')
+    expect(html).toContain('https://solver.example')
+    expect(html).toContain('已保存，留空不改')
   })
 })
 

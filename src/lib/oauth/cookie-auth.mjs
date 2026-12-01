@@ -16,6 +16,7 @@ import {
   SETUP_TOKEN_TTL_SECONDS,
 } from './oauth-contract.mjs'
 import { carryOAuthAttempt, runGuestOAuthAuthService } from './guest-oauth-helper.mjs'
+import { captchaSolverForRouting } from './profile-policy.mjs'
 
 export { CLIENT_ID, REDIRECT_URI }
 
@@ -164,8 +165,8 @@ function isTokenForbidden(s) {
 }
 
 /**
- * claude.ai now requires `client_attestation: { hcaptcha_token }` — a token only
- * the page's hCaptcha can mint. The refusal says so, and no retry fixes it.
+ * Setup Token helper may retry with a configured hCaptcha solver. Unconfigured
+ * and legacy transports still converge on this stable import classification.
  */
 function isClientAttestationRequired(s) {
   return /missing_client_attestation|client_attestation/i.test(String(s || ''))
@@ -210,7 +211,7 @@ export function publicImportError(raw, code = '') {
   }
   if (/state_mismatch/i.test(s)) return 'OAuth state 校验失败，请重新生成授权链接后再导入。'
   if (isClientAttestationRequired(s)) {
-    return '上游拒绝了这次 authorize 的客户端指纹（missing_client_attestation）：闸门量的是 TLS/HTTP2 指纹，cookie 段必须经 kin-worker 的 Chrome 传输（oauth session-code）。请确认槽位里的 kin-worker 是本次构建、/run/kin/worker.json 可读；临时也可改用「授权链接」在浏览器完成授权。'
+    return '上游 authorize 要求 hCaptcha client_attestation。Setup Token 换票请在「设置 → 协议」配置 YesCaptcha 兼容服务 URL 和 client key 后重试；未配置时不会自动解码。也可使用「授权链接」在浏览器完成授权。'
   }
   if (/worker_session_code_unsupported/i.test(s)) {
     return '槽位里的 kin-worker 太旧，没有 oauth session-code 操作（cookie 段要靠它的 Chrome TLS 指纹才能过 authorize）。请把 kin-worker 更新到本次构建后重试。'
@@ -382,6 +383,8 @@ export async function sessionKeyToOAuth(
   try {
     const requestedScope = FULL_OAUTH_SCOPE
     const setup = String(scope || '').toLowerCase() === 'inference'
+    const captchaSolver = setup ? captchaSolverForRouting(routing) : null
+    const captchaPayload = captchaSolver?.base_url || captchaSolver?.client_key ? { captcha_solver: captchaSolver } : {}
     const cred = !fetchImpl
       ? await runGuestOAuthAuthService(
           {
@@ -390,6 +393,7 @@ export async function sessionKeyToOAuth(
             scope: requestedScope,
             runtime_mode: setup ? 'setup-token' : 'oauth',
             timeout_ms: timeoutMs,
+            ...captchaPayload,
           },
           { exec, projectRoot, routing, timeoutMs, proxyPool, runNative: runNativeOAuthAuthService },
         )
