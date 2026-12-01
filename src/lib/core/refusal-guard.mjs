@@ -111,6 +111,162 @@ export function upstream400CategoryLabel(category) {
   const meta = Object.hasOwn(UPSTREAM_400_CATEGORIES, category) ? UPSTREAM_400_CATEGORIES[category] : null
   return meta ? meta.label : ''
 }
+
+export const DEFAULT_COMMERCIAL_400_PRESET = 'commercial_warn'
+
+export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
+  Object.freeze({ id: 'third_party_client', label: '商用 400 · 第三方伪装 / 高频重试' }),
+  Object.freeze({ id: 'flagged_session', label: 'Flag Session · 会话被 Anthropic 标记' }),
+  Object.freeze({ id: 'api_error_refusal', label: 'API Error Refusal · 违规拒答（封会话与设备）' }),
+  Object.freeze({ id: 'unable_to_respond', label: 'Unable to Respond · 上游策略违规（封锁会话）' }),
+  Object.freeze({ id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' }),
+  Object.freeze({ id: 'jev_session', label: 'JEV / 风控策略封禁会话' }),
+])
+
+/**
+ * Five selectable copy presets for blocked-session and commercial-400 notices (SSOT).
+ * Commercial 400 notice defaults OFF (`commercial_400_notice_enabled: false`).
+ */
+const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
+  Object.freeze({
+    id: 'commercial_warn',
+    label: '严正风控警告（商用 400）',
+    description: '明确指出异常调用、非官方客户端伪装与高频自动重试风险，适合商用分组强提醒。',
+    messages: Object.freeze({
+      third_party_client:
+        '我们的自动化检测系统发现您的账号有异常调用行为：\n' +
+        '在仅限 Claude Code 分组里，大量请求伪装成 ClaudeCode，实际来自其他客户端或转接程序；\n' +
+        '短时间内有大量自动重试。\n' +
+        '这些请求已被系统自动拒绝，请停止，并按各分组的使用说明调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+      flagged_session:
+        '我们的自动化检测系统发现当前会话存在异常调用行为：\n' +
+        '此会话已被 Anthropic 标记（Flag Session），继续沿用会持续触发上游拒绝与高频重试。\n' +
+        '这些请求已被系统自动拒绝，请停止使用此会话并开启新会话。\n' +
+        '如果继续，我们会限制或停用账号。',
+      api_error_refusal:
+        '我们的自动化检测系统发现当前会话触发严重内容违规（API Error Refusal）：\n' +
+        '系统已自动拒绝本次请求，{punishment}。\n' +
+        '请立即停止自动重试并按各分组的使用说明规范调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+      unable_to_respond:
+        '我们的自动化检测系统发现当前会话触发上游使用政策限制（Unable to Respond）：\n' +
+        '系统已自动封锁当前会话并拒绝后续请求，请立即停止重试并开启新会话。\n' +
+        '如果继续高频重试，我们会限制或停用账号。',
+      upstream_400:
+        '我们的自动化检测系统发现当前会话持续触发上游 400 错误{category_suffix}：\n' +
+        '短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n' +
+        '请停止重试，排查请求参数后开启新会话；如果继续，我们会限制或停用账号。',
+      jev_session:
+        '我们的自动化检测系统发现您的账号在当前会话有异常调用行为：\n' +
+        '当前会话已被风控系统自动拒绝并封锁{expires_suffix}，请停止并按各分组的使用说明调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+    }),
+  }),
+  Object.freeze({
+    id: 'gentle',
+    label: '温和提醒（友好商用）',
+    description: '语气柔和友好，引导用户开启新会话并规范调用，降低正常用户抵触。',
+    messages: Object.freeze({
+      third_party_client:
+        '温馨提示：当前分组仅支持官方 Claude Code 客户端调用。系统检测到异常客户端特征或短时间高频自动重试，已暂时拒绝本次请求，请停止重试并按分组说明规范调用，以免影响账号正常使用。',
+      flagged_session:
+        '温馨提示：此会话已被 Anthropic 标记，继续沿用将无法获得正常回复。为避免触发更多异常重试，系统已暂停转发此会话，请您开启新会话继续使用。',
+      api_error_refusal:
+        '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。',
+      unable_to_respond:
+        '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。',
+      upstream_400:
+        '温馨提示：当前会话因上游 400 请求异常{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查上下文或客户端参数后开启新会话再试。',
+      jev_session:
+        '温馨提示：当前会话已触发平台风控保护并被封锁{expires_suffix}。请您停止重试并开启新会话，按各分组的使用说明正常调用。',
+    }),
+  }),
+  Object.freeze({
+    id: 'concise',
+    label: '简洁规范（直白清晰）',
+    description: '短句直达触发原因与处置结果，无多余措辞，适合终端与开发者直接阅读。',
+    messages: Object.freeze({
+      third_party_client:
+        '请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。',
+      flagged_session: '请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
+      unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
+      jev_session: '请求已拒绝：此会话已被风控系统封锁{expires_suffix}，请停止重试并开启新会话。',
+    }),
+  }),
+  Object.freeze({
+    id: 'support',
+    label: '平台合规公告（企业工单风）',
+    description: '采用正式平台风控通知与管理员核查指引口吻，适合企业与商业订阅服务。',
+    messages: Object.freeze({
+      third_party_client:
+        '[风控通知] 系统监测到当前账号在仅限 Claude Code 分组存在非规范客户端接入或短时间高频自动重试行为，请求已被自动拦截。请立即停止异常转接并遵循分组接入规范；若持续触发，平台将按规则限制或停用账号，如有疑问请联系管理员。',
+      flagged_session:
+        '[风控通知] 当前会话已被上游服务方（Anthropic）标记为异常会话，平台已自动停止该会话的后续转发。请勿继续复用此会话，新建会话即可恢复正常调用。',
+      api_error_refusal:
+        '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
+      unable_to_respond:
+        '[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
+      upstream_400:
+        '[风控通知] 当前会话因上游返回 400 请求异常{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，排查请求参数或新建会话后再行调用。',
+      jev_session:
+        '[风控通知] 当前会话已命中平台安全风控策略并被限制访问{expires_suffix}。请按各分组使用说明规范调用；如存在误判，请保留请求 ID 联系管理员处理。',
+    }),
+  }),
+  Object.freeze({
+    id: 'bilingual',
+    label: '中英双语（国际商用）',
+    description: '中英文对照返回，兼顾中文运营提示与海外或英文客户端展示。',
+    messages: Object.freeze({
+      third_party_client:
+        '检测到仅限 Claude Code 分组存在非官方客户端调用或短时间大量自动重试，请求已被拒绝，请停止并按分组说明调用，继续异常将限制或停用账号。 / Unusual client behavior or excessive automatic retries detected on this Claude Code-only group. Request rejected; please stop retrying and follow group usage guidelines to avoid account restriction.',
+      flagged_session:
+        '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。 / This session has been flagged by Anthropic. Please stop using this session and start a new one.',
+      api_error_refusal:
+        '此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying.',
+      unable_to_respond:
+        '此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session.',
+      upstream_400:
+        '此会话因上游 400 错误{category_suffix}已临时封锁{expires_suffix}，请停止重试并开启新会话。 / This session is temporarily blocked{expires_suffix_en} due to an upstream HTTP 400 error. Please stop retrying and start a new session.',
+      jev_session:
+        '此会话已被风控系统封锁{expires_suffix}，请停止当前会话并规范调用。 / This session has been blocked by risk control{expires_suffix_en}. Please stop retrying and follow usage guidelines.',
+    }),
+  }),
+])
+
+// Panel previews receive complete copy; punishment placeholders stay inside the renderer.
+export const SESSION_BLOCK_COPY_PRESETS = Object.freeze(
+  SESSION_BLOCK_COPY_TEMPLATES.map((preset) =>
+    Object.freeze({
+      ...preset,
+      messages: Object.freeze({
+        ...preset.messages,
+        api_error_refusal: renderSessionBlockTemplate(preset.messages.api_error_refusal, {
+          punishment: { sessionBlocked: true },
+        }),
+      }),
+    }),
+  ),
+)
+
+const SESSION_BLOCK_COPY_PRESET_MAP = new Map(SESSION_BLOCK_COPY_TEMPLATES.map((preset) => [preset.id, preset]))
+
+export function normalizeSessionBlockCopyPreset(value) {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return SESSION_BLOCK_COPY_PRESET_MAP.has(id) ? id : null
+}
+
+export function isUpstreamSessionBlockReason(reason) {
+  return (
+    reason === 'upstream:usage_policy' ||
+    reason === 'upstream:flagged_session' ||
+    reason === 'upstream:api_error_refusal' ||
+    reason === 'upstream:unable_to_respond'
+  )
+}
+
 const DEFAULT_RISK_POLICY = Object.freeze({
   ban_steps: DEFAULT_BAN_STEPS,
   blocked_tools: [],
@@ -121,6 +277,8 @@ const DEFAULT_RISK_POLICY = Object.freeze({
   downgrade_model: '',
   route_margin: 0.15,
   model_margin: 0.05,
+  commercial_400_notice_enabled: false,
+  commercial_400_preset: DEFAULT_COMMERCIAL_400_PRESET,
 })
 
 export function isRefusalGuardEnabled(readSetting) {
@@ -275,6 +433,39 @@ export function isUpstreamRefusal(result = {}, extra = {}) {
   return codes.some(isContentPolicyErrorCode)
 }
 
+const API_ERROR_REFUSAL_RE =
+  /(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)/i
+const UNABLE_TO_RESPOND_RE = /\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b/i
+const API_REFUSAL_ERROR_CODES = new Set(['content_filter_refusal', 'content_filter', 'refusal'])
+
+function classifyUpstreamRefusalSubtype(result, lowerText) {
+  if (result?.finalState === 'content_filter') return 'upstream:api_error_refusal'
+  const stop = String(result?.stopReason || result?.body?.stop_reason || '').toLowerCase()
+  if (stop === 'refusal') return 'upstream:api_error_refusal'
+  const blocks = result?.body?.content
+  if (Array.isArray(blocks) && blocks.some((b) => b?.type === 'refusal' && String(b.refusal || b.text || '').trim())) {
+    return 'upstream:api_error_refusal'
+  }
+  const error = result?.body?.error
+  const codes = [
+    error?.code,
+    error?.upstream_code,
+    error?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.type,
+    result?.body?.code,
+    result?.code,
+    result?.error_code,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase())
+  if (codes.some((code) => API_REFUSAL_ERROR_CODES.has(code)) || API_ERROR_REFUSAL_RE.test(lowerText)) {
+    return 'upstream:api_error_refusal'
+  }
+  if (UNABLE_TO_RESPOND_RE.test(lowerText)) return 'upstream:unable_to_respond'
+  return 'upstream:usage_policy'
+}
+
 export function upstreamRiskReason(result, phrases = []) {
   const status = Number(result?.status)
   const httpStatus = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status)
@@ -312,7 +503,9 @@ export function upstreamRiskReason(result, phrases = []) {
   ) {
     return 'upstream:flagged_session'
   }
-  if (isUpstreamRefusal(result) || (failed && isUsagePolicyErrorMessage(text))) return 'upstream:usage_policy'
+  if (isUpstreamRefusal(result) || (failed && (isUsagePolicyErrorMessage(text) || API_ERROR_REFUSAL_RE.test(text)))) {
+    return classifyUpstreamRefusalSubtype(result, text)
+  }
   if (!isRejection) return ''
   return phrases.some((phrase) => text.includes(phrase.trim().toLowerCase())) ? 'upstream:configured_policy' : ''
 }
@@ -571,7 +764,127 @@ export function classifyUpstreamError(result, phrases = []) {
   return { bucket: 'other', reason: '', status }
 }
 
-function refusalBlockSuffix(match) {
+function renderSessionBlockTemplate(template, { u400Label = '', expiresAt = '', punishment = {} } = {}) {
+  const categorySuffix = u400Label ? `（${u400Label}）` : ''
+  const expiresSuffix = expiresAt ? `（至 ${expiresAt}）` : ''
+  const expiresSuffixEn = expiresAt ? ` until ${expiresAt}` : ''
+  const target = punishment.sessionBlocked
+    ? punishment.deviceBlocked
+      ? ['已封禁当前会话和设备', 'Both the session and device have been blocked']
+      : ['已封锁当前会话', 'The session has been blocked']
+    : punishment.deviceBlocked
+      ? ['已封禁当前设备', 'The device has been blocked']
+      : ['本次请求已拒绝', 'The request has been rejected']
+  return String(template || '')
+    .replaceAll('{category_suffix}', categorySuffix)
+    .replaceAll('{expires_suffix}', expiresSuffix)
+    .replaceAll('{expires_suffix_en}', expiresSuffixEn)
+    .replaceAll('{punishment}', target[0])
+    .replaceAll('{punishment_en}', target[1])
+}
+
+export function sessionBlockCopyScenario(reason = '') {
+  const ban = String(reason || '').trim()
+  if (ban === 'upstream:flagged_session') return 'flagged_session'
+  if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
+  if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
+  if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
+  if (isUpstream400Reason(ban)) {
+    return upstream400CategoryFromReason(ban) === 'third_party_client' ? 'third_party_client' : 'upstream_400'
+  }
+  return 'jev_session'
+}
+
+/**
+ * Resolve the client-facing copy for a blocked session (or commercial 400 notice).
+ *
+ * - Commercial 400 notice OFF (default): returns gentle per-reason text for upstream
+ *   triggers (flagged_session / api_error_refusal / unable_to_respond / upstream_400)
+ *   while preserving existing JEV permanent-session wording.
+ * - Commercial 400 notice ON: returns the selected preset's tailored copy for the
+ *   matching scenario.
+ */
+export function resolveSessionBlockCopy({
+  reason = '',
+  expiresAt = '',
+  policy = null,
+  punishment = { sessionBlocked: true },
+} = {}) {
+  const ban = String(reason || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+  const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
+  const u400Label = u400Category && u400Category !== 'unknown' ? upstream400CategoryLabel(u400Category) : ''
+  const scenario = sessionBlockCopyScenario(ban)
+  const commercialEnabled = policy?.risk_audit?.commercial_400_notice_enabled === true
+
+  if (commercialEnabled) {
+    const presetId =
+      normalizeSessionBlockCopyPreset(policy?.risk_audit?.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET
+    const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_TEMPLATES[0]
+    const template = preset.messages[scenario] || preset.messages.jev_session
+    return {
+      message: renderSessionBlockTemplate(template, { u400Label, expiresAt, punishment }),
+      scenario,
+      presetId: preset.id,
+      u400Category,
+    }
+  }
+
+  if (ban === 'upstream:flagged_session') {
+    return {
+      message: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:api_error_refusal') {
+    return {
+      message: renderSessionBlockTemplate('此会话触发违规拒答（API Error Refusal），{punishment}，请停止重试。', {
+        punishment,
+      }),
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:unable_to_respond') {
+    return {
+      message: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') {
+    return {
+      message: expiresAt
+        ? `此会话触发上游使用政策限制，已临时封锁至 ${expiresAt}，请开启新会话或稍后再试。`
+        : '此会话触发上游使用政策限制，已封锁当前会话，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (isUpstream400Reason(ban)) {
+    const message = expiresAt
+      ? u400Label
+        ? `此会话因上游 400 错误（${u400Label}）已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+        : `此会话因上游 400 错误已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+      : u400Label
+        ? `此会话因上游 400 错误（${u400Label}）已被封锁，请开启新会话。`
+        : '此会话因上游 400 错误已被封锁，请开启新会话。'
+    return { message, scenario, presetId: '', u400Category }
+  }
+  const message = expiresAt
+    ? `此会话已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+    : '此会话已封禁，请勿继续使用此会话。'
+  return { message, scenario, presetId: '', u400Category }
+}
+
+function refusalBlockSuffix(match, policy = null) {
   if (!match || typeof match !== 'object') return null
   if (match.kind === 'device') {
     const ban = String(match.row?.reason || '')
@@ -581,20 +894,27 @@ function refusalBlockSuffix(match) {
     const expiresAt = match.row?.expires_at
     const session = match.row?.subject_kind === 'session'
     if (session || expiresAt || (match.row?.identity_value && match.row.identity_value !== match.row.device_id)) {
+      if (session) {
+        const resolved = resolveSessionBlockCopy({ reason: ban, expiresAt, policy })
+        return {
+          message: resolved.message,
+          standalone: true,
+          details: {
+            reason: 'session',
+            ban_reason: ban,
+            session_block_scenario: resolved.scenario,
+            ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+            ...(resolved.u400Category ? { upstream_400_category: resolved.u400Category } : {}),
+            ...(expiresAt ? { expires_at: expiresAt } : {}),
+          },
+        }
+      }
       const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
-      const u400Label = u400Category && u400Category !== 'unknown' ? upstream400CategoryLabel(u400Category) : ''
-      const sessionMessage = expiresAt
-        ? isUpstream400Reason(ban)
-          ? u400Label
-            ? `此会话因上游 400 错误（${u400Label}）已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
-            : `此会话因上游 400 错误已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
-          : `此会话已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
-        : '此会话已封禁，请勿继续使用此会话。'
       return {
-        message: session ? sessionMessage : expiresAt ? `此设备已封禁至 ${expiresAt}。` : '此设备已永久封禁。',
+        message: expiresAt ? `此设备已封禁至 ${expiresAt}。` : '此设备已永久封禁。',
         standalone: true,
         details: {
-          reason: session ? 'session' : 'device',
+          reason: 'device',
           ban_reason: ban,
           ...(u400Category ? { upstream_400_category: u400Category } : {}),
           ...(expiresAt ? { expires_at: expiresAt } : {}),
@@ -607,17 +927,28 @@ function refusalBlockSuffix(match) {
     }
   }
   if (match.kind === 'session') {
-    const jevBlocked = String(match.row?.reason || '').startsWith('jev:')
-    if (jevBlocked) {
+    const ban = String(match.row?.reason || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
+    const jevBlocked = ban.startsWith('jev:')
+    if (jevBlocked && policy?.risk_audit?.commercial_400_notice_enabled !== true) {
       return {
         message: '此会话已封禁，请开启新会话。',
         standalone: true,
-        details: { reason: 'session', ban_reason: String(match.row.reason).slice(0, 80) },
+        details: { reason: 'session', ban_reason: ban },
       }
     }
+    const resolved = resolveSessionBlockCopy({ reason: ban || 'upstream_refusal', policy })
     return {
-      message: ' 这个会话此前被上游拒答，已永久停止转发；请开启新会话。',
-      details: { reason: 'session' },
+      message: resolved.message,
+      standalone: true,
+      details: {
+        reason: 'session',
+        ...(ban ? { ban_reason: ban } : {}),
+        session_block_scenario: resolved.scenario,
+        ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      },
     }
   }
   if (match.kind === 'similar') {
@@ -640,8 +971,8 @@ function refusalBlockSuffix(match) {
 }
 
 /** Original sentence stays; a match only appends why this call was blocked. */
-export function refusalGuardError(requestId, match) {
-  const extra = refusalBlockSuffix(match)
+export function refusalGuardError(requestId, match, policy = null) {
+  const extra = refusalBlockSuffix(match, policy)
   const blockedBy =
     match?.kind === 'device' && match?.row?.subject_kind === 'session' ? 'session' : match?.kind || 'exact'
   return makeRefusalGuardError({
@@ -858,6 +1189,15 @@ function validateRiskPolicy(policy) {
     policy.model_margin > policy.route_margin
   )
     problems.push('降级分差须在 0～1，模型分差不能大于分组分差')
+  if (policy.commercial_400_notice_enabled !== undefined && typeof policy.commercial_400_notice_enabled !== 'boolean') {
+    problems.push('commercial_400_notice_enabled 必须是布尔')
+  }
+  if (
+    policy.commercial_400_preset !== undefined &&
+    normalizeSessionBlockCopyPreset(policy.commercial_400_preset) == null
+  ) {
+    problems.push('commercial_400_preset 必须是内置文案预设之一')
+  }
   return problems
 }
 
@@ -896,7 +1236,14 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (Object.hasOwn(body, 'similarity')) {
     settings.set(REFUSAL_SIMILARITY_VALUE_SETTING, normalizeRefusalSimilarity(body.similarity))
   }
-  if (risk) settings.set(RISK_AUDIT_SETTING, risk)
+  if (risk) {
+    settings.set(RISK_AUDIT_SETTING, {
+      ...risk,
+      commercial_400_notice_enabled: risk.commercial_400_notice_enabled === true,
+      commercial_400_preset:
+        normalizeSessionBlockCopyPreset(risk.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET,
+    })
+  }
   return { ok: true }
 }
 
