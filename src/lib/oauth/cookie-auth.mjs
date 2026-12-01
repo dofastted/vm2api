@@ -4,8 +4,6 @@
  * macOS path is unchanged; auth.js is loaded only by fetch test seams.
  */
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import path from 'node:path'
 import { resolvePackagedBin } from '../vm/vm-file.mjs'
 import {
   CAI_AUTHORIZE_URL,
@@ -33,21 +31,60 @@ function serviceFailure(code, message) {
   return error
 }
 
+const MAX_NATIVE_OAUTH_OUTPUT_BYTES = 1024 * 1024
+
 function runNativeOAuthAuthService(payload) {
   const bin = findOAuthAuthBin()
   if (!bin) return Promise.reject(serviceFailure('oauth_auth_bin_missing', 'kin-oauth-auth not found'))
+  const reqTimeout = Number(payload?.timeout_ms)
+  const timeoutMs =
+    Number.isFinite(reqTimeout) && reqTimeout > 0
+      ? Math.max(reqTimeout * 9, 120_000)
+      : Math.max(OAUTH_REQUEST_TIMEOUT_MS * 9, 120_000)
   return new Promise((resolve, reject) => {
     const child = spawn(bin, [], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
+    let outputExceeded = false
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* child already exited */
+      }
+      finish(serviceFailure('oauth_auth_timeout', 'Native OAuth helper timed out'))
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdin.on('error', () => {})
     child.stdout.on('data', (chunk) => {
+      if (stdout.length + chunk.length > MAX_NATIVE_OAUTH_OUTPUT_BYTES) {
+        outputExceeded = true
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* child already exited */
+        }
+        finish(serviceFailure('oauth_auth_output_invalid', 'Native OAuth helper exceeded its output limit'))
+        return
+      }
       stdout += chunk.toString('utf8')
     })
     child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8')
+      if (stderr.length < MAX_NATIVE_OAUTH_OUTPUT_BYTES) {
+        stderr += chunk.toString('utf8').slice(0, MAX_NATIVE_OAUTH_OUTPUT_BYTES - stderr.length)
+      }
     })
-    child.on('error', (error) => reject(serviceFailure('oauth_auth_spawn_failed', error.message)))
+    child.on('error', (error) => finish(serviceFailure('oauth_auth_spawn_failed', error.message)))
     child.on('close', (code) => {
+      if (outputExceeded) return
       const lines = stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -55,18 +92,20 @@ function runNativeOAuthAuthService(payload) {
       let result = null
       try {
         result = lines.length ? JSON.parse(lines[lines.length - 1]) : null
-      } catch {}
+      } catch {
+        /* handled by null check below */
+      }
       if (!result || typeof result !== 'object') {
-        reject(serviceFailure('oauth_auth_output_invalid', stderr.trim().slice(0, 300) || `service exited ${code}`))
+        finish(serviceFailure('oauth_auth_output_invalid', stderr.trim().slice(0, 300) || `service exited ${code}`))
         return
       }
       if (result.ok !== true) {
-        reject(
+        finish(
           serviceFailure(result.error?.code || 'oauth_auth_failed', result.error?.message || 'OAuth service failed'),
         )
         return
       }
-      resolve(result.credential)
+      finish(null, result.credential)
     })
     child.stdin.end(JSON.stringify(payload) + '\n')
   })
