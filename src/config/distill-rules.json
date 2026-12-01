@@ -3,8 +3,8 @@
   "skip_official": true,
   "skip_zero": true,
   "error": {
-    "status": 403,
-    "type": "permission_error",
+    "status": 400,
+    "type": "policy_blocked",
     "code": "distill_blocked",
     "message": "不允许蒸馏"
   },

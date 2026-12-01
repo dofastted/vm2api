@@ -102,7 +102,16 @@ var (
 	reCloneKeliAgentSys  = regexp.MustCompile(`(?i)你是\s*Keli Agent\b|\bYou are Keli Agent\b`)
 	reCloneToonflowSys   = regexp.MustCompile(`(?i)你是\s*Toonflow\b|\bYou are Toonflow\b`)
 	reOfficialChildTitle = regexp.MustCompile(`^You write short session titles\b`)
-	reLeadingSysReminder = regexp.MustCompile(`(?is)^(?:\s*<system-reminder>[\s\S]*?</system-reminder>\s*)+`)
+	metaWrapperTags      = [2][2]string{
+		{"<system-reminder>", "</system-reminder>"},
+		{"<local-command-caveat>", "</local-command-caveat>"},
+	}
+	metaWrapperTagTokens = [4]string{
+		"<system-reminder>",
+		"</system-reminder>",
+		"<local-command-caveat>",
+		"</local-command-caveat>",
+	}
 )
 
 // officialClaudeCodeToolNames is the strict case-sensitive PascalCase built-in allowlist
@@ -464,6 +473,7 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 		normBlocks = append(normBlocks, stripZeroWidth(t))
 	}
 	normSys := strings.Join(normBlocks, "\n")
+	lowSys := strings.ToLower(normSys)
 	toolNames := toolNamesFromMap(raw)
 
 	// 1. oh-my-pi (omp) — checked first so OMP spoofs report ClientClass="oh_my_pi".
@@ -472,9 +482,9 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 		reCloneOmpTrusted.MatchString(normSys) ||
 		reCloneRFC2119.MatchString(normSys) ||
 		(reCloneOmpRole.MatchString(normSys) && reCloneOmpProject.MatchString(normSys)) ||
-		(strings.Contains(strings.ToLower(normSys), "<system-conventions>") &&
-			(strings.Contains(strings.ToLower(normSys), "oh my pi") || strings.Contains(strings.ToLower(normSys), "<workstation>"))) ||
-		(strings.Contains(strings.ToLower(normSys), "<project-context>") && strings.Contains(strings.ToLower(normSys), "<workstation>")) {
+		(strings.Contains(lowSys, "<system-conventions>") &&
+			(strings.Contains(lowSys, "oh my pi") || strings.Contains(lowSys, "<workstation>"))) ||
+		(strings.Contains(lowSys, "<project-context>") && strings.Contains(lowSys, "<workstation>")) {
 		return "oh_my_pi"
 	}
 
@@ -558,6 +568,94 @@ func DetectCloneHarness(headers map[string]string, raw map[string]any, sysTexts 
 	return ""
 }
 
+func trimLeftASCII(text string) string {
+	return strings.TrimLeft(text, " \t\r\n")
+}
+
+func trimASCII(text string) string {
+	return strings.Trim(text, " \t\r\n")
+}
+
+// asciiLower lowercases A-Z only: strings.ToLower is Unicode-aware and disagrees with JavaScript (e.g. U+0130).
+func asciiLower(text string) string {
+	b := []byte(text)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func containsAnyMetaWrapperTag(text string) bool {
+	lower := asciiLower(text)
+	for _, token := range metaWrapperTagTokens {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// consumeLeadingMetaWrappers mirrors consumeLeadingMetaWrappers in official-cc-verifier.mjs:
+// exact canonical lowercase tags, ASCII-only whitespace ([ \t\r\n]), at most one
+// <local-command-caveat>, and fail-closed on an unclosed wrapper or a caveat that contains another wrapper tag.
+// A <system-reminder> keeps first-close semantics because it legitimately quotes tag literals.
+func consumeLeadingMetaWrappers(text string) (stripped string, count int, valid bool) {
+	rest := text
+	caveatCount := 0
+	for {
+		trimmed := trimLeftASCII(rest)
+		var openTag, closeTag string
+		for _, pair := range metaWrapperTags {
+			if strings.HasPrefix(trimmed, pair[0]) {
+				openTag, closeTag = pair[0], pair[1]
+				break
+			}
+		}
+		if openTag == "" {
+			if count > 0 {
+				return trimmed, count, true
+			}
+			return text, 0, true
+		}
+		if openTag == "<local-command-caveat>" && caveatCount >= 1 {
+			return text, 0, false
+		}
+		relClose := strings.Index(trimmed[len(openTag):], closeTag)
+		if relClose < 0 {
+			return text, 0, false
+		}
+		inner := trimmed[len(openTag) : len(openTag)+relClose]
+		// Only the local-command-caveat block has fixed prose; a <system-reminder> may quote tag literals.
+		if openTag == "<local-command-caveat>" && containsAnyMetaWrapperTag(inner) {
+			return text, 0, false
+		}
+		rest = trimmed[len(openTag)+relClose+len(closeTag):]
+		count++
+		if openTag == "<local-command-caveat>" {
+			caveatCount++
+		}
+	}
+}
+
+func isMetaWrapperOnly(text string) bool {
+	t := trimASCII(text)
+	if t == "" {
+		return false
+	}
+	stripped, count, valid := consumeLeadingMetaWrappers(t)
+	return valid && count > 0 && stripped == ""
+}
+
+func stripLeadingMetaWrappers(text string) string {
+	stripped, count, valid := consumeLeadingMetaWrappers(text)
+	if !valid || count == 0 {
+		return text
+	}
+	return stripped
+}
+
 func firstUserCandidateTexts(raw map[string]any) []string {
 	msgs, ok := raw["messages"].([]any)
 	if !ok || len(msgs) == 0 {
@@ -574,7 +672,7 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			candidates = append(candidates, val)
 		}
 		addOne(s)
-		if stripped := strings.TrimLeft(reLeadingSysReminder.ReplaceAllString(s, ""), " \t\r\n"); stripped != s && stripped != "" {
+		if stripped := stripLeadingMetaWrappers(s); stripped != "" && stripped != s {
 			addOne(stripped)
 		}
 	}
@@ -590,10 +688,12 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			if !sawFirstUser {
 				sawFirstUser = true
 				addCand(c)
-			}
-			if !sawNonMeta && !strings.HasPrefix(strings.TrimSpace(c), "<system-reminder>") {
-				sawNonMeta = true
+				if c != "" && !isMetaWrapperOnly(c) {
+					sawNonMeta = true
+				}
+			} else if c != "" && !isMetaWrapperOnly(c) {
 				addCand(c)
+				sawNonMeta = true
 			}
 		case []any:
 			var firstText string
@@ -601,29 +701,30 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 			var firstNonMeta string
 			hasNonMeta := false
 			for _, blk := range c {
+				var txt string
+				var hasTxt bool
 				switch b := blk.(type) {
 				case string:
-					if !hasFirst {
-						hasFirst = true
-						firstText = b
-					}
-					if !hasNonMeta && !strings.HasPrefix(strings.TrimSpace(b), "<system-reminder>") {
-						hasNonMeta = true
-						firstNonMeta = b
-					}
+					txt, hasTxt = b, true
 				case map[string]any:
 					if b["type"] == "text" {
-						if txt, ok := b["text"].(string); ok {
-							if !hasFirst {
-								hasFirst = true
-								firstText = txt
-							}
-							if !hasNonMeta && !strings.HasPrefix(strings.TrimSpace(txt), "<system-reminder>") {
-								hasNonMeta = true
-								firstNonMeta = txt
-							}
-						}
+						txt, hasTxt = b["text"].(string)
 					}
+				}
+				if !hasTxt {
+					continue
+				}
+				if !hasFirst {
+					hasFirst = true
+					firstText = txt
+				}
+				if txt == "" || isMetaWrapperOnly(txt) {
+					continue
+				}
+				if !hasNonMeta {
+					hasNonMeta = true
+					firstNonMeta = txt
+					break
 				}
 			}
 			if !sawFirstUser {
@@ -633,10 +734,15 @@ func firstUserCandidateTexts(raw map[string]any) []string {
 				} else {
 					addCand("")
 				}
-			}
-			if !sawNonMeta && hasNonMeta {
+				if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
+					sawNonMeta = true
+				} else if hasNonMeta {
+					addCand(firstNonMeta)
+					sawNonMeta = true
+				}
+			} else if hasFirst && firstText != "" && !isMetaWrapperOnly(firstText) {
+				addCand(firstText)
 				sawNonMeta = true
-				addCand(firstNonMeta)
 			}
 		}
 		if sawFirstUser && sawNonMeta {

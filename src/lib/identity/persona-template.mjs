@@ -27,6 +27,105 @@ export const DEFAULT_OVERLAY_PRESET = 'off'
 /** Canonical Claude Code CLI identity string used across official / official_full / zero. */
 export const CLI_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 
+/** Default zero-injection billing header field key & value format (SSOT; overridable via routing.compatibility). */
+export const DEFAULT_ZERO_BILLING_KEY = 'prompt'
+export const DEFAULT_ZERO_BILLING_FORMAT = 'angle'
+export const ZERO_BILLING_FORMATS = Object.freeze(['angle', 'bare'])
+const ZERO_BILLING_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/
+const RESERVED_BILLING_KEYS = Object.freeze(
+  new Set([
+    'cc_version',
+    'cc_entrypoint',
+    'cch',
+    'cc_prompt_id',
+    'cc_turn_origin',
+    'cc_prompt_index',
+    'cc_turn_index',
+    'cc_is_subagent',
+    'cc_prev_req',
+    'cc_prev_msg',
+    'cc_prev_prompt_index',
+    'cc_prev_turn_index',
+    'cc_dispatch_entrypoint',
+    'cc_workload',
+  ]),
+)
+
+export function sanitizeZeroBillingKey(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!ZERO_BILLING_KEY_RE.test(trimmed)) return null
+  if (RESERVED_BILLING_KEYS.has(trimmed.toLowerCase())) return null
+  return trimmed
+}
+
+export function normalizeZeroBillingFormat(raw) {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'angle' || normalized === 'bare') return normalized
+  return null
+}
+
+export function sanitizeZeroBillingValue(raw) {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(/[\x00-\x1f\x7f;]+/g, '').trim()
+  if (!cleaned) return null
+  const unwrapped =
+    cleaned.length >= 2 && cleaned.startsWith('<') && cleaned.endsWith('>') ? cleaned.slice(1, -1).trim() : cleaned
+  if (!unwrapped || unwrapped.length > 512) return null
+  return unwrapped
+}
+
+export function formatZeroBillingField(
+  value = CLI_IDENTITY,
+  { key = DEFAULT_ZERO_BILLING_KEY, format = DEFAULT_ZERO_BILLING_FORMAT } = {},
+) {
+  const safeKey = sanitizeZeroBillingKey(key) || DEFAULT_ZERO_BILLING_KEY
+  const safeFormat = normalizeZeroBillingFormat(format) || DEFAULT_ZERO_BILLING_FORMAT
+  const safeValue = sanitizeZeroBillingValue(value) || CLI_IDENTITY
+  return safeFormat === 'bare' ? `${safeKey}=${safeValue}` : `${safeKey}=<${safeValue}>`
+}
+
+function parseZeroBillingFromTemplate(blocks) {
+  if (!Array.isArray(blocks)) return null
+  for (const block of blocks) {
+    const text = typeof block?.text === 'string' ? block.text : ''
+    if (!text || (block?.id !== 'billing' && !/\{\{\s*billing(_semi)?\s*\}\}/i.test(text))) continue
+    const afterMacro = text.replace(/\{\{\s*billing(?:_semi)?\s*\}\}/gi, '').trim()
+    const match = afterMacro.match(/\b([A-Za-z0-9_-]{1,64})=(?:<([^>\r\n;]+)>|([^;\r\n]+))/)
+    if (!match) continue
+    const key = sanitizeZeroBillingKey(match[1])
+    if (!key) continue
+    const isAngle = match[2] != null
+    const rawVal = (match[2] ?? match[3] ?? '').trim()
+    const value = /^\{\{\s*(?:identity_cli|identity)\s*\}\}$/i.test(rawVal)
+      ? CLI_IDENTITY
+      : /\{\{/.test(rawVal)
+        ? null
+        : sanitizeZeroBillingValue(rawVal)
+    return {
+      key,
+      format: isAngle ? 'angle' : 'bare',
+      value,
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve zero-injection billing header field config from panel `routing.compatibility`.
+ * Precedence: explicit `zero_billing_*` keys > `persona_templates.zero` billing block > built-in defaults.
+ */
+export function resolveZeroBillingConfig(compat = {}) {
+  const src = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat : {}
+  const fromTpl = parseZeroBillingFromTemplate(src.persona_templates?.zero)
+  return {
+    key: sanitizeZeroBillingKey(src.zero_billing_key) || fromTpl?.key || DEFAULT_ZERO_BILLING_KEY,
+    format: normalizeZeroBillingFormat(src.zero_billing_format) || fromTpl?.format || DEFAULT_ZERO_BILLING_FORMAT,
+    value: sanitizeZeroBillingValue(src.zero_billing_value) || fromTpl?.value || CLI_IDENTITY,
+  }
+}
+
 /** Exact-trimmed official identity sentences stripped/deduplicated in Mode 3 (zero) and Mode 1/2. */
 export const OFFICIAL_IDENTITY_SET = Object.freeze(
   new Set([
@@ -73,7 +172,7 @@ export const PERSONA_TEMPLATE_VARS = Object.freeze([
   Object.freeze(['billing_semi', '同 billing，但保证以分号结尾，供同一行继续拼接']),
   Object.freeze(['identity', "官方身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
   Object.freeze(['identity_cli', "交互 CLI 身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
-  Object.freeze(['identity_compact', '0注入短身份句 You are Anthropic Claude Agent SDK.']),
+  Object.freeze(['identity_compact', '历史短身份句（可选）You are Anthropic Claude Agent SDK.']),
   Object.freeze(['reporting', '官方 # Reporting outcomes 整段。cli-node 只在计费和身份都在时把它切成独立段']),
   Object.freeze([
     'dynamic_boundary',
@@ -292,9 +391,9 @@ export const DEFAULT_PERSONA_TEMPLATES = Object.freeze({
   zero: Object.freeze([
     Object.freeze({
       id: 'billing',
-      note: '0注入计费头，官方身份句放在 prompt_version；调用方 system 另按原块保留',
+      note: '0注入计费头，官方身份句放在 prompt；调用方 system 另按原块保留',
       type: 'text',
-      text: '{{billing_semi}} prompt_version=<{{identity_cli}}>',
+      text: `{{billing_semi}} ${DEFAULT_ZERO_BILLING_KEY}=<{{identity_cli}}>`,
     }),
   ]),
   custom: Object.freeze([]),
@@ -334,23 +433,43 @@ export const DEFAULT_OVERLAY_TEMPLATES = Object.freeze({
   custom: Object.freeze([]),
 })
 
-export function normalizePersonaPreset(value) {
+/**
+ * Parse a persona preset string onto the canonical 4-preset vocabulary.
+ * Supports global/unified (`allowCustom: true`) and slot-level (`allowCustom: false`) semantics.
+ */
+export function parsePersonaPreset(value, { fallback = DEFAULT_PERSONA_PRESET, allowCustom = true } = {}) {
   const raw = String(value ?? '')
     .trim()
     .toLowerCase()
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') return fallback
+  if (
+    raw === 'official_full' ||
+    raw === 'full' ||
+    raw === 'agent_official' ||
+    raw === OFFICIAL_303_PRESET ||
+    raw === '303' ||
+    raw === 'official-303'
+  ) {
+    return 'official_full'
+  }
   if (
     raw === 'official' ||
     raw === 'official_prompt' ||
     raw === 'prompt' ||
     raw === 'agent_prompt' ||
     raw === 'cc_prompt'
-  )
+  ) {
     return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return DEFAULT_PERSONA_PRESET
+  }
+  if (raw === 'zero' || raw === 'zero_inject' || raw === '0' || raw === '0inject' || raw === '0-inject') {
+    return 'zero'
+  }
+  if (allowCustom && (raw === 'custom' || raw === 'diy' || raw === 'manual')) return 'custom'
+  return fallback
+}
+
+export function normalizePersonaPreset(value) {
+  return parsePersonaPreset(value, { fallback: DEFAULT_PERSONA_PRESET, allowCustom: true })
 }
 
 /**
@@ -388,7 +507,10 @@ export function normalizeOverlayPreset(value) {
   return DEFAULT_OVERLAY_PRESET
 }
 
-/** Legacy persona_inject → persona_preset. rewrite / overwrite / append / none land on custom. */
+/**
+ * Legacy persona_inject → persona_preset. rewrite / overwrite / append / none land on custom.
+ * Note: legacy `persona_inject='0'` means boolean-off (`none` -> `'custom'`), unlike preset `'0'` -> `'zero'`.
+ */
 export function personaPresetFromLegacyMode(mode) {
   const raw = String(mode ?? '')
     .trim()

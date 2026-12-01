@@ -12,20 +12,6 @@ export function keywordFromBlockMessage(message) {
   return (parts[parts.length - 1] || rest).slice(0, 40)
 }
 
-/** Group block rows by the word that fired, highest count first. */
-export function collapseBlockKeywords(rows) {
-  const counts = new Map()
-  for (const row of rows || []) {
-    const keyword = keywordFromBlockMessage(row?.message)
-    if (!keyword) continue
-    counts.set(keyword, (counts.get(keyword) || 0) + Number(row.count || 0))
-  }
-  return [...counts.entries()]
-    .map(([keyword, count]) => ({ keyword, count }))
-    .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword))
-    .slice(0, 20)
-}
-
 const BLOCK_LABEL = {
   'hard-regex': '硬正则',
   jev: 'Jev 模型',
@@ -35,6 +21,8 @@ const BLOCK_LABEL = {
 
 const PASS_LABEL = {
   jev: 'Jev 模型放行',
+  'jev-downgrade': 'Jev 降级放行',
+  trusted: '受信任分组豁免',
   regex: '正则未命中',
   'fail-open': '模型故障放行',
   classifier: '内置分类器豁免',

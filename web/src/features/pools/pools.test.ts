@@ -13,6 +13,7 @@ import {
   buildPoolPayload,
   createDefaultPoolDraft,
   defaultSystemPromptModeForProvider,
+  formatExcludedReason,
   formatExplainSummary,
   formatTtlLabel,
   isPromptLockedProvider,
@@ -213,8 +214,26 @@ describe('v4 locked defaults & provider prompt lock', () => {
       )
     )
     expect(anthropicOverrideHtml).toContain('官方提示词')
-    expect(anthropicOverrideHtml).toContain('0 注入')
+    expect(anthropicOverrideHtml).toContain('0注入')
     expect(anthropicOverrideHtml).toContain('客户端自带 system 合并策略')
+    expect(anthropicOverrideHtml).not.toContain('prompt_version')
+
+    const anthropicZeroHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolPromptTab, {
+          pool: makePool({
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'zero_inject',
+          }),
+        })
+      )
+    )
+    expect(anthropicZeroHtml).toContain('data-testid="zero-inject-notice"')
+    expect(anthropicZeroHtml).toContain('Setup Token / Cookie 换票')
+    expect(anthropicZeroHtml).toContain('封号率极高')
+    expect(anthropicZeroHtml).not.toContain('prompt_version')
 
     const anthropicAppendHtml = renderToStaticMarkup(
       createElement(
@@ -427,12 +446,11 @@ describe('cross-pool member conflict & D1 risk rules', () => {
 })
 
 describe('Explain result formatting', () => {
-  it('formats hit pool, JEV downgrade, SessionGate state, affinity why, order and excluded codes', () => {
+  it('formats hit pool, JEV profile, SessionGate state, affinity why, order and excluded codes', () => {
     const resp: SchedulerExplainResponse = {
       resolved_pool_id: 'pool_official',
       resolved_pool_name: '官方提示词池',
       jev_profile: 'enforce',
-      jev_decision: { action: 'allow' },
       session_gate: { held: true, queue_depth: 2, queue_max: 16 },
       selected_node: {
         node_key: 'claude_vm:vm-02',
@@ -466,12 +484,25 @@ describe('Explain result formatting', () => {
     expect(summary.selectedNodeLabel).toContain('临时替补')
     expect(summary.affinityLabel).toContain('满了就换')
     expect(summary.gateLabel).toContain('FIFO 排队 2/16')
-    expect(summary.jevLabel).toContain('放行')
+    expect(summary.jevLabel).toBe('强制审查拦截')
+    expect(summary.jevTone).toBe('neutral')
     expect(summary.promptLabel).toBe('官方提示词')
     expect(summary.orderCount).toBe(1)
     expect(summary.excludedCount).toBe(2)
     expect(summary.excludedItems[0].reasonLabel).toBe('冷却中')
     expect(summary.excludedItems[1].reasonLabel).toContain('95%')
+    expect(formatExcludedReason('new_session_blocked')).toContain(
+      '暂停接新会话'
+    )
+    expect(formatExcludedReason('new_sessions_blocked')).toContain(
+      '暂停接新会话'
+    )
+    expect(formatExcludedReason('daily_session_limit')).toBe('今日新会话上限')
+
+    const customSummary = formatExplainSummary({
+      prompt_policy: { mode: 'custom', applies: true },
+    })
+    expect(customSummary.promptLabel).toBe('自定义模板（全局）')
   })
 })
 

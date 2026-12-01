@@ -101,6 +101,113 @@ const DEFAULT_MAX_SCOPES = 4096
 const DEFAULT_MAX_SCOPE_BYTES = 32 * MB
 const DEFAULT_MAX_SCOPE_RECORDS = 8192
 const REFUSAL_LOG_INTERVAL_MS = 10 * 60_000
+const MAX_EPOCH_ENTRIES = 16_384
+
+const activeReplayBooks = new Set()
+const vmSlotEpochs = new Map()
+const clientSessionEpochs = new Map()
+let globalSlotEpoch = 0
+
+function bumpBoundedEpochMap(map, rawKey) {
+  const key = String(rawKey ?? '').trim()
+  if (!key) return 0
+  const next = (map.get(key) || 0) + 1
+  map.delete(key)
+  map.set(key, next)
+  while (map.size > MAX_EPOCH_ENTRIES) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+  return next
+}
+
+function setBoundedEpochMap(map, rawKey, value) {
+  const key = String(rawKey ?? '').trim()
+  if (!key) return 0
+  const next = Math.max(map.get(key) || 0, value)
+  map.delete(key)
+  map.set(key, next)
+  while (map.size > MAX_EPOCH_ENTRIES) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+  return next
+}
+
+export function getSlotSessionEpoch({ vmId = '', sessionId = '', persistedVmEpoch = 0 } = {}) {
+  const persisted = Number.isInteger(persistedVmEpoch) && persistedVmEpoch > 0 ? persistedVmEpoch : 0
+  const vmPart = vmId ? vmSlotEpochs.get(String(vmId).trim()) || 0 : 0
+  const sessPart = sessionId ? clientSessionEpochs.get(String(sessionId).trim()) || 0 : 0
+  return globalSlotEpoch + Math.max(persisted, vmPart) + sessPart
+}
+
+/**
+ * Invalidate cached `issuedTools` replay scopes and advance deterministic
+ * `slotEpoch` counters when a slot swaps accounts, recreates, or drops sticky bindings.
+ * When `vmEpoch` is provided (persisted on `vm.json`), syncs the in-memory VM epoch
+ * idempotently so restarts never roll back account-switch isolation epochs.
+ */
+export function resetSlotSessionState({
+  vmId = null,
+  accountId = null,
+  sessionId = null,
+  vmEpoch = null,
+  all = false,
+} = {}) {
+  if (all) {
+    globalSlotEpoch += 1
+  } else {
+    if (vmId) {
+      if (Number.isInteger(vmEpoch) && vmEpoch > 0) {
+        setBoundedEpochMap(vmSlotEpochs, vmId, vmEpoch)
+      } else {
+        bumpBoundedEpochMap(vmSlotEpochs, vmId)
+      }
+    }
+    if (sessionId) bumpBoundedEpochMap(clientSessionEpochs, sessionId)
+  }
+
+  let clearedScopes = 0
+  for (const ref of activeReplayBooks) {
+    const book = ref.deref?.()
+    if (!book) {
+      activeReplayBooks.delete(ref)
+      continue
+    }
+    clearedScopes += book.clearScopes((scopeKey) => {
+      if (all) return true
+      let parsed = null
+      try {
+        parsed = JSON.parse(scopeKey)
+      } catch {
+        parsed = null
+      }
+      if (Array.isArray(parsed)) {
+        // Scope format: [tenantPrincipal, publicSession, model, slotTarget?, slotEpoch?]
+        const scopeSession = String(parsed[1] ?? '')
+        const scopeTarget = String(parsed[3] ?? '')
+        if (sessionId && scopeSession === String(sessionId).trim()) return true
+        if (accountId && scopeTarget === String(accountId).trim()) return true
+        if (vmId && scopeTarget === String(vmId).trim()) return true
+        return false
+      }
+      if (sessionId && scopeKey.includes(String(sessionId).trim())) return true
+      if (accountId && scopeKey.includes(String(accountId).trim())) return true
+      if (vmId && scopeKey.includes(String(vmId).trim())) return true
+      return false
+    })
+  }
+  return {
+    clearedScopes,
+    epoch: getSlotSessionEpoch({
+      vmId: vmId || '',
+      sessionId: sessionId || '',
+      persistedVmEpoch: Number.isInteger(vmEpoch) && vmEpoch > 0 ? vmEpoch : 0,
+    }),
+  }
+}
 
 function envNumber(name, fallback, scale = 1) {
   const n = Number(process.env[name])
@@ -269,5 +376,38 @@ export function createIssuedToolReplay({
     }
     return out ? { ...body, messages: out } : body
   }
-  return { remember, restore, stats }
+  function clearScopes(predicate = () => true) {
+    let removed = 0
+    for (const [scope, entry] of scopes) {
+      let match = false
+      try {
+        match = Boolean(predicate(scope))
+      } catch {
+        match = false
+      }
+      if (!match) continue
+      retained = Math.max(0, retained - entry.bytes)
+      scopes.delete(scope)
+      removed += 1
+    }
+    return removed
+  }
+  function clearByFilter({ sessionId = null, allowAll = false } = {}) {
+    if (allowAll) return clearScopes(() => true)
+    const sid = String(sessionId || '').trim()
+    if (!sid) return 0
+    return clearScopes((scope) => {
+      try {
+        const parsed = JSON.parse(scope)
+        return Array.isArray(parsed) && parsed[1] === sid
+      } catch {
+        return scope.includes(sid)
+      }
+    })
+  }
+  const api = { remember, restore, clearScopes, clearByFilter, stats }
+  if (typeof WeakRef === 'function') {
+    activeReplayBooks.add(new WeakRef(api))
+  }
+  return api
 }

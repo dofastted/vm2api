@@ -4,7 +4,7 @@ export type SlotPersonaPreset =
 const SLOT_LABELS: Record<SlotPersonaPreset, string> = {
   inherit: '跟随全局',
   official: '官方提示词',
-  official_full: '官方完整提示词',
+  official_full: '完整官方提示词',
   zero: '0注入',
 }
 
@@ -48,6 +48,7 @@ export function normalizeSlotPersonaPreset(
   if (
     raw === 'zero' ||
     raw === 'zero_inject' ||
+    raw === '0' ||
     raw === '0inject' ||
     raw === '0-inject'
   ) {

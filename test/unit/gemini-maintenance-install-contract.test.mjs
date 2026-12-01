@@ -148,3 +148,51 @@ subprocess.run = record_execution
     if (!trusted) assert.match(result.stderr, /Gemini agy version unknown:/)
   })
 }
+
+test('gemini-host.py and gemini-maintenance.py enforce min_agy_version 1.5.20, pass through /status capabilities, and serialize validation_url in send_json_error', () => {
+  const pyCheck = `
+import importlib.util, io, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / 'scripts'))
+
+def load_mod(name, rel):
+    spec = importlib.util.spec_from_file_location(name, root / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+host_mod = load_mod('gemini_host_contract', 'scripts/gemini-host.py')
+assert host_mod.MIN_AGY_VERSION == '1.5.20', host_mod.MIN_AGY_VERSION
+assert host_mod.agy_version_meets_min('1.5.20') is True
+assert host_mod.agy_version_meets_min('1.5.21') is True
+assert host_mod.agy_version_meets_min('1.5.9') is False
+
+# ControlHandler.send_json_error accepts validation_url without TypeError and emits it in JSON
+captured = {}
+class DummyHandler(host_mod.ControlHandler):
+    def __init__(self):
+        self._headers_sent = False
+        self.wfile = io.BytesIO()
+    def send_response(self, status):
+        captured['status'] = status
+    def send_header(self, k, v):
+        captured.setdefault('headers', {})[k] = v
+    def end_headers(self):
+        pass
+
+h = DummyHandler()
+h.send_json_error(403, 'gemini_account_ineligible', 'ToS disabled', upstream_reason='TOS_VIOLATION', validation_url='https://forms.gle/test123')
+body = json.loads(h.wfile.getvalue().decode('utf-8'))
+assert captured['status'] == 403
+assert body['validation_url'] == 'https://forms.gle/test123', body
+
+maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
+assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
+assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+print('PY_CONTRACT_OK')
+`
+  const res = spawnSync('python3', ['-c', pyCheck, root], { encoding: 'utf8', timeout: 15_000 })
+  assert.equal(res.status, 0, res.stderr || res.stdout)
+  assert.match(res.stdout, /PY_CONTRACT_OK/)
+})

@@ -162,6 +162,67 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
     }
   })
 
+  it('poisons transaction scope after in-tx timeout and blocks writes/COMMIT until ROLLBACK', async () => {
+    const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
+      if (!globalThis.__events) globalThis.__events = []
+      globalThis.__events.push({ op: msg.op, sql: msg.sql || '', destroyClient: Boolean(msg.destroyClient) })
+      if (msg.op === 'begin') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
+        return
+      }
+      if (msg.sql === 'SLOW_IN_TX') {
+        await new Promise((r) => setTimeout(r, 150))
+        reply(msg.sab, { id: msg.id, ok: true, result: { stale: true } })
+        return
+      }
+      if (msg.op === 'rollback') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      if (msg.op === 'run') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { changes: 1, lastInsertRowid: 0 } })
+        return
+      }
+      reply(msg.sab, { id: msg.id, ok: true, result: { events: [...globalThis.__events] } })
+    }`)
+    const db = new PgSyncDb({ worker, port, ownsWorker: true, rpcTimeoutMs: 70 })
+    try {
+      // 1. Inside db.transaction(), catching a timeout and continuing to write or COMMIT must fail the tx
+      let secondInsertErr = null
+      assert.throws(
+        () =>
+          db.transaction(() => {
+            db.prepare('INSERT_A').run()
+            try {
+              db.prepare('SLOW_IN_TX').get()
+            } catch {}
+            try {
+              db.prepare('INSERT_B').run()
+            } catch (err) {
+              secondInsertErr = err
+            }
+            // Even if INSERT_B error is also swallowed, outer COMMIT must reject the poisoned tx.
+          })(),
+        (err) => err?.code === 'PG_SYNC_TX_ABORTED',
+      )
+      assert.equal(secondInsertErr?.code, 'PG_SYNC_TX_ABORTED', 'write after in-tx timeout must fail locally')
+      assert.equal(db.isTransaction, false, 'transaction() catch block must clean up poisoned tx scope')
+
+      // 2. Subsequent independent query succeeds and worker never received INSERT_B or commit
+      db._rpcTimeoutMs = 2_000
+      const res = db.prepare('SELECT 1').get()
+      assert.deepEqual(res.events, [
+        { op: 'begin', sql: '', destroyClient: false },
+        { op: 'run', sql: 'INSERT_A', destroyClient: false },
+        { op: 'get', sql: 'SLOW_IN_TX', destroyClient: false },
+        { op: 'rollback', sql: '', destroyClient: true },
+        { op: 'get', sql: 'SELECT 1', destroyClient: false },
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
   it('surfaces worker errors cleanly and rejects queries after unexpected worker exit', async () => {
     const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
       if (msg.sql === 'FAIL_SQL') {
@@ -180,6 +241,56 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
         (err) => err.message === 'boom' && err.code === '23505' && err.constraint === 'accounts_pkey',
       )
       assert.deepEqual(db.prepare('OK').get(), { ok: 1 })
+    } finally {
+      db.close()
+    }
+  })
+
+  it('classifies refusal hit_count updates as <table>:hit without triggering broad table invalidation', async () => {
+    const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
+      if (msg.op === 'run') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { changes: 1, lastInsertRowid: 0 } })
+        return
+      }
+      if (msg.op === 'begin') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
+        return
+      }
+      if (msg.op === 'commit') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      reply(msg.sab, { id: msg.id, ok: true, result: null })
+    }`)
+    const emitted = []
+    const db = new PgSyncDb({
+      worker,
+      port,
+      ownsWorker: true,
+      rpcTimeoutMs: 2_000,
+      onMutation: (tables) => emitted.push(tables),
+    })
+    try {
+      db.prepare(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE device_id = ?',
+      ).run('2026-12-01T00:00:00.000Z', 'dev-1')
+      db.prepare(
+        'UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE session_id = ?',
+      ).run('2026-12-01T00:00:00.000Z', 'sess-1')
+      db.prepare('UPDATE refusal_guards SET hit_count = hit_count + 1, last_seen_at = ? WHERE fingerprint = ?').run(
+        '2026-12-01T00:00:00.000Z',
+        'fp-1',
+      )
+      db.prepare('DELETE FROM refusal_device_blocks WHERE device_id = ?').run('dev-1')
+      db.prepare('INSERT INTO refusal_guards (fingerprint) VALUES (?)').run('fp-2')
+
+      assert.deepEqual(emitted, [
+        ['refusal_device_blocks:hit'],
+        ['refusal_session_blocks:hit'],
+        ['refusal_guards:hit'],
+        ['refusal_device_blocks'],
+        ['refusal_guards'],
+      ])
     } finally {
       db.close()
     }

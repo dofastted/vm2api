@@ -103,17 +103,15 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) authorized(r *http.Request) bool {
-	if s.Token == "" {
+	token := strings.TrimSpace(s.Token)
+	if token == "" {
 		return true
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Kin-Internal-Token"))
 	if got == "" {
 		got = strings.TrimSpace(r.Header.Get("X-Internal-Token"))
 	}
-	if len(got) != len(s.Token) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) == 1
+	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

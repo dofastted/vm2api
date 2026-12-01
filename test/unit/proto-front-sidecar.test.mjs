@@ -67,16 +67,33 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
     assert.equal(health.ok, true)
 
     // 1. Official CC + switch ON -> passthrough; spoofed oh-my-pi + switch ON -> convert
+    const sessionId = '20000000-0000-4000-a000-000000000002'
     const uid = JSON.stringify({
       device_id: 'a'.repeat(64),
       account_uuid: '10000000-0000-4000-a000-000000000001',
-      session_id: '20000000-0000-4000-a000-000000000002',
+      session_id: sessionId,
     })
+    const officialHeaders = {
+      'user-agent': 'claude-cli/2.1.321 (external, sdk-cli)',
+      'x-app': 'cli',
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': sessionId,
+    }
     const officialBody = {
       model: 'claude-sonnet-5-5',
       max_tokens: 1024,
       system: [
-        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-cli; cch=00000;' },
+        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.321; cc_entrypoint=sdk-cli;' },
         {
           type: 'text',
           text: "You are Claude Code, Anthropic's official CLI for Claude.",
@@ -90,7 +107,7 @@ test('kin-proto-front UDS sidecar enforces double-gate passthrough, anti-collisi
       cfg,
       inboundProtocol: 'anthropic.messages',
       targetFamily: 'claude_crag',
-      headers: { 'user-agent': 'claude-cli/2.1.321 (external, sdk-cli)', 'anthropic-beta': 'claude-code-20250219' },
+      headers: officialHeaders,
       body: officialBody,
       routing: { compatibility: { official_cc_passthrough: true } },
     })

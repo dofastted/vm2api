@@ -11,7 +11,6 @@ import {
 } from '../../src/lib/transport/kernel-router.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { bindPlacement, unbindPlacement } from '../../src/lib/cluster/placement.mjs'
-import { unitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 import { activateCragLicense, cragLicenseDirectory, projectCragUniversalVm } from '../../src/lib/vm/crag-license.mjs'
 import { getVm } from '../../src/lib/vm/vm-registry.mjs'
 import { kernelFaults, rustKernelBusy, rustKernelReachable } from '../../src/lib/transport/rust-kernel-client.mjs'
@@ -35,7 +34,6 @@ function fixture(t, extra = {}, { universalBeforeSlot = false } = {}) {
   fs.mkdirSync(path.join(root, 'share', 'wrap-cli'), { recursive: true })
   for (const name of ['cli-node', 'cc-node', 'kin-kernel.bin'])
     fs.writeFileSync(path.join(root, 'share', 'wrap-cli', name), 'fixture-cli', { mode: 0o755 })
-  t.after(() => unitCircuit.reset(vm.id))
   return { root, vm, universalCode }
 }
 
@@ -132,16 +130,20 @@ for (const target of ['crag', 'wrap']) {
     const { root, vm } = fixture(t, { dataplane: previous, schedule_off: true, schedule_hold: priorHold })
     seedEncryptedPackage(root)
     activateFixture(root, vm)
-    unitCircuit.recordFailure(vm.id)
-    unitCircuit.recordFailure(vm.id)
-    unitCircuit.recordFailure(vm.id)
     let booted = false
+    const unrested = []
     const response = await request(
       root,
       'PATCH',
       '',
       { dataplane: target },
       {
+        poolScheduler: {
+          unrestVmNode(id) {
+            unrested.push(id)
+            return true
+          },
+        },
         kernelPolicyOps: {
           startSlotReady: async (selected, project, options) => {
             assert.equal(selected.dataplane, target)
@@ -156,7 +158,7 @@ for (const target of ['crag', 'wrap']) {
     )
     assert.equal(response.status, 200, JSON.stringify(response.body))
     assert.equal(booted, true)
-    assert.equal(unitCircuit.view(vm.id).state, 'closed')
+    assert.deepEqual(unrested, [vm.id])
     assert.deepEqual(getVm(root, vm.id).schedule_hold, priorHold)
     assert.equal(getVm(root, vm.id).schedule_off, true)
   })
@@ -406,11 +408,9 @@ for (const placement of ['local', 'cluster']) {
 }
 
 test('native macOS still rejects licensed CRAG switching through both legacy endpoints', async (t) => {
-  const { root, vm } = fixture(t, { node_id: 'node-mac', node_platform: 'darwin' })
+  const { root, vm } = fixture(t, { node_id: 'node-mac', node_platform: 'darwin' }, { universalBeforeSlot: true })
   bindPlacement({ projectRoot: root, manager: { nodePlatform: () => 'darwin' } })
   t.after(unbindPlacement)
-  seedEncryptedPackage(root)
-  activateCragLicense(root, vm, issueUniversalCode(root).code)
   const record = fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`))
   const operations = {
     kernelPolicyOps: {
@@ -494,17 +494,23 @@ for (const [label, placement, endpoint] of [
     assert.deepEqual(selections, ['crag', 'wrap'])
   })
 }
-test('failed readiness blocks scheduling and retains the circuit for explicit recovery', async (t) => {
+test('failed readiness blocks scheduling and retains scheduler penalty for explicit recovery', async (t) => {
   const { root, vm } = fixture(t)
   seedEncryptedPackage(root)
   activateFixture(root, vm)
-  for (let i = 0; i < 3; i++) unitCircuit.recordFailure(vm.id)
+  const unrested = []
   const response = await request(
     root,
     'PATCH',
     '',
     { dataplane: 'crag' },
     {
+      poolScheduler: {
+        unrestVmNode(id) {
+          unrested.push(id)
+          return true
+        },
+      },
       kernelPolicyOps: {
         startSlotReady: async () => ({ ok: true, rust_ok: false, rust: { ok: false, reason: 'health_timeout' } }),
       },
@@ -512,36 +518,39 @@ test('failed readiness blocks scheduling and retains the circuit for explicit re
   )
   assert.equal(response.status, 503)
   assert.equal(getVm(root, vm.id).unschedulable.reason, 'runtime_start_failed')
-  assert.equal(unitCircuit.view(vm.id).state, 'open')
+  assert.deepEqual(unrested, [])
 })
 
-test('successful service recovery closes the request circuit, failed recovery does not', async (t) => {
+test('successful service recovery clears scheduler node penalty, failed recovery does not', async (t) => {
   const { root, vm } = fixture(t)
-  const fail = () => {
-    for (let i = 0; i < 3; i++) unitCircuit.recordFailure(vm.id)
+  const unrested = []
+  const poolScheduler = {
+    unrestVmNode(id) {
+      unrested.push(id)
+      return true
+    },
   }
-  fail()
   const ops = {
     stopSlot: async () => ({ ok: true }),
     powerOn: async () => ({ ok: true, boot: { rust_ok: true } }),
     diagnose: async () => ({ ok: true, checks: [] }),
     settleMs: 0,
   }
-  const recovered = await request(root, 'POST', '/recover', {}, { kernelRecoveryOps: ops })
+  const recovered = await request(root, 'POST', '/recover', {}, { poolScheduler, kernelRecoveryOps: ops })
   assert.equal(recovered.body.data.ok, true)
-  assert.equal(unitCircuit.view(vm.id).state, 'closed')
-  fail()
+  assert.deepEqual(unrested, [vm.id])
   const failed = await request(
     root,
     'POST',
     '/recover',
     {},
     {
+      poolScheduler,
       kernelRecoveryOps: { ...ops, diagnose: async () => ({ ok: false, checks: [] }) },
     },
   )
   assert.equal(failed.body.data.ok, false)
-  assert.equal(unitCircuit.view(vm.id).state, 'open')
+  assert.deepEqual(unrested, [vm.id])
 })
 
 test('a saturated CRAG process pool is busy without a persistent CLI PID', () => {
@@ -901,9 +910,15 @@ test('a failed cluster cutover exposes its error and retrying the saved target r
   const { root, vm } = fixture(t, { node_id: 'node-1' })
   seedEncryptedPackage(root)
   activateCragLicense(root, vm, issueUniversalCode(root).code)
-  for (let i = 0; i < 3; i++) unitCircuit.recordFailure(vm.id)
   let boots = 0
+  const unrested = []
   const { call, finished } = await kernelSwitchApi(t, root, {
+    poolScheduler: {
+      unrestVmNode(id) {
+        unrested.push(id)
+        return true
+      },
+    },
     kernelPolicyOps: {
       writeKernelConfig: (project, selected, options) =>
         writeKernelConfig(project, selected, { ...options, publish: false }),
@@ -920,13 +935,13 @@ test('a failed cluster cutover exposes its error and retrying the saved target r
   assert.doesNotMatch(failed.error.message, /sk-private-data/)
   assert.equal(getVm(root, vm.id).dataplane, 'crag')
   assert.equal(getVm(root, vm.id).unschedulable.reason, 'runtime_start_failed')
-  assert.equal(unitCircuit.view(vm.id).state, 'open')
+  assert.deepEqual(unrested, [])
   const retry = await call('POST', { dataplane: 'crag' })
   assert.notEqual(retry.body.data.id, failed.id)
   assert.equal((await finished()).status, 'succeeded')
   assert.equal(boots, 2)
   assert.equal(getVm(root, vm.id).unschedulable, undefined)
-  assert.equal(unitCircuit.view(vm.id).state, 'closed')
+  assert.deepEqual(unrested, [vm.id])
 })
 
 test('async kernel switching preserves stopped intent when unlicensed and rejects non-admin admission', async (t) => {

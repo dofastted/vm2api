@@ -54,7 +54,26 @@ export function normalizePoolPromptPreset(value, fallback = 'official_full') {
   const raw = String(value ?? '')
     .trim()
     .toLowerCase()
-  return POOL_SYSTEM_PROMPT_PRESETS.includes(raw) ? raw : fallback
+  if (
+    raw === 'official' ||
+    raw === 'official_prompt' ||
+    raw === 'prompt' ||
+    raw === 'agent_prompt' ||
+    raw === 'cc_prompt'
+  ) {
+    return 'official'
+  }
+  if (
+    raw === 'official_full' ||
+    raw === 'full' ||
+    raw === 'agent_official' ||
+    raw === 'official_303' ||
+    raw === '303' ||
+    raw === 'official-303'
+  ) {
+    return 'official_full'
+  }
+  return fallback
 }
 
 export function normalizeClientSystemPolicy(value, fallback = 'prepend_pool') {

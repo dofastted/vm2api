@@ -96,6 +96,8 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 
@@ -203,6 +205,40 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
         limit_7d: 1.0,
     };
     assert!((policy.limit_5h_percent() - 95.0).abs() < 0.01);
+}
+
+#[test]
+fn gemini_nodes_ignore_node_wide_quota_util_so_other_model_groups_stay_schedulable() {
+    let mut node = codex_node("g1", None, None);
+    node.node_key = NodeKey::from("gemini_env:g1".to_string());
+    node.node_type = NodeType::GeminiEnv;
+    node.provider = Provider::Google;
+    node.protocol = Some(CompactString::const_new("google.gemini"));
+    let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+        config_version: 1,
+        pools: vec![pool_with(node.clone())],
+        nodes: vec![node.clone()],
+        ..Default::default()
+    });
+    let req = make_req("ag-claude-sonnet-4-6-high", ModelFamily::Claude);
+    let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            ..Default::default()
+        },
+    );
+    let (admitted, excluded) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, 5_000);
+    assert_eq!(
+        admitted.len(),
+        1,
+        "a depleted Gemini window must not exclude the whole account"
+    );
+    assert!(excluded.is_empty());
 }
 
 #[test]

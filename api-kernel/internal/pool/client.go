@@ -3,9 +3,11 @@ package pool
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +25,7 @@ const (
 )
 
 type Manager struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	clients map[string]*http.Client
 }
 
@@ -32,9 +34,15 @@ func NewManager() *Manager {
 }
 
 func (m *Manager) Client(proxyURL string) (*http.Client, error) {
-	key := proxyURL
+	key := strings.TrimSpace(proxyURL)
 	if key == "" || key == "direct" {
 		key = "direct"
+	}
+	m.mu.RLock()
+	c, ok := m.clients[key]
+	m.mu.RUnlock()
+	if ok {
+		return c, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -47,6 +55,14 @@ func (m *Manager) Client(proxyURL string) (*http.Client, error) {
 	}
 	m.clients[key] = c
 	return c, nil
+}
+
+func (m *Manager) CloseIdleConnections() {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, c := range m.clients {
+		c.CloseIdleConnections()
+	}
 }
 
 func newClient(proxyKey string) (*http.Client, error) {
@@ -68,25 +84,29 @@ func newClient(proxyKey string) (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		if u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("invalid proxy url: missing scheme or host")
+		}
 		if u.Scheme == "socks5" || u.Scheme == "socks5h" {
-			auth := &proxy.Auth{}
-			if u.User != nil {
-				auth.User = u.User.Username()
-				auth.Password, _ = u.User.Password()
-			}
 			var socksAuth *proxy.Auth
 			if u.User != nil {
-				socksAuth = auth
+				pwd, _ := u.User.Password()
+				socksAuth = &proxy.Auth{
+					User:     u.User.Username(),
+					Password: pwd,
+				}
 			}
 			d, err := proxy.SOCKS5("tcp", u.Host, socksAuth, dialer)
 			if err != nil {
 				return nil, err
 			}
-			contextDialer, ok := d.(proxy.ContextDialer)
-			if ok {
+			if contextDialer, ok := d.(proxy.ContextDialer); ok {
 				transport.DialContext = contextDialer.DialContext
 			} else {
 				transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 					return d.Dial(network, addr)
 				}
 			}

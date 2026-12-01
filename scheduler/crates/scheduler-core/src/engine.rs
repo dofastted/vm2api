@@ -24,7 +24,8 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BootstrapRequest, BootstrapResponse,
     CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DecisionExplain,
     DrainRequest, DrainResponse, ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest,
-    HeartbeatResponse, LeaseId, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
+    HeartbeatResponse, LeaseId, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
+    LiveSessionEntry, LiveSnapshotResponse, NodeKey, PoolConfig, PoolId, Provider, ReleaseOutcome,
     ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
@@ -1048,7 +1049,7 @@ impl SchedulerEngine {
                         &mut gate_guard,
                         dry_run,
                     ) {
-                        if borrow_session_pin {
+                        if borrow_session_pin || (lease.stood_in && !req.session_affinity_first) {
                             self.mark_session_pin_borrowed(&mut lease, dry_run);
                         }
                         let why = if cand.is_probe_one {
@@ -1111,7 +1112,7 @@ impl SchedulerEngine {
                         )
                         .await?
                     {
-                        if borrow_session_pin {
+                        if borrow_session_pin || (lease.stood_in && !req.session_affinity_first) {
                             self.mark_session_pin_borrowed(&mut lease, false);
                         }
                         explain.set_affinity(AffinityWhy::PoolFullQueueWake, &cand.node_key);
@@ -2067,6 +2068,233 @@ impl SchedulerEngine {
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
 
         reaped
+    }
+
+    /// `GET /internal/v1/live`: Strictly read-only snapshot of live node metrics,
+    /// active sessions, queue depths, and dry-run pool rankings. Never mutates SWRR
+    /// or leases and never holds nested locks.
+    pub fn live_snapshot(&self) -> LiveSnapshotResponse {
+        let now = now_ms();
+        let snap = self.config.load();
+
+        let mut nodes: Vec<LiveNodeSnapshot> = snap
+            .raw
+            .nodes
+            .iter()
+            .map(|cfg| {
+                let cap = &cfg.capacity;
+                let max_primary = cap.max_primary_sessions.unwrap_or(0);
+                let weight_tier = cfg.effective_base_weight_tier().clamp(1, 10);
+                let sub_weight = cfg.sub_weight.clamp(1, 1000) as u16;
+                if let Some(rt) = self.nodes.get(&cfg.node_key) {
+                    let st = rt.inner.lock();
+                    let mut sessions: Vec<LiveSessionEntry> = st
+                        .active_sessions
+                        .iter()
+                        .filter(|&(_, &cnt)| cnt > 0)
+                        .map(|(sk, &cnt)| LiveSessionEntry {
+                            session_id: sk.session_id.clone(),
+                            inflight: cnt,
+                            is_primary: st.active_primary_sessions.contains_key(sk),
+                        })
+                        .collect();
+                    sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                    LiveNodeSnapshot {
+                        node_key: cfg.node_key.clone(),
+                        node_type: cfg.node_type,
+                        node_id: cfg.node_id.clone(),
+                        enabled: cfg.enabled,
+                        schedulable: st.schedulable,
+                        unschedulable_reason: st.unschedulable_reason.clone(),
+                        in_flight: st.in_flight,
+                        external_in_flight: st.external_in_flight,
+                        effective_in_flight: st.effective_in_flight(),
+                        max_concurrency: cap.max_concurrency,
+                        active_sessions: st.active_sessions.len() as u32,
+                        max_sessions: cap.max_sessions,
+                        active_primary_sessions: st.active_primary_sessions.len() as u32,
+                        max_primary_sessions: max_primary,
+                        sessions,
+                        weight_tier,
+                        sub_weight,
+                        quota_util_5h_pct: st.quota_util_5h_pct,
+                        quota_util_7d_pct: st.quota_util_7d_pct,
+                        sink_seq: st.sink_seq,
+                        consecutive_failures: st.consecutive_failures,
+                        probe_in_flight: st.probe_in_flight,
+                        permanent_unschedulable: st.permanent_unschedulable,
+                        permanent_reason: st.permanent_reason.clone(),
+                        node_cooldown_until_ms: st.node_cooldown_until_ms,
+                        cooldown_left_ms: st.node_cooldown_until_ms.saturating_sub(now),
+                        node_cooldown_reason: st.node_cooldown_reason.clone(),
+                        active_model_cooldowns: st
+                            .model_cooldowns
+                            .values()
+                            .filter(|m| m.until_ms > now)
+                            .count(),
+                    }
+                } else {
+                    LiveNodeSnapshot {
+                        node_key: cfg.node_key.clone(),
+                        node_type: cfg.node_type,
+                        node_id: cfg.node_id.clone(),
+                        enabled: cfg.enabled,
+                        schedulable: true,
+                        unschedulable_reason: None,
+                        in_flight: 0,
+                        external_in_flight: 0,
+                        effective_in_flight: 0,
+                        max_concurrency: cap.max_concurrency,
+                        active_sessions: 0,
+                        max_sessions: cap.max_sessions,
+                        active_primary_sessions: 0,
+                        max_primary_sessions: max_primary,
+                        sessions: Vec::new(),
+                        weight_tier,
+                        sub_weight,
+                        quota_util_5h_pct: 0.0,
+                        quota_util_7d_pct: 0.0,
+                        sink_seq: 0,
+                        consecutive_failures: 0,
+                        probe_in_flight: false,
+                        permanent_unschedulable: false,
+                        permanent_reason: None,
+                        node_cooldown_until_ms: 0,
+                        cooldown_left_ms: 0,
+                        node_cooldown_reason: None,
+                        active_model_cooldowns: 0,
+                    }
+                }
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.node_key.cmp(&b.node_key));
+
+        let global_queue_depth: u32 = self
+            .pool_queues
+            .iter()
+            .map(|entry| entry.value().load(Ordering::Relaxed))
+            .sum();
+        let queue_max = snap
+            .get_pool("__virtual_claude__")
+            .filter(|p| p.enabled)
+            .map(|p| p.queue_max)
+            .or_else(|| {
+                snap.raw
+                    .pools
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| p.queue_max)
+                    .max()
+            })
+            .unwrap_or(50);
+
+        let mut pools = Vec::with_capacity(snap.raw.pools.len());
+        for pool in &snap.raw.pools {
+            let queue_depth = self
+                .pool_queues
+                .get(&pool.id)
+                .map(|q| q.load(Ordering::Relaxed))
+                .unwrap_or(0);
+
+            let mut eligible = Vec::with_capacity(pool.members.len());
+            let mut excluded = Vec::new();
+            for member in &pool.members {
+                match admission::evaluate_pool_member_live(&snap, pool, member, &self.nodes, now) {
+                    admission::LiveMemberState::Eligible(cand) => eligible.push(cand),
+                    admission::LiveMemberState::Excluded {
+                        node_key,
+                        node_id,
+                        tier,
+                        metrics,
+                        reason,
+                    } => excluded.push((node_key, node_id, tier, metrics, reason)),
+                }
+            }
+
+            let eligible_refs: Vec<&AdmittedCandidate<'_>> = eligible.iter().collect();
+            let mut dry_explain = DecisionExplain::new(
+                "live",
+                snap.config_version(),
+                &pool.id,
+                &pool.id,
+                "",
+                false,
+                false,
+                None,
+            );
+            let ranked = tier_rank::rank_candidates(
+                pool,
+                &eligible_refs,
+                &self.swrr_states,
+                &mut dry_explain,
+            );
+
+            let mut ranked_nodes = Vec::with_capacity(ranked.len() + excluded.len());
+            let mut next_rank = 1u32;
+            for cand in ranked {
+                let m = &cand.metrics;
+                let has_slot = m.has_free_slot();
+                let rank = if has_slot {
+                    let r = next_rank;
+                    next_rank += 1;
+                    Some(r)
+                } else {
+                    None
+                };
+                ranked_nodes.push(LivePoolRankEntry {
+                    node_key: cand.node_key.clone(),
+                    node_id: cand.node_id.clone(),
+                    rank,
+                    tier: cand.effective_weight_tier,
+                    sub_bucket: tier_rank::health_sub_bucket(m),
+                    in_flight: m.in_flight,
+                    max_concurrency: m.max_concurrency,
+                    active_sessions: m.active_sessions,
+                    max_sessions: m.max_sessions,
+                    exclude_reason: if has_slot {
+                        None
+                    } else {
+                        Some(CompactString::const_new("full"))
+                    },
+                });
+            }
+
+            excluded.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for (node_key, node_id, tier, m, reason) in excluded {
+                ranked_nodes.push(LivePoolRankEntry {
+                    node_key,
+                    node_id,
+                    rank: None,
+                    tier,
+                    sub_bucket: tier_rank::health_sub_bucket(&m),
+                    in_flight: m.in_flight,
+                    max_concurrency: m.max_concurrency,
+                    active_sessions: m.active_sessions,
+                    max_sessions: m.max_sessions,
+                    exclude_reason: Some(CompactString::const_new(reason)),
+                });
+            }
+
+            pools.push(LivePoolSnapshot {
+                pool_id: pool.id.clone(),
+                intra_tier_strategy: pool.intra_tier_strategy,
+                queue_depth,
+                queue_max: pool.queue_max,
+                ranked_nodes,
+            });
+        }
+
+        LiveSnapshotResponse {
+            ok: true,
+            ts_ms: now,
+            config_version: snap.config_version(),
+            active_leases: self.leases.len(),
+            active_session_gates: self.session_gates.active_count(),
+            global_queue_depth,
+            queue_max,
+            nodes,
+            pools,
+        }
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.

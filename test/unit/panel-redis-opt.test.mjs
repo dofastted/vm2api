@@ -15,8 +15,9 @@ import { DashboardCache } from '../../src/lib/cache/dashboard-cache.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
-import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
+import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
@@ -189,10 +190,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 500,
               cache_read_tokens: 200,
               cache_creation_tokens: 100,
+              cache_creation_5m_tokens: 70,
+              cache_creation_1h_tokens: 30,
               total_cost: 5.5,
               actual_cost: 6.0,
               total_duration_ms: 10000,
               duration_count: 100,
+              total_ttft_ms: 4000,
+              ttft_count: 80,
             },
           ]
         }
@@ -217,8 +222,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 50,
               cache_read_tokens: 20,
               cache_creation_tokens: 10,
+              cache_creation_5m_tokens: 6,
+              cache_creation_1h_tokens: 4,
               cost: 0.5,
               actual_cost: 0.6,
+              total_duration_ms: 2000,
+              duration_count: 10,
+              total_ttft_ms: 800,
+              ttft_count: 10,
             },
           ]
         }
@@ -231,10 +242,14 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
               output_tokens: 100,
               cache_read_tokens: 40,
               cache_creation_tokens: 20,
+              cache_creation_5m_tokens: 15,
+              cache_creation_1h_tokens: 5,
               total_cost: 1.0,
               actual_cost: 1.2,
               total_duration_ms: 2000,
               duration_count: 20,
+              total_ttft_ms: 1000,
+              ttft_count: 20,
             },
           ]
         }
@@ -310,6 +325,9 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
   assert.equal(stat.totals.errors, 3)
   assert.equal(stat.totals.cost, 6.75)
   assert.equal(stat.totals.actualCost, 7.5)
+  assert.equal(stat.totals.cacheCreation5mTokens, 85)
+  assert.equal(stat.totals.cacheCreation1hTokens, 35)
+  assert.equal(stat.totals.avgTtftMs, 50)
   assert.equal(stat.series.length, 1)
   assert.equal(stat.series[0].id, 'claude-sonnet-4-5')
   assert.equal(stat.seriesTotals.s0.requests, 11)
@@ -332,6 +350,10 @@ test('StatisticsRepo PG pre-agg: reads usage_dashboard_* + parameterized tail wi
   assert.equal(lb.entries[0].id, 'claude-sonnet-4-5')
   assert.equal(lb.entries[0].totalRequests, 15)
   assert.equal(lb.entries[0].totalCost, 0.75)
+  assert.equal(lb.entries[0].cacheCreation5mTokens, 6)
+  assert.equal(lb.entries[0].cacheCreation1hTokens, 4)
+  assert.equal(lb.entries[0].avgDurationMs, 167)
+  assert.equal(lb.entries[0].avgTtftMs, 80)
 
   executed.length = 0
   const activeUsers = repo.activeUsersCount({
@@ -707,8 +729,10 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
       pricing_model: 'claude-opus-4-1',
     })
 
+    fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
+    const panelCfg = { paths: { root: dir, project: dir, data: dir }, limits: { max_body_bytes: 1024 * 1024 } }
     const handler = createPanelHandler({
-      cfg: { paths: { project: dir, data: dir }, limits: { max_body_bytes: 1024 * 1024 } },
+      cfg: panelCfg,
       getDb: () => db,
       apiKeyStore,
       panelUsers,
@@ -960,8 +984,9 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     })
     assert.equal(delSess.statusCode, 200)
     assert.equal((await cacheClient.get('risk:bans:session:sess-1')).hit, false)
-    assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, true)
+    assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, false)
 
+    await cacheClient.set('risk:bans:device:dev-1', { blocked: true }, { ttlMs: 15_000 })
     await cacheClient.set('risk:bans:session:sess-2', { blocked: true }, { ttlMs: 15_000 })
     const delDev = await call('DELETE', '/api/panel/refusal-device-blocks', {
       auth: adminAuth,
@@ -970,6 +995,132 @@ test('panel-routes & scheduler-pools-routes: ETag/304, single api-keys scan, ten
     assert.equal(delDev.statusCode, 200)
     assert.equal((await cacheClient.get('risk:bans:device:dev-1')).hit, false)
     assert.equal((await cacheClient.get('risk:bans:session:sess-2')).hit, false)
+
+    // 8. GET /api/panel/protocol-entry uses protocolEntryStatsAsync + DashboardCache SWR ('panel', 15s/60s) + ETag/304 + refresh=1 bypass
+    let protoAsyncCalls = 0
+    const origProtoAsync = requestLog.protocolEntryStatsAsync.bind(requestLog)
+    requestLog.protocolEntryStatsAsync = async (opts) => {
+      protoAsyncCalls += 1
+      return origProtoAsync(opts)
+    }
+    const protoSwrCalls = []
+    const origProtoSwr = dashCache.getOrSetSWR.bind(dashCache)
+    dashCache.getOrSetSWR = (ns, key, loader, opts) => {
+      if (key?.ep === 'protocol-entry') protoSwrCalls.push({ ns, opts })
+      return origProtoSwr(ns, key, loader, opts)
+    }
+    try {
+      const pe1 = await call('GET', '/api/panel/protocol-entry', { auth: adminAuth })
+      assert.equal(pe1.statusCode, 200)
+      assert.equal(pe1.body.ok, true)
+      assert.equal(protoAsyncCalls, 1)
+      assert.equal(protoSwrCalls.length, 1)
+      assert.equal(protoSwrCalls[0].ns, 'panel')
+      assert.equal(protoSwrCalls[0].opts.freshTtlMs, 15_000)
+      assert.equal(protoSwrCalls[0].opts.ttlMs, 60_000)
+      assert.ok(pe1.getHeader('etag'))
+
+      const pe304 = await call('GET', '/api/panel/protocol-entry', {
+        auth: adminAuth,
+        headers: { 'if-none-match': pe1.getHeader('etag') },
+      })
+      assert.equal(pe304.statusCode, 304)
+      assert.equal(protoAsyncCalls, 1, 'second protocol-entry call within fresh window must hit SWR cache')
+
+      const peBypass = await call('GET', '/api/panel/protocol-entry?refresh=1', { auth: adminAuth })
+      assert.equal(peBypass.statusCode, 200)
+      assert.equal(protoAsyncCalls, 2, 'refresh=1 must bypass protocol-entry SWR cache')
+    } finally {
+      requestLog.protocolEntryStatsAsync = origProtoAsync
+      dashCache.getOrSetSWR = origProtoSwr
+    }
+
+    // 9. PUT /api/panel/distill & GET /api/panel/distill persist to DB settings['distill_rules'] SSOT and sync cfg.distill
+    const putDistill = await call('PUT', '/api/panel/distill', {
+      auth: adminAuth,
+      body: { enabled: true, needles: ['panel-ssot-needle-01'] },
+    })
+    assert.equal(putDistill.statusCode, 200)
+    assert.equal(putDistill.body.ok, true)
+    assert.ok(putDistill.body.data.needles.includes('panel-ssot-needle-01'))
+    assert.ok(panelCfg.distill?.needles?.includes('panel-ssot-needle-01'))
+
+    const storedDistill = new SettingsRepo(db).get('distill_rules')
+    assert.ok(storedDistill && Array.isArray(storedDistill.needles))
+    assert.ok(storedDistill.needles.includes('panel-ssot-needle-01'))
+
+    // Even if local cfg.distill is cleared and local file is removed, GET /api/panel/distill reloads from DB SSOT
+    panelCfg.distill = null
+    fs.rmSync(path.join(dir, 'config', 'distill-rules.json'), { force: true })
+    const getDistill = await call('GET', '/api/panel/distill', { auth: adminAuth })
+    assert.equal(getDistill.statusCode, 200)
+    assert.ok(getDistill.body.data.needles.includes('panel-ssot-needle-01'))
+    assert.ok(panelCfg.distill?.needles?.includes('panel-ssot-needle-01'))
+
+    // 10. GET /api/panel/refusal-guards uses DashboardCache SWR ('panel', 10s/30s) + ETag/304 + refresh=1 bypass + mutation invalidation
+    const rgSwrCalls = []
+    let rgLoaderRuns = 0
+    const origRgSwr = dashCache.getOrSetSWR.bind(dashCache)
+    dashCache.getOrSetSWR = (ns, key, loader, opts) => {
+      if (key?.ep === 'refusal-guards') {
+        rgSwrCalls.push({ ns, opts })
+        return origRgSwr(
+          ns,
+          key,
+          async () => {
+            rgLoaderRuns += 1
+            return loader()
+          },
+          opts,
+        )
+      }
+      return origRgSwr(ns, key, loader, opts)
+    }
+    try {
+      const rg1 = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rg1.statusCode, 200)
+      assert.equal(rg1.body.ok, true)
+      assert.equal(rgLoaderRuns, 1)
+      assert.equal(rgSwrCalls.length, 1)
+      assert.equal(rgSwrCalls[0].ns, 'panel')
+      assert.equal(rgSwrCalls[0].opts.freshTtlMs, 10_000)
+      assert.equal(rgSwrCalls[0].opts.ttlMs, 30_000)
+      assert.ok(rg1.getHeader('etag'))
+
+      const rg304 = await call('GET', '/api/panel/refusal-guards', {
+        auth: adminAuth,
+        headers: { 'if-none-match': rg1.getHeader('etag') },
+      })
+      assert.equal(rg304.statusCode, 304)
+      assert.equal(rgLoaderRuns, 1, 'second refusal-guards call within fresh window must hit SWR cache')
+
+      // Direct DB update is still masked by SWR until ?refresh=1 bypasses it
+      new SettingsRepo(db).set('refusal_similarity', 85)
+      const rgCached = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rgCached.statusCode, 200)
+      assert.equal(rgCached.body.data.similarity, 90)
+      assert.equal(rgLoaderRuns, 1)
+
+      const rgBypass = await call('GET', '/api/panel/refusal-guards?refresh=1', { auth: adminAuth })
+      assert.equal(rgBypass.statusCode, 200)
+      assert.equal(rgBypass.body.data.similarity, 85)
+      assert.equal(rgLoaderRuns, 2, 'refresh=1 must bypass refusal-guards SWR cache and entity setting cache')
+
+      // PUT mutation invalidates panel namespace and returns fresh snapshot immediately
+      const putRg = await call('PUT', '/api/panel/refusal-guards', {
+        auth: adminAuth,
+        body: { similarity: 95 },
+      })
+      assert.equal(putRg.statusCode, 200)
+      assert.equal(putRg.body.data.similarity, 95)
+
+      const rgAfterPut = await call('GET', '/api/panel/refusal-guards', { auth: adminAuth })
+      assert.equal(rgAfterPut.statusCode, 200)
+      assert.equal(rgAfterPut.body.data.similarity, 95)
+      assert.equal(rgLoaderRuns, 3, 'PUT /api/panel/refusal-guards must invalidate panel SWR cache')
+    } finally {
+      dashCache.getOrSetSWR = origRgSwr
+    }
   } finally {
     closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
@@ -1101,8 +1252,6 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     let clearExpiredCalls = 0
     let syncRuntimeCalls = 0
     let asyncListSnapCalls = 0
-    let stickyAsyncCalls = 0
-    let stickySyncCalls = 0
     let snapshotAsyncCalls = 0
 
     const accountQuota = {
@@ -1136,22 +1285,26 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
       },
     }
 
-    const stickyRouter = {
-      stats() {
-        stickySyncCalls += 1
-        throw new Error('buildDashboard must prefer statsAsync()')
-      },
-      async statsAsync(opts) {
-        stickyAsyncCalls += 1
+    let stickyStatsCalls = 0
+    const schedulerRuntime = {
+      async stickyStats(opts) {
+        stickyStatsCalls += 1
         assert.equal(opts.includeSessions, false)
-        return { enabled: true, mode: 'conversation', active_sessions: 9, total_hits: 42, sessions: {} }
+        return {
+          enabled: true,
+          mode: 'conversation',
+          source: 'rust_scheduler',
+          active_sessions: 9,
+          total_hits: 42,
+          sessions: {},
+        }
       },
     }
 
     const res1 = await panel.buildDashboard({
       cfg: { paths: { project: dir, data: dir }, rewrite: { enabled: false }, base_url: 'http://x' },
       accountQuota,
-      stickyRouter,
+      schedulerRuntime,
       routingConfig: { sticky: { enabled: true } },
       stats: { requests: 12 },
       requestLog: reqLog,
@@ -1161,8 +1314,7 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     assert.equal(syncRuntimeCalls, 0)
     assert.equal(asyncListSnapCalls, 1)
     assert.equal(snapshotAsyncCalls, 1)
-    assert.equal(stickyAsyncCalls, 1)
-    assert.equal(stickySyncCalls, 0)
+    assert.equal(stickyStatsCalls, 1)
     assert.equal(syncTotalsCalls, 0)
     assert.equal(syncWindowCalls, 0)
     assert.equal(res1.data.routing.sticky_sessions, 9)
@@ -1192,6 +1344,321 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     try {
       db.close()
     } catch {}
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affected CTE, writes new metric cols, aligns actual_cost, and supports resetWatermarkBefore', async () => {
+  const executed = []
+  let activeQueries = 0
+  let maxConcurrentOnClient = 0
+  const fakePool = {
+    async connect() {
+      return {
+        async query(sql, params = []) {
+          activeQueries += 1
+          if (activeQueries > maxConcurrentOnClient) maxConcurrentOnClient = activeQueries
+          const text = String(sql)
+          executed.push({ sql: text, params })
+          await new Promise((r) => setTimeout(r, 2))
+          activeQueries -= 1
+          if (/pg_try_advisory_lock/.test(text)) return { rows: [{ locked: true }] }
+          if (/SELECT last_aggregated_at/.test(text)) {
+            return { rows: [{ last_aggregated_at: '2026-06-15T14:37:12.456Z', last_aggregated_id: 'log-1' }] }
+          }
+          if (/ORDER BY created_at DESC, id DESC LIMIT 1/.test(text)) {
+            return { rows: [{ created_at: '2026-06-15T15:02:00.001Z', id: 'log-2' }] }
+          }
+          return { rows: [], rowCount: 1 }
+        },
+        release() {},
+      }
+    },
+    async query(sql, params = []) {
+      executed.push({ sql: String(sql), params })
+      return { rows: [], rowCount: 1 }
+    },
+  }
+
+  const res = await runDashboardAggregation(fakePool, {
+    cacheRuntime: { dashboard: { invalidateNamespaces: async () => {} } },
+  })
+  assert.equal(res.skipped, false)
+  assert.equal(
+    maxConcurrentOnClient,
+    1,
+    'single PG client must execute outbox pruning sequentially, not via Promise.all',
+  )
+
+  const hourlyInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_hourly ('))
+  const dailyInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_daily ('))
+  const modelInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_hourly_models ('))
+  assert.ok(hourlyInsert && dailyInsert && modelInsert)
+
+  // 14:37:12.456Z - 2h = 12:37:12.456Z -> floored to 12:00:00.000Z (hour) and 00:00:00.000Z (day)
+  assert.deepEqual(hourlyInsert.params, ['2026-06-15T12:00:00.000Z'])
+  assert.deepEqual(modelInsert.params, ['2026-06-15T12:00:00.000Z'])
+  assert.deepEqual(dailyInsert.params, ['2026-06-15T00:00:00.000Z'])
+
+  for (const q of [hourlyInsert, dailyInsert, modelInsert]) {
+    assert.doesNotMatch(q.sql, /\bWITH\s+affected\b/i, 'must eliminate affected CTE full-table scan')
+    assert.doesNotMatch(q.sql, /to_char\(/i, 'must not use to_char(...Z) which drops :00:00.xxxZ rows')
+    assert.match(q.sql, /WHERE u\.created_at >= \$1/)
+    assert.match(q.sql, /cache_creation_5m_tokens/)
+    assert.match(q.sql, /cache_creation_1h_tokens/)
+    assert.match(q.sql, /total_ttft_ms/)
+    assert.match(q.sql, /ttft_count/)
+    assert.match(q.sql, /COALESCE\(SUM\(u\.actual_cost\), 0\)/)
+    assert.doesNotMatch(q.sql, /COALESCE\(u\.actual_cost,\s*u\.total_cost\)/)
+  }
+  assert.match(modelInsert.sql, /total_duration_ms/)
+  assert.match(modelInsert.sql, /duration_count/)
+
+  // Step 6 watermark advance must use CAS matching the pre-read watermark so concurrent external resets are never clobbered
+  const wmUpdate = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(wmUpdate, 'aggregator must advance watermark')
+  assert.match(wmUpdate.sql, /AND last_aggregated_at = \$3\s+AND last_aggregated_id = \$4/)
+  assert.deepEqual(wmUpdate.params, ['2026-06-15T15:02:00.001Z', 'log-2', '2026-06-15T14:37:12.456Z', 'log-1'])
+
+  // resetWatermarkBefore acquires pg_advisory_xact_lock and rewinds watermark only when current watermark is later
+  executed.length = 0
+  const rw1 = await resetWatermarkBefore(fakePool, '2026-06-10T05:30:00.000Z')
+  assert.deepEqual(rw1, { reset: true, watermark: '2026-06-10T05:30:00.000Z' })
+  assert.ok(
+    executed.some((q) => /pg_advisory_xact_lock/.test(q.sql)),
+    'resetWatermarkBefore must serialize via pg_advisory_xact_lock',
+  )
+  const rw1Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw1Update)
+  assert.match(rw1Update.sql, /last_aggregated_at > \$1/)
+  assert.deepEqual(rw1Update.params, ['2026-06-10T05:30:00.000Z'])
+
+  // Invalid non-empty timestamp must NOT fall through to clearing the watermark
+  executed.length = 0
+  const rwInvalid = await resetWatermarkBefore(fakePool, 'not-a-date')
+  assert.deepEqual(rwInvalid, { reset: false, watermark: '' })
+  assert.equal(executed.length, 0, 'invalid date input must not touch watermark table')
+
+  executed.length = 0
+  const rw2 = await resetWatermarkBefore(fakePool, null)
+  assert.deepEqual(rw2, { reset: true, watermark: '' })
+  const rw2Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw2Update)
+  assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
+})
+
+test('SettingsRepo caches primary DB reads via EntityCache, invalidates on set/remove, and isolates non-primary DBs', () => {
+  const dirMain = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-main-'))
+  const dirIso = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-settings-iso-'))
+  openDatabase({ dataDir: dirMain })
+  const isoDb = createDatabase({ dbPath: path.join(dirIso, 'iso.db') })
+  try {
+    const mainRepo = new SettingsRepo()
+    const isoRepo = new SettingsRepo(isoDb)
+    mainRepo.set('panel_theme', { mode: 'dark' })
+    isoRepo.set('panel_theme', { mode: 'light' })
+
+    let mainSelects = 0
+    const origGet = mainRepo._get.get.bind(mainRepo._get)
+    mainRepo._get.get = (...args) => {
+      mainSelects += 1
+      return origGet(...args)
+    }
+
+    const first = mainRepo.get('panel_theme')
+    assert.deepEqual(first, { mode: 'dark' })
+    first.mode = 'mutated-by-caller'
+    // Second read hits EntityCache L1 (0 DB calls) and returns an unmutated clone
+    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'dark' })
+    assert.equal(mainSelects, 1)
+
+    // Isolated DB must never read the primary DB's global EntityCache entry
+    assert.deepEqual(isoRepo.get('panel_theme'), { mode: 'light' })
+
+    // set() invalidates L1 immediately
+    mainRepo.set('panel_theme', { mode: 'system' })
+    assert.deepEqual(mainRepo.get('panel_theme'), { mode: 'system' })
+    assert.equal(mainSelects, 2)
+
+    // remove() invalidates L1 immediately and respects per-call fallback
+    mainRepo.remove('panel_theme')
+    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-a' }), { mode: 'fallback-a' })
+    assert.deepEqual(mainRepo.get('panel_theme', { mode: 'fallback-b' }), { mode: 'fallback-b' })
+  } finally {
+    isoDb.close()
+    closeDatabase()
+    fs.rmSync(dirMain, { recursive: true, force: true })
+    fs.rmSync(dirIso, { recursive: true, force: true })
+  }
+})
+
+test('panel-routes invalidation matrix clears stats on VM/key/gemini writes, ignores non-ID VM segments, and shares dashboard/usage cache across roles', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-inv-'))
+  fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
+  openDatabase({ dataDir: path.join(dir, 'data') })
+  const cache = getCacheRuntime()
+  const invalidatedNs = []
+  const clearedVmOwnerIds = []
+  let clearedAllVmOwners = 0
+  const origInvNs = cache.dashboard.invalidateNamespaces.bind(cache.dashboard)
+  const origInvVm = cache.entity.invalidateVmOwner.bind(cache.entity)
+  const origInvVms = cache.entity.invalidateVmOwners.bind(cache.entity)
+  cache.dashboard.invalidateNamespaces = async (ns) => {
+    invalidatedNs.push([...ns])
+    return origInvNs(ns)
+  }
+  cache.entity.invalidateVmOwner = async (id) => {
+    clearedVmOwnerIds.push(id)
+    return origInvVm(id)
+  }
+  cache.entity.invalidateVmOwners = async () => {
+    clearedAllVmOwners += 1
+    return origInvVms()
+  }
+
+  let dashboardBuilds = 0
+  let usageBuilds = 0
+  const origBuildDashboard = panel.buildDashboard
+  const origBuildUsageAsync = panel.buildUsageAsync
+  try {
+    const keyStore = new ApiKeyStore({ dataDir: path.join(dir, 'data') })
+    const handle = createPanelHandler({
+      cfg: { paths: { project: dir }, limits: { max_body_bytes: 1024 * 1024 } },
+      requireAuth(req) {
+        req.panelRole = req._testAuth?.role || 'admin'
+        req.panelUser = req.panelRole === 'super' ? 'superop' : 'admin'
+        req.panelUserId = req._testAuth?.userId || 'u-admin'
+        if (req.panelRole === 'admin') req.apiKeyKind = 'master'
+        return true
+      },
+      readBody: async (req) => readBody(req, 64 * 1024).catch(() => ({})),
+      json(res, status, body) {
+        res.statusCode = status
+        res.body = body
+        return true
+      },
+      geminiPanel: async (_req, res) => {
+        res.statusCode = 200
+        res.body = { ok: true }
+        return true
+      },
+      apiKeyStore: keyStore,
+      accountQuota: { snapshot: () => ({ accounts: [] }) },
+      stickyRouter: { stats: () => ({}) },
+      routingConfig: {},
+      stats: { snapshot: () => ({}) },
+      requestLog: {
+        repo: { db: null, invalidateBillingCache() {} },
+        snapshot: () => ({}),
+      },
+      proxyPool: { list: () => [] },
+    })
+
+    // 1. Non-ID VM segment (`reconcile-fingerprints`) must clear all VM owners and include 'stats'
+    const resNonId = makeRes()
+    await handle(
+      makeReq('POST', '/api/panel/vms/reconcile-fingerprints'),
+      resNonId,
+      new URL('http://localhost/api/panel/vms/reconcile-fingerprints'),
+    )
+    assert.equal(resNonId.statusCode, 200)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats')),
+      'VM mutation must invalidate stats',
+    )
+    assert.equal(
+      clearedVmOwnerIds.includes('reconcile-fingerprints'),
+      false,
+      'non-ID segment must not be passed to invalidateVmOwner',
+    )
+    assert.ok(clearedAllVmOwners >= 1, 'non-ID VM mutation must clear all VM owners')
+
+    // 2. Gemini mutation branch must invalidate stats, overview, filter-options, and all VM owners
+    invalidatedNs.length = 0
+    clearedAllVmOwners = 0
+    const resGemini = makeRes()
+    await handle(
+      makeReq('PATCH', '/api/panel/gemini/config', { body: { telemetry_enabled: false } }),
+      resGemini,
+      new URL('http://localhost/api/panel/gemini/config'),
+    )
+    assert.equal(resGemini.statusCode, 200)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats') && ns.includes('overview') && ns.includes('filter-options')),
+      'gemini mutation must invalidate stats, overview, and filter-options',
+    )
+    assert.ok(clearedAllVmOwners >= 1, 'gemini mutation must clear VM owner cache')
+
+    // 3. API Key mutation must invalidate stats
+    invalidatedNs.length = 0
+    const resKeyCreate = makeRes()
+    await handle(
+      makeReq('POST', '/api/panel/api-keys', { body: { name: 'test-k' } }),
+      resKeyCreate,
+      new URL('http://localhost/api/panel/api-keys'),
+    )
+    assert.equal(resKeyCreate.statusCode, 201)
+    assert.ok(
+      invalidatedNs.some((ns) => ns.includes('stats')),
+      'API key mutation must invalidate stats',
+    )
+
+    // 4. Dashboard & Usage SWR keys omit `role` so admin and super share the same cached snapshot
+    const keySpy = []
+    const origSWR = cache.dashboard.getOrSetSWR.bind(cache.dashboard)
+    cache.dashboard.getOrSetSWR = async (ns, keyObj, loader, opts) => {
+      keySpy.push({ ns, keyObj })
+      if (keyObj?.ep === 'dashboard') {
+        dashboardBuilds += 1
+        return { ok: true, data: { summary: {} } }
+      }
+      if (keyObj?.ep === 'usage') {
+        usageBuilds += 1
+        return { ok: true, data: { totals: {} } }
+      }
+      return origSWR(ns, keyObj, loader, opts)
+    }
+    try {
+      await handle(
+        makeReq('GET', '/api/panel/dashboard', { auth: { role: 'admin' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/dashboard'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/dashboard', { auth: { role: 'super' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/dashboard'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/usage', { auth: { role: 'admin' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/usage'),
+      )
+      await handle(
+        makeReq('GET', '/api/panel/usage', { auth: { role: 'super' } }),
+        makeRes(),
+        new URL('http://localhost/api/panel/usage'),
+      )
+      const dashKeys = keySpy.filter((e) => e.keyObj?.ep === 'dashboard')
+      const usageKeys = keySpy.filter((e) => e.keyObj?.ep === 'usage')
+      assert.equal(dashKeys.length, 2)
+      assert.equal(usageKeys.length, 2)
+      assert.equal('role' in dashKeys[0].keyObj, false, 'dashboard cache key must omit role')
+      assert.equal('role' in usageKeys[0].keyObj, false, 'usage cache key must omit role')
+      assert.deepEqual(dashKeys[0].keyObj, dashKeys[1].keyObj)
+      assert.deepEqual(usageKeys[0].keyObj, usageKeys[1].keyObj)
+      assert.equal(dashboardBuilds, 2)
+      assert.equal(usageBuilds, 2)
+    } finally {
+      cache.dashboard.getOrSetSWR = origSWR
+    }
+  } finally {
+    void origBuildDashboard
+    void origBuildUsageAsync
+    cache.dashboard.invalidateNamespaces = origInvNs
+    cache.entity.invalidateVmOwner = origInvVm
+    cache.entity.invalidateVmOwners = origInvVms
+    closeDatabase()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

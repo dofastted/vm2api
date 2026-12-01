@@ -71,8 +71,16 @@ test('M3 admits Gemini base alias without widening model or owner scope', async 
     })
     assert.equal(explicit.selected_node.node_id, environment.id)
     await runtime.releaseLease(explicit.lease_id, 'aborted')
+    const fallback = await runtime.acquireNode({
+      ...params,
+      model: 'gemini-4-hydrogen',
+      noQueue: true,
+      sessionId: crypto.randomUUID(),
+    })
+    assert.equal(fallback.selected_node.node_id, environment.id)
+    await runtime.releaseLease(fallback.lease_id, 'aborted')
     await assert.rejects(
-      runtime.acquireNode({ ...params, model: 'gemini-4-hydrogen', noQueue: true, sessionId: crypto.randomUUID() }),
+      runtime.acquireNode({ ...params, model: 'gemini-4-neon', noQueue: true, sessionId: crypto.randomUUID() }),
       { code: 'pool_exhausted' },
     )
   } finally {

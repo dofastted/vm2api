@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   dispatchRustAgentSession,
   extractAgentSessionTerminalUsage,
@@ -13,7 +14,29 @@ import {
   rustKernelReachable,
   rustKernelNeedsRestart,
 } from '../../src/lib/transport/rust-kernel-client.mjs'
-import { createHandleAgentSessions } from '../../src/lib/protocol/handle-agent-sessions.mjs'
+import {
+  createHandleAgentSessions,
+  deriveScopedKernelSessionId,
+} from '../../src/lib/protocol/handle-agent-sessions.mjs'
+import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
+
+function resolveSchedulerBin() {
+  for (const candidate of [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+    '/tmp/vm2api-sched-target/release/kin-scheduler',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
 
 test('toPublicKernelHealth keeps wrap cli-hop slot fields', () => {
   const out = toPublicKernelHealth(
@@ -337,11 +360,6 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
   })
   t.after(() => hangRelease?.())
 
-  const stickyMap = new Map()
-  const stickyRouter = {
-    resolve: (key) => stickyMap.get(key) || null,
-    bind: (key, value) => stickyMap.set(key, value),
-  }
   const usageCalls = []
   const finishedLogs = []
   let acquireCount = 0
@@ -367,7 +385,6 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     ['vm-a', { vmId: 'vm-a', homeDir: slotA.homeDir, vm: { id: 'vm-a', dataplane: 'crag' } }],
     ['vm-b', { vmId: 'vm-b', homeDir: slotB.homeDir, vm: { id: 'vm-b', dataplane: 'crag' } }],
   ])
-  const vmInflight = new Map()
   let activeVms = [
     { id: 'vm-a', platform: 'anthropic', dataplane: 'crag', status: 'running' },
     { id: 'vm-b', platform: 'anthropic', dataplane: 'crag', status: 'running' },
@@ -375,6 +392,16 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
   const routing = {
     inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
   }
+  const schedulerRuntime = createMockSchedulerRuntime({
+    listNodes: () =>
+      activeVms.map((v) => ({
+        ...v,
+        node_type: 'claude_vm',
+        node_id: v.id,
+        node_key: `claude_vm:${v.id}`,
+        maxConcurrency: 2,
+      })),
+  })
 
   let nextBody = null
   const { handleAgentSessions } = createHandleAgentSessions({
@@ -383,10 +410,9 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     requireAuth: () => true,
     cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 10_000 } },
     requestLog,
-    stickyRouter,
     apiKeyStore,
+    schedulerRuntime,
     getRoutingConfig: () => routing,
-    getPoolScheduler: () => ({ vmInflight }),
     listVms: () => activeVms,
     slotExec: (_root, vm) => execById.get(vm.id),
     dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
@@ -425,7 +451,7 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     assert.equal(payload.error.code, 'native_multisession_required')
   }
 
-  // 3. Ordinary key (no allowlist) + default CRAG v2 slot (no explicit shm_profile): Turn 1 streams, bills terminal result, and binds sticky session_id.
+  // 3. Ordinary key (no allowlist) + default CRAG v2 slot (no explicit shm_profile): Turn 1 streams, bills terminal result, and binds Rust sticky session_id.
   let boundSlotId = null
   {
     nextBody = { session_id: 'sess-sticky-1', prompt: 'turn 1', stream: true }
@@ -436,8 +462,11 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     await handleAgentSessions(req, res)
     assert.equal(res.statusCode, 200)
     assert.equal(res.headers['x-claude-code-session-id'], 'sess-sticky-1')
-    boundSlotId = stickyMap.get('agent_sess:key-allowed:sess-sticky-1')?.vmId
-    assert.equal(boundSlotId, 'vm-a')
+    const expectedKernelSid = deriveScopedKernelSessionId('managed:key-allowed', 'sess-sticky-1')
+    const stickyList = await schedulerRuntime.querySticky({ session_id: expectedKernelSid })
+    boundSlotId = stickyList.items[0]?.node_key
+    assert.equal(boundSlotId, 'claude_vm:vm-a')
+    assert.equal(schedulerRuntime.inflightCount(), 0)
     assert.equal(slotA.requests.length, 1)
     assert.equal(slotA.requests[0].token, 'tok-vm-a')
     assert.equal(slotA.requests[0].tenantHeader, 'managed:key-allowed')
@@ -459,15 +488,15 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     assert.equal(finishedLogs.at(-1).vm_id, 'vm-a')
   }
 
-  // 4. Turn 2 with the same session_id stays sticky to vm-a even when vm-a has higher inflight load than vm-b.
+  // 4. Turn 2 with the same session_id stays sticky to vm-a via Rust stickiness even when vm-a has active load while vm-b is idle.
   {
-    vmInflight.set('vm-a', 99)
-    vmInflight.set('vm-b', 0)
+    const held = schedulerRuntime.holdSlot('claude_vm:vm-a')
     nextBody = { session_id: 'sess-sticky-1', prompt: 'turn 2', stream: false }
     const req = makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' } })
     const res = makeAgentRes()
     await handleAgentSessions(req, res)
-    vmInflight.clear()
+    held.release()
+    assert.equal(schedulerRuntime.inflightCount(), 0)
     assert.equal(res.statusCode, 200)
     assert.equal(res.headers['x-claude-code-session-id'], 'sess-sticky-1')
     assert.equal(JSON.parse(Buffer.concat(res.chunks).toString('utf8')).session_id, 'sess-sticky-1')
@@ -479,7 +508,7 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     assert.equal(usageCalls[1].usage.input_tokens, 50)
   }
 
-  // 5. Client abort / cancellation mid-stream destroys upstream socket, fires POST /internal/v1/cancel, and does not bill.
+  // 5. Client abort / cancellation mid-stream destroys upstream socket, fires POST /internal/v1/cancel, releases Rust lease, and does not bill.
   {
     const abortCtrl = new AbortController()
     nextBody = { session_id: 'sess-sticky-1', prompt: 'hang-cancel', stream: true }
@@ -510,6 +539,7 @@ test('POST /v1/agent/sessions is default-open for Claude-eligible keys and CRAG 
     assert.equal(usageCalls.length, 2, 'cancelled turn without terminal result must not bill')
     assert.equal(finishedLogs.at(-1).final_state, 'cancelled')
     assert.equal(acquireCount, releaseCount, 'managed key slot must always be released')
+    assert.equal(schedulerRuntime.inflightCount(), 0, 'cancelled turn must always release Rust lease')
   }
 
   // 6. Cross-tenant isolation: another allowlisted key submitting the exact same session_id on the
@@ -600,7 +630,6 @@ function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
   let nextBody = null
   const logs = []
   const billing = []
-  const bindings = new Map()
   const vm = {
     id: 'vm-a',
     platform: 'anthropic',
@@ -608,13 +637,26 @@ function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
     status: 'running',
     shm_profile: 'native_multisession',
   }
+  const schedulerRuntime =
+    extraDeps.schedulerRuntime ??
+    createMockSchedulerRuntime({
+      listNodes: () => [
+        {
+          ...vm,
+          node_type: 'claude_vm',
+          node_id: vm.id,
+          node_key: `claude_vm:${vm.id}`,
+          maxConcurrency: 4,
+        },
+      ],
+    })
   const { handleAgentSessions } = createHandleAgentSessions({
     json: writeJsonRes,
     readBody: async () => nextBody,
     requireAuth: () => true,
     cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: timeoutMs } },
     requestLog: { start: () => ({ request_id: 'probe-' + Math.random() }), finish: (_ctx, bag) => logs.push(bag) },
-    stickyRouter: { resolve: (k) => bindings.get(k), bind: (k, v) => bindings.set(k, v) },
+    schedulerRuntime,
     apiKeyStore: { acquire: () => ({ ok: true }), release: () => {}, recordUsage: (...args) => billing.push(args) },
     getRoutingConfig: () => ({
       inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
@@ -629,11 +671,16 @@ function makeHarness(root, slot, timeoutMs = 1000, extraDeps = {}) {
   return {
     logs,
     billing,
-    async request(body, signal = null, configureResponse = null) {
+    async request(
+      body,
+      signal = null,
+      configureResponse = null,
+      apiKeyRecord = { id: 'key-allowed', group_type: 'all' },
+    ) {
       nextBody = body
       const res = makeAgentRes()
       configureResponse?.(res)
-      await handleAgentSessions(makeAgentReq({ apiKeyRecord: { id: 'key-allowed', group_type: 'all' }, signal }), res)
+      await handleAgentSessions(makeAgentReq({ apiKeyRecord, signal }), res)
       return res
     },
   }
@@ -1032,4 +1079,363 @@ test('agent sessions resync and retry once on CRAG license_invalid, and mask per
   assert.equal(hFail.logs[0].final_state, 'error')
   assert.equal(hFail.logs[0].error_code, 'license_invalid')
   assert.match(hFail.logs[0].error_message, /The license or encrypted package is invalid/)
+})
+
+test('L2-11: POST /v1/agent/sessions fails closed without Rust scheduler, enforces concurrency via real kin-scheduler, and deletes pickSlot/vmInflight', async (t) => {
+  const root = temp(t)
+  const makeSlotHandler = (slotId, state) => async (_req, res, body) => {
+    state.inFlight += 1
+    state.peak = Math.max(state.peak, state.inFlight)
+    const nextSlotInFlight = (state.perSlotInFlight.get(slotId) || 0) + 1
+    state.perSlotInFlight.set(slotId, nextSlotInFlight)
+    state.perSlotPeak.set(slotId, Math.max(state.perSlotPeak.get(slotId) || 0, nextSlotInFlight))
+    state.history.push({ slotId, prompt: body.prompt, sessionId: body.session_id })
+    if (body.prompt === 'hold-open') {
+      res.writeHead(200, {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'x-claude-code-session-id': body.session_id,
+      })
+      res.write(`${JSON.stringify({ type: 'system', subtype: 'init', session_id: body.session_id })}\n`)
+      state.notifyEntered?.(slotId)
+      await new Promise((resolve) => {
+        state.releaseHold = resolve
+      })
+      res.write(
+        `${JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          usage: { input_tokens: 10, output_tokens: 5 },
+        })}\n`,
+      )
+      state.inFlight -= 1
+      state.perSlotInFlight.set(slotId, Math.max(0, (state.perSlotInFlight.get(slotId) || 1) - 1))
+      res.end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'x-claude-code-session-id': body.session_id })
+    state.inFlight -= 1
+    state.perSlotInFlight.set(slotId, Math.max(0, (state.perSlotInFlight.get(slotId) || 1) - 1))
+    res.end(
+      JSON.stringify({
+        session_id: body.session_id,
+        result: { type: 'result', subtype: 'success', usage: { input_tokens: 6, output_tokens: 3 } },
+        events: [],
+      }),
+    )
+  }
+
+  const slotState = {
+    inFlight: 0,
+    peak: 0,
+    perSlotInFlight: new Map(),
+    perSlotPeak: new Map(),
+    history: [],
+    notifyEntered: null,
+    releaseHold: null,
+  }
+  const slotA = await startMockCragSlot(t, root, 'vm-a', { handler: makeSlotHandler('vm-a', slotState) })
+  const slotB = await startMockCragSlot(t, root, 'vm-b', { handler: makeSlotHandler('vm-b', slotState) })
+  const execById = new Map([
+    ['vm-a', { vmId: 'vm-a', homeDir: slotA.homeDir, vm: { id: 'vm-a', dataplane: 'crag' } }],
+    ['vm-b', { vmId: 'vm-b', homeDir: slotB.homeDir, vm: { id: 'vm-b', dataplane: 'crag' } }],
+  ])
+  const realVms = ['vm-a', 'vm-b'].map((id) => ({
+    id,
+    name: id,
+    platform: 'anthropic',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    shm_profile: 'native_multisession',
+    policy: { maxConcurrency: 1, concurrencyOverride: true },
+    claude: {
+      account_uuid: `acc-${id}`,
+      access_token: `at-${id}`,
+      refresh_token: `rt-${id}`,
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    },
+  }))
+  const routing = { inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' } }
+
+  // 1. Fail-Closed 429 (non-diagnostic) / 503 (panel pinned) when Rust schedulerRuntime is absent.
+  {
+    let nextBody = { prompt: 'should fail closed' }
+    const { handleAgentSessions } = createHandleAgentSessions({
+      json: writeJsonRes,
+      readBody: async () => nextBody,
+      requireAuth: () => true,
+      cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5_000 } },
+      apiKeyStore: { acquire: () => ({ ok: true }), release: () => {}, recordUsage: () => {} },
+      getRoutingConfig: () => routing,
+      listVms: () => realVms,
+      slotExec: (_r, vm) => execById.get(vm.id),
+      dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
+      env: {},
+    })
+    const resClient = makeAgentRes()
+    await handleAgentSessions(makeAgentReq({ apiKeyRecord: { id: 'key-l211', group_type: 'all' } }), resClient)
+    assert.equal(resClient.statusCode, 429)
+    assert.equal(JSON.parse(Buffer.concat(resClient.chunks).toString('utf8')).error.code, 'scheduler_unavailable')
+
+    const resDiag = makeAgentRes()
+    await handleAgentSessions(makeAgentReq({ apiKeyKind: 'master', headers: { 'x-kin-pin-vm': 'vm-a' } }), resDiag)
+    assert.equal(resDiag.statusCode, 503)
+    assert.equal(JSON.parse(Buffer.concat(resDiag.chunks).toString('utf8')).error.code, 'scheduler_unavailable')
+    assert.equal(slotState.history.length, 0)
+  }
+
+  // 2. Real bin/kin-scheduler integration: max_concurrency=1 spills Turn 2 to second slot, and preserves stickiness for Turn 3.
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for L2-11 test (set KIN_SCHEDULER_BIN)')
+  const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-l211-sched-'))
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { data: schedDir, project: schedDir } },
+    getDb: () => null,
+    getVms: () => realVms,
+    getRoutingConfig: () => routing,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(schedDir, 'run', 'scheduler.sock'),
+      tokenPath: path.join(schedDir, 'run', 'scheduler.token'),
+      capFile: path.join(schedDir, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  t.after(async () => {
+    try {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    } catch {}
+    fs.rmSync(schedDir, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.syncConfigNow('l211_init')
+  await rt.pushTelemetryNow()
+
+  const reqBodies = new Map()
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: writeJsonRes,
+    readBody: async (req) => reqBodies.get(req),
+    requireAuth: () => true,
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5_000 } },
+    apiKeyStore: { acquire: () => ({ ok: true }), release: () => {}, recordUsage: () => {} },
+    schedulerRuntime: rt,
+    getRoutingConfig: () => routing,
+    listVms: () => realVms,
+    slotExec: (_r, vm) => execById.get(vm.id),
+    dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
+    env: {},
+  })
+
+  let firstSlotId = null
+  const enteredFirst = new Promise((resolve) => {
+    slotState.notifyEntered = (id) => {
+      firstSlotId = id
+      resolve()
+    }
+  })
+
+  const req1 = makeAgentReq({ apiKeyRecord: { id: 'key-l211', group_type: 'all' } })
+  reqBodies.set(req1, { session_id: 'l211-s1', prompt: 'hold-open', stream: true })
+  const res1 = makeAgentRes()
+  const p1 = handleAgentSessions(req1, res1)
+  await enteredFirst
+
+  const req2 = makeAgentReq({ apiKeyRecord: { id: 'key-l211', group_type: 'all' } })
+  reqBodies.set(req2, { session_id: 'l211-s2', prompt: 'turn-2', stream: false })
+  const res2 = makeAgentRes()
+  await handleAgentSessions(req2, res2)
+
+  slotState.releaseHold?.()
+  await p1
+
+  assert.equal(res1.statusCode, 200)
+  assert.equal(res2.statusCode, 200)
+  assert.equal(slotState.history.length, 2)
+  assert.notEqual(slotState.history[0].slotId, slotState.history[1].slotId)
+  assert.equal(slotState.peak, 2)
+  assert.equal(slotState.perSlotPeak.get('vm-a'), 1)
+  assert.equal(slotState.perSlotPeak.get('vm-b'), 1)
+
+  // Turn 3 with Turn 1's session_id sticks back to firstSlotId via Rust stickiness.
+  const req3 = makeAgentReq({ apiKeyRecord: { id: 'key-l211', group_type: 'all' } })
+  reqBodies.set(req3, { session_id: 'l211-s1', prompt: 'turn-3-sticky', stream: false })
+  const res3 = makeAgentRes()
+  await handleAgentSessions(req3, res3)
+  assert.equal(res3.statusCode, 200)
+  assert.equal(slotState.history[2].slotId, firstSlotId)
+
+  // 3. Static hygiene check: handle-agent-sessions.mjs has no Node pickSlot / vmInflight / stickyRouter.
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/protocol/handle-agent-sessions.mjs'), 'utf8')
+  assert.equal(/\bpickSlot\b/.test(src), false, 'pickSlot bypass must be removed')
+  assert.equal(/\bvmInflight\b/.test(src), false, 'vmInflight read must be removed')
+  assert.equal(/\bstickyRouter\b/.test(src), false, 'Node stickyRouter bypass must be removed')
+})
+
+test('handleAgentSessions + real kin-scheduler + DailySessionGate: pre-header release, cross-day resume, admin pin exemption, acquireManagedKey throw safety, and tenant isolation', async (t) => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for Agent Sessions daily gate test')
+  const root = temp(t)
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => db.close())
+
+  const gateConfig = {
+    enabled: true,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
+  }
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db })
+
+  let mode = 'fail'
+  const slot = await startMockCragSlot(t, root, 'vm-a', {
+    handler(_req, res, body) {
+      if (mode === 'fail') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'boom before stream' } }))
+      }
+      res.writeHead(200, { 'content-type': 'application/x-ndjson', 'x-claude-code-session-id': body.session_id })
+      res.end(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          session_id: body.session_id,
+          usage: { input_tokens: 2, output_tokens: 1 },
+          total_cost_usd: 0.001,
+        }) + '\n',
+      )
+    },
+  })
+
+  const realVm = {
+    id: 'vm-a',
+    name: 'vm-a',
+    platform: 'anthropic',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    shm_profile: 'native_multisession',
+    policy: { maxConcurrency: 4, concurrencyOverride: true },
+    claude: {
+      account_uuid: 'acc-agent-dsg',
+      subscription_type: 'pro',
+      access_token: 'at-a',
+      refresh_token: 'rt-a',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    },
+  }
+
+  // Seed a prior-day committed session for tenantA (`old-agent-sess`) to verify cross-day resume (Major 5)
+  const tenantA = { id: 'key-agent-a', group_type: 'all' }
+  const tenantB = { id: 'key-agent-b', group_type: 'all' }
+  const oldKernelSessionId = deriveScopedKernelSessionId('managed:key-agent-a', 'old-agent-sess')
+  db.prepare(
+    'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run('anthropic', 'acc-agent-dsg', '2026-11-30', oldKernelSessionId, 'vm-a', Date.now() - 30 * 3_600_000)
+  dailySessionGate.hydrate()
+
+  const routing = {
+    inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2' },
+    agent_sessions: { allowed_key_ids: ['key-agent-a', 'key-agent-b'] },
+    quota: { daily_session_gate: gateConfig },
+  }
+
+  const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-dsg-sched-'))
+  const rt = createSchedulerRuntime({
+    cfg: { paths: { data: schedDir, project: schedDir } },
+    getDb: () => db,
+    getVms: () => [realVm],
+    getRoutingConfig: () => routing,
+    dailySessionGate,
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(schedDir, 'run', 'scheduler.sock'),
+      tokenPath: path.join(schedDir, 'run', 'scheduler.token'),
+      capFile: path.join(schedDir, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  t.after(async () => {
+    try {
+      await rt.shutdown({ drain: false, stopProcess: true })
+    } catch {}
+    fs.rmSync(schedDir, { recursive: true, force: true })
+  })
+  await rt.start({ waitMs: 5_000, startLoops: false })
+  await rt.syncConfigNow('agent_dsg_init')
+  await rt.pushTelemetryNow()
+
+  let throwOnAcquireKey = false
+  const reqBodies = new Map()
+  const { handleAgentSessions } = createHandleAgentSessions({
+    json: writeJsonRes,
+    readBody: async (req) => reqBodies.get(req),
+    requireAuth: () => true,
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5_000 } },
+    apiKeyStore: {
+      acquire: async () => {
+        if (throwOnAcquireKey) throw new Error('managed_key_store_boom')
+        return { ok: true }
+      },
+      release: () => {},
+      recordUsage: () => {},
+    },
+    schedulerRuntime: rt,
+    getRoutingConfig: () => routing,
+    listVms: () => [realVm],
+    slotExec: () => ({ vmId: 'vm-a', homeDir: slot.homeDir, vm: { id: 'vm-a', dataplane: 'crag' } }),
+    dispatchAgentSession: (opts) => dispatchRustAgentSession({ ...opts, checkAdmission: () => null }),
+    env: {},
+  })
+
+  const send = async (body, { apiKeyRecord = tenantA, apiKeyKind = 'managed', headers = {} } = {}) => {
+    const req = makeAgentReq({ apiKeyRecord, apiKeyKind, headers })
+    reqBodies.set(req, body)
+    const res = makeAgentRes()
+    await handleAgentSessions(req, res)
+    return res
+  }
+
+  // 1. Major 6: acquireManagedKey() rejection leaks ZERO pending reservations and keeps slot unblocked
+  throwOnAcquireKey = true
+  await assert.rejects(() => send({ session_id: 'key-boom', prompt: 'hi' }), /managed_key_store_boom/)
+  throwOnAcquireKey = false
+  assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
+  assert.equal(dailySessionGate.statusForVm(realVm).blocked, false)
+
+  // 2. Pre-header 500 error releases reservation without counting
+  mode = 'fail'
+  const rFail = await send({ session_id: 'agent-fail-1', prompt: 'hello', stream: false })
+  assert.equal(rFail.statusCode, 500)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 0)
+  assert.equal(dailySessionGate.statusForVm(realVm).pending, 0)
+
+  // 3. Streaming 200 commits once and caps slot (1/1)
+  mode = 'ok'
+  const rOk = await send({ session_id: 'default', prompt: 'hello from A' })
+  assert.equal(rOk.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+  assert.equal(dailySessionGate.statusForVm(realVm).blocked, true)
+  await rt.pushTelemetryNow()
+
+  // 4. Major 5: Cross-day resume of yesterday's committed session succeeds even when today's cap is full!
+  const rOld = await send({ session_id: 'old-agent-sess', prompt: 'resume yesterday' })
+  assert.equal(rOld.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+
+  // 5. Major 10: Admin x-kin-pin-vm bypasses daily limit on Agent Sessions without counting
+  const rPin = await send(
+    { session_id: 'admin-diag-sess', prompt: 'diag' },
+    { apiKeyRecord: null, apiKeyKind: 'master', headers: { 'x-kin-pin-vm': 'vm-a' } },
+  )
+  assert.equal(rPin.statusCode, 200)
+  assert.equal(dailySessionGate.statusForVm(realVm).used, 1)
+
+  // 6. Cross-tenant isolation: Tenant B using the same raw session_id ("default") is rejected with 429 daily_session_limit
+  const rTenantB = await send({ session_id: 'default', prompt: 'hello from B' }, { apiKeyRecord: tenantB })
+  assert.equal(rTenantB.statusCode, 429)
+  const bBody = JSON.parse(Buffer.concat(rTenantB.chunks).toString('utf8'))
+  assert.equal(bBody.error?.code, 'daily_session_limit')
+  assert.ok(Number(rTenantB.headers['retry-after']) >= 1)
 })

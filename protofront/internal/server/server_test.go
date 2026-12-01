@@ -523,3 +523,39 @@ func TestGeminiAntigravityAntiCollision(t *testing.T) {
 		t.Fatalf("Gemini failed to record _x_ restore mapping: %+v", resp.RestoreContext.ToolNameMap)
 	}
 }
+
+func TestTranscodeEmptyTurnArraysAndTrimmedTokenAuth(t *testing.T) {
+	srv := &Server{Token: "  test-tok \n"}
+	h := srv.Handler()
+
+	// Empty upstream JSON payload must emit empty JSON arrays ([]), never null.
+	for _, tc := range []struct {
+		proto ir.Protocol
+		want  string
+	}{
+		{ir.ProtoAnthropic, `"content":[]`},
+		{ir.ProtoResponses, `"output":[]`},
+	} {
+		payload, _ := json.Marshal(TranscodeRequest{
+			UpstreamProtocol: ir.ProtoGemini,
+			InboundProtocol:  tc.proto,
+			Model:            "claude-sonnet-5-5",
+			Stream:           false,
+			Payload:          `{"candidates":[{"finishReason":"STOP"}]}`,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/transcode", bytes.NewReader(payload))
+		req.Header.Set("X-Kin-Internal-Token", "test-tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s expected 200, got %d body=%s", tc.proto, rec.Code, rec.Body.String())
+		}
+		var out TranscodeResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || !out.OK {
+			t.Fatalf("%s bad transcode response: err=%v body=%s", tc.proto, err, rec.Body.String())
+		}
+		if !strings.Contains(out.Body, tc.want) {
+			t.Fatalf("%s expected %s in body, got %s", tc.proto, tc.want, out.Body)
+		}
+	}
+}

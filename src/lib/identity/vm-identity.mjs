@@ -69,14 +69,15 @@ export function loadVmIdentity(exec = {}) {
   const dirClaude = readJsonSafe(path.join(claudeDir, '.claude.json'), {}) || {}
   const claudeJson = { ...dirClaude, ...homeClaude }
   const fp = exec.vm?.fingerprint || {}
+  const mp = exec.vm?.machine_profile && typeof exec.vm.machine_profile === 'object' ? exec.vm.machine_profile : {}
   const oauth = exec.oauth || {}
   const seed = exec.seedPolicy || {}
 
-  const timezone = fp.timezone || exec.timezone || 'UTC'
-  const locale = fp.locale || exec.locale || 'en_US.UTF-8'
-  // Slot fingerprint is the only device source. Leftover ~/.claude.json
+  const timezone = fp.timezone || mp.timezone || exec.timezone || 'UTC'
+  const locale = fp.locale || mp.locale || exec.locale || 'en_US.UTF-8'
+  // Slot fingerprint / machine_profile is the only device source. Leftover ~/.claude.json
   // machineID is never outbound — guest collect also never rotates device_id.
-  const deviceId = outboundDeviceId(fp.device_id, exec.vmId || 'kin-vm')
+  const deviceId = outboundDeviceId(mp.device_id || fp.device_id, exec.vmId || 'kin-vm')
   const sessionId = fp.session_id || crypto.randomUUID()
   const slotCred = readSlotCredentialIdentity(home)
   // Slot worker credentials.json is the only credential location.
@@ -112,28 +113,34 @@ export function loadVmIdentity(exec = {}) {
     cliVersion,
     timezone,
     locale,
-    kernel: fp.kernel_release || exec.kernel || null,
+    kernel: mp.kernel_release || fp.kernel_release || exec.kernel || null,
     email,
     accountUuid,
     orgUuid,
     deviceId,
     sessionId,
-    machineId: deviceId,
-    userId: claudeJson.userID || null,
+    machineId: mp.machine_id || fp.machine_id || deviceId,
+    userId: mp.device_id || claudeJson.userID || null,
     displayName: claudeJson.oauthAccount?.displayName || null,
     settings: settingsOut,
     metadataUserId: formatMetadataUserId({ deviceId, accountUuid, sessionId }),
     userAgent,
+    ...(mp && Object.keys(mp).length ? { machine_profile: mp } : {}),
     fingerprint: {
-      device_id: fp.device_id || deviceId,
+      device_id: mp.device_id || fp.device_id || deviceId,
+      ...(mp.machine_id || fp.machine_id ? { machine_id: mp.machine_id || fp.machine_id } : {}),
       session_id: sessionId,
       user_agent: userAgent,
       ...OFFICIAL_STAINLESS,
+      stainless_os: mp.stainless_os || fp.stainless_os || OFFICIAL_STAINLESS.stainless_os,
+      stainless_arch: mp.stainless_arch || fp.stainless_arch || OFFICIAL_STAINLESS.stainless_arch,
       x_app: 'cli',
       locale,
       timezone,
-      os_pretty: fp.os_pretty || exec.osPretty || null,
-      kernel_release: fp.kernel_release || exec.kernel || null,
+      os_pretty: mp.os_pretty || fp.os_pretty || exec.osPretty || null,
+      ...(mp.os_version || fp.os_version ? { os_version: mp.os_version || fp.os_version } : {}),
+      ...(mp.shell || fp.shell ? { shell: mp.shell || fp.shell } : {}),
+      kernel_release: mp.kernel_release || fp.kernel_release || exec.kernel || null,
     },
   }
 }
@@ -168,6 +175,7 @@ export function persistVmSettings(exec, identity) {
           timezone: identity.timezone,
           locale: identity.locale,
           fingerprint: exec.vm?.fingerprint || identity.fingerprint,
+          machine_profile: exec.vm?.machine_profile || null,
         },
         exec.seedPolicy || {},
         {

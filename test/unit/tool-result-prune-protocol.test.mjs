@@ -271,14 +271,14 @@ test('routing tool_result_prune_cache_mib applies live to ToolResultPruneCache a
     )
   }
 
-  const presentedDefault = buildRouting({
+  const presentedDefault = await buildRouting({
     routingConfig: { compatibility: {} },
     stickyRouter: { stats: () => ({}) },
   })
   assert.equal(presentedDefault.data.compatibility.preserve_pruned_tool_results, false)
   assert.equal(presentedDefault.data.compatibility.tool_result_prune_cache_mib, 32)
 
-  const presentedCustom = buildRouting({
+  const presentedCustom = await buildRouting({
     routingConfig: { compatibility: { preserve_pruned_tool_results: true, tool_result_prune_cache_mib: 128 } },
     stickyRouter: { stats: () => ({}) },
   })

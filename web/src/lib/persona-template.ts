@@ -47,7 +47,7 @@ export const OVERLAY_TEMPLATE_KEYS: readonly OverlayTemplateKey[] = [
 
 export const PERSONA_PRESET_OPTIONS: [PersonaPreset, string][] = [
   ['official', '官方提示词'],
-  ['official_full', '官方完整提示词'],
+  ['official_full', '完整官方提示词'],
   ['zero', '0注入'],
   ['custom', '自定义'],
 ]
@@ -90,7 +90,10 @@ export const PERSONA_TEMPLATE_VARS: [string, string][] = [
     'identity_cli',
     "交互 CLI 身份句 You are Claude Code, Anthropic's official CLI for Claude.",
   ],
-  ['identity_compact', '0注入短身份句 You are Anthropic Claude Agent SDK.'],
+  [
+    'identity_compact',
+    '历史短身份句（可选）You are Anthropic Claude Agent SDK.',
+  ],
   [
     'reporting',
     '官方 # Reporting outcomes 整段。cli-node 只在计费和身份都在时把它切成独立段',
@@ -324,9 +327,9 @@ export const DEFAULT_PERSONA_TEMPLATES: Record<PersonaPreset, PersonaBlock[]> =
     zero: [
       {
         id: 'billing',
-        note: '0注入计费头，官方身份句放在 prompt_version；调用方 system 另按原块保留',
+        note: '0注入计费头，官方身份句放在 prompt；调用方 system 另按原块保留',
         type: 'text',
-        text: '{{billing_semi}} prompt_version=<{{identity_cli}}>',
+        text: '{{billing_semi}} prompt=<{{identity_cli}}>',
       },
     ],
     custom: [],
@@ -393,6 +396,7 @@ export function normalizePersonaPreset(value: unknown): PersonaPreset {
   if (
     raw === 'zero' ||
     raw === 'zero_inject' ||
+    raw === '0' ||
     raw === '0inject' ||
     raw === '0-inject'
   )
@@ -1212,16 +1216,43 @@ function withStandingSlot(
   return copy
 }
 
+/** 0 注入预览隐藏 billing 头中的 prompt / prompt_version 或外部配置的自定义身份字段，不改实际出站模板。 */
+export function stripZeroBillingPrompt(
+  text: string,
+  extraKeys: readonly string[] = []
+): string {
+  const keys = ['prompt', 'prompt_version']
+  for (const raw of extraKeys) {
+    const clean = String(raw ?? '').trim()
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(clean) && !keys.includes(clean)) {
+      keys.push(clean)
+    }
+  }
+  const escaped = keys
+    .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|')
+  return String(text ?? '')
+    .replace(new RegExp(`\\s*\\b(?:${escaped})=<[^>]*>;?`, 'gi'), '')
+    .replace(new RegExp(`\\s*\\b(?:${escaped})=[^;]*;?`, 'gi'), '')
+    .trimEnd()
+}
+
 /**
  * 模板 → 出站 system[]，镜像 gateway `renderPersonaTemplate`。
  * - `dynamic_boundary` 拆分标记不出站，预览直接过滤。
- * - `{{billing}}` / `{{billing_semi}}` 块在 `includeBilling` 或提供计费变量时展示，方便核对 0注入 `prompt_version` 与精简模式。
+ * - `{{billing}}` / `{{billing_semi}}` 块在 `includeBilling` 或提供计费变量时展示；
+ *   0 注入预览传 `hideZeroBillingPrompt: true` 隐藏其中的 `prompt=<...>` 及自定义零注入字段。
  * - 引用生成 Environment 宏且渲染后为空的块直接丢掉（即便没有 drop_if_empty）。
  */
 export function previewSystemBlocks(
   blocks: readonly RawBlock[],
   vars: Record<string, string>,
-  { preserveCallerSystem = false, includeBilling = false } = {}
+  {
+    preserveCallerSystem = false,
+    includeBilling = false,
+    hideZeroBillingPrompt = false,
+    zeroBillingKeys = [] as readonly string[],
+  } = {}
 ): SystemPreviewBlock[] {
   const source = withStandingSlot(blocks, vars.agent_standing || '')
   const out: SystemPreviewBlock[] = []
@@ -1252,7 +1283,11 @@ export function previewSystemBlocks(
     ) {
       continue
     }
-    const text = fillTemplateVars(block.text, vars)
+    const renderedText = fillTemplateVars(block.text, vars)
+    const text =
+      hideZeroBillingPrompt && (usesBilling || id === 'billing')
+        ? stripZeroBillingPrompt(renderedText, zeroBillingKeys)
+        : renderedText
     if (text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') continue
     const blank = !text.trim()
     if (
@@ -1334,8 +1369,8 @@ export function protocolPersonaSaveToast(
   const hot =
     kernel && typeof kernel.updated === 'number'
       ? kernel.updated > 0
-        ? `system 提示词已热更新 ${kernel.updated} 个槽`
-        : 'system 提示词的 kernel 配置已一致'
+        ? `system提示词已热更新 ${kernel.updated} 个槽`
+        : 'system提示词的 kernel 配置已一致'
       : '已写入'
   return `已保存 · ${label} · ${hot}`
 }

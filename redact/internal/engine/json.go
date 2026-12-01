@@ -3,7 +3,6 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -22,10 +21,6 @@ var kept = map[string]bool{
 	"name": true, "namespace": true, "server_label": true, "server_name": true, "previous_response_id": true, "prompt_cache_key": true, "media_type": true, "mime_type": true,
 	"mimeType": true, "url": true, "image_url": true, "file_id": true, "reasoning_effort": true, "effort": true,
 	"stop_reason": true, "finish_reason": true, "status": true, "object": true, "event": true,
-}
-
-func keep(key, s string) bool {
-	return kept[key] || strings.HasPrefix(s, "data:")
 }
 
 // keepIn is keep for a request's string at path, with its ids kept too.
@@ -416,26 +411,6 @@ func MaskJSON(body []byte, o Options) ([]byte, int) {
 	}
 	// Signed text is left unchanged. A hit there is rejected before send.
 	return out, total
-}
-
-// replacerOf swaps each value of pairs (value, placeholder, …) for its
-// placeholder, the longest value first where two start at the same place.
-func replacerOf(pairs []string) *strings.Replacer {
-	type pair struct{ v, p string }
-	var ps []pair
-	have := map[string]bool{}
-	for i := 0; i+1 < len(pairs); i += 2 {
-		if !have[pairs[i]] {
-			have[pairs[i]] = true
-			ps = append(ps, pair{pairs[i], pairs[i+1]})
-		}
-	}
-	sort.SliceStable(ps, func(i, j int) bool { return len(ps[i].v) > len(ps[j].v) })
-	args := make([]string, 0, 2*len(ps))
-	for _, p := range ps {
-		args = append(args, p.v, p.p)
-	}
-	return strings.NewReplacer(args...)
 }
 
 // asJSON says a string under key holds JSON text of its own, so a value

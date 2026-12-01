@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import {
+  SLA_OK_ERROR_CODES,
   classifyRequestError,
   collectErrors,
   enrichLogRow,
@@ -62,6 +63,9 @@ test('classifyRequestError maps known codes and statuses', () => {
   assert.equal(classifyRequestError({ status: 503, error_code: 'kernel_unavailable' }).error_class, 'other')
   assert.equal(classifyRequestError({ status: 529, error_code: 'pool_overload_cooldown' }).error_class, 'overloaded')
   assert.equal(classifyRequestError({ status: 429, error_code: 'pool_rate_limited' }).error_class, 'rate_limit')
+  assert.equal(classifyRequestError({ status: 429, error_code: 'daily_session_limit' }).error_class, 'rate_limit')
+  assert.equal(classifyRequestError({ status: 503, error_code: 'daily_session_limit' }).error_class, 'rate_limit')
+  assert.equal(SLA_OK_ERROR_CODES.has('daily_session_limit'), true)
   assert.equal(classifyRequestError({ status: 403, error_message: 'Just a moment Cloudflare' }).error_class, 'proxy')
   assert.equal(
     classifyRequestError({
@@ -246,6 +250,73 @@ test('collectErrors groups by class and code', () => {
   assert.equal(bag.by_code[0].error_code, 'server_overloaded')
   assert.equal(bag.recent.length, 3)
   assert.equal(enrichLogRow({ status: 503, error_code: 'server_overloaded' }).error_label, '过载排队')
+})
+
+test('mapProtocolClientError preserves daily_session_limit as HTTP 429 without upstream_* details', () => {
+  const { mapProtocolClientError } = createHandleProtocol({
+    json() {},
+    writeSSEHeaders() {},
+    readBody: async () => ({}),
+    requireAuth: () => true,
+    cfg: { rewrite: { enabled: false }, intercept: { rules: [] }, distill: { enabled: false }, limits: {}, paths: {} },
+    requestLog: {},
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: {},
+    apiScheduler: {},
+    apiEndpointStore: {},
+    failoverRunner: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    routingConfig: {},
+  })
+  const msg = 'Anthropic accounts have reached their daily new session limit; resets at 2026-12-02T00:00:00.000Z'
+  const failoverResult = {
+    ok: false,
+    status: 429,
+    retryAfterSec: 3600,
+    via: 'rust-scheduler',
+    body: {
+      type: 'error',
+      error: {
+        type: 'rate_limit_error',
+        code: 'daily_session_limit',
+        message: msg,
+      },
+    },
+  }
+  for (const strictPassthrough of [false, true]) {
+    const logBag = {}
+    const mapped = mapProtocolClientError(failoverResult, logBag, 'upstream_error', { strictPassthrough })
+    assert.equal(mapped.status, 429)
+    assert.equal(mapped.retryAfterSec, 3600)
+    assert.deepEqual(mapped.body, {
+      type: 'error',
+      error: {
+        type: 'rate_limit_error',
+        code: 'daily_session_limit',
+        message: msg,
+      },
+    })
+    assert.equal(mapped.body.error.details, undefined)
+    assert.equal(logBag.error_code, 'daily_session_limit')
+    assert.equal(logBag.error_message, msg)
+    assert.equal(logBag.error_details, undefined)
+  }
+
+  const logBagNoRetry = {}
+  const noRetry = mapProtocolClientError(
+    {
+      ok: false,
+      status: 429,
+      body: { type: 'error', error: { type: 'rate_limit_error', code: 'daily_session_limit', message: msg } },
+    },
+    logBagNoRetry,
+    'upstream_error',
+  )
+  assert.equal(noRetry.status, 429)
+  assert.equal(noRetry.retryAfterSec, undefined)
+  assert.equal(noRetry.body.error.code, 'daily_session_limit')
+  assert.equal(noRetry.body.error.details, undefined)
 })
 
 test('resolveMutedErrorClasses defaults to auth and accepts an empty list', () => {

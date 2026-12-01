@@ -66,19 +66,3 @@ export async function tarBuffer(entries) {
   for await (const c of tarStream(entries)) chunks.push(c)
   return Buffer.concat(chunks)
 }
-
-/** First entry of an uncompressed tar: `{name, type, size, body, linkname}` (`type` is the raw typeflag). */
-export function readFirstTarEntry(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 512) return null
-  const h = buf.subarray(0, 512)
-  const field = (off, len) => h.toString('utf8', off, off + len).replace(/\0.*$/s, '')
-  const size = Number.parseInt(field(124, 12).trim() || '0', 8)
-  const type = field(156, 1) || '0'
-  return {
-    name: field(0, 100),
-    type,
-    size,
-    linkname: field(157, 100),
-    body: buf.subarray(512, 512 + size),
-  }
-}

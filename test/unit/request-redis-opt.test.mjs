@@ -422,7 +422,14 @@ test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on
   assert.equal(okRes.flushed, 2)
   assert.equal(okRes.failed, 0)
   const batchSql = pgQueries[1].sql
-  assert.match(batchSql, /UPDATE api_keys AS k[\s\S]*FROM \(VALUES/)
+  const batchParams = pgQueries[1].params
+  assert.match(batchSql, /UPDATE api_keys AS k[\s\S]*FROM UNNEST\(/)
+  assert.equal(batchParams.length, 10, 'PG usage batch must use fixed 10-parameter UNNEST')
+  assert.deepEqual(
+    batchParams[1],
+    [kA.id, kB.id].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    'PG usage batch must sort keyIds lexicographically to prevent 40P01 deadlocks',
+  )
   assert.match(batchSql, /\(\$1::text\)::timestamptz/)
   assert.match(batchSql, /NULLIF\(k\.window_5h_start, ''\)::timestamptz/)
   assert.match(batchSql, /NULLIF\(k\.window_1d_start, ''\)::timestamptz/)
@@ -449,15 +456,19 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
 
   // 1. Multi-batch tick draining (>200 dirty keys drained in one tick, not capped at 1 batch)
   const seenBatches = []
+  const seenSorted = []
   const batchPgPool = {
     query: async (_sql, params) => {
-      seenBatches.push((params.length - 1) / 9)
+      assert.equal(params.length, 10)
+      seenBatches.push(params[1].length)
+      const ids = params[1]
+      seenSorted.push(ids.every((id, idx) => idx === 0 || ids[idx - 1] <= id))
       return { rows: [] }
     },
   }
   const tickStore = new ApiKeyStore({ db, writeBehindUsage: true, usageFlushIntervalMs: 60_000, pgPool: batchPgPool })
   const billing = getCacheRuntime().billing
-  for (let i = 0; i < 250; i += 1) {
+  for (let i = 249; i >= 0; i -= 1) {
     await billing.accumulateKeyUsage(`key_tick_${i}`, {
       requests: 1,
       quota_requests_used: 1,
@@ -469,6 +480,7 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
   const drained = await tickStore._drainUsageTick()
   assert.equal(drained, 250, 'single tick must drain across multiple 200-key batches until empty')
   assert.deepEqual(seenBatches, [200, 50])
+  assert.deepEqual(seenSorted, [true, true], 'each PG UNNEST batch must be sorted by keyId')
   await tickStore.close()
 
   // 2. Throttled console.error observability on repeated flush failures (without swallowing errors)
@@ -844,6 +856,25 @@ test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercep
   db.prepare('DELETE FROM refusal_session_blocks WHERE session_id = ?').run('sess-cache-1')
   await invalidateRiskBanCache({ kind: 'session', db })
   assert.equal((await evaluateProtocolIntercept(baseArgs)).action, 'pass')
+
+  // Device ban cache key must include machineId so distinct machines with empty deviceId never collide
+  const machBase = {
+    ...baseArgs,
+    headers: {},
+    identity: { principal: 'key:k1', deviceId: '', machineId: 'machine-cache-a', sessionId: '' },
+  }
+  const machOther = {
+    ...baseArgs,
+    headers: {},
+    identity: { principal: 'key:k1', deviceId: '', machineId: 'machine-cache-b', sessionId: '' },
+  }
+  devices.recordViolation(machOther.identity, {
+    requestId: 'req-mach-b',
+    reason: 'jev:usage_policy',
+    steps: [10, 10, 0],
+  })
+  assert.equal((await evaluateProtocolIntercept(machBase)).action, 'pass')
+  assert.equal((await evaluateProtocolIntercept(machOther)).action, 'block')
 })
 
 test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously via enqueueWrite', async (t) => {
@@ -1272,16 +1303,15 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
     },
   }
 
-  let stickyAsyncPurges = 0
-  let stickySyncPurges = 0
+  let stickyRepoCalls = 0
   const mockSticky = {
     purgeExpiredAsync: async () => {
-      stickyAsyncPurges += 1
+      stickyRepoCalls += 1
       return 0
     },
     repo: {
       purgeExpired: () => {
-        stickySyncPurges += 1
+        stickyRepoCalls += 1
       },
     },
   }
@@ -1333,11 +1363,10 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
   assert.equal(syncRepoCalls, 0, 'PG flushHealthWrites must not call sync runtimeRepo.writeHeartbeat')
   assert.equal(pgQueries.filter((q) => /INSERT INTO account_runtime[\s\S]*UNNEST/i.test(q.sql)).length, 1)
 
-  // 3. maintain() runs async PG clearExpired + stickyRouter.purgeExpiredAsync (0 sync calls)
+  // 3. maintain() runs async PG clearExpired without touching legacy StickyRouter
   await scheduler.maintain()
   assert.equal(syncRepoCalls, 0, 'PG maintain() must not call sync runtimeRepo.clearExpired')
-  assert.equal(stickyAsyncPurges, 1)
-  assert.equal(stickySyncPurges, 0)
+  assert.equal(stickyRepoCalls, 0, 'PG maintain() must not purge legacy StickyRouter')
   assert.ok(pgQueries.some((q) => /UPDATE accounts[\s\S]*temp_unschedulable_until/i.test(q.sql)))
 
   // 4. markSuccess() offloads runtime write to async pgPool (0 sync runtimeRepo.get/upsert)

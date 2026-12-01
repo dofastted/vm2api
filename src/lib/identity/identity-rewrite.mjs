@@ -64,6 +64,9 @@ export const AGENT_SESSION_SEED = 'kin-claude-code-agent:'
 /** Prefix so multi-turn headless scheduler sessions stay isolated from other derived ids. */
 export const SCHEDULER_SESSION_SEED = 'kin-scheduler-session:'
 
+/** Prefix so purified parent session ids on a switched slot never link back to the previous slot. */
+export const PURIFIED_PARENT_SESSION_SEED = 'kin-purified-parent-session:'
+
 /** Precedence order for inbound machine_id headers (never forged from IP/UA). */
 export const MACHINE_ID_HEADER_KEYS = Object.freeze(['x-machine-id', 'x-kin-machine-id', 'x-kin-device-id'])
 
@@ -651,22 +654,46 @@ function resolvePassthroughOutboundSessionId(caller, opts) {
 }
 
 /**
- * rebuild (default): same VM reuses the sticky outbound id; otherwise mint
- * from inbound A (or the stable seed) + epoch. passthrough keeps the old
- * official-keeps-A / unofficial-hash behavior.
+ * Derives a slot-isolated parent session UUID when a sub-agent hop switches slots,
+ * keeping parent/child correlation consistent inside the target slot while severing
+ * cross-slot linkage.
+ */
+export function derivePurifiedParentSessionId(
+  parentSessionId,
+  { accountId = '', vmId = '', outboundSessionId = '' } = {},
+) {
+  const parent = String(parentSessionId || '').trim()
+  if (!parent) return ''
+  const scope = `${String(accountId || '').trim()}|${String(vmId || '').trim()}|${String(outboundSessionId || '').trim()}`
+  return uuidFromSeed(`${PURIFIED_PARENT_SESSION_SEED}${scope}#${parent}`)
+}
+
+/**
+ * rebuild (default): same VM + same account reuses the sticky outbound id;
+ * otherwise mint from inbound A (or the stable seed) + epoch.
+ * passthrough keeps the old official-keeps-A / unofficial-hash behavior unless
+ * `slotSwitched` is true, in which case a fresh purified outbound session is
+ * always minted so the previous slot's session_id never leaks into the new slot.
  */
 export function resolveOutboundSessionId(callerSession, opts = {}) {
   const caller = String(callerSession || '').trim()
   const mode = opts.mode || outboundSessionMode(opts.routing)
-  if (mode === 'passthrough') return resolvePassthroughOutboundSessionId(caller, opts)
-
   const boundSessionId = String(opts.boundSessionId || '').trim()
   const boundVmId = String(opts.boundVmId || '').trim()
   const vmId = String(opts.vmId || '').trim()
-  const sameVm = Boolean(boundVmId && vmId && boundVmId === vmId)
-  if (boundSessionId && sameVm) return boundSessionId
-
+  const boundAccountId = String(opts.boundAccountId || '').trim()
   const accountId = String(opts.accountId || '').trim()
+  const sameVm = Boolean(boundVmId && vmId && boundVmId === vmId)
+  const sameAccount = !boundAccountId || !accountId || boundAccountId === accountId
+  const slotSwitched = opts.slotSwitched === true
+  const sessionPurified = opts.sessionPurified === true || slotSwitched
+
+  if (boundSessionId && sameVm && sameAccount && !slotSwitched && (mode !== 'passthrough' || sessionPurified)) {
+    return boundSessionId
+  }
+
+  if (mode === 'passthrough' && !slotSwitched) return resolvePassthroughOutboundSessionId(caller, opts)
+
   const discriminator =
     opts.clientDiscriminator != null
       ? String(opts.clientDiscriminator)
@@ -676,9 +703,13 @@ export function resolveOutboundSessionId(callerSession, opts = {}) {
           apiKeyId: opts.apiKeyId,
         })
   const firstUserIdentity = String(opts.firstUserIdentity || '')
-  const identity = caller || buildStableSessionSeed(accountId, discriminator, firstUserIdentity)
+  const baseIdentity = caller || buildStableSessionSeed(accountId, discriminator, firstUserIdentity)
+  if (slotSwitched && mode === 'passthrough') {
+    const purifiedSeed = `${accountId}|${vmId}|${baseIdentity || crypto.randomUUID()}`
+    return rebuildOutboundSession({ identity: purifiedSeed, epoch: opts.epoch ?? 'pending' })
+  }
   if (caller || stableSessionMaterial(accountId, discriminator, firstUserIdentity)) {
-    return rebuildOutboundSession({ identity, epoch: opts.epoch ?? 'pending' })
+    return rebuildOutboundSession({ identity: baseIdentity, epoch: opts.epoch ?? 'pending' })
   }
   return crypto.randomUUID()
 }

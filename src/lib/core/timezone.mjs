@@ -51,14 +51,56 @@ export function zonedParts(ms, timeZone) {
   return out
 }
 
-/** Epoch ms for a wall-clock time in `timeZone` (DST-safe, two passes). Out-of-range days roll over. */
+function seenWallMs(ms, timeZone) {
+  const seen = zonedParts(ms, timeZone)
+  return Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute, seen.second)
+}
+
+/**
+ * Epoch ms for a wall-clock time in `timeZone` (DST-safe, including skipped-midnight
+ * spring-forward transitions such as America/Santiago 2026-09-06). Out-of-range days roll over.
+ */
 export function zonedWallToMs({ year, month, day, hour = 0, minute = 0 }, timeZone) {
-  const wall = Date.UTC(year, month - 1, day, hour, minute)
-  let ms = wall
-  for (let i = 0; i < 2; i++) {
-    const seen = zonedParts(ms, timeZone)
-    const seenWall = Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute)
-    ms += wall - seenWall
+  const target = Date.UTC(year, month - 1, day, hour, minute)
+  let ms = target
+  let matched = null
+  for (let i = 0; i < 3; i++) {
+    const seen = seenWallMs(ms, timeZone)
+    if (seen === target) {
+      matched = ms
+      break
+    }
+    ms += target - seen
+  }
+  if (matched !== null) {
+    let best = matched
+    // Ambiguous fall-back wall time: return the earliest matching instant.
+    for (const shift of [3_600_000, 1_800_000, 7_200_000]) {
+      const earlier = best - shift
+      if (seenWallMs(earlier, timeZone) === target) {
+        best = earlier
+        break
+      }
+    }
+    return best
+  }
+
+  // Non-existent wall time inside a spring-forward DST gap (e.g. skipped midnight):
+  // find the exact first valid instant at or after `target`.
+  let lo = ms
+  let hi = ms
+  const stepMs = 3_600_000
+  for (let i = 0; i < 6 && seenWallMs(lo, timeZone) >= target; i++) lo -= stepMs
+  for (let i = 0; i < 6 && seenWallMs(hi, timeZone) < target; i++) hi += stepMs
+  if (seenWallMs(lo, timeZone) < target && seenWallMs(hi, timeZone) >= target) {
+    let loSec = Math.floor(lo / 1_000)
+    let hiSec = Math.ceil(hi / 1_000)
+    while (loSec + 1 < hiSec) {
+      const midSec = Math.floor((loSec + hiSec) / 2)
+      if (seenWallMs(midSec * 1_000, timeZone) >= target) hiSec = midSec
+      else loSec = midSec
+    }
+    return hiSec * 1_000
   }
   return ms
 }

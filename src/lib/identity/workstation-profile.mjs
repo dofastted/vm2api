@@ -122,14 +122,26 @@ export const KIN_SEED_SCHEMA = 'kin-seed/2'
 /** Slot seed sidecar. Catalog kernel + workstation image, never host release. */
 export function buildKinSeedJson(vm = {}, pol = {}, extras = {}) {
   const ws = resolveWorkstationProfile(vm)
+  const mp = vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null
+  const isNonLinuxProfile = Boolean(mp?.os_family && mp.os_family !== 'linux')
   return {
     schema: KIN_SEED_SCHEMA,
     pure: true,
     kernel: vm.kernel || extras.kernel || null,
-    linux_kernel: ws.linux_kernel,
+    ...(isNonLinuxProfile
+      ? {}
+      : { linux_kernel: mp?.os_family === 'linux' && mp.linux_kernel ? mp.linux_kernel : ws.linux_kernel }),
     workstation_sku: ws.sku,
-    timezone: vm.timezone || extras.timezone || null,
-    locale: vm.locale || extras.locale || null,
+    ...(mp
+      ? {
+          os_family: mp.os_family,
+          os_version: mp.os_version,
+          stainless_os: mp.stainless_os,
+          stainless_arch: mp.stainless_arch,
+        }
+      : {}),
+    timezone: vm.timezone || extras.timezone || mp?.timezone || null,
+    locale: vm.locale || extras.locale || mp?.locale || null,
     seed_policy: pol && typeof pol === 'object' ? pol : {},
     telemetry: isTelemetryEnabled(pol) ? 'enabled' : 'disabled',
     cli_version: extras.cli_version || null,

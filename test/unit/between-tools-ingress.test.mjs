@@ -62,7 +62,7 @@ for (const classifier of [false, true]) {
           users: { getById: () => ({ role: 'admin' }) },
         },
         apiScheduler: {
-          pick: () => {
+          matchEndpoints: () => {
             selections++
             return { ok: false }
           },

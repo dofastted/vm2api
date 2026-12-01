@@ -94,7 +94,7 @@ export type DistillRules = {
     /** 结构收割用的赛题正则。空字符串表示不做这项。 */
     contest_pattern: string
   }
-  /** 官方客户端和 0 注入也拦。面板删掉即停，不会被代码补回。 */
+  /** 官方客户端和 0注入也拦。面板删掉即停，不会被代码补回。 */
   hard_needles: string[]
   needles: string[]
   /** Extra regexes. Built-in distillation / CoT patterns live on the hard rules. */
@@ -229,14 +229,11 @@ export type JevScopeAccount = {
   account_tier?: string | null
   /** `claude:max` / `gpt:plus`. The chip id. */
   scope_key?: string
-  type?: string
   schedulable: boolean
 }
 
 export type JevScopeInventory = {
   account_platform_plan_options?: JevScopeOption[]
-  account_type_options?: JevScopeOption[]
-  account_plan_type_options?: JevScopeOption[]
   accounts_total: number
   accounts: JevScopeAccount[]
 }
@@ -307,7 +304,6 @@ export type JevInterceptConfig = {
   expand_base64: boolean
   strip_reminders: boolean
   categories: string[]
-  builtin_patterns: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]
   rules_customized?: boolean

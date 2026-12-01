@@ -467,7 +467,14 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
   } catch {
     return { ok: false, status: 0, code: 'worker_token_missing' }
   }
+  const DESCRIBE_MAX_BYTES = 1024 * 1024
   return new Promise((resolve) => {
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolve(result)
+    }
     const req = http.request(
       {
         socketPath: paths.socketPath,
@@ -481,27 +488,41 @@ export async function codexKernelDescribe(exec, { timeoutMs = 2000 } = {}) {
       },
       (res) => {
         const chunks = []
-        res.on('data', (chunk) => chunks.push(chunk))
+        let size = 0
+        res.on('data', (chunk) => {
+          if (settled) return
+          size += chunk.length
+          if (size > DESCRIBE_MAX_BYTES) {
+            req.destroy()
+            done({ ok: false, status: res.statusCode || 0, code: 'describe_too_large' })
+            return
+          }
+          chunks.push(chunk)
+        })
         res.on('end', () => {
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
             const status = res.statusCode || 0
             if (status === 200 && parsed && typeof parsed === 'object') {
               recordSocketCapabilities(mapped, parsed)
-              resolve({ ok: true, status, ...parsed })
+              done({ ok: true, status, ...parsed })
               return
             }
-            resolve({ ok: false, status, body: parsed })
+            done({ ok: false, status, body: parsed })
           } catch {
-            resolve({ ok: false, status: res.statusCode || 0 })
+            done({ ok: false, status: res.statusCode || 0 })
           }
+        })
+        res.on('error', (error) => done({ ok: false, status: 0, code: error?.code || 'worker_unavailable' }))
+        res.once('close', () => {
+          if (!settled && !res.complete) done({ ok: false, status: 0, code: 'worker_stream_closed' })
         })
       },
     )
     req.on('timeout', () => {
       req.destroy(Object.assign(new Error('describe timeout'), { code: 'worker_timeout' }))
     })
-    req.on('error', (error) => resolve({ ok: false, status: 0, code: error.code || 'worker_unavailable' }))
+    req.on('error', (error) => done({ ok: false, status: 0, code: error.code || 'worker_unavailable' }))
     req.end()
   })
 }

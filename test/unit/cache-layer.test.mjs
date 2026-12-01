@@ -23,7 +23,7 @@ import {
 import { SCHED_REV_KEY, SCHED_SNAPSHOT_KEY, SchedulerSnapshotCache } from '../../src/lib/cache/scheduler-cache.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
-import { isRoutineApiKeyUsageUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { isRoutineApiKeyUsageUpdate, isRoutineRefusalHitUpdate } from '../../src/lib/db/pg/pg-sync-db.mjs'
 
 /**
  * Deterministic in-memory mock Redis supporting pipelines, MULTI/EXEC, TTL/PTTL,
@@ -159,6 +159,60 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
       }
       return n
     },
+    async zrangebyscore(key, min, max, ...rest) {
+      ops.push(['zrangebyscore', key, min, max, ...rest])
+      const e = getEntry(key)
+      if (!e || e.type !== 'zset') return []
+      const lo = min === '-inf' ? -Infinity : Number(min)
+      const hi = max === '+inf' ? Infinity : Number(max)
+      let matched = [...e.value.entries()]
+        .filter(([, s]) => s >= lo && s <= hi)
+        .sort((a, b) => a[1] - b[1])
+        .map(([m]) => m)
+      if (String(rest[0] || '').toUpperCase() === 'LIMIT') {
+        const offset = Math.max(0, Number(rest[1]) || 0)
+        const count = Math.max(0, Number(rest[2]) || matched.length)
+        matched = matched.slice(offset, offset + count)
+      }
+      return matched
+    },
+    async srandmember(key, count = 1) {
+      ops.push(['srandmember', key, count])
+      const e = getEntry(key)
+      if (!e || e.type !== 'set') return []
+      const out = []
+      for (const member of e.value) {
+        if (out.length >= count) break
+        out.push(member)
+      }
+      return out
+    },
+    async sadd(key, ...members) {
+      ops.push(['sadd', key, ...members])
+      let e = getEntry(key)
+      if (!e || e.type !== 'set') {
+        e = { type: 'set', value: new Set(), expiresAt: 0 }
+        store.set(key, e)
+      }
+      let added = 0
+      for (const m of members) {
+        if (!e.value.has(String(m))) {
+          e.value.add(String(m))
+          added += 1
+        }
+      }
+      return added
+    },
+    async srem(key, ...members) {
+      ops.push(['srem', key, ...members])
+      const e = getEntry(key)
+      if (!e || e.type !== 'set') return 0
+      let removed = 0
+      for (const m of members) {
+        if (e.value.delete(String(m))) removed += 1
+      }
+      return removed
+    },
     async spop(key, count = 1) {
       ops.push(['spop', key, count])
       const e = getEntry(key)
@@ -200,7 +254,7 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         return 0
       }
       // Billing accumulate dirty usage
-      if (script.includes('HINCRBYFLOAT') && script.includes('SADD')) {
+      if (script.includes('HINCRBYFLOAT') && script.includes('SADD') && !script.includes('inflightKey')) {
         const [hashKey, dirtyKey] = keys
         let h = getEntry(hashKey)
         if (!h || h.type !== 'hash') {
@@ -239,7 +293,88 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         s.expiresAt = nowMs() + ttlSec * 1000
         return 1
       }
-      // Billing drain hash
+      // Billing Phase-1 claim (deltaKey -> inflightKey under lease)
+      if (script.includes("redis.call('ZSCORE', inflightZset, keyId)")) {
+        const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
+        const keyId = String(args[0])
+        const curNow = Number(args[1]) || 0
+        const leaseUntil = Number(args[2]) || 0
+        const ttlSec = Number(args[3]) || 86400
+        const z = getEntry(inflightZsetKey)
+        if (z && z.type === 'zset') {
+          const existingLease = z.value.get(keyId)
+          if (existingLease !== undefined && existingLease > curNow) return []
+        }
+        const deltaEntry = getEntry(deltaKey)
+        let inflightEntry = getEntry(inflightKey)
+        if (!inflightEntry || inflightEntry.type !== 'hash') {
+          inflightEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
+          store.set(inflightKey, inflightEntry)
+        }
+        if (deltaEntry && deltaEntry.type === 'hash') {
+          for (const [f, v] of deltaEntry.value.entries()) {
+            if (f === 'last_used_at') {
+              const prev = inflightEntry.value.get(f) || ''
+              if (!prev || v > prev) inflightEntry.value.set(f, v)
+            } else {
+              const num = Number(v) || 0
+              if (num !== 0) {
+                const cur = Number(inflightEntry.value.get(f) || 0)
+                inflightEntry.value.set(f, String(cur + num))
+              }
+            }
+          }
+          store.delete(deltaKey)
+        }
+        await this.srem(dirtyKey, keyId)
+        if (inflightEntry.value.size > 0) {
+          inflightEntry.expiresAt = nowMs() + ttlSec * 1000
+          await this.zadd(inflightZsetKey, leaseUntil, keyId)
+          const flat = []
+          for (const [k, v] of inflightEntry.value.entries()) flat.push(k, v)
+          return flat
+        }
+        store.delete(inflightKey)
+        await this.zrem(inflightZsetKey, keyId)
+        return []
+      }
+      // Billing reclaim inflight -> delta + dirty set
+      if (
+        script.includes("local vals = redis.call('HGETALL', inflightKey)") &&
+        script.includes("redis.call('SADD', dirtyKey, keyId)")
+      ) {
+        const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
+        const keyId = String(args[0])
+        const ttlSec = Number(args[1]) || 86400
+        const inflightEntry = getEntry(inflightKey)
+        let hadVals = false
+        if (inflightEntry && inflightEntry.type === 'hash' && inflightEntry.value.size > 0) {
+          hadVals = true
+          let deltaEntry = getEntry(deltaKey)
+          if (!deltaEntry || deltaEntry.type !== 'hash') {
+            deltaEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
+            store.set(deltaKey, deltaEntry)
+          }
+          for (const [f, v] of inflightEntry.value.entries()) {
+            if (f === 'last_used_at') {
+              const prev = deltaEntry.value.get(f) || ''
+              if (!prev || v > prev) deltaEntry.value.set(f, v)
+            } else {
+              const num = Number(v) || 0
+              if (num !== 0) {
+                const cur = Number(deltaEntry.value.get(f) || 0)
+                deltaEntry.value.set(f, String(cur + num))
+              }
+            }
+          }
+          deltaEntry.expiresAt = nowMs() + ttlSec * 1000
+          await this.sadd(dirtyKey, keyId)
+        }
+        store.delete(inflightKey)
+        await this.zrem(inflightZsetKey, keyId)
+        return hadVals ? 1 : 0
+      }
+      // Billing drain hash (legacy fallback)
       if (script.includes("redis.call('HGETALL', KEYS[1])")) {
         const e = getEntry(keys[0])
         if (!e || e.type !== 'hash') return []
@@ -294,6 +429,10 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         },
         expire: (k, s) => {
           queue.push(() => redis.expire(k, s))
+          return pipe
+        },
+        zrem: (k, ...m) => {
+          queue.push(() => redis.zrem(k, ...m))
           return pipe
         },
         zremrangebyscore: (k, min, max) => {
@@ -983,11 +1122,61 @@ test('isRoutineApiKeyUsageUpdate and onDbTablesMutated prevent L1 invalidation s
     // Risk ban tables invalidate risk:bans:session: and risk:bans:device: caches
     await rt.client.set('risk:bans:session:s1', { blocked: true }, { ttlMs: 15_000 })
     await rt.client.set('risk:bans:device:d1', { blocked: true }, { ttlMs: 15_000 })
+    await rt.client.set('risk:guards:g1', { blocked: true }, { ttlMs: 15_000 })
+
+    // Routine hit_count updates emit `<table>:hit` and MUST NOT nuke risk:bans:* or risk:guards:*
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE device_id = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_session_blocks SET hit_count = hit_count + 1, last_seen_at = ? WHERE session_id = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_guards SET hit_count = hit_count + 1, last_seen_at = ? WHERE fingerprint = ?',
+      ),
+      true,
+    )
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET expires_at = NULL, last_seen_at = ? WHERE device_id = ?',
+      ),
+      false,
+    )
+    assert.equal(isRoutineRefusalHitUpdate('DELETE FROM refusal_device_blocks WHERE device_id = ?'), false)
+    assert.equal(
+      isRoutineRefusalHitUpdate(
+        'UPDATE refusal_device_blocks SET hit_count = hit_count + 1 WHERE device_id = ?; DELETE FROM refusal_device_blocks',
+      ),
+      false,
+    )
+
+    notifyDbTablesMutated(['refusal_device_blocks:hit', 'refusal_session_blocks:hit', 'refusal_guards:hit'])
+    assert.equal(
+      (await rt.client.get('risk:bans:session:s1')).hit,
+      true,
+      'session hit_count must not nuke risk:bans:session:',
+    )
+    assert.equal(
+      (await rt.client.get('risk:bans:device:d1')).hit,
+      true,
+      'device hit_count must not nuke risk:bans:device:',
+    )
+    assert.equal((await rt.client.get('risk:guards:g1')).hit, true, 'guard hit_count must not nuke risk:guards:')
+
     notifyDbTablesMutated(['refusal_session_blocks'])
     assert.equal((await rt.client.get('risk:bans:session:s1')).hit, false)
     assert.equal((await rt.client.get('risk:bans:device:d1')).hit, true)
     notifyDbTablesMutated(['refusal_device_blocks'])
     assert.equal((await rt.client.get('risk:bans:device:d1')).hit, false)
+    notifyDbTablesMutated(['refusal_guards'])
+    assert.equal((await rt.client.get('risk:guards:g1')).hit, false)
   } finally {
     await closeCacheRuntime()
   }
@@ -1195,4 +1384,328 @@ test('SchedulerSnapshotCache & SchedulerCache: L1 fresh hit, non-blocking SWR si
 
   await clientA.close()
   await clientB.close()
+})
+
+test('cache runtime onInvalidate clears peer dashboard snapshotCache for dash:* sub-prefixes and dash: root', async () => {
+  await closeCacheRuntime()
+  const runtime = await initCacheRuntime({ redisConfig: null })
+  try {
+    const dash = runtime.dashboard
+    let statsLoads = 0
+    let overviewLoads = 0
+    await dash.getOrLoadSnapshot('stats', { range: 'today' }, async () => ({ v: ++statsLoads }))
+    await dash.getOrLoadSnapshot('stats-filtered', { owner: 'u1' }, async () => ({ v: ++statsLoads }))
+    await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({ v: ++overviewLoads }))
+
+    // Simulate remote broadcast from another instance for dash:stats: and dash:stats-filtered:
+    runtime.client._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: 'remote-peer-node',
+        keys: [],
+        prefixes: ['dash:stats:', 'dash:stats-filtered:'],
+      }),
+    )
+
+    const statsAfter = await dash.getOrLoadSnapshot('stats', { range: 'today' }, async () => ({ v: ++statsLoads }))
+    assert.equal(statsAfter.hit, false, 'dash:stats: broadcast must evict peer stats snapshotCache entry')
+    const filteredAfter = await dash.getOrLoadSnapshot('stats-filtered', { owner: 'u1' }, async () => ({
+      v: ++statsLoads,
+    }))
+    assert.equal(filteredAfter.hit, false, 'dash:stats-filtered: broadcast must evict peer stats-filtered entry')
+    const overviewAfter = await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({
+      v: ++overviewLoads,
+    }))
+    assert.equal(overviewAfter.hit, true, 'unrelated overview snapshot must remain cached')
+
+    // Root dash: broadcast clears all snapshotCache entries
+    runtime.client._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: 'remote-peer-node',
+        keys: [],
+        prefixes: ['dash:'],
+      }),
+    )
+    const overviewAfterRoot = await dash.getOrLoadSnapshot('overview', { tz: 'UTC' }, async () => ({
+      v: ++overviewLoads,
+    }))
+    assert.equal(overviewAfterRoot.hit, false, 'dash: root broadcast must clear all peer snapshotCache entries')
+  } finally {
+    await closeCacheRuntime()
+  }
+})
+
+test('DashboardCache namespace aliases include panel-totals, ops-window, and stats-filtered', async () => {
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  const dash = new DashboardCache(client)
+  const seenPrefixes = []
+  client.onInvalidate((ev) => {
+    if (Array.isArray(ev?.prefixes)) seenPrefixes.push(...ev.prefixes)
+  })
+  try {
+    await dash.invalidateNamespace('stats')
+    assert.ok(seenPrefixes.includes('dash:stats:'))
+    assert.ok(seenPrefixes.includes('dash:stats-filtered:'))
+
+    seenPrefixes.length = 0
+    await dash.invalidateNamespace('panel')
+    assert.ok(seenPrefixes.includes('dash:panel:'))
+    assert.ok(seenPrefixes.includes('dash:panel-totals:'))
+    assert.ok(seenPrefixes.includes('dash:ops-window:'))
+  } finally {
+    await client.close()
+  }
+})
+
+test('MultiTierCacheClient evalLua uses EVALSHA with NOSCRIPT fallback and pgNotify reconnects after error/end', async () => {
+  // 1. EVALSHA + NOSCRIPT fallback
+  const evalshaCalls = []
+  const evalCalls = []
+  const loadedShas = new Set()
+  const fakeRedis = {
+    async evalsha(sha, numKeys, ...rest) {
+      evalshaCalls.push(sha)
+      if (!loadedShas.has(sha)) throw new Error('NOSCRIPT No matching script. Please use EVAL.')
+      return `sha:${numKeys}:${rest.join(',')}`
+    },
+    async eval(script, numKeys, ...rest) {
+      evalCalls.push(script)
+      const sha = evalshaCalls[evalshaCalls.length - 1]
+      if (sha) loadedShas.add(sha)
+      return `eval:${numKeys}:${rest.join(',')}`
+    },
+    async quit() {},
+    disconnect() {},
+  }
+  const luaClient = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), fakeRedis)
+  try {
+    const r1 = await luaClient.evalLua('return ARGV[1]', ['k1'], ['v1'])
+    assert.match(r1, /^eval:1:vm2api:k1,v1$/)
+    assert.equal(evalshaCalls.length, 1)
+    assert.equal(evalCalls.length, 1)
+
+    const r2 = await luaClient.evalLua('return ARGV[1]', ['k1'], ['v2'])
+    assert.match(r2, /^sha:1:vm2api:k1,v2$/)
+    assert.equal(evalshaCalls.length, 2)
+    assert.equal(evalCalls.length, 1, 'second invocation must hit EVALSHA without resending script')
+  } finally {
+    await luaClient.close()
+  }
+
+  // 2. pgNotify error/end calls release(true) once and reconnects with backoff
+  const clients = []
+  const fakePool = {
+    async connect() {
+      const listeners = new Map()
+      const c = {
+        releasedArgs: [],
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, [])
+          listeners.get(ev).push(fn)
+        },
+        emit(ev, arg) {
+          for (const fn of listeners.get(ev) || []) fn(arg)
+        },
+        async query() {
+          return { rows: [] }
+        },
+        release(destroy) {
+          c.releasedArgs.push(destroy)
+        },
+      }
+      clients.push(c)
+      return c
+    },
+  }
+  const pgClient = new MultiTierCacheClient({
+    redisConfig: null,
+    cacheConfig: { disabled: false, l1MaxItems: 64, defaultTtlMs: 30_000, pgNotifyRetryBaseMs: 20 },
+  })
+  try {
+    await pgClient.connect({ pgPool: fakePool })
+    assert.equal(clients.length, 1)
+    assert.equal(pgClient.stats().mode, 'l1+pg_notify')
+
+    // Populate L1 and register an invalidation listener before disconnect
+    pgClient.setL1('apikey:stale', { status: 'active' }, 60_000)
+    assert.equal(pgClient.getL1('apikey:stale').hit, true)
+    const reconnectEvents = []
+    pgClient.onInvalidate((ev) => reconnectEvents.push(ev))
+
+    // Emit error followed by end: must call release(true) exactly once and schedule reconnect
+    clients[0].emit('error', new Error('connection terminated'))
+    clients[0].emit('end')
+    assert.deepEqual(clients[0].releasedArgs, [true])
+    assert.equal(pgClient.pgNotifyClient, null)
+
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(clients.length, 2, 'pgNotify listener must reconnect automatically after disconnect')
+    assert.equal(pgClient.pgNotifyClient, clients[1])
+    assert.equal(pgClient.stats().mode, 'l1+pg_notify')
+    assert.equal(
+      pgClient.getL1('apikey:stale').hit,
+      false,
+      'pgNotify reconnect must clear stale L1 entries cached before disconnect',
+    )
+    assert.ok(
+      reconnectEvents.some((ev) => ev.reason === 'pg_notify_reconnect' && ev.prefixes.includes('apikey:')),
+      'pgNotify reconnect must notify domain cache invalidation listeners',
+    )
+  } finally {
+    await pgClient.close()
+  }
+
+  // 3. Redis startup / subscriber partial failure schedules backoff retry and recovers to l1+redis
+  let redisAttempt = 0
+  const makeStubRedis = ({ failConnect = false, failSubConnect = false } = {}) => {
+    const handlers = new Map()
+    const inst = {
+      disconnected: false,
+      subscribed: [],
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, [])
+        handlers.get(ev).push(fn)
+      },
+      async connect() {
+        if (failConnect) throw new Error('ECONNREFUSED')
+      },
+      duplicate() {
+        return makeStubRedis({ failConnect: failSubConnect })
+      },
+      async subscribe(ch) {
+        inst.subscribed.push(ch)
+        return 1
+      },
+      async quit() {
+        inst.disconnected = true
+      },
+      disconnect() {
+        inst.disconnected = true
+      },
+    }
+    return inst
+  }
+  const recoverClient = new MultiTierCacheClient({
+    redisConfig: { url: 'redis://127.0.0.1:6379/0', keyPrefix: 'test:' },
+    cacheConfig: { disabled: false, l1MaxItems: 64, defaultTtlMs: 30_000, redisRetryBaseMs: 25, redisRetryMaxMs: 50 },
+  })
+  recoverClient._createRedisClient = () => {
+    redisAttempt += 1
+    // Attempt 1: main connect fails; Attempt 2: main succeeds but pubsub fails; Attempt 3: both succeed
+    if (redisAttempt === 1) return makeStubRedis({ failConnect: true })
+    if (redisAttempt === 2) return makeStubRedis({ failSubConnect: true })
+    return makeStubRedis()
+  }
+  try {
+    await recoverClient.connect({ pgPool: fakePool })
+    assert.equal(recoverClient.hasRedis, false, 'initial failure degrades gracefully')
+    assert.ok(recoverClient.pgNotifyClient, 'falls back to pgNotify while Redis is down')
+    recoverClient.setL1('entity:stale_while_degraded', { v: 1 }, 60_000)
+
+    await new Promise((r) => setTimeout(r, 220))
+    assert.equal(redisAttempt, 3, 'must retry with backoff until both main and pubsub succeed')
+    assert.equal(recoverClient.hasRedis, true)
+    assert.equal(recoverClient.stats().mode, 'l1+redis')
+    assert.equal(recoverClient.pgNotifyClient, null, 'must release fallback pgNotifyClient once Redis recovers')
+    assert.equal(
+      recoverClient.getL1('entity:stale_while_degraded').hit,
+      false,
+      'must clear L1 entries cached while degraded upon Redis recovery',
+    )
+  } finally {
+    await recoverClient.close()
+  }
+})
+
+test('BillingCache.popDirtyKeyUsage preserves deltas when claim response is lost and compensation also fails', async () => {
+  // 1. Two-phase claim executes on Redis (delta moved to inflight), then network drops the response AND
+  //    immediate reclaim also fails -> next pop after network recovery must still return the exact delta.
+  let fakeNow = Date.now()
+  const baseRedis = createMockRedis({ nowMs: () => fakeNow })
+  let dropClaimResponse = false
+  let failReclaim = false
+  const flakyRedis = {
+    ...baseRedis,
+    pipeline() {
+      const inner = baseRedis.pipeline()
+      let isClaimPipe = false
+      let isReclaimPipe = false
+      return {
+        ...inner,
+        eval(script, numKeys, ...rest) {
+          if (script.includes("redis.call('ZSCORE', inflightZset, keyId)")) isClaimPipe = true
+          if (script.includes("redis.call('SADD', dirtyKey, keyId)")) isReclaimPipe = true
+          inner.eval(script, numKeys, ...rest)
+          return this
+        },
+        del(...k) {
+          inner.del(...k)
+          return this
+        },
+        zrem(k, ...m) {
+          inner.zrem(k, ...m)
+          return this
+        },
+        async exec() {
+          if (isReclaimPipe && failReclaim) {
+            throw new Error('redis still disconnected during reclaim')
+          }
+          // Execute Lua on Redis FIRST, then drop the response to simulate post-execution network loss
+          const res = await inner.exec()
+          if (isClaimPipe && dropClaimResponse) {
+            throw new Error('socket closed after Redis executed claim')
+          }
+          return res
+        },
+      }
+    },
+  }
+
+  const client = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), flakyRedis)
+  const billing = new BillingCache(client, { inflightLeaseMs: 1_000 })
+  try {
+    await billing.accumulateKeyUsage('k1', { requests: 1, cost: 2.5 })
+
+    // Simulate post-execution response loss + immediate reclaim failure
+    dropClaimResponse = true
+    failReclaim = true
+    const first = await billing.popDirtyKeyUsage(100)
+    assert.deepEqual(first, [])
+
+    // Network recovers -> same instance reclaims via _pendingRecoverKeyIds and pops intact delta
+    dropClaimResponse = false
+    failReclaim = false
+    const second = await billing.popDirtyKeyUsage(100)
+    assert.equal(second.length, 1)
+    assert.equal(second[0].keyId, 'k1')
+    assert.equal(second[0].requests, 1)
+    assert.ok(Math.abs(second[0].cost - 2.5) < 1e-9)
+
+    // 2. Simulate full process crash (fresh BillingCache with empty _pendingRecoverKeyIds) ->
+    //    once inflight lease expires, another instance reclaims from inflight_zset with zero loss.
+    await billing.accumulateKeyUsage('k2', { requests: 3, cost: 4.25 })
+    dropClaimResponse = true
+    failReclaim = true
+    assert.deepEqual(await billing.popDirtyKeyUsage(100), [])
+
+    dropClaimResponse = false
+    failReclaim = false
+    const peerBilling = new BillingCache(client, { inflightLeaseMs: 1_000 })
+    // Before lease expiry, peer must not duplicate-claim k2
+    assert.deepEqual(await peerBilling.popDirtyKeyUsage(100), [])
+    // After lease expires (advance clock by >1000ms), peer reclaims and pops k2 cleanly
+    const origDateNow = Date.now
+    try {
+      Date.now = () => fakeNow + 2_000
+      fakeNow += 2_000
+      const recovered = await peerBilling.popDirtyKeyUsage(100)
+      assert.equal(recovered.length, 1)
+      assert.equal(recovered[0].keyId, 'k2')
+      assert.equal(recovered[0].requests, 3)
+      assert.ok(Math.abs(recovered[0].cost - 4.25) < 1e-9)
+    } finally {
+      Date.now = origDateNow
+    }
+  } finally {
+    await client.close()
+  }
 })

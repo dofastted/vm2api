@@ -18,7 +18,9 @@ import {
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
+import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -70,32 +72,70 @@ function parseIntInRange(value, min, max, field) {
   return n
 }
 
-function normalizePlanTags(raw) {
+function normalizeStringListField(raw, { code, invalidMessage, pattern = null, invalidItemMessage = null } = {}) {
   if (raw == null) return []
   if (Array.isArray(raw)) {
-    return [...new Set(raw.map((t) => String(t || '').trim()).filter(Boolean))].slice(0, 32)
+    const out = []
+    const seen = new Set()
+    for (const item of raw) {
+      if (pattern && typeof item !== 'string') {
+        throw badRequest(code, invalidItemMessage || invalidMessage)
+      }
+      const trimmed = String(item ?? '').trim()
+      if (!trimmed) {
+        if (pattern) throw badRequest(code, invalidItemMessage || invalidMessage)
+        continue
+      }
+      if (pattern && !pattern.test(trimmed)) {
+        throw badRequest(code, invalidItemMessage || invalidMessage)
+      }
+      if (seen.has(trimmed)) continue
+      seen.add(trimmed)
+      out.push(trimmed)
+      if (out.length >= 32) break
+    }
+    return out
   }
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (!trimmed) return []
     if (trimmed.startsWith('[')) {
+      let parsed
       try {
-        const parsed = JSON.parse(trimmed)
-        if (Array.isArray(parsed)) return normalizePlanTags(parsed)
+        parsed = JSON.parse(trimmed)
       } catch {
-        throw badRequest('invalid_plan_tags', 'plan_tags JSON 格式无效')
+        throw badRequest(code, invalidMessage)
       }
+      if (!Array.isArray(parsed)) {
+        throw badRequest(code, invalidMessage)
+      }
+      return normalizeStringListField(parsed, { code, invalidMessage, pattern, invalidItemMessage })
     }
-    return [
-      ...new Set(
-        trimmed
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean),
-      ),
-    ].slice(0, 32)
+    const parts = trimmed
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean)
+    return normalizeStringListField(parts, { code, invalidMessage, pattern, invalidItemMessage })
   }
-  throw badRequest('invalid_plan_tags', 'plan_tags 必须是字符串数组')
+  throw badRequest(code, invalidMessage)
+}
+
+function normalizePlanTags(raw) {
+  return normalizeStringListField(raw, {
+    code: 'invalid_plan_tags',
+    invalidMessage: 'plan_tags 必须是字符串数组',
+  })
+}
+
+const RUNTIME_CAPABILITY_RE = /^[a-z0-9_.:-]{1,64}$/i
+
+function normalizeRequiredRuntimeCapabilities(raw) {
+  return normalizeStringListField(raw, {
+    code: 'invalid_required_runtime_capabilities',
+    invalidMessage: 'required_runtime_capabilities 必须是字符串数组',
+    pattern: RUNTIME_CAPABILITY_RE,
+    invalidItemMessage: 'required_runtime_capabilities 项必须是 1–64 位字母/数字/下划线/点/冒号/连字符',
+  })
 }
 
 function validatePromptPolicy({ provider_scope, system_prompt_mode, system_prompt_text }) {
@@ -358,21 +398,28 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
 
   const system_prompt_mode =
     raw.system_prompt_mode !== undefined
-      ? String(raw.system_prompt_mode).trim()
+      ? String(raw.system_prompt_mode).trim().toLowerCase()
       : existing
         ? existing.system_prompt_mode
         : defaultSystemPromptModeForProvider(provider_scope)
-  const system_prompt_preset =
+  const rawPromptPreset = String(
     raw.system_prompt_preset !== undefined
-      ? String(raw.system_prompt_preset).trim()
-      : (existing?.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset)
-  if (!VALID_PROMPT_PRESETS.has(system_prompt_preset)) {
-    throw badRequest('invalid_system_prompt_preset', `不支持的 system_prompt_preset: ${system_prompt_preset}`)
+      ? raw.system_prompt_preset
+      : (existing?.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset),
+  )
+    .trim()
+    .toLowerCase()
+  if (!VALID_PROMPT_PRESETS.has(rawPromptPreset)) {
+    throw badRequest('invalid_system_prompt_preset', `不支持的 system_prompt_preset: ${rawPromptPreset}`)
   }
-  const client_system_policy =
+  const system_prompt_preset = rawPromptPreset === 'official_303' ? 'official_full' : rawPromptPreset
+  const client_system_policy = String(
     raw.client_system_policy !== undefined
-      ? String(raw.client_system_policy).trim()
-      : (existing?.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy)
+      ? raw.client_system_policy
+      : (existing?.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy),
+  )
+    .trim()
+    .toLowerCase()
   if (!VALID_CLIENT_SYSTEM_POLICIES.has(client_system_policy)) {
     throw badRequest('invalid_client_system_policy', `不支持的 client_system_policy: ${client_system_policy}`)
   }
@@ -420,6 +467,15 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
     raw.plan_tags !== undefined || raw.plan_tags_json !== undefined
       ? normalizePlanTags(raw.plan_tags !== undefined ? raw.plan_tags : raw.plan_tags_json)
       : (existing?.plan_tags ?? [])
+
+  const required_runtime_capabilities =
+    raw.required_runtime_capabilities !== undefined || raw.required_runtime_capabilities_json !== undefined
+      ? normalizeRequiredRuntimeCapabilities(
+          raw.required_runtime_capabilities !== undefined
+            ? raw.required_runtime_capabilities
+            : raw.required_runtime_capabilities_json,
+        )
+      : (existing?.required_runtime_capabilities ?? [])
 
   const fallback_pool_id =
     raw.fallback_pool_id !== undefined
@@ -475,6 +531,7 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
     system_prompt_text: isPromptLockedProvider(provider_scope) ? '' : system_prompt_text,
     client_system_policy,
     jev_profile,
+    required_runtime_capabilities,
   }
 }
 
@@ -1907,16 +1964,30 @@ export function createSchedulerPoolsHandler({
             error: { message: '删除粘性绑定至少需要一个过滤条件', code: 'sticky_filter_required' },
           })
         }
+        // Only clear the targeted session's in-memory replay/epoch state and
+        // outbound purify ledger; never perform Node stickyRouter state I/O or
+        // trigger global resets / disk wipes from ordinary scheduler sticky deletion.
+        const purgeTargetedSessionState = () => {
+          const ledgerPurged = outboundSlotPurifyLedger.purgeByFilter(filter)
+          const targetSession = typeof filter.session_id === 'string' ? filter.session_id.trim() : ''
+          if (targetSession) {
+            resetSlotSessionState({ sessionId: targetSession })
+          }
+          return ledgerPurged
+        }
+
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
-            const deleted = Number(result?.deleted) || 0
+            const ledgerPurged = purgeTargetedSessionState()
+            const deleted = Math.max(Number(result?.deleted) || 0, ledgerPurged)
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
               deleted,
               rust_deleted: result?.rust_deleted ?? 0,
               db_deleted: result?.db_deleted ?? 0,
+              purify_ledger_purged: ledgerPurged,
               data: { deleted },
             })
           } catch (err) {
@@ -1924,9 +1995,11 @@ export function createSchedulerPoolsHandler({
           }
         }
         try {
-          const deleted = repo.deleteStickyBindings(filter)
+          const dbDeleted = repo.deleteStickyBindings(filter)
+          const ledgerPurged = purgeTargetedSessionState()
+          const deleted = Math.max(dbDeleted, ledgerPurged)
           invalidatePoolsCache(['scheduler_sticky_bindings'])
-          return json(res, 200, { ok: true, deleted, data: { deleted } })
+          return json(res, 200, { ok: true, deleted, purify_ledger_purged: ledgerPurged, data: { deleted } })
         } catch (e) {
           return json(res, httpStatusForPoolError(e), {
             ok: false,

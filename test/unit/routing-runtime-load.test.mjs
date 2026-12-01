@@ -3,11 +3,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { buildRouting, buildVmDetail } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
-import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
+import { mergeCodexRuntimeIntoVm, setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
+import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
+import { DEFAULT_CODEX_ROUTING } from '../../src/lib/protocol/codex-route.mjs'
 
 function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
@@ -23,17 +26,17 @@ test('Codex SessionGate config defaults off, normalizes files and rejects non-bo
     routingConfigPath: file,
     routingConfig,
   })
-  const present = (config) =>
-    buildRouting({ routingConfig: config, stickyRouter: { stats: () => ({}) } }).data.codex.skip_session_gate
+  const present = async (config) =>
+    (await buildRouting({ routingConfig: config, stickyRouter: { stats: () => ({}) } })).data.codex.skip_session_gate
   const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url)))
   assert.equal(DEFAULT_CODEX_ROUTING.skip_session_gate, false)
   assert.equal(shipped.codex.skip_session_gate, false)
-  assert.equal(present({}), false)
+  assert.equal(await present({}), false)
   for (const value of [undefined, false, true, null, 'true', 'false', 0, 1, {}, []]) {
     fs.writeFileSync(file, JSON.stringify({ codex: { quota: {}, skip_session_gate: value } }))
     const loaded = runtime.loadRoutingConfig()
     assert.equal(loaded.codex.skip_session_gate, value === true)
-    assert.equal(present({ codex: { skip_session_gate: value } }), value === true)
+    assert.equal(await present({ codex: { skip_session_gate: value } }), value === true)
     if (value === undefined || typeof value === 'boolean') continue
     const before = fs.readFileSync(file, 'utf8')
     await assert.rejects(runtime.persistRoutingPatch({ codex: { skip_session_gate: value } }), {
@@ -540,6 +543,75 @@ function persistHarness(root, routingFile, routingConfig) {
   })
 }
 
+test('persistRoutingPatch stores captcha solver secrets privately and preserves them across patches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-captcha-solver-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: { base_url: 'https://solver.example/api', client_key: 'fixture-secret' },
+      },
+    })
+    let saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: 'fixture-secret',
+    })
+    assert.equal(fs.statSync(routingFile).mode & 0o777, 0o600)
+    const view = await buildRouting({ routingConfig: saved, stickyRouter: { stats: () => ({}) } })
+    assert.deepEqual(view.data.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: '',
+      client_key_set: true,
+    })
+    assert.equal(JSON.stringify(view).includes('fixture-secret'), false)
+
+    await runtime.persistRoutingPatch({ sticky: { session_ttl_seconds: 120 } })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://solver.example/api',
+      client_key: 'fixture-secret',
+    })
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://new-solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.equal(saved.sticky.session_ttl_seconds, 120)
+    assert.deepEqual(saved.oauth.captcha_solver, {
+      base_url: 'https://new-solver.example',
+      client_key: 'fixture-secret',
+    })
+
+    const beforeInvalid = fs.readFileSync(routingFile, 'utf8')
+    await assert.rejects(
+      runtime.persistRoutingPatch({
+        oauth: { captcha_solver: { base_url: 'not-a-url', client_key: 'key' } },
+      }),
+      { code: 'invalid_captcha_solver' },
+    )
+    assert.equal(fs.readFileSync(routingFile, 'utf8'), beforeInvalid)
+
+    await runtime.persistRoutingPatch({
+      oauth: {
+        captcha_solver: { base_url: '', client_key: '', clear_client_key: true },
+      },
+    })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.oauth.captcha_solver, { base_url: '', client_key: '' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-vm-load-'))
   const file = path.join(root, 'routing.json')
@@ -827,4 +899,519 @@ test('persistRoutingPatch merges and normalizes batch_group and loadRoutingConfi
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('daily_session_gate: loadRoutingConfig normalizes, persistRoutingPatch deep-merges & reloads, PUT /api/panel/routing nudges telemetry & rolls back on error', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-dsg-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(
+    routingFile,
+    JSON.stringify({ concurrency: {}, tiers: {}, codex: { quota: { max_concurrency: 2 } } }),
+  )
+
+  // 1. loadRoutingConfig & buildRouting always expose normalized quota.daily_session_gate
+  const loaded = runtimeFor(routingFile).loadRoutingConfig()
+  assert.deepEqual(loaded.quota.daily_session_gate, {
+    enabled: false,
+    reset_timezone: 'UTC',
+    tier_limits: { default: 0, pro: 0, max_5x: 0, max_20x: 0, team: 0, enterprise: 0 },
+  })
+  const built = await buildRouting({ routingConfig: {}, stickyRouter: { stats: () => ({}) } })
+  assert.deepEqual(built.data.quota.daily_session_gate, loaded.quota.daily_session_gate)
+
+  // 2. persistRoutingPatch deep-merges partial daily_session_gate patches and reloads dailySessionGate
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => db.close())
+  let routingConfig = loaded
+  const dailySessionGate = createDailySessionGate({ getRoutingConfig: () => routingConfig, db })
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    dailySessionGate,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: {
+      reloadConfig() {},
+      applyTierConcurrency() {},
+      applyTierRpm() {},
+      repo: { get: () => null },
+    },
+    requestLog: { setConfig() {} },
+  })
+
+  await runtime.persistRoutingPatch({
+    quota: { daily_session_gate: { enabled: true, tier_limits: { pro: 20 } } },
+  })
+  await runtime.persistRoutingPatch({
+    quota: { daily_session_gate: { reset_timezone: 'Asia/Shanghai', tier_limits: { max_5x: 50 } } },
+  })
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  assert.deepEqual(saved.quota.daily_session_gate, {
+    enabled: true,
+    reset_timezone: 'Asia/Shanghai',
+    tier_limits: { default: 0, pro: 20, max_5x: 50, max_20x: 0, team: 0, enterprise: 0 },
+  })
+  assert.deepEqual(dailySessionGate.getConfig(), saved.quota.daily_session_gate)
+
+  // 3. PUT /api/panel/routing nudges pushTelemetryNow on success, and restores dailySessionGate on persist error
+  let telemetryPushes = 0
+  let shouldFail = false
+  const reloadSnapshots = []
+  const trackedGate = {
+    reloadConfig(cfg) {
+      reloadSnapshots.push(structuredClone(cfg?.quota?.daily_session_gate))
+      dailySessionGate.reloadConfig(cfg)
+    },
+  }
+  const panelCtx = {
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 8192 } },
+    stickyRouter: { stats: () => ({}), reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+    dailySessionGate: trackedGate,
+    schedulerRuntime: {
+      async pushTelemetryNow() {
+        telemetryPushes += 1
+        return { ok: true }
+      },
+    },
+    async persistRoutingPatch(body) {
+      if (shouldFail) {
+        routingConfig.quota.daily_session_gate.enabled = false
+        trackedGate.reloadConfig(routingConfig)
+        throw new Error('disk_full')
+      }
+      return runtime.persistRoutingPatch(body)
+    },
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+  }
+
+  const callPut = async (body) => {
+    const out = {}
+    const handler = createPanelHandler({
+      ...panelCtx,
+      get routingConfig() {
+        return routingConfig
+      },
+      set routingConfig(v) {
+        routingConfig = v
+      },
+      readBody: async () => body,
+      json(_res, status, payload) {
+        out.status = status
+        out.body = payload
+        return true
+      },
+    })
+    await handler({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/routing'))
+    return out
+  }
+
+  const okPut = await callPut({ quota: { daily_session_gate: { tier_limits: { team: 80 } } } })
+  assert.equal(okPut.status, 200)
+  assert.equal(telemetryPushes, 1)
+  assert.equal(routingConfig.quota.daily_session_gate.tier_limits.team, 80)
+
+  shouldFail = true
+  const failPut = await callPut({ quota: { daily_session_gate: { enabled: false } } })
+  assert.equal(failPut.status, 503)
+  assert.equal(telemetryPushes, 2, 'rollback should also nudge scheduler telemetry')
+  assert.equal(
+    routingConfig.quota.daily_session_gate.enabled,
+    true,
+    'restoreRoutingRuntime must roll back routingConfig',
+  )
+  assert.equal(dailySessionGate.getConfig().enabled, true, 'restoreRoutingRuntime must roll back dailySessionGate')
+  assert.equal(reloadSnapshots.at(-1)?.enabled, true)
+})
+
+test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex forbidden) and buildVmDetail daily_sessions & restriction_reason', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-vm-dsg-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const claudeVm = {
+    id: 'vm-claude-1',
+    name: 'Claude Pro',
+    status: 'running',
+    schedulable: true,
+    claude: {
+      account_uuid: 'acc-pro-1',
+      subscription_type: 'pro',
+      has_access: true,
+      has_refresh: true,
+    },
+    policy: { maxConcurrency: 2 },
+  }
+  const codexVm = {
+    id: 'vm-codex-1',
+    name: 'Codex Slot',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    codex: { has_token: true },
+    policy: { maxConcurrency: 2 },
+  }
+  fs.writeFileSync(path.join(root, 'vms', 'vm-claude-1.json'), JSON.stringify(claudeVm))
+  fs.writeFileSync(path.join(root, 'vms', 'vm-codex-1.json'), JSON.stringify(codexVm))
+
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => db.close())
+
+  const routingConfig = {
+    quota: {
+      daily_session_gate: {
+        enabled: true,
+        reset_timezone: 'UTC',
+        tier_limits: { default: 0, pro: 1, max_5x: 5, max_20x: 10, team: 0, enterprise: 0 },
+      },
+    },
+    tiers: {},
+    concurrency: {},
+  }
+  const dailySessionGate = createDailySessionGate({ getRoutingConfig: () => routingConfig, db })
+  dailySessionGate.hydrate()
+
+  dailySessionGate.tryReserveNewSession({ vm: claudeVm, sessionId: 'sess-used-1', leaseToken: 'lt-used-1' })
+  dailySessionGate.commitReservation('lt-used-1')
+
+  const fakeAccountQuota = {
+    config: routingConfig.quota,
+    snapshot: () => ({ accounts: [], safety_ratio: 0.85, tiers: {} }),
+    snapshotAsync: async () => ({ accounts: [], safety_ratio: 0.85, tiers: {} }),
+    setVmQuotaOverride() {},
+    repo: { get: () => null },
+  }
+  const routingRt = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfig,
+    accountQuota: fakeAccountQuota,
+    dailySessionGate,
+  })
+
+  // 1. Initial detail: capped at 1/1 -> restricted with daily_session_limit + reset_at_ms
+  const initialDetail = await buildVmDetail({
+    cfg: { paths: { project: root } },
+    accountQuota: fakeAccountQuota,
+    id: 'vm-claude-1',
+    routingConfig,
+    dailySessionGate,
+    slotProcessStatus: () => ({ running: true }),
+  })
+  assert.equal(initialDetail.ok, true)
+  const d0 = initialDetail.data.vm
+  assert.equal(d0.quota_inherited.daily_session_limit, 1)
+  assert.equal(d0.quota_policy.daily_session_limit, 1)
+  assert.equal(d0.daily_sessions.used, 1)
+  assert.equal(d0.daily_sessions.limit, 1)
+  assert.equal(d0.daily_sessions.remaining, 0)
+  assert.equal(d0.daily_sessions.blocked, true)
+  assert.equal(d0.daily_sessions.tier_key, 'pro')
+  assert.equal(d0.daily_sessions.source, 'tier')
+  assert.equal(d0.schedule_state, 'restricted')
+  assert.equal(d0.restriction_scope, 'new_session')
+  assert.equal(d0.restriction_reason, 'daily_session_limit')
+  assert.equal(d0.restriction_text, '今日新会话上限')
+  assert.equal(d0.restriction_until, d0.daily_sessions.reset_at_ms)
+
+  // Codex VM detail has daily_sessions === null
+  const codexDetail = await buildVmDetail({
+    cfg: { paths: { project: root } },
+    accountQuota: fakeAccountQuota,
+    id: 'vm-codex-1',
+    routingConfig,
+    dailySessionGate,
+    slotProcessStatus: () => ({ running: true }),
+  })
+  assert.equal(codexDetail.data.vm.daily_sessions, null)
+
+  // 2. PATCH /api/panel/vms/:id override 0 -> unlimited & unblocked, nudges telemetry
+  let telemetryPushes = 0
+  const callPatch = async (vmId, body) => {
+    const out = {}
+    const handler = createPanelHandler({
+      cfg: { paths: { project: root }, limits: { max_body_bytes: 8192 } },
+      routingConfig,
+      accountQuota: fakeAccountQuota,
+      stickyRouter: { stats: () => ({}) },
+      dailySessionGate,
+      schedulerRuntime: {
+        async pushTelemetryNow() {
+          telemetryPushes += 1
+          return { ok: true }
+        },
+      },
+      applyVmQuotaOverride: routingRt.applyVmQuotaOverride,
+      readBody: async () => body,
+      requireAuth(req) {
+        req.apiKeyKind = 'master'
+        req.panelRole = 'admin'
+        return true
+      },
+      json(_res, status, payload) {
+        out.status = status
+        out.body = payload
+        return true
+      },
+    })
+    await handler({ method: 'PATCH' }, {}, new URL(`http://localhost/api/panel/vms/${vmId}`))
+    return out
+  }
+
+  const patchZero = await callPatch('vm-claude-1', { quota_override: { daily_session_limit: 0 } })
+  assert.equal(patchZero.status, 200)
+  assert.equal(telemetryPushes, 1)
+  assert.equal(patchZero.body.data.vm.quota_override.daily_session_limit, 0)
+  assert.equal(patchZero.body.data.vm.quota_policy.daily_session_limit, 0)
+  assert.equal(patchZero.body.data.vm.quota_inherited.daily_session_limit, 1)
+  assert.equal(patchZero.body.data.vm.daily_sessions.active, false)
+  assert.equal(patchZero.body.data.vm.daily_sessions.blocked, false)
+  assert.equal(patchZero.body.data.vm.daily_sessions.source, 'override')
+  assert.equal(patchZero.body.data.vm.schedule_state, 'on')
+
+  // 3. PATCH override N=5 -> active cap 5, remaining 4, unblocked
+  const patchFive = await callPatch('vm-claude-1', { quota_override: { daily_session_limit: 5 } })
+  assert.equal(patchFive.status, 200)
+  assert.equal(telemetryPushes, 2)
+  assert.equal(patchFive.body.data.vm.quota_policy.daily_session_limit, 5)
+  assert.equal(patchFive.body.data.vm.daily_sessions.limit, 5)
+  assert.equal(patchFive.body.data.vm.daily_sessions.remaining, 4)
+  assert.equal(patchFive.body.data.vm.daily_sessions.blocked, false)
+
+  // 4. PATCH override null -> restores inherited Pro tier cap 1 -> restricted again
+  const patchNull = await callPatch('vm-claude-1', { quota_override: { daily_session_limit: null } })
+  assert.equal(patchNull.status, 200)
+  assert.equal(telemetryPushes, 3)
+  assert.equal(patchNull.body.data.vm.quota_override, null)
+  assert.equal(patchNull.body.data.vm.quota_policy.daily_session_limit, 1)
+  assert.equal(patchNull.body.data.vm.daily_sessions.blocked, true)
+  assert.equal(patchNull.body.data.vm.restriction_reason, 'daily_session_limit')
+
+  // 5. Codex VM rejects quota_override.daily_session_limit with 400 gpt_quota_override_forbidden
+  const patchCodex = await callPatch('vm-codex-1', { quota_override: { daily_session_limit: 5 } })
+  assert.equal(patchCodex.status, 400)
+  assert.equal(patchCodex.body.error.code, 'gpt_quota_override_forbidden')
+})
+
+test('applyRoutingOpenAIQuota and legacy OpenAI migration read disk VM without persisting CodexRuntimeStore overlay (m2)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-codex-overlay-'))
+  const vmsDir = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  const vmFile = path.join(vmsDir, 'vm-codex-m2.json')
+  fs.mkdirSync(vmsDir, { recursive: true })
+  const diskVm = {
+    id: 'vm-codex-m2',
+    name: 'codex-m2',
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    status: 'running',
+    refresh_error: 'disk_refresh_err',
+    codex: {
+      email: 'disk@example.com',
+      plan_type: 'plus',
+      refresh_error: 'disk_refresh_err',
+      refresh_error_at: '2026-01-01T00:00:00.000Z',
+    },
+    policy: { maxConcurrency: 2, maxRpm: 0, maxSessions: 0 },
+  }
+  fs.writeFileSync(vmFile, JSON.stringify(diskVm, null, 2))
+  fs.writeFileSync(routingFile, JSON.stringify({ codex: {} }))
+
+  const runtimeRecord = {
+    vm_id: 'vm-codex-m2',
+    email: 'runtime-overlay@example.com',
+    plan_type: 'pro',
+    refresh_error: null,
+    refresh_error_at: null,
+    extra: {
+      codex_5h_used_percent: 42,
+      codex_7d_used_percent: 15,
+    },
+    used_5h_pct: 42,
+    used_7d_pct: 15,
+    usage_updated_at: '2026-02-01T00:00:00.000Z',
+    updated_at: '2026-02-01T00:00:00.000Z',
+  }
+  setActiveCodexRuntimeStore({
+    mergeVm(vm) {
+      return vm?.id === 'vm-codex-m2' ? mergeCodexRuntimeIntoVm(vm, runtimeRecord) : vm
+    },
+  })
+
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig: { codex: { quota: { max_concurrency: 5, max_rpm: 30, max_sessions: 4 } } },
+    })
+
+    // 1. Legacy migration via loadRoutingConfig (routing.json lacks codex.quota)
+    runtime.loadRoutingConfig()
+    let saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+
+    // 2. applyRoutingOpenAIQuota updates policy without leaking runtime overlay into vm.json
+    const applied = runtime.applyRoutingOpenAIQuota({ max_concurrency: 5, max_rpm: 30, max_sessions: 4 })
+    assert.equal(applied.concurrency, 1)
+    assert.equal(applied.rpm, 1)
+    assert.equal(applied.sessions, 1)
+    saved = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    assert.equal(saved.policy.maxConcurrency, 5)
+    assert.equal(saved.policy.maxRpm, 30)
+    assert.equal(saved.policy.maxSessions, 4)
+    assert.equal(saved.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error, 'disk_refresh_err')
+    assert.equal(saved.codex.refresh_error_at, '2026-01-01T00:00:00.000Z')
+    assert.equal(saved.codex.email, 'disk@example.com')
+    assert.equal(saved.codex.plan_type, 'plus')
+    assert.equal(saved.codex.usage, undefined)
+    assert.equal(saved.codex.extra, undefined)
+  } finally {
+    setActiveCodexRuntimeStore(null)
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P4: persistRoutingPatch serializes concurrent patches in FIFO order and avoids mutating live routingConfig on failure', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-p4-queue-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { sticky: { enabled: true }, gemini: { pool: { circuit_failure_threshold: 3 } } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+
+  let releaseFirstGemini = null
+  const firstGeminiGate = new Promise((resolve) => {
+    releaseFirstGemini = resolve
+  })
+  const hostCalls = []
+
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+    callGeminiHost: async (op, payload) => {
+      hostCalls.push({ op, threshold: payload?.policy?.pool?.circuit_failure_threshold })
+      if (hostCalls.length === 1) await firstGeminiGate
+      return { shards_updated: 1, shards_total: 1 }
+    },
+  })
+
+  // Launch two concurrent patches: first awaits callGeminiHost while second touches sticky
+  const p1 = runtime.persistRoutingPatch({ gemini: { pool: { circuit_failure_threshold: 7 } } })
+  const p2 = runtime.persistRoutingPatch({ sticky: { enabled: false } })
+  await new Promise((r) => setTimeout(r, 15))
+  // Second patch must still be queued behind first patch
+  assert.equal(routingConfig.sticky.enabled, true, 'concurrent patch #2 must not interleave before patch #1 finishes')
+  releaseFirstGemini()
+  await Promise.all([p1, p2])
+
+  // Both patches preserved cleanly on disk and in live routingConfig
+  const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  assert.equal(saved.gemini.pool.circuit_failure_threshold, 7)
+  assert.equal(saved.sticky.enabled, false)
+  assert.equal(routingConfig.gemini.pool.circuit_failure_threshold, 7)
+  assert.equal(routingConfig.sticky.enabled, false)
+
+  // Failed persistence (invalid path target = directory) must leave live routingConfig completely untouched
+  const badDirPath = path.join(root, 'is-a-directory')
+  fs.mkdirSync(badDirPath)
+  const snapshotBefore = structuredClone(routingConfig)
+  const failingRuntime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: badDirPath,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  await assert.rejects(failingRuntime.persistRoutingPatch({ sticky: { enabled: true } }))
+  assert.deepEqual(routingConfig, snapshotBefore, 'failed disk persist must not half-mutate ctx.routingConfig')
+
+  // Production `setRoutingConfig` replacement branch (matches server.mjs:485) + queue recovery:
+  // when queued patch #1 rejects, queued patch #2 must still run and atomically replace liveRef.
+  const prodFile = path.join(root, 'routing-prod.json')
+  let liveRef = { sticky: { enabled: true }, logging: { mode: 'normal', retain_days: 7 } }
+  fs.writeFileSync(prodFile, JSON.stringify(liveRef))
+  const initialRef = liveRef
+  const prodRuntime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: prodFile,
+    getRoutingConfig: () => liveRef,
+    setRoutingConfig: (next) => {
+      liveRef = next
+    },
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const badPatch = prodRuntime.persistRoutingPatch({ logging: { mode: 'invalid_mode' } })
+  const goodPatch = prodRuntime.persistRoutingPatch({ sticky: { enabled: false } })
+  await assert.rejects(badPatch, /logging\.mode/)
+  await goodPatch
+  assert.notEqual(liveRef, initialRef, 'setRoutingConfig branch must replace liveRef with new snapshot')
+  assert.equal(liveRef.sticky.enabled, false, 'patch #2 must succeed after patch #1 rejects')
+  assert.equal(liveRef.logging.mode, 'normal', 'rejected patch #1 must not leak into subsequent patch')
+  assert.equal(JSON.parse(fs.readFileSync(prodFile, 'utf8')).sticky.enabled, false)
+})
+
+test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine is postgres', async (t) => {
+  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-pg2-init-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const quota = new AccountQuota({ db })
+  const origEngine = db.engine
+  let attemptsCleanupRan = false
+  const origPrepare = db.prepare.bind(db)
+  db.prepare = (sql) => {
+    const stmt = origPrepare(sql)
+    if (String(sql).includes('DELETE FROM request_attempts WHERE started_at < ?')) {
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = (...args) => {
+        attemptsCleanupRan = true
+        return origRun(...args)
+      }
+    }
+    return stmt
+  }
+  const ctx = {
+    cfg: { paths: { project: root } },
+    routingConfig: { logging: { retain_days: 7 } },
+    accountQuota: quota,
+  }
+  const runtime = createRoutingRuntime(ctx)
+  t.after(async () => {
+    db.engine = origEngine
+    ctx.poolScheduler?.stopMaintenance()
+    await ctx.poolScheduler?.maintenanceFlight
+    closeDatabase()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // Under PG engine: initPoolRuntime must NOT execute sync DELETE FROM request_attempts
+  getDb().engine = 'postgres'
+  runtime.initPoolRuntime()
+  assert.equal(attemptsCleanupRan, false, 'PG mode must skip blocking startup attemptsRepo.cleanup')
+
+  // Under SQLite engine: startup cleanup still runs
+  getDb().engine = 'sqlite'
+  runtime.initPoolRuntime()
+  assert.equal(attemptsCleanupRan, true, 'SQLite mode retains startup attemptsRepo.cleanup')
 })

@@ -26,8 +26,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
-import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
 import { modelsQueryOptions } from '@/features/models/queries'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { Group, ToggleItem, ToggleList } from './blocks'
 import {
   endpointOptions,
@@ -80,7 +80,10 @@ export function RiskPolicyForm({
 }) {
   const [draft, setDraft] = useState(value)
   const isRouting = section === 'jev'
-  const pools = useQuery({ ...vmPoolsQueryOptions(), enabled: isRouting })
+  const pools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: isRouting,
+  })
   const endpoints = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isRouting,
@@ -141,12 +144,12 @@ export function RiskPolicyForm({
           {isRouting ? (
             <Group
               title='降级目标'
-              hint='账号池用于 OAuth 槽位，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
+              hint='分组池用于 OAuth 槽位与统一调度成员，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
             >
               <div className='grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-3'>
                 <PolicyPicker
-                  label='降级账号池（分组）'
-                  options={poolOptions(pools.data?.pools ?? [])}
+                  label='降级分组池'
+                  options={poolOptions(pools.data ?? [])}
                   value={draft.downgrade_pool}
                   onChange={(next) => change('downgrade_pool', next)}
                   loading={pools.isPending}
@@ -209,7 +212,7 @@ export function RiskPolicyForm({
             <>
               <Group
                 title='分级封禁'
-                hint='按违规次数非递减配置；最后一级为永久。JEV 命中同步封禁当前会话，临时冷却期返回 429 负载。'
+                hint='按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 10 分钟；非永久拦截返回 429 伪装负载，永久封禁返回 400。'
                 action={
                   <Button
                     type='button'
@@ -393,7 +396,7 @@ export function RiskPolicyForm({
                 <ToggleList>
                   <ToggleItem
                     label='拦截改写或绕过'
-                    desc='命中后返回 400 并计入封禁。关闭后这类请求继续走后续关卡。'
+                    desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
                   >
                     <Switch
                       checked={draft.block_system_prompt_rewrite !== false}

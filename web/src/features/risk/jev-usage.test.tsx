@@ -1,8 +1,50 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
+import { jevKeyStatusTone } from './model'
+import { RiskStatus } from './status-panel'
+
+const passReasonState = {
+  isLoading: false,
+  isError: false,
+  data: undefined as unknown,
+}
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: (options: { queryKey?: unknown[] }) =>
+      options.queryKey?.[1] === 'protocol-entry'
+        ? passReasonState
+        : {
+            data: { items: [], rows: [], more: false },
+            isLoading: false,
+            isError: false,
+          },
+  }
+})
+
+function renderStatus() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  })
+  try {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <RiskStatus
+          onOpen={() => {}}
+          onOpenSource={() => {}}
+          onLocateRule={() => {}}
+        />
+      </QueryClientProvider>
+    )
+  } finally {
+    client.clear()
+  }
+}
 
 const counts = {
   requests: 1,
@@ -76,32 +118,28 @@ describe('JEV usage display', () => {
     expect(usageMoney(null)).toBe('未知')
     expect(usageMoney(42000)).toBe('$0.00004200')
   })
-  it('distinguishes current accounting from historical balance', () => {
-    const html = markup()
-    expect(html).toContain('不是账户余额')
-    expect(html).toContain('此前未保存的历史用量无法补回')
-    expect(html).toContain('未知不等于免费')
-  })
-  it('uses the same masked key in both tables and shows unknown usage for unsuccessful calls', () => {
+  it('renders both summary and detail tables with masked keys and unknown usage for failed calls', () => {
     const html = markup()
     expect(html).not.toContain('abcdef123456')
+    expect(html.match(/<table\b/g)).toHaveLength(2)
     expect(html.match(/demo\*{8}1234/g)).toHaveLength(2)
     expect(html).toContain('402')
-    expect(html).toContain('demo********1234')
-    expect(html).toContain('余额不足')
-    expect(html).toContain('余额暂不可查询')
-    expect(html).toContain('30 天保留策略')
+    expect(html).toContain(jevKeyStatusTone('insufficient_balance').text)
+    expect(html).not.toContain('余额暂不可查询')
     expect(html).toContain('未返回')
     expect(html).toContain('未知')
+    expect(html).not.toContain('role="alert"')
   })
-  it('folds by default and keeps today and the estimate in the header', () => {
+  it('folds by default while keeping summary meta in the trigger', () => {
     const html = markup(0, false)
     expect(html).toContain('JEV 使用记录')
-    expect(html).toContain('今日')
+    expect(html).not.toContain('<table')
     expect(html).not.toContain('abcdef123456')
   })
-  it('warns about storage failures instead of claiming complete totals', () => {
-    expect(markup(2)).toContain('统计可能不完整')
+  it('renders an alert banner when storage errors occurred', () => {
+    const html = markup(2)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('2')
   })
   it('renders paused and cooling states with remaining seconds', () => {
     const client = new QueryClient({
@@ -160,11 +198,40 @@ describe('JEV usage display', () => {
           <JevUsagePanel defaultOpen />
         </QueryClientProvider>
       )
-      expect(html).toContain('已暂停（需人工）')
-      expect(html).toContain('冷却中 · 剩余 24 秒')
-      expect(html).not.toContain('正常请求')
+      expect(html).toContain(jevKeyStatusTone('paused').text)
+      expect(html).toContain(
+        jevKeyStatusTone('cooling', { seconds_left: 24 }).text
+      )
+      expect(html).toContain('529')
+      expect(html).not.toContain(`>${jevKeyStatusTone('normal').text}`)
     } finally {
       client.clear()
     }
+  })
+})
+
+describe('risk pass reason states', () => {
+  it('keeps loading and failure distinct from a confirmed empty reason list', () => {
+    passReasonState.isLoading = true
+    passReasonState.isError = false
+    passReasonState.data = undefined
+    const loading = renderStatus()
+    expect(loading).toMatch(/读取中|加载中/)
+    expect(loading).not.toMatch(/暂无放行原因/)
+    expect(loading).not.toMatch(/放行原因.*失败/)
+
+    passReasonState.isLoading = false
+    passReasonState.isError = true
+    const failed = renderStatus()
+    expect(failed).toMatch(/放行原因.*失败/)
+    expect(failed).not.toMatch(/暂无放行原因/)
+
+    passReasonState.isError = false
+    passReasonState.data = { passes: [] }
+    const empty = renderStatus()
+    expect(empty).toMatch(/暂无放行原因/)
+    expect(empty).not.toMatch(/放行原因.*失败/)
+    expect(empty).not.toBe(loading)
+    expect(empty).not.toBe(failed)
   })
 })

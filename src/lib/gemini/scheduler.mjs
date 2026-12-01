@@ -18,19 +18,30 @@ import {
   restoreAgyBridgeToolArgs,
   validateAntigravityTargetAdmission,
 } from '../protocol/gemini-convert.mjs'
+import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import { canonicalizeInboundForAntigravity } from './prompt-normalizer.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
 import {
+  buildGeminiPublicModelEntry,
+  clampEffortToSupported,
   getGeminiModelPolicy,
+  getGeminiPolicyAliasMap,
+  isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
   isGeminiSeriesId,
   resolveGeminiDefaultEffort,
+  resolveGeminiModelFormatProfile,
+  resolveGeminiPolicyEntry,
+  thinkingBudgetFromEffort,
 } from '../protocol/gemini-model-policy.mjs'
 import {
   classifyAntigravityModel,
+  collapseAntigravityModels,
   indexAccountModelCatalog,
   isBlockedUpstreamGeminiModel,
+  resolveGeminiModelAlias,
   resolveUpstreamModel,
+  sortEfforts,
 } from './model-catalog.mjs'
 import {
   SESSION_CONFLICT_WORKER_CODES,
@@ -39,6 +50,7 @@ import {
   extractCragErrorFields,
   mapCragWorkerError,
   prepareDirectNativeTurnBody,
+  resolveTargetAcpCapabilities,
   targetSupportsAcpAdmission,
   targetSupportsCleanAcpText,
   targetSupportsProviderResult,
@@ -66,7 +78,6 @@ import {
   resolveGeminiErrorScope,
   shouldContinue,
   shouldInvalidateGeminiCatalog,
-  shouldTripGeminiCircuit,
 } from './error-policy.mjs'
 import {
   SchedulerApiError,
@@ -95,6 +106,200 @@ const CONV_MEMORY_TTL_MS = 1800 * 1000
 const CONV_MEMORY_MAX = 4096
 const RESPONSE_ID_BINDING_TTL_MS = 1800 * 1000
 const RESPONSE_ID_BINDING_MAX = 4096
+
+const EFFORT_NONE_VALUES = new Set(['none', 'off', 'disabled', '0'])
+
+function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisabled = null) {
+  if (
+    explicitThinkingDisabled === true ||
+    parsedIr?.thinkingDisabled === true ||
+    parsedIr?.thinking?.disabled === true
+  ) {
+    return true
+  }
+  if (!rawBody || typeof rawBody !== 'object') return false
+  const thinkingType = typeof rawBody.thinking?.type === 'string' ? rawBody.thinking.type.trim().toLowerCase() : ''
+  if (thinkingType === 'disabled') return true
+  for (const val of [rawBody.output_config?.effort, rawBody.reasoning_effort, rawBody.reasoning?.effort]) {
+    if (typeof val === 'string' && EFFORT_NONE_VALUES.has(val.trim().toLowerCase())) return true
+  }
+  const tc =
+    rawBody.generationConfig?.thinkingConfig ||
+    rawBody.extra_body?.google?.thinking_config ||
+    rawBody.extra_body?.google?.thinkingConfig
+  if (tc && typeof tc === 'object') {
+    const budget = tc.thinkingBudget ?? tc.thinking_budget
+    if (budget === 0) return true
+    const level = tc.thinkingLevel ?? tc.thinking_level
+    if (typeof level === 'string' && EFFORT_NONE_VALUES.has(level.trim().toLowerCase())) return true
+  }
+  return false
+}
+
+function hasBodyExplicitThinkingOrEffort(outboundBody, wireProtocol, parsedIr = null) {
+  const body = outboundBody && typeof outboundBody === 'object' ? outboundBody : null
+  if (!body) return false
+  if (wireProtocol === 'anthropic') {
+    if (typeof body.output_config?.effort === 'string' && body.output_config.effort.trim()) return true
+    const thinking = body.thinking
+    if (thinking && typeof thinking === 'object') {
+      const type = String(thinking.type || '')
+        .trim()
+        .toLowerCase()
+      const budget = Number(thinking.budget_tokens ?? thinking.budgetTokens)
+      if (type && type !== 'adaptive') return true
+      if (Number.isFinite(budget) && budget > 0) return true
+      // Bare `{ type: 'adaptive' }` without `output_config.effort` allows injecting default effort.
+      return false
+    }
+    return false
+  }
+  if (wireProtocol === 'openai-chat') {
+    if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) return true
+    if (typeof body.reasoning?.effort === 'string' && body.reasoning.effort.trim()) return true
+    if (typeof body.output_config?.effort === 'string' && body.output_config.effort.trim()) return true
+    const rawGoogleTc = body.extra_body?.google?.thinking_config ?? body.extra_body?.google?.thinkingConfig
+    if (rawGoogleTc && typeof rawGoogleTc === 'object') {
+      if (
+        (rawGoogleTc.thinking_level ?? rawGoogleTc.thinkingLevel) != null ||
+        (rawGoogleTc.thinking_budget ?? rawGoogleTc.thinkingBudget) != null ||
+        rawGoogleTc.include_thoughts === false ||
+        rawGoogleTc.includeThoughts === false
+      ) {
+        return true
+      }
+    }
+    const thinking = body.thinking
+    if (thinking && typeof thinking === 'object') {
+      const type = String(thinking.type || '')
+        .trim()
+        .toLowerCase()
+      const budget = Number(thinking.budget_tokens ?? thinking.budgetTokens)
+      if ((type && type !== 'adaptive') || (Number.isFinite(budget) && budget > 0)) return true
+    }
+    return false
+  }
+  if (wireProtocol === 'openai-responses') {
+    if (typeof body.reasoning?.effort === 'string' && body.reasoning.effort.trim()) return true
+    if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim()) return true
+    if (typeof body.output_config?.effort === 'string' && body.output_config.effort.trim()) return true
+    return false
+  }
+  if (wireProtocol === 'gemini') {
+    const tc = body.generationConfig?.thinkingConfig
+    if (tc && typeof tc === 'object') {
+      if (tc.thinkingLevel != null && String(tc.thinkingLevel).trim() !== '') return true
+      if (tc.thinkingBudget != null) return true
+      if (tc.includeThoughts === false) return true
+    }
+    if (
+      parsedIr?.thinking &&
+      (parsedIr.thinking.effort || parsedIr.thinking.budgetTokens != null || parsedIr.thinking.disabled)
+    ) {
+      return true
+    }
+    return false
+  }
+  return false
+}
+
+function injectUntieredDefaultEffort(
+  outboundBody,
+  { wireProtocol, resolved, thinkingDisabled = false, parsedIr = null, policy = null },
+) {
+  if (!outboundBody || typeof outboundBody !== 'object' || Array.isArray(outboundBody)) return outboundBody
+  if (!wireProtocol || !resolved || resolved.upstreamIsTiered) return outboundBody
+  const effort = typeof resolved.resolvedEffort === 'string' ? resolved.resolvedEffort.trim().toLowerCase() : ''
+  if (!effort || effort === 'off' || effort === 'none' || thinkingDisabled) return outboundBody
+  const profile = resolveGeminiModelFormatProfile(resolved.publicId || resolved.upstreamModel, {
+    target: 'antigravity',
+    policy,
+  })
+  if (!profile.thinking.supported) return outboundBody
+  if (hasBodyExplicitThinkingOrEffort(outboundBody, wireProtocol, parsedIr)) return outboundBody
+
+  if (wireProtocol === 'anthropic') {
+    if (!profile.thinking.supports_adaptive) {
+      if (!profile.thinking.supports_enabled) return outboundBody
+      const budget = thinkingBudgetFromEffort(effort, {
+        minBudget: Math.max(1024, profile.thinking.budget_range?.min ?? 1024),
+        maxBudget: profile.thinking.budget_range?.max ?? 64000,
+      })
+      const prevOc =
+        outboundBody.output_config &&
+        typeof outboundBody.output_config === 'object' &&
+        !Array.isArray(outboundBody.output_config)
+          ? outboundBody.output_config
+          : null
+      return {
+        ...outboundBody,
+        ...(outboundBody.thinking === undefined ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}),
+        ...(profile.thinking.supports_effort ? { output_config: { ...(prevOc || {}), effort } } : {}),
+      }
+    }
+    const prevOc =
+      outboundBody.output_config &&
+      typeof outboundBody.output_config === 'object' &&
+      !Array.isArray(outboundBody.output_config)
+        ? outboundBody.output_config
+        : null
+    return {
+      ...outboundBody,
+      ...(outboundBody.thinking === undefined ? { thinking: { type: 'adaptive' } } : {}),
+      output_config: { ...(prevOc || {}), effort },
+    }
+  }
+  if (wireProtocol === 'openai-chat') {
+    return {
+      ...outboundBody,
+      reasoning_effort: effort,
+    }
+  }
+  if (wireProtocol === 'openai-responses') {
+    const prevReasoning =
+      outboundBody.reasoning && typeof outboundBody.reasoning === 'object' && !Array.isArray(outboundBody.reasoning)
+        ? outboundBody.reasoning
+        : null
+    return {
+      ...outboundBody,
+      reasoning: { ...(prevReasoning || {}), effort },
+    }
+  }
+  if (wireProtocol === 'gemini') {
+    const prevGen =
+      outboundBody.generationConfig &&
+      typeof outboundBody.generationConfig === 'object' &&
+      !Array.isArray(outboundBody.generationConfig)
+        ? outboundBody.generationConfig
+        : null
+    const prevTc =
+      prevGen?.thinkingConfig && typeof prevGen.thinkingConfig === 'object' && !Array.isArray(prevGen.thinkingConfig)
+        ? prevGen.thinkingConfig
+        : null
+    const tcPatch =
+      profile.thinking.mode === 'budget'
+        ? {
+            thinkingBudget: thinkingBudgetFromEffort(effort, {
+              minBudget: profile.thinking.budget_range?.min ?? 0,
+              maxBudget: profile.thinking.budget_range?.max ?? 24576,
+            }),
+          }
+        : {
+            thinkingLevel:
+              (profile.thinking.allowed_levels.length
+                ? clampEffortToSupported(effort, profile.thinking.allowed_levels)
+                : effort) || effort,
+          }
+    return {
+      ...outboundBody,
+      generationConfig: {
+        ...(prevGen || {}),
+        thinkingConfig: { ...(prevTc || {}), ...tcPatch },
+      },
+    }
+  }
+  return outboundBody
+}
 
 function ownerScopeKey(ownerScope) {
   if (!ownerScope || typeof ownerScope !== 'object') return 'platform'
@@ -332,6 +537,13 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   return err
 }
 
+function buildAttemptRequestId(baseId, attempts) {
+  const raw = String(baseId || '').trim() || `gem_${crypto.randomBytes(12).toString('hex')}`
+  if (attempts <= 1) return raw.slice(0, 128)
+  const suffix = `_a${attempts}`
+  return `${raw.slice(0, Math.max(0, 128 - suffix.length))}${suffix}`
+}
+
 function mapStreamFailure(streamError, fallbackHttpStatus = null) {
   if (streamError?.localError === true) {
     const localCode = Object.hasOwn(FAILURES, streamError.code) ? streamError.code : 'gemini_inference_invalid_output'
@@ -353,6 +565,12 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
       ? {
           ...streamError.rawPayload,
           ...(preferredCode && Object.hasOwn(FAILURES, preferredCode) ? { code: preferredCode } : {}),
+          ...(typeof streamError?.retryable === 'boolean' ? { retryable: streamError.retryable } : {}),
+          ...(typeof streamError?.failoverable === 'boolean' ? { failoverable: streamError.failoverable } : {}),
+          ...(typeof streamError?.worker_code === 'string' ? { worker_code: streamError.worker_code } : {}),
+          ...(Number.isInteger(streamError?.upstream_status) ? { upstream_status: streamError.upstream_status } : {}),
+          ...(streamError?.content_rejected === true ? { content_rejected: true } : {}),
+          ...(Number.isInteger(streamError?.retry_after_ms) ? { retry_after_ms: streamError.retry_after_ms } : {}),
         }
       : {
           ...(preferredCode ? { code: preferredCode } : {}),
@@ -526,7 +744,11 @@ function known(error) {
 
 function accountCapabilities(environment) {
   if (Array.isArray(environment.capabilities) && environment.capabilities.length) {
-    return new Set(environment.capabilities.filter((cap) => typeof cap === 'string' && cap))
+    const caps = new Set(environment.capabilities.filter((cap) => typeof cap === 'string' && cap))
+    if (caps.has('full_gemini_api')) {
+      for (const cap of FULL_GEMINI_CAPABILITIES) caps.add(cap)
+    }
+    return caps
   }
   return new Set(environment.auth_method === 'api_key' ? FULL_GEMINI_CAPABILITIES : NATIVE_TUI_CAPABILITIES)
 }
@@ -3590,21 +3812,50 @@ export function createGeminiScheduler({
     },
 
     environmentRestriction(envId, ts = now()) {
-      if (!envId) return { restriction: null, circuit: null }
-      const rawCircuit = poolScheduler?.unitCircuit?.view?.(`gemini:${envId}`, ts) || null
-      const circuit = rawCircuit && rawCircuit.state !== 'closed' ? rawCircuit : null
-      let restriction = null
-      if (circuit?.state === 'open') {
-        restriction = { reason: 'circuit_open', text: '熔断中', until: circuit.open_until ?? null }
-      } else if (circuit?.state === 'half_open') {
-        restriction = { reason: 'circuit_probe', text: '熔断探测', until: null }
+      if (!envId) return { restriction: null, circuit: null, liveUnschedulable: null }
+      const live = resolveSchedulerRuntime()?.liveNodeState?.(formatNodeKey('gemini_env', envId), ts) || null
+      if (live?.permanent_unschedulable === true) {
+        const reason = live.permanent_reason || live.unschedulable_reason || 'permanent_unschedulable'
+        return {
+          restriction: {
+            reason,
+            text:
+              reason === 'permanent_ban' || reason === 'account_suspended' || reason === 'account_tos_disabled'
+                ? '账号永久不可调度'
+                : '不可调度',
+            until: null,
+            permanent: true,
+          },
+          circuit: null,
+          liveUnschedulable: {
+            reason,
+            permanent: true,
+          },
+        }
       }
-      return { restriction, circuit }
+      if (live?.in_cooldown) {
+        return {
+          restriction: {
+            reason: live.cooldown_reason || 'cooldown',
+            text: live.cooldown_reason === 'quota' ? '额度冷却' : '冷却中',
+            until: live.cooldown_until_ms || null,
+          },
+          circuit: null,
+          liveUnschedulable: null,
+        }
+      }
+      if (live?.probe_in_flight) {
+        return {
+          restriction: { reason: 'probe_in_flight', text: '探测恢复中', until: null },
+          circuit: null,
+          liveUnschedulable: null,
+        }
+      }
+      return { restriction: null, circuit: null, liveUnschedulable: null }
     },
 
     clearRestriction(envId) {
       if (!envId) return { cleared: false }
-      poolScheduler?.unitCircuit?.reset?.(`gemini:${envId}`)
       slotPrefs?.clearUnschedulable?.(envId)
       const rt = resolveSchedulerRuntime()
       if (rt?.unrestNode) {
@@ -3625,7 +3876,13 @@ export function createGeminiScheduler({
 
     syncAccountQuotaState(envId, account) {
       if (!envId || !account || typeof account !== 'object') return { clearedModels: 0, clearedGroups: 0 }
+      const projected = projectGeminiQuotaAccount(account)
+      const idx = lastEnvironments.findIndex((env) => env?.id === envId)
+      if (idx >= 0) {
+        lastEnvironments[idx] = { ...lastEnvironments[idx], account: projected }
+      }
       const rt = resolveSchedulerRuntime()
+      rt?.invalidateGeminiEnvsCache?.()
       const healthy = account.state === 'ok' && !account.eligibility
       if (healthy && rt?.unrestNode) {
         void rt.unrestNode(formatNodeKey('gemini_env', envId)).catch(() => {})
@@ -3638,6 +3895,9 @@ export function createGeminiScheduler({
             unschedulable_reason: healthy ? null : String(account.eligibility || account.state || 'quota_restricted'),
           },
         ])
+      }
+      if (rt?.pushTelemetryNow) {
+        void rt.pushTelemetryNow().catch(() => {})
       }
       invalidateCatalogCache()
       return { clearedModels: 0, clearedGroups: 0 }
@@ -3764,22 +4024,61 @@ export function createGeminiScheduler({
       const publicModels = new Map()
       const activeModelPolicy = getGeminiModelPolicy()
       for (const account of accounts) {
-        for (const rawId of account.models) {
-          if (isBlockedUpstreamGeminiModel(rawId)) continue
-          const hint = account.catalogIndex?.get(rawId) || null
-          const classified = classifyAntigravityModel(rawId, hint?.provider, hint?.quota_group)
-          if (!isGeminiModelEnabled(activeModelPolicy, classified.public_id)) continue
-          if (!publicModels.has(classified.public_id)) {
-            publicModels.set(classified.public_id, {
-              id: classified.public_id,
-              object: 'model',
-              owned_by: classified.owned_by,
-            })
+        const collapsed = collapseAntigravityModels(
+          account.models.filter((id) => isGeminiModelEnabled(activeModelPolicy, id)),
+          {
+            catalogIndex: account.catalogIndex,
+            isEnabled: (publicId) => isGeminiCatalogModelEnabled(activeModelPolicy, publicId),
+          },
+        )
+        for (const entry of collapsed) {
+          if (!isGeminiCatalogModelEnabled(activeModelPolicy, entry.publicId)) continue
+          let agg = publicModels.get(entry.publicId)
+          if (!agg) {
+            agg = {
+              id: entry.publicId,
+              ownedBy: entry.owned_by,
+              efforts: new Set(),
+              hasBare: false,
+            }
+            publicModels.set(entry.publicId, agg)
+          }
+          if (entry.has_bare) agg.hasBare = true
+          for (const tier of entry.supported_efforts || []) {
+            if (isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort: tier })) agg.efforts.add(tier)
           }
         }
       }
+      const models = []
+      for (const agg of publicModels.values()) {
+        const discoveredEfforts = sortEfforts([...agg.efforts])
+        const policyEntry = isGeminiSeriesId(agg.id) ? resolveGeminiPolicyEntry(agg.id) : null
+        const policyEfforts = Array.isArray(policyEntry?.capabilities?.supported_efforts)
+          ? policyEntry.capabilities.supported_efforts
+          : []
+        const supportedEfforts = agg.hasBare
+          ? discoveredEfforts.length
+            ? sortEfforts([...policyEfforts, ...discoveredEfforts])
+            : null
+          : discoveredEfforts.length
+            ? discoveredEfforts
+            : null
+        const defaultEffort = isGeminiSeriesId(agg.id)
+          ? resolveGeminiDefaultEffort(agg.id, {
+              policy: activeModelPolicy,
+              availableTiers: agg.hasBare ? null : discoveredEfforts.length ? discoveredEfforts : null,
+            })
+          : null
+        const publicEntry = buildGeminiPublicModelEntry(agg.id, {
+          policy: activeModelPolicy,
+          ownedBy: agg.ownedBy,
+          supportedEfforts,
+          defaultEffort,
+        })
+        if (publicEntry) models.push(publicEntry)
+      }
       return {
-        models: [...publicModels.values()],
+        models,
         accounts,
         unlicensedAccounts,
       }
@@ -3788,6 +4087,7 @@ export function createGeminiScheduler({
     async stream({
       model,
       requestedEffort = null,
+      thinkingDisabled = null,
       inboundProtocol = null,
       rawInboundBody = null,
       promptPolicy = null,
@@ -3907,7 +4207,7 @@ export function createGeminiScheduler({
         const strictAdminPin = strictPin === true && Boolean(adminPinNodeKey)
         const activePolicy = getGeminiModelPolicy()
         const modelAllowedByPolicy =
-          isGeminiModelEnabled(activePolicy, model) ||
+          isGeminiModelEnabled(activePolicy, model, { effort: requestedEffort }) ||
           (strictAdminPin && isGeminiModelEnabled(activePolicy, classifyAntigravityModel(model).public_id))
         if (isBlockedUpstreamGeminiModel(model) || !modelAllowedByPolicy) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
@@ -3919,7 +4219,8 @@ export function createGeminiScheduler({
           : null
         const isManagedPool = !pinnedEnvId && Boolean(poolAccess && poolAccess.legacy === false)
         const effectiveAllowedEnvIds = pinnedEnvId ? [pinnedEnvId] : isManagedPool ? null : allowedEnvIds
-        const defaultEffort = isGeminiSeriesId(model) ? resolveGeminiDefaultEffort(model) : null
+        const activeModelPolicy = getGeminiModelPolicy()
+        const effectiveThinkingDisabled = isThinkingDisabledInput(rawInboundBody, parsedIr, thinkingDisabled)
         const rawCatalog =
           !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
             ? catalogSnapshot
@@ -3944,26 +4245,52 @@ export function createGeminiScheduler({
                   : [],
               }
             : rawCatalog
-        const matchedAccounts = []
-        for (const account of catalog.accounts) {
-          const resolved = resolveUpstreamModel(model, account.models, {
+        const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
+        const resolveAccountCandidate = (account) => {
+          const enabledModels = account.models.filter((id) => isGeminiModelEnabled(activeModelPolicy, id))
+          const pre = resolveUpstreamModel(model, enabledModels, {
             allowUnprefixedNonGemini: allowUnprefixed,
             catalogIndex: account.catalogIndex,
             requestedEffort,
-            defaultEffort,
+            thinkingDisabled: effectiveThinkingDisabled,
+            aliasMap: policyAliasMap,
           })
+          if (!pre || !isGeminiModelEnabled(activeModelPolicy, pre.upstreamModel, { effort: pre.resolvedEffort }))
+            return null
+          if (!isGeminiSeriesId(pre.publicId)) return pre
+          const collapsed = collapseAntigravityModels(enabledModels, {
+            catalogIndex: account.catalogIndex,
+          })
+          const collapsedEntry = collapsed.find((entry) => entry.publicId === pre.publicId) || null
+          const availableTiers =
+            collapsedEntry && !collapsedEntry.has_bare && collapsedEntry.supported_efforts?.length
+              ? collapsedEntry.supported_efforts
+              : null
+          const accountDefaultEffort = resolveGeminiDefaultEffort(pre.publicId, {
+            policy: activeModelPolicy,
+            availableTiers,
+          })
+          const resolved = resolveUpstreamModel(model, enabledModels, {
+            allowUnprefixedNonGemini: allowUnprefixed,
+            catalogIndex: account.catalogIndex,
+            requestedEffort,
+            defaultEffort: accountDefaultEffort,
+            thinkingDisabled: effectiveThinkingDisabled,
+            aliasMap: policyAliasMap,
+          })
+          return resolved &&
+            isGeminiModelEnabled(activeModelPolicy, resolved.upstreamModel, { effort: resolved.resolvedEffort })
+            ? resolved
+            : null
+        }
+        const matchedAccounts = []
+        for (const account of catalog.accounts) {
+          const resolved = resolveAccountCandidate(account)
           if (resolved) matchedAccounts.push({ account, resolved })
         }
         if (!matchedAccounts.length) {
           const unlicensedMatch = (catalog.unlicensedAccounts || []).find((account) =>
-            Boolean(
-              resolveUpstreamModel(model, account.models, {
-                allowUnprefixedNonGemini: allowUnprefixed,
-                catalogIndex: account.catalogIndex,
-                requestedEffort,
-                defaultEffort,
-              }),
-            ),
+            Boolean(resolveAccountCandidate(account)),
           )
           if (unlicensedMatch) {
             throw fail(
@@ -4102,6 +4429,8 @@ export function createGeminiScheduler({
         }
         let antigravityAdmissionChecked = false
         const canonicalCache = new Map()
+        const acpOverrides = policy?.acp_overrides || null
+        const baseAcpPolicy = resolveEffectiveAgyAcpPolicy({ routingOverrides: acpOverrides })
         const allOAuthCandidates = dispatchAccounts.every(({ account }) => account.auth_method !== 'api_key')
         if (
           allOAuthCandidates &&
@@ -4113,6 +4442,7 @@ export function createGeminiScheduler({
             validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
               ir: parsedIr,
               continuationBinding,
+              acpPolicy: baseAcpPolicy,
             })
             antigravityAdmissionChecked = true
           } catch (admErr) {
@@ -4164,6 +4494,9 @@ export function createGeminiScheduler({
         // Security: mint an unpredictable per-dispatch UUIDv4 for Rust scheduler idempotency;
         // never reuse client-controlled X-Request-Id (`requestId`) as Rust's acquire key.
         const schedulerRequestId = crypto.randomUUID()
+        // K4 hygiene: decouple worker-facing X-Request-Id from client-supplied requestId so client
+        // retries with duplicate X-Request-Id never trigger HTTP 409 request_id collisions in CRAGGemini.
+        const workerRequestIdBase = `gem_${crypto.randomBytes(12).toString('hex')}`
         const baseAcquireParams = {
           requestId: schedulerRequestId,
           originPoolId: resolvedOriginPoolId,
@@ -4174,7 +4507,7 @@ export function createGeminiScheduler({
           ownerScope,
           allowedNodeKeys,
           nodeTypes: ['gemini_env'],
-          model: String(model || ''),
+          model: resolveGeminiModelAlias(model, { aliasMap: policyAliasMap }),
           requestedEffort,
           modelFamily: inferModelFamily(model, 'google'),
           protocol: 'google.gemini',
@@ -4261,6 +4594,53 @@ export function createGeminiScheduler({
           const currentAccount = lastEnvironments.find((env) => env.id === account.id)?.account || account
           const quota = adminPinNodeKey ? { exhausted: false } : evaluateGeminiQuota(currentAccount, resolved, now())
           if (quota.exhausted) {
+            const exhaustedNodeKey = formatNodeKey('gemini_env', account.id)
+            const retryAfterSec = quotaRetryAfter([quota], now()) || 60
+            excludedNodeKeys.add(exhaustedNodeKey)
+            if (excludedNodeKeys.size < dispatchAccounts.length && typeof rt.switchNode === 'function') {
+              const prevLeaseId = activeLeaseId
+              activeLeaseId = null
+              let switched
+              try {
+                switched = await rt.switchNode(
+                  {
+                    releaseLeaseId: prevLeaseId,
+                    failure: {
+                      http_status: 429,
+                      error_class: 'quota_exhausted',
+                      retry_after_sec: retryAfterSec,
+                    },
+                    nextAttempt: {
+                      ...baseAcquireParams,
+                      attemptNo: attempts + 1,
+                      excludeNodes: [...excludedNodeKeys],
+                    },
+                  },
+                  { signal },
+                )
+              } catch (switchErr) {
+                signal?.throwIfAborted()
+                if (switchErr instanceof SchedulerApiError && switchErr.code === 'gemini_quota_exhausted') {
+                  throw attachAttemptMeta(known(switchErr))
+                }
+                const exhausted = fail(
+                  429,
+                  'gemini_quota_exhausted',
+                  'The selected account quota was exhausted before dispatch.',
+                )
+                exhausted.retryAfter = retryAfterSec
+                exhausted.upstreamReason = 'quota_exhausted'
+                exhausted.explain = switchErr?.explain || {
+                  reason: 'quota_exhausted',
+                  excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
+                }
+                throw attachAttemptMeta(exhausted)
+              }
+              activeLeaseId = switched.lease_id
+              activeEnvId = String(switched.selected_node?.node_id || '')
+              activeExplain = switched.explain || null
+              continue
+            }
             await releaseActiveLeaseNow({ outcome: 'aborted' })
             const exhausted = fail(
               429,
@@ -4271,7 +4651,7 @@ export function createGeminiScheduler({
             exhausted.upstreamReason = 'quota_exhausted'
             exhausted.explain = {
               reason: 'quota_exhausted',
-              excluded: [{ node_key: formatNodeKey('gemini_env', account.id), reason: 'quota_exhausted' }],
+              excluded: [{ node_key: exhaustedNodeKey, reason: 'quota_exhausted' }],
             }
             throw attachAttemptMeta(exhausted)
           }
@@ -4347,6 +4727,8 @@ export function createGeminiScheduler({
                   validateAntigravityTargetAdmission(inboundProtocol, rawInboundBody, {
                     ir: parsedIr,
                     continuationBinding,
+                    targetAccountId: id,
+                    acpPolicy: baseAcpPolicy,
                   })
                   antigravityAdmissionChecked = true
                 } catch (admErr) {
@@ -4433,7 +4815,7 @@ export function createGeminiScheduler({
             attemptConversationId = outboundConversationId
             if (outboundConversationId) lastConversationId = outboundConversationId
 
-            const attemptRequestId = attempts === 1 ? requestId : `${requestId}_a${attempts}`.slice(0, 128)
+            const attemptRequestId = buildAttemptRequestId(workerRequestIdBase, attempts)
             const proxySha256 = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : undefined
             const gatewayPolicy =
               typeof getRoutingConfig === 'function'
@@ -4470,6 +4852,14 @@ export function createGeminiScheduler({
             const useProviderResult = target === 'antigravity' && targetSupportsProviderResult(directTarget)
             const effectiveSessionEphemeral =
               supportsAcpAdmission && Boolean(sessionEphemeral) && !continuationBinding && !responseIdBinding
+            const targetAcpCaps = target === 'antigravity' ? resolveTargetAcpCapabilities(directTarget) : null
+            const effectiveTargetAcpPolicy =
+              target === 'antigravity'
+                ? resolveEffectiveAgyAcpPolicy({
+                    routingOverrides: acpOverrides,
+                    targetProtocolCapabilities: targetAcpCaps,
+                  })
+                : baseAcpPolicy
 
             let canonicalized = null
             if (
@@ -4480,7 +4870,8 @@ export function createGeminiScheduler({
               typeof rawInboundBody === 'object' &&
               !Array.isArray(rawInboundBody)
             ) {
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}`
+              const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
@@ -4488,8 +4879,29 @@ export function createGeminiScheduler({
                   headers: inboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,
+                  acpOverrides,
+                  targetProtocolCapabilities: targetAcpCaps,
+                  model: resolved.upstreamModel,
+                  publicModel: resolved.publicId,
+                  resolvedModel: resolved,
                 })
                 canonicalCache.set(canonKey, canonicalized)
+              }
+              // Post-canonicalization admission check: accounts for folded `<system-reminder>` and decoded
+              // inline text attachments, enforces `continuationBinding.accountId === id`, and honors the
+              // target worker's effective `prompt_overflow_policy` (`truncate` vs `reject`).
+              try {
+                validateAntigravityTargetAdmission(inboundProtocol, canonicalized.body, {
+                  routeModel: model || resolved?.publicId || null,
+                  continuationBinding,
+                  targetAccountId: id,
+                  acpPolicy: effectiveTargetAcpPolicy,
+                })
+              } catch (admErr) {
+                admErr.retryable = false
+                admErr.failoverable = false
+                admErr.tripCircuit = false
+                throw admErr
               }
             }
 
@@ -4508,10 +4920,18 @@ export function createGeminiScheduler({
             ) {
               wireProtocol = 'anthropic'
               passthroughProtocol = 'anthropic'
-              outboundBody = {
-                ...passthroughInput,
-                model: resolved.upstreamModel,
-              }
+              outboundBody = injectUntieredDefaultEffort(
+                {
+                  ...passthroughInput,
+                  model: resolved.upstreamModel,
+                },
+                {
+                  wireProtocol,
+                  resolved,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  parsedIr,
+                },
+              )
               onOutboundBody?.(outboundBody, {
                 target,
                 wireProtocol: 'anthropic',
@@ -4529,10 +4949,18 @@ export function createGeminiScheduler({
             ) {
               wireProtocol = 'openai-responses'
               passthroughProtocol = 'openai-responses'
-              outboundBody = {
-                ...passthroughInput,
-                model: resolved.upstreamModel,
-              }
+              outboundBody = injectUntieredDefaultEffort(
+                {
+                  ...passthroughInput,
+                  model: resolved.upstreamModel,
+                },
+                {
+                  wireProtocol,
+                  resolved,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  parsedIr,
+                },
+              )
               onOutboundBody?.(outboundBody, {
                 target,
                 wireProtocol: 'openai-responses',
@@ -4550,10 +4978,18 @@ export function createGeminiScheduler({
             ) {
               wireProtocol = 'openai-chat'
               passthroughProtocol = 'openai-chat'
-              outboundBody = {
-                ...passthroughInput,
-                model: resolved.upstreamModel,
-              }
+              outboundBody = injectUntieredDefaultEffort(
+                {
+                  ...passthroughInput,
+                  model: resolved.upstreamModel,
+                },
+                {
+                  wireProtocol,
+                  resolved,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  parsedIr,
+                },
+              )
               onOutboundBody?.(outboundBody, {
                 target,
                 wireProtocol: 'openai-chat',
@@ -4582,7 +5018,12 @@ export function createGeminiScheduler({
                 if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
                 wireProtocol = supportsGeminiWire ? 'gemini' : null
                 passthroughProtocol = 'gemini'
-                outboundBody = preparedGemini
+                outboundBody = injectUntieredDefaultEffort(preparedGemini, {
+                  wireProtocol,
+                  resolved,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  parsedIr,
+                })
                 onOutboundBody?.(outboundBody, {
                   target,
                   wireProtocol: wireProtocol || 'raw',
@@ -4600,6 +5041,8 @@ export function createGeminiScheduler({
                 ? targetBodyFor(target, {
                     upstreamModel: resolved.upstreamModel,
                     publicModel: resolved.publicId,
+                    resolvedEffort: resolved.resolvedEffort || null,
+                    upstreamIsTiered: resolved.upstreamIsTiered === true,
                     ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
                     switchedAccount,
                     escapeSlashes: !supportsCleanAcpText,
@@ -4608,10 +5051,17 @@ export function createGeminiScheduler({
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
                   : geminiBody
-              outboundBody =
+              outboundBody = injectUntieredDefaultEffort(
                 rawOutboundBody && typeof rawOutboundBody === 'object' && 'model' in rawOutboundBody
                   ? { ...rawOutboundBody, model: resolved.upstreamModel }
-                  : rawOutboundBody
+                  : rawOutboundBody,
+                {
+                  wireProtocol,
+                  resolved,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  parsedIr,
+                },
+              )
             }
 
             const sendProviderResult =
@@ -4929,7 +5379,6 @@ export function createGeminiScheduler({
               resolvedSessionId,
             )
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
-            poolScheduler?.unitCircuit?.recordSuccess?.(accountKey)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
             // Commit and release lease in Rust `kin-scheduler`.
@@ -5040,6 +5489,7 @@ export function createGeminiScheduler({
               auth_method: authMethod,
               model: resolved.publicId,
               dispatched_model: resolved.upstreamModel,
+              resolved_effort: resolved.resolvedEffort || null,
               response_model: reportedModel,
               upstream_model: reportedModel || resolved.upstreamModel,
               provider: resolved.provider,
@@ -5118,7 +5568,6 @@ export function createGeminiScheduler({
                 action: 'stop',
                 latency_ms: attemptLatencyMs,
               })
-              poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
               await releaseActiveLeaseNow({ outcome: 'aborted' })
               throw attachAttemptMeta(failure)
             }
@@ -5134,15 +5583,6 @@ export function createGeminiScheduler({
               now: failedAt,
             })
             budget.noteHop(accountKey, vmId, 1)
-
-            // Inherit Anthropic circuit policy: never park an account into persistent
-            // `unschedulable` on a single 502/520; rely on Rust scheduler cooldown ladder + circuit.
-            // Admin diagnostic pins never trip the pool circuit.
-            if (!shouldTripGeminiCircuit(failure, classifiedPolicy, { adminPinNodeKey, attemptUpstreamStatus })) {
-              poolScheduler?.unitCircuit?.releaseProbe?.(accountKey)
-            } else {
-              poolScheduler?.unitCircuit?.recordFailure?.(accountKey)
-            }
 
             if (shouldInvalidateGeminiCatalog(failureCode)) {
               invalidateCatalogCache()
@@ -5554,6 +5994,8 @@ export function createGeminiScheduler({
     async complete({
       model,
       text,
+      requestedEffort = null,
+      thinkingDisabled = null,
       requestId,
       startedAt = null,
       stickyKey = null,
@@ -5576,6 +6018,8 @@ export function createGeminiScheduler({
     }) {
       const result = await this.stream({
         model,
+        requestedEffort,
+        thinkingDisabled,
         geminiBody: { contents: [{ role: 'user', parts: [{ text }] }] },
         requiredCapabilities: [],
         plainText: text,
@@ -5606,6 +6050,7 @@ export function createGeminiScheduler({
         auth_method: result.auth_method,
         model: result.model,
         dispatched_model: result.dispatched_model ?? null,
+        resolved_effort: result.resolved_effort ?? null,
         response_model: result.response_model ?? null,
         upstream_model: result.upstream_model,
         stopReason: result.stopReason,

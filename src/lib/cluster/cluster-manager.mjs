@@ -883,6 +883,8 @@ export class ClusterManager {
     }
     this.links.get(id)?.stop()
     this.links.delete(id)
+    this.prewarmed.get(id)?.stop()
+    this.prewarmed.delete(id)
     await this.bridges.get(id)?.stop()
     this.bridges.delete(id)
     this.health.delete(id)
@@ -890,6 +892,7 @@ export class ClusterManager {
     this.directProbes.delete(id)
     this.directState.delete(id)
     this.hostFacts.delete(id)
+    for (const [ticket, entry] of this.tickets) if (entry.nodeId === id) this.tickets.delete(ticket)
     this.repo.remove(id)
     this._nodesChanged()
   }
@@ -1038,6 +1041,7 @@ export class ClusterManager {
       await entry.ready
     } catch (err) {
       if (this.slotRelays.get(vmId) === entry) this.slotRelays.delete(vmId)
+      await Promise.all([entry.kernel.stop().catch(() => {}), entry.worker.stop().catch(() => {})])
       throw err
     }
     return paths
@@ -1219,7 +1223,10 @@ export class ClusterManager {
     const append = (chunk) => {
       job.log = (job.log + chunk.toString('utf8')).slice(-INSTALL_LOG_MAX)
     }
+    let finished = false
     const finish = (status, code, extra) => {
+      if (finished) return
+      finished = true
       job.status = status
       job.exit_code = code
       job.finished_at = new Date().toISOString()
@@ -1235,6 +1242,7 @@ export class ClusterManager {
       stream.on('exit', (exitCode) => {
         code = exitCode
       })
+      stream.on('error', (streamErr) => finish('failed', code, `stream 错误：${streamErr?.message || streamErr}`))
       stream.on('close', () => finish(code === 0 ? 'done' : 'failed', code))
     })
     return job

@@ -7,6 +7,7 @@
 import { createRequire } from 'node:module'
 import { validTimezone } from '../core/timezone.mjs'
 import { DEFAULT_SLOT_HOME, slotHome } from '../vm/slot-identity.mjs'
+import { nativeCcProjectSlug } from './slot-machine-profile.mjs'
 
 const require = createRequire(import.meta.url)
 const FIXTURE = require('./official-cc-system-2.1.241.json')
@@ -310,14 +311,23 @@ export function buildOfficialEnvironmentSection(env = {}, { sourceTexts = [], co
 }
 
 export function buildOfficialContinuationText(env = {}, sourceTexts = [], { overwrite = false, vm = null } = {}) {
-  const cwd = sanitizeInboundCwd(env.cwd) || (vm ? slotHome(vm) : '')
+  const mp =
+    (vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null) ||
+    (env?.machineProfile && typeof env.machineProfile === 'object' ? env.machineProfile : null)
+  const sep = mp?.path_sep || (mp?.os_family === 'win32' ? '\\' : '/')
+  const mpDefaultCwd = mp?.work_root ? `${mp.work_root}${sep}workspace` : ''
+  const cwd = sanitizeInboundCwd(env.cwd) || mpDefaultCwd || (vm ? slotHome(vm) : '')
   let body = String(CRS_OFFICIAL_CONTINUATION || '')
-  const slug = officialProjectSlug(cwd)
-  if (cwd && slug) {
-    body = body.replaceAll(
-      '/home/kincli/.claude/projects/-home-kincli/memory/',
-      `${cwd}/.claude/projects/${slug}/memory/`,
-    )
+  let memDir = typeof env.memoryDir === 'string' && env.memoryDir.trim() ? env.memoryDir.trim() : ''
+  if (!memDir && mp?.claude_config_dir && cwd) {
+    memDir = `${mp.claude_config_dir}${sep}projects${sep}${nativeCcProjectSlug(cwd)}${sep}memory${sep}`
+  }
+  if (!memDir && cwd) {
+    const slug = officialProjectSlug(cwd)
+    if (slug) memDir = `${cwd}/.claude/projects/${slug}/memory/`
+  }
+  if (memDir) {
+    body = body.replaceAll('/home/kincli/.claude/projects/-home-kincli/memory/', memDir)
   }
   const envSection = overwrite
     ? buildOverwriteEnvironmentSection({ ...env, cwd })

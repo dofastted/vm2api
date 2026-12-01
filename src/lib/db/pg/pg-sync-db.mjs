@@ -39,6 +39,13 @@ const ROUTINE_API_KEY_USAGE_COLUMNS = new Set([
   'updated_at',
 ])
 
+/**
+ * Risk/refusal tables whose routine hit-counter updates (`hit_count`, `last_seen_at`)
+ * must NOT trigger cluster-wide `risk:bans:*` / `risk:guards:*` L1+L2 invalidation storms.
+ */
+const ROUTINE_REFUSAL_HIT_TABLES = new Set(['refusal_device_blocks', 'refusal_session_blocks', 'refusal_guards'])
+const ROUTINE_REFUSAL_HIT_COLUMNS = new Set(['hit_count', 'last_seen_at'])
+
 /** Extract the SET clause body of a single UPDATE statement, stopping at top-level WHERE/FROM/RETURNING. */
 function extractUpdateSetClause(sql, startIdx) {
   let i = startIdx
@@ -165,27 +172,27 @@ function splitTopLevelAssignments(setBody) {
   return parts.map((s) => s.trim()).filter(Boolean)
 }
 
-/**
- * Returns true iff `sql` is a single `UPDATE api_keys SET ...` that modifies
- * ONLY routine usage counter / spend window / `last_used_at` columns.
- */
-export function isRoutineApiKeyUsageUpdate(sql) {
-  if (typeof sql !== 'string') return false
+function matchRoutineSingleTableUpdate(sql, allowedTables, allowedColumns) {
+  if (typeof sql !== 'string') return null
   const trimmed = sql.trim().replace(/;+\s*$/, '')
   // Reject multi-statement scripts conservatively
-  if (!/^UPDATE\s+/i.test(trimmed)) return false
-  const header = trimmed.match(/^UPDATE\s+["`]?api_keys["`]?(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s+SET\s+/i)
-  if (!header) return false
+  if (!/^UPDATE\s+/i.test(trimmed)) return null
+  const header = trimmed.match(
+    /^UPDATE\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s+SET\s+/i,
+  )
+  if (!header) return null
+  const table = header[1].toLowerCase()
+  if (!allowedTables.has(table)) return null
   // Reject if another DML keyword appears after a semicolon
-  if (/;\s*(?:INSERT|UPDATE|DELETE)\b/i.test(trimmed)) return false
+  if (/;\s*(?:INSERT|UPDATE|DELETE)\b/i.test(trimmed)) return null
 
   const setBody = extractUpdateSetClause(trimmed, header[0].length)
   const assignments = splitTopLevelAssignments(setBody)
-  if (!assignments.length) return false
+  if (!assignments.length) return null
 
   for (const item of assignments) {
     const eqIdx = item.indexOf('=')
-    if (eqIdx <= 0) return false
+    if (eqIdx <= 0) return null
     const lhs = item.slice(0, eqIdx).trim()
     // Strip optional alias (e.g. `k.quota_used`) and quotes
     const rawCol = lhs.includes('.') ? lhs.slice(lhs.lastIndexOf('.') + 1) : lhs
@@ -193,9 +200,28 @@ export function isRoutineApiKeyUsageUpdate(sql) {
       .replace(/^["`]|["`]$/g, '')
       .trim()
       .toLowerCase()
-    if (!col || !ROUTINE_API_KEY_USAGE_COLUMNS.has(col)) return false
+    if (!col || !allowedColumns.has(col)) return null
   }
-  return true
+  return table
+}
+
+const API_KEYS_TABLE_SET = new Set(['api_keys'])
+
+/**
+ * Returns true iff `sql` is a single `UPDATE api_keys SET ...` that modifies
+ * ONLY routine usage counter / spend window / `last_used_at` columns.
+ */
+export function isRoutineApiKeyUsageUpdate(sql) {
+  return matchRoutineSingleTableUpdate(sql, API_KEYS_TABLE_SET, ROUTINE_API_KEY_USAGE_COLUMNS) === 'api_keys'
+}
+
+/**
+ * Returns true iff `sql` is a single `UPDATE <refusal_table> SET ...` that
+ * modifies ONLY `hit_count` / `last_seen_at` on `refusal_device_blocks`,
+ * `refusal_session_blocks`, or `refusal_guards`.
+ */
+export function isRoutineRefusalHitUpdate(sql) {
+  return matchRoutineSingleTableUpdate(sql, ROUTINE_REFUSAL_HIT_TABLES, ROUTINE_REFUSAL_HIT_COLUMNS) !== null
 }
 
 function reconstructError(info) {
@@ -226,6 +252,8 @@ export class PgSyncDb {
     this._signal = new Int32Array(this._sab)
     this._seq = 0
     this._inTransaction = false
+    this._txAborted = false
+    this._txAbortReason = null
     this._txMutatedTables = new Set()
     this._closed = false
     this._workerDead = false
@@ -238,6 +266,8 @@ export class PgSyncDb {
         this._workerDead = true
         this._workerDeadReason = reason
         this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
         this._txMutatedTables.clear()
         Atomics.store(this._signal, SIGNAL_DEAD_INDEX, 1)
         Atomics.add(this._signal, SIGNAL_REPLY_INDEX, 1)
@@ -275,10 +305,24 @@ export class PgSyncDb {
     }
   }
 
+  _createTxAbortedError() {
+    const detail = this._txAbortReason?.message ? `: ${this._txAbortReason.message}` : ''
+    return Object.assign(
+      new Error(`current PostgreSQL transaction is aborted after timeout; ROLLBACK required${detail}`),
+      {
+        code: 'PG_SYNC_TX_ABORTED',
+        cause: this._txAbortReason || undefined,
+      },
+    )
+  }
+
   _rpc(op, sql = '', params = []) {
     if (this._closed) throw new Error('PostgreSQL sync connection is closed')
     if (this._workerDead || Atomics.load(this._signal, SIGNAL_DEAD_INDEX) !== 0) {
       throw new Error(this._workerDeadReason || 'pg-sync-worker is not running')
+    }
+    if (this._txAborted && op !== 'rollback' && op !== 'stats') {
+      throw this._createTxAbortedError()
     }
     const id = ++this._seq
     this._drainStaleMessages(id)
@@ -321,16 +365,47 @@ export class PgSyncDb {
       const remaining = deadline - Date.now()
       if (remaining <= 0) {
         this._timeouts += 1
+        const timeoutErr = Object.assign(
+          new Error(`pg-sync-worker timed out after ${this._rpcTimeoutMs}ms for op=${op}`),
+          { code: 'PG_SYNC_TIMEOUT' },
+        )
         if (op === 'begin') {
-          // Best-effort async rollback so a late-completing BEGIN cannot leak state.txClient.
+          // Best-effort async rollback so a late-completing BEGIN cannot pin state.txClient.
+          this._inTransaction = false
+          this._txAborted = false
+          this._txAbortReason = null
+          this._txMutatedTables.clear()
           try {
             const rollbackId = ++this._seq
-            this._port.postMessage({ id: rollbackId, op: 'rollback', sql: '', params: [], sab: this._sab })
+            this._port.postMessage({
+              id: rollbackId,
+              op: 'rollback',
+              sql: '',
+              params: [],
+              destroyClient: true,
+              sab: this._sab,
+            })
+          } catch {}
+        } else if (this._inTransaction && op !== 'rollback') {
+          // Roll back & destroy the worker's pinned txClient, AND poison the local
+          // transaction scope so subsequent queries or COMMIT cannot silently
+          // autocommit on the pool or report success until ROLLBACK exits the scope.
+          this._txAborted = true
+          this._txAbortReason = timeoutErr
+          this._txMutatedTables.clear()
+          try {
+            const rollbackId = ++this._seq
+            this._port.postMessage({
+              id: rollbackId,
+              op: 'rollback',
+              sql: '',
+              params: [],
+              destroyClient: true,
+              sab: this._sab,
+            })
           } catch {}
         }
-        throw Object.assign(new Error(`pg-sync-worker timed out after ${this._rpcTimeoutMs}ms for op=${op}`), {
-          code: 'PG_SYNC_TIMEOUT',
-        })
+        throw timeoutErr
       }
 
       Atomics.wait(this._signal, SIGNAL_REPLY_INDEX, seen, Math.min(remaining, WAIT_SLICE_MS))
@@ -341,8 +416,14 @@ export class PgSyncDb {
     if (!this._onMutation) return
     const tables = detectMutatedTables(sql)
     if (!tables.length) return
-    const normalized =
-      tables.length === 1 && tables[0] === 'api_keys' && isRoutineApiKeyUsageUpdate(sql) ? ['api_keys:usage'] : tables
+    let normalized = tables
+    if (tables.length === 1) {
+      if (tables[0] === 'api_keys' && isRoutineApiKeyUsageUpdate(sql)) {
+        normalized = ['api_keys:usage']
+      } else if (ROUTINE_REFUSAL_HIT_TABLES.has(tables[0]) && isRoutineRefusalHitUpdate(sql)) {
+        normalized = [`${tables[0]}:hit`]
+      }
+    }
     if (this._inTransaction) {
       for (const t of normalized) this._txMutatedTables.add(t)
     } else {
@@ -392,11 +473,15 @@ export class PgSyncDb {
     const text = String(sql || '').trim()
     if (!text) return
     if (/^BEGIN(?:\s+(?:IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*;?$/i.test(text)) {
+      if (this._txAborted) throw this._createTxAbortedError()
       this._rpc('begin')
       this._inTransaction = true
       return
     }
     if (/^COMMIT\s*;?$/i.test(text)) {
+      if (this._txAborted) {
+        throw this._createTxAbortedError()
+      }
       try {
         this._rpc('commit')
       } finally {
@@ -406,10 +491,21 @@ export class PgSyncDb {
       return
     }
     if (/^ROLLBACK\s*;?$/i.test(text)) {
+      if (this._txAborted) {
+        // An async rollback(destroyClient=true) was already queued when the timeout fired;
+        // clear the poisoned local scope immediately without blocking on the late query.
+        this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
+        this._txMutatedTables.clear()
+        return
+      }
       try {
         this._rpc('rollback')
       } finally {
         this._inTransaction = false
+        this._txAborted = false
+        this._txAbortReason = null
         this._txMutatedTables.clear()
       }
       return
@@ -426,17 +522,25 @@ export class PgSyncDb {
   /** Compatible with better-sqlite3 / node:sqlite style db.transaction(fn) helper. */
   transaction(fn) {
     return (...args) => {
-      if (this._inTransaction) return fn(...args)
+      if (this._inTransaction) {
+        if (this._txAborted) throw this._createTxAbortedError()
+        return fn(...args)
+      }
       this.exec('BEGIN')
       try {
         const out = fn(...args)
         this.exec('COMMIT')
         return out
       } catch (err) {
-        if (this._inTransaction) {
+        if (this._inTransaction || this._txAborted) {
           try {
             this.exec('ROLLBACK')
-          } catch {}
+          } catch {
+            this._inTransaction = false
+            this._txAborted = false
+            this._txAbortReason = null
+            this._txMutatedTables.clear()
+          }
         }
         throw err
       }

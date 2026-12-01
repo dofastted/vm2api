@@ -32,13 +32,7 @@ import {
   validateInferenceRoutingPatch,
 } from '../../src/lib/vm/slot-engine.mjs'
 
-import {
-  getVm,
-  listVms,
-  persistSlotEnginePolicy,
-  persistSlotEnginePolicyMany,
-  summarizeVm,
-} from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, listVms, persistSlotEnginePolicy, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
 test('session slots default to native capacity and clamp persisted values', () => {
   assert.equal(KERNEL_NATIVE_SLOT_COUNT, 20)
@@ -237,18 +231,6 @@ test('persisted CRAG pin survives summary projection and overrides conflicting g
   assert.equal(wrapped.dataplane, 'wrap')
   assert.equal(wrapped.crag_kernel_version, null)
   assert.equal(resolveKernelDataplane(wrapped, { inference: { dataplane: 'crag' } }), 'wrap')
-})
-
-test('persistSlotEnginePolicyMany updates listed ids only', () => {
-  const root = makeRoot()
-  writeVm(root, 'vm-01')
-  writeVm(root, 'vm-02')
-  const report = persistSlotEnginePolicyMany(root, ['vm-01'], { inference_engine: 'rust' })
-  assert.equal(report.updated, 1)
-  assert.equal(report.items[0].inference_engine, 'rust')
-  const two = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
-  assert.equal(two.inference_engine, undefined)
-  fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('patch parsers reject unknown values', () => {

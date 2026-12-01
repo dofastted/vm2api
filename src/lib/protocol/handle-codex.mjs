@@ -56,7 +56,7 @@ import {
   clientBlockErrorOf,
   isTrustedGateDecision,
   projectCandidateAccounts,
-  resolveRiskRepos,
+  resolveRiskReposAsync,
   runUnifiedPreDispatch,
 } from './unified-pre-dispatch.mjs'
 import {
@@ -866,7 +866,7 @@ export async function handleCodexProtocol({
 
   // Enforce pre-dispatch JEV BEFORE Rust `acquireNode` so blocked requests reserve zero slots.
   if (!isTrustedGateDecision(preDispatchDecision || req?._preDispatchDecision) && settings) {
-    const riskState = resolveRiskRepos({ settings, refusalGuards, refusalDevices, refusalSessions })
+    const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
     const candidateAccounts = projectCandidateAccounts({
       projectRoot,
       keyScope,
@@ -906,6 +906,18 @@ export async function handleCodexProtocol({
       if (decision.retry_after_sec) res.setHeader?.('retry-after', String(decision.retry_after_sec))
       const clientErr = clientBlockErrorOf(decision)
       return json(res, clientErr.status, clientErr.body)
+    }
+    if (decision.intercept && !logBag.intercept) logBag.intercept = decision.intercept
+    if (decision.action === 'downgrade' && decision.route) {
+      logBag.risk_route = decision.route
+    }
+    if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
+      logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
+    }
+    if (decision.jev_passed) {
+      logBag._jevPassed = true
+      if (decision.jev_state) logBag._jevPassState = decision.jev_state
+      if (decision.scores) logBag._jevPassScores = decision.scores
     }
   }
 
@@ -954,28 +966,6 @@ export async function handleCodexProtocol({
   })
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
-  const stickyBody = body || converted.body || inbound || {}
-  const stickyKeys =
-    typeof stickyRouter?.collectPoolKeys === 'function'
-      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
-      : []
-  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
-    await stickyRouter.prewarmKeys(stickyKeys)
-  }
-  const stickyKey =
-    (typeof stickyRouter?.extractPoolKey === 'function'
-      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
-      : null) ||
-    stickyKeys[0] ||
-    null
-  const hadLiveHomeAtStart = new Set(
-    typeof stickyRouter?.resolve === 'function'
-      ? stickyKeys.filter((k) => {
-          const bound = stickyRouter.resolve(k)
-          return Boolean(bound?.vmId && bound?.sessionId)
-        })
-      : [],
-  )
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -1240,85 +1230,19 @@ export async function handleCodexProtocol({
       let streamedImageUsage = null
       let conversionError = null
       const attemptStartedAt = Date.now()
-      const stickyBound =
-        stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
-      const protectPinnedHome =
-        activeStoodIn &&
-        Boolean(stickyKey && hadLiveHomeAtStart.has(stickyKey) && stickyBound?.vmId && stickyBound?.sessionId)
-      const borrowedSlot = protectPinnedHome && stickyBound.vmId !== vm.id
       const sessionOptions = {
-        boundSessionId: borrowedSlot ? '' : stickyBound?.sessionId || '',
-        boundVmId: borrowedSlot ? '' : stickyBound?.vmId || '',
         vmId: vm.id,
         accountId: vm.id,
         firstUserIdentity,
         clientIp: clientIp(req),
         userAgent: req.headers?.['user-agent'] || '',
-        epoch:
-          borrowedSlot && stickyBound?.sessionId
-            ? JSON.stringify([
-                'codex-borrow',
-                stickyKey,
-                stickyBound.vmId,
-                stickyBound.sessionId,
-                stickyBound.generation || 0,
-                vm.id,
-              ])
-            : `${attemptStartedAt}:${vm.id}:${hops}`,
+        epoch: `${activeStoodIn ? 'standin' : 'vm'}:${vm.id}`,
       }
       const outboundSessionId =
         sessionMode === 'passthrough'
           ? inboundSession.session_id ||
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
           : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
-      // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
-      // Stand-in hops never overwrite a live pinned home's outbound session, but must:
-      // 1) seed/self-heal the ledger when no live home binding existed at request start, and
-      // 2) periodically renew a live home binding's TTL so long-lived `stood_in` sessions
-      //    never expire `sticky_sessions` while `scheduler_sticky_bindings` stays alive.
-      if (outboundSessionId && stickyKeys.length > 0 && typeof stickyRouter?.bind === 'function') {
-        const stickyTtlMs = (Number(stickyRouter?.config?.ttl_seconds) || 86400) * 1000
-        const renewGapMs = Math.min(60_000, Math.floor(stickyTtlMs / 2))
-        for (const key of stickyKeys) {
-          const prev = stickyRouter.resolve?.(key) || null
-          const hasProtectedHome =
-            activeStoodIn && hadLiveHomeAtStart.has(key) && Boolean(prev?.vmId && prev?.sessionId)
-          if (!hasProtectedHome) {
-            const replaceSession = !prev?.vmId || !prev?.sessionId || prev.vmId !== vm.id
-            stickyRouter.bind(
-              key,
-              { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
-              {
-                countHit: false,
-                ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
-                replaceSession,
-                allowMove: true,
-              },
-            )
-          } else {
-            const rawEnt = stickyRouter._l1?.get?.(key)?.ent
-            if (
-              rawEnt?.expires_at != null &&
-              Number(rawEnt.expires_at) - attemptStartedAt <= stickyTtlMs - renewGapMs
-            ) {
-              stickyRouter.bind(
-                key,
-                {
-                  accountId: prev.accountId || prev.vmId,
-                  vmId: prev.vmId,
-                  sessionId: prev.sessionId,
-                },
-                {
-                  countHit: false,
-                  ifGeneration: prev.generation || 0,
-                  replaceSession: false,
-                  allowMove: false,
-                },
-              )
-            }
-          }
-        }
-      }
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1652,7 +1576,7 @@ export async function handleCodexProtocol({
         persistCodexSlotFailure(projectRoot, vm.id, result, failureCls, rt)
       }
 
-      if (policyRefusal && policyRefusal !== 'upstream:billing_refusal') {
+      if (policyRefusal) {
         if (!gone.signal.aborted) recordFinal400?.(result)
         await releaseActiveLeaseNow({ outcome: 'ok', http_status: Number(result?.status) || 400 })
         stats.errors++
@@ -1662,11 +1586,19 @@ export async function handleCodexProtocol({
           logBag._riskPolicy || null,
           logBag._riskPunishment,
         )
+        logBag.final_state = 'refusal_guard'
         logBag.error_code = error.body.error.code
+        logBag.error_message = logBag.error_message || result?.body?.error?.message || error.body.error.message
         logBag.upstream_status = result?.status ?? null
         if (!res.headersSent && !hopEmitted) return json(res, error.status, error.body)
-        if (protocol === 'anthropic.messages') res.write(buildAnthropicSseError(error.body.error))
-        else if (protocol !== 'openai.responses') res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        if (protocol === 'anthropic.messages') {
+          res.write(buildAnthropicSseError(error.body.error))
+        } else if (protocol === 'openai.responses') {
+          const { code, message, param = null } = error.body.error
+          res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param })}\n\n`)
+        } else {
+          res.write(`data: ${JSON.stringify(error.body)}\n\n`)
+        }
         return res.end()
       }
 

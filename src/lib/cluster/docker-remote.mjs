@@ -48,6 +48,13 @@ export async function dockerRequest(
   const agent = new http.Agent({ keepAlive: false })
   agent.createConnection = () => stream
   return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
+    }
     const req = http.request({
       method,
       path,
@@ -62,9 +69,10 @@ export async function dockerRequest(
       req.destroy(new ClusterError(504, 'docker_timeout', `Docker API 超时：${method} ${path}`))
     }, timeoutMs)
     req.on('error', (err) => {
-      clearTimeout(timer)
+      stream.destroy?.()
       stream.close?.()
-      reject(
+      finish(
+        reject,
         err instanceof ClusterError
           ? err
           : new ClusterError(502, 'docker_io_failed', `Docker API 失败：${err.message}`),
@@ -80,14 +88,19 @@ export async function dockerRequest(
         chunks.push(chunk)
       })
       res.on('end', () => {
-        clearTimeout(timer)
         // Done with this one-shot connection: close it rather than wait for the daemon to.
         stream.destroy?.()
-        resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) })
+        finish(resolve, { status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) })
       })
       res.on('error', (err) => {
-        clearTimeout(timer)
-        reject(new ClusterError(502, 'docker_io_failed', `Docker API 读取失败：${err.message}`))
+        stream.destroy?.()
+        finish(reject, new ClusterError(502, 'docker_io_failed', `Docker API 读取失败：${err.message}`))
+      })
+      res.once('close', () => {
+        if (!settled && !res.complete) {
+          stream.destroy?.()
+          finish(reject, new ClusterError(502, 'docker_io_failed', `Docker API 连接提前关闭：${method} ${path}`))
+        }
       })
     })
     if (bodyStream) {
@@ -582,6 +595,13 @@ async function hijackExecStart(connect, execId, startBody) {
   const agent = new http.Agent({ keepAlive: false })
   agent.createConnection = () => socket
   const stream = await new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
+    }
     const req = http.request({
       method: 'POST',
       path: start,
@@ -598,19 +618,18 @@ async function hijackExecStart(connect, execId, startBody) {
       req.destroy(new ClusterError(504, 'docker_timeout', `Docker API 超时：POST ${start}`))
     }, 30_000)
     req.on('upgrade', (_res, raw, head) => {
-      clearTimeout(timer)
       if (head?.length) raw.unshift(head)
-      resolve(raw)
+      finish(resolve, raw)
     })
     // Only a refusal answers without 101 (no such exec, container stopped).
     req.on('response', (res) => {
-      clearTimeout(timer)
       const chunks = []
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => {
         socket.destroy()
         const status = res.statusCode === 404 || res.statusCode === 409 ? res.statusCode : 502
-        reject(
+        finish(
+          reject,
           new ClusterError(
             status,
             'docker_exec_failed',
@@ -618,11 +637,21 @@ async function hijackExecStart(connect, execId, startBody) {
           ),
         )
       })
+      res.on('error', (err) => {
+        socket.destroy()
+        finish(reject, new ClusterError(502, 'docker_io_failed', `Docker API 读取失败：${err.message}`))
+      })
+      res.once('close', () => {
+        if (!settled && !res.complete) {
+          socket.destroy()
+          finish(reject, new ClusterError(502, 'docker_io_failed', `Docker API 连接提前关闭：POST ${start}`))
+        }
+      })
     })
     req.on('error', (err) => {
-      clearTimeout(timer)
       socket.destroy()
-      reject(
+      finish(
+        reject,
         err instanceof ClusterError
           ? err
           : new ClusterError(502, 'docker_io_failed', `Docker API 失败：${err.message}`),

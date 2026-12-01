@@ -155,7 +155,7 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
     const zero = applyFromSettings(file)
     assert.equal(zero.system.length, 1)
     assert.match(zero.system[0].text, /x-anthropic-billing-header:/)
-    assert.match(zero.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.match(zero.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
     assert.ok(!zero.system.some((b) => b?.text === CRS_EMPTY_IDENTITY_TEXT))
     assert.ok(!JSON.stringify(zero).includes('# Environment'))
     assert.ok(!zero.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
@@ -191,7 +191,7 @@ test('persona_agent does not change zero; leftover rewrite agent does not flip d
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'default' })
     const zeroDefault = applyFromSettings(file)
     assert.equal(zeroDefault.system.length, 1)
-    assert.match(zeroDefault.system[0].text, /prompt_version=</)
+    assert.match(zeroDefault.system[0].text, /\bprompt=</)
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'rewrite' })
     const full = applyFromSettings(file)

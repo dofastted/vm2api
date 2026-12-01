@@ -4,6 +4,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import {
   acquireCodexKernelInFlight,
+  codexKernelDescribe,
   codexKernelPaths,
   getCodexKernelInFlight,
   invalidateCodexKernelHealthCache,
@@ -610,4 +611,32 @@ test('an unhealthy untracked listener keeps its socket rather than being replace
   assert.equal(result.ok, false)
   assert.equal(result.reason, 'health_timeout')
   assert.equal(fs.statSync(paths.socketPath).ino, inode)
+})
+
+test('codexKernelDescribe fails promptly on truncated response body instead of hanging', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix sockets')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-trunc-'))
+  const vmId = 'vm-trunc'
+  const runDir = path.join(root, 'vms', vmId, 'run')
+  fs.mkdirSync(runDir, { recursive: true })
+  const socketPath = path.join(runDir, 'codex-kernel.sock')
+  const tokenPath = path.join(runDir, 'internal.token')
+  fs.writeFileSync(tokenPath, 'tok')
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-length': '2000', 'content-type': 'application/json' })
+    res.write('{"abi":1')
+    res.socket.end()
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const started = Date.now()
+  const described = await codexKernelDescribe(
+    { vmId, homeDir: path.join(root, 'vms', vmId, 'cli-home') },
+    { timeoutMs: 5000 },
+  )
+  assert.equal(described.ok, false)
+  assert.ok(Date.now() - started < 1500, 'truncated describe response must settle without waiting for timeout')
 })
