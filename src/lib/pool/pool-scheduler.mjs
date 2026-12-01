@@ -34,8 +34,6 @@ import { rustKernelBusy } from '../transport/rust-kernel-client.mjs'
 import { activeCragManifestForSlot, resolveKernelDataplane, resolveSessionSlots } from '../vm/slot-engine.mjs'
 import { vmNodeDataPath } from '../cluster/placement.mjs'
 import { GATE_DIAL_TIMEOUT_MS } from '../cluster/direct-link.mjs'
-import { KernelLeaseStats, normalizeKernelLeaseMode } from './kernel-lease.mjs'
-import { HOST_PRESSURE_CRITICAL, HOST_PRESSURE_OK } from '../cluster/host-memory-pressure.mjs'
 import {
   SchedulerApiError,
   SchedulerUnavailableError,
@@ -103,7 +101,6 @@ export function normalizePoolRouting(pool = {}) {
   next.family_affinity_first = next.family_affinity_first === true
   next.keep_pin_on_model_gate = next.keep_pin_on_model_gate === true
   next.reset_priority = next.reset_priority !== false
-  next.kernel_lease = normalizeKernelLeaseMode(next.kernel_lease)
   next.queue_max = clampNumber(next.queue_max, DEFAULT_POOL_ROUTING.queue_max, QUEUE_MAX_MIN, QUEUE_MAX_MAX)
   next.fallback_wait_timeout_ms = clampWaitTimeoutMs(
     next.fallback_wait_timeout_ms,
@@ -131,32 +128,6 @@ export function formatPoolSelectionSummary(details = {}) {
   if (Number.isFinite(eligible)) parts.push(`eligible=${eligible}`)
   if (details.sticky_cleared) parts.push('sticky_cleared')
   return parts.join(' ')
-}
-
-/** Soft affinity order helper for display/tests (actual affinity lives in Rust `kin-scheduler`). */
-export function seatHomes({ deviceVm = '', familyVm = '', familyFirst = false } = {}) {
-  const device = { vmId: String(deviceVm || '').trim(), reason: 'device-affinity' }
-  const family = { vmId: String(familyVm || '').trim(), reason: 'family-affinity' }
-  const homes = familyFirst ? [family, device] : [device, family]
-  const seen = new Set()
-  return homes.filter((home) => {
-    if (!home.vmId || seen.has(home.vmId)) return false
-    seen.add(home.vmId)
-    return true
-  })
-}
-
-function hostAdmits(candidate, strict) {
-  const level = candidate?.hostPressure || HOST_PRESSURE_OK
-  if (level === HOST_PRESSURE_OK) return true
-  return !strict && level !== HOST_PRESSURE_CRITICAL
-}
-
-export function filterByHostMemory(candidates, stickyVmId = '') {
-  const keep = (strict) =>
-    candidates.filter((candidate) => candidate.vmId === stickyVmId || hostAdmits(candidate, strict))
-  const strict = keep(true)
-  return strict.some((candidate) => candidate.vmId !== stickyVmId) ? strict : keep(false)
 }
 
 export const QUOTA_GUARD_DEFAULTS = { new_session_ratio: 0.85, stop_ratio: 0.95 }
@@ -428,7 +399,6 @@ export class PoolScheduler extends EventEmitter {
     // Observability gauges only (panel live stream & graceful drain check).
     this.inflight = new Map()
     this.vmInflight = new Map()
-    this.kernelLeaseStats = new KernelLeaseStats()
     this.changePending = false
     this.healthCache = new Map()
     // 238 `node_offline`: last probe could not reach the worker. Read by the
@@ -1418,16 +1388,6 @@ export class PoolScheduler extends EventEmitter {
     const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
     const target = liveCrag ? { ...vm, dataplane: 'crag' } : vm
     return checkCragLicense(this.projectRoot, target, this.getRouting()).code === 'license_crag_host_over_quota'
-  }
-
-  noteKernelSlotBusy(selected) {
-    const lease = selected?.kernelLease
-    if (!lease) return
-    this.kernelLeaseStats.noteSlotBusy({ ...lease, vmId: selected.vmId })
-  }
-
-  kernelLeaseSnapshot() {
-    return { mode: this.config.kernel_lease || 'off', ...this.kernelLeaseStats.snapshot() }
   }
 
   bumpInflight(accountId, vmId, delta) {

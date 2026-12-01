@@ -375,7 +375,7 @@ export function PoolPane({
         queue_max: poolDraft.queue_max,
         fallback_wait_timeout_ms: poolDraft.fallback_wait_timeout_ms,
       })
-    } else if (open === 'retry') {
+    } else {
       onFailoverChange({
         max_same_account_retries: failoverDraft.max_same_account_retries,
         same_account_retry_delay_ms: failoverDraft.same_account_retry_delay_ms,

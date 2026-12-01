@@ -17,12 +17,10 @@ import {
   PoolScheduler,
   accountIdOf,
   familyLimitsOf,
-  filterByHostMemory,
   formatPoolSelectionSummary,
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
-  seatHomes,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
@@ -187,6 +185,32 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
+  assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
+  assert.equal(pool.kernelLeaseStats, undefined, 'legacy KernelLeaseStats must remain removed')
+
+  for (const legacy of ['weighted-round-robin', 'round-robin', 'lru', 'fill-first', 'nope']) {
+    assert.equal(normalizePoolRouting({ strategy: legacy }).strategy, 'balanced')
+  }
+  const deadStored = normalizePoolRouting({
+    max_waiters_per_account: 100,
+    seat_grace_ms: 999999,
+    seat_budget_reserve_pct: 0.9,
+    kernel_lease_queue_grace_ms: 999999,
+    kernel_lease: 'observe',
+  })
+  assert.equal(Object.hasOwn(deadStored, 'max_waiters_per_account'), false)
+  assert.equal(deadStored.seat_grace_ms, 999999)
+  assert.equal(deadStored.seat_budget_reserve_pct, 0.9)
+  assert.equal(deadStored.kernel_lease_queue_grace_ms, 999999)
+  assert.equal(deadStored.kernel_lease, 'observe')
+  for (const deadDefault of [
+    'seat_grace_ms',
+    'seat_budget_reserve_pct',
+    'kernel_lease_queue_grace_ms',
+    'kernel_lease',
+  ]) {
+    assert.equal(Object.hasOwn(normalizePoolRouting({}), deadDefault), false)
+  }
 
   pool.reloadConfig({ fallback_wait_timeout_ms: null, strategy: 'fill' })
   assert.equal(Object.hasOwn(pool.config, 'sticky_wait_timeout_ms'), false)
@@ -199,7 +223,7 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(norm.max_subagents_per_session, 2)
 })
 
-test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel, and familyLimitsOf', () => {
+test('formatPoolSelectionSummary, quotaGuardLevel, and familyLimitsOf', () => {
   assert.equal(formatPoolSelectionSummary({}), '')
   assert.equal(
     formatPoolSelectionSummary({
@@ -212,27 +236,6 @@ test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel
   assert.equal(
     formatPoolSelectionSummary({ reason: 'no_eligible_accounts', eligible: 0 }),
     'no_eligible_accounts eligible=0',
-  )
-
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-2', familyFirst: false }), [
-    { vmId: 'vm-1', reason: 'device-affinity' },
-    { vmId: 'vm-2', reason: 'family-affinity' },
-  ])
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-1', familyFirst: true }), [
-    { vmId: 'vm-1', reason: 'family-affinity' },
-  ])
-
-  const filtered = filterByHostMemory(
-    [
-      { vmId: 'vm-ok', hostPressure: 'ok' },
-      { vmId: 'vm-warn', hostPressure: 'warning' },
-      { vmId: 'vm-crit', hostPressure: 'critical' },
-    ],
-    'vm-crit',
-  )
-  assert.deepEqual(
-    filtered.map((c) => c.vmId),
-    ['vm-ok', 'vm-crit'],
   )
 
   assert.throws(
@@ -347,6 +350,7 @@ test('PoolScheduler.selectAndReserve, peekAccount, weight tier priority, exclude
   assert.equal(first.ok, true)
   assert.equal(first.vmId, 'vm-high')
   assert.equal(first.accountId, 'acc-high')
+  assert.equal(first.kernelLease, undefined, 'legacy Node kernelLease field is removed in M3')
   assert.ok(first.leaseId)
   assert.equal(pool.snapshot().inflight['acc-high'], 1)
   first.release()

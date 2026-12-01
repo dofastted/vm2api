@@ -47,7 +47,7 @@ export const OVERLAY_TEMPLATE_KEYS: readonly OverlayTemplateKey[] = [
 
 export const PERSONA_PRESET_OPTIONS: [PersonaPreset, string][] = [
   ['official', '官方提示词'],
-  ['official_full', '官方完整提示词'],
+  ['official_full', '完整官方提示词'],
   ['zero', '0注入'],
   ['custom', '自定义'],
 ]
@@ -90,7 +90,10 @@ export const PERSONA_TEMPLATE_VARS: [string, string][] = [
     'identity_cli',
     "交互 CLI 身份句 You are Claude Code, Anthropic's official CLI for Claude.",
   ],
-  ['identity_compact', '0注入短身份句 You are Anthropic Claude Agent SDK.'],
+  [
+    'identity_compact',
+    '历史短身份句（可选）You are Anthropic Claude Agent SDK.',
+  ],
   [
     'reporting',
     '官方 # Reporting outcomes 整段。cli-node 只在计费和身份都在时把它切成独立段',
@@ -393,6 +396,7 @@ export function normalizePersonaPreset(value: unknown): PersonaPreset {
   if (
     raw === 'zero' ||
     raw === 'zero_inject' ||
+    raw === '0' ||
     raw === '0inject' ||
     raw === '0-inject'
   )
@@ -1334,8 +1338,8 @@ export function protocolPersonaSaveToast(
   const hot =
     kernel && typeof kernel.updated === 'number'
       ? kernel.updated > 0
-        ? `system 提示词已热更新 ${kernel.updated} 个槽`
-        : 'system 提示词的 kernel 配置已一致'
+        ? `system提示词已热更新 ${kernel.updated} 个槽`
+        : 'system提示词的 kernel 配置已一致'
       : '已写入'
   return `已保存 · ${label} · ${hot}`
 }

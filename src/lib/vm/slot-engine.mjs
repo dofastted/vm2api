@@ -11,11 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import {
-  normalizePersonaPreset,
-  OFFICIAL_303_PRESET,
-  personaPresetFromLegacyMode,
-} from '../identity/persona-template.mjs'
+import { OFFICIAL_303_PRESET, parsePersonaPreset } from '../identity/persona-template.mjs'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isCustomOsSlot, sharedClaudeGuestPath, sharedProfilesGuestDir } from './custom-os-runtime.mjs'
@@ -237,24 +233,7 @@ export function normalizeInferenceEngine(value, { inherit = false } = {}) {
 }
 
 export function normalizeSlotPersonaPreset(value, { inherit = false } = {}) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
-    return inherit ? '' : null
-  }
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  )
-    return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return inherit ? '' : null
+  return parsePersonaPreset(value, { fallback: inherit ? '' : null, allowCustom: false })
 }
 
 function optionalBool(value, fallback) {

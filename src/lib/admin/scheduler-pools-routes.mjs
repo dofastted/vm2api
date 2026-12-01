@@ -358,21 +358,28 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
 
   const system_prompt_mode =
     raw.system_prompt_mode !== undefined
-      ? String(raw.system_prompt_mode).trim()
+      ? String(raw.system_prompt_mode).trim().toLowerCase()
       : existing
         ? existing.system_prompt_mode
         : defaultSystemPromptModeForProvider(provider_scope)
-  const system_prompt_preset =
+  const rawPromptPreset = String(
     raw.system_prompt_preset !== undefined
-      ? String(raw.system_prompt_preset).trim()
-      : (existing?.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset)
-  if (!VALID_PROMPT_PRESETS.has(system_prompt_preset)) {
-    throw badRequest('invalid_system_prompt_preset', `不支持的 system_prompt_preset: ${system_prompt_preset}`)
+      ? raw.system_prompt_preset
+      : (existing?.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset),
+  )
+    .trim()
+    .toLowerCase()
+  if (!VALID_PROMPT_PRESETS.has(rawPromptPreset)) {
+    throw badRequest('invalid_system_prompt_preset', `不支持的 system_prompt_preset: ${rawPromptPreset}`)
   }
-  const client_system_policy =
+  const system_prompt_preset = rawPromptPreset === 'official_303' ? 'official_full' : rawPromptPreset
+  const client_system_policy = String(
     raw.client_system_policy !== undefined
-      ? String(raw.client_system_policy).trim()
-      : (existing?.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy)
+      ? raw.client_system_policy
+      : (existing?.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy),
+  )
+    .trim()
+    .toLowerCase()
   if (!VALID_CLIENT_SYSTEM_POLICIES.has(client_system_policy)) {
     throw badRequest('invalid_client_system_policy', `不支持的 client_system_policy: ${client_system_policy}`)
   }

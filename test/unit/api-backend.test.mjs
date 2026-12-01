@@ -12,7 +12,7 @@ import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '
 function makeMockApiScheduler(pickFn) {
   const runtime = createMockSchedulerRuntime()
   return {
-    pick: pickFn,
+    matchEndpoints: pickFn,
     async acquire(requestedModel, opts = {}) {
       const picked = pickFn(requestedModel, Date.now(), opts)
       if (!picked?.ok) return picked
@@ -174,7 +174,7 @@ test('API HTTP 200 with terminal SSE 429 switches endpoint and reports the termi
       apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
       schedulerRuntime: createMockSchedulerRuntime(),
       apiScheduler: {
-        pick: () => selection('first'),
+        matchEndpoints: () => selection('first'),
         async acquire() {
           return selection('first')
         },
@@ -282,13 +282,11 @@ test('Gemini API declared tool responses expose no rawName in JSON or SSE', asyn
         tools: [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }],
       },
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gemini-2.5-pro',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gemini-2.5-pro',
       },
     })
     assert.equal(result.ok, true)
@@ -338,7 +336,7 @@ test('tenant api-category keys cannot reach platform API endpoints', async () =>
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users: { getById: () => ({ role: 'user' }) } },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         picked += 1
         return { ok: false }
       },
@@ -1600,13 +1598,11 @@ test('Responses API backend keeps parallel done-only tools in one stream state',
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, true)
@@ -1653,13 +1649,11 @@ test('API Anthropic non-stream rejects message_start without message_stop', asyn
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1709,13 +1703,11 @@ test('API Anthropic non-stream rejects stop_reason and text without message_stop
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, false)
@@ -1751,13 +1743,11 @@ test('API Anthropic non-stream accepts message_stop as terminal', async () => {
       convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'claude-haiku-4-5',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'claude-haiku-4-5',
       },
     })
     assert.equal(result.ok, true)
@@ -1875,13 +1865,11 @@ test('Responses API backend returns 502 for conflicting tool arguments when the 
       convertedBody: { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'edit' }] },
       inbound: {},
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     assert.equal(result.ok, false)
@@ -1945,13 +1933,11 @@ async function runOpenAIResponsesFixture(events) {
           res.headersSent = true
         },
       },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
-          key: { id: 'key', api_key: 'fixture' },
-          upstream_model: 'gpt-5.4',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+        key: { id: 'key', api_key: 'fixture' },
+        upstream_model: 'gpt-5.4',
       },
     })
     return { result, wire, headersSent: res.headersSent }
@@ -2278,19 +2264,19 @@ unixTest(
                 res.headersSent = true
               },
             },
+            picked: {
+              ok: true,
+              endpoint: {
+                id: 'ep-sse',
+                kind: 'openai',
+                protocol: 'openai',
+                base_url: 'https://fixture.invalid',
+                disable_cooling: disableCooling,
+              },
+              key: { id: 'key-sse', api_key: 'fixture' },
+              upstream_model: 'gpt-5.4',
+            },
             scheduler: {
-              pick: () => ({
-                ok: true,
-                endpoint: {
-                  id: 'ep-sse',
-                  kind: 'openai',
-                  protocol: 'openai',
-                  base_url: 'https://fixture.invalid',
-                  disable_cooling: disableCooling,
-                },
-                key: { id: 'key-sse', api_key: 'fixture' },
-                upstream_model: 'gpt-5.4',
-              }),
               reload() {
                 reloadCount += 1
               },
@@ -2353,13 +2339,11 @@ unixTest('API upstream HTTP error keeps public body sanitized while preserving i
       convertedBody: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
       inbound: {},
       converters: { writeSSEHeaders: () => {} },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'ep-auth', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          key: { id: 'key-auth', api_key: 'fixture' },
-          upstream_model: 'claude-sonnet-4-6',
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-auth', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-auth', api_key: 'fixture' },
+        upstream_model: 'claude-sonnet-4-6',
       },
     })
     assert.equal(result.ok, false)
@@ -2442,7 +2426,7 @@ unixTest(
         nodeKey: `api_endpoint:${idx === 0 ? 'ep-1' : 'ep-2'}`,
       })
       const apiScheduler = {
-        pick: () => selectionFor(0),
+        matchEndpoints: () => selectionFor(0),
         async acquire() {
           return selectionFor(0)
         },

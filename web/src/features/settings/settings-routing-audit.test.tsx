@@ -214,6 +214,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
       expect(source).not.toContain(dead)
     }
     expect(source).not.toContain('旧席位宽限')
+    expect(source).not.toContain('故障保护')
     expect(source).not.toContain("href='/console/#/vm'")
     expect(source).not.toContain("href='/console/#/settings/sticky'")
     expect(source).toContain("to='/vm'")

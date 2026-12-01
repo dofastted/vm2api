@@ -655,6 +655,12 @@ export function validatePersonaRoutingPatch(body = {}) {
       )
     }
   }
+  if (
+    compat.cli_node_preserve_zero_role_system != null &&
+    typeof compat.cli_node_preserve_zero_role_system !== 'boolean'
+  ) {
+    problems.push('cli_node_preserve_zero_role_system 必须是布尔')
+  }
   if (Object.prototype.hasOwnProperty.call(compat, 'cch_enabled') && typeof compat.cch_enabled !== 'boolean') {
     problems.push('cch_enabled 必须是布尔')
   }
@@ -2329,12 +2335,10 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const safety = Number(policy.limit_5h ?? policy.safety_ratio ?? 0.85)
   const weeklySafety = Number(policy.limit_7d ?? policy.weekly_safety_ratio ?? 0.8)
   const quotaGate = quotaGateOf(policy)
-  // Codex keeps its own conversation window (vm max_sessions); Claude rows report planner seats.
+  // Codex keeps its own conversation window (`max_sessions`); Rust kin-scheduler owns live admission.
+  const codexSessionCap = isCodex ? Number(openAIEffective?.max_sessions ?? codexMaxSessions(v)) : 0
   const codexSessions = isCodex
-    ? accountQuota?.sessions?.snapshot?.(acc?.account_id || v.account_uuid || v.id, {
-        max: openAIEffective.max_sessions,
-        idleMin: 5,
-      }) || { active: 0, max: codexMaxSessions(v), idle_min: 5 }
+    ? { active: 0, max: Number.isFinite(codexSessionCap) && codexSessionCap > 0 ? codexSessionCap : 0, idle_min: 5 }
     : null
   const seatRow = isCodex ? null : extras.pool?.seats?.[v.id] || null
   const liveHardBlock = hardBlockOf(runtime)

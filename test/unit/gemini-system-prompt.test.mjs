@@ -16,6 +16,10 @@ test('normalizeCragGeminiPersonaPreset maps aliases and defaults to official_ful
   assert.equal(normalizeCragGeminiPersonaPreset('zero'), 'zero')
   assert.equal(normalizeCragGeminiPersonaPreset('0'), 'zero')
   assert.equal(normalizeCragGeminiPersonaPreset('replace'), 'zero')
+  assert.equal(normalizeCragGeminiPersonaPreset('zero_inject'), 'zero')
+  assert.equal(normalizeCragGeminiPersonaPreset('ZERO_INJECT'), 'zero')
+  assert.equal(normalizeCragGeminiPersonaPreset('0inject'), 'zero')
+  assert.equal(normalizeCragGeminiPersonaPreset('0-inject'), 'zero')
 })
 
 test('applyCragGeminiPromptPolicy handles official_full and zero modes with optional globalPrompt', () => {
@@ -140,4 +144,14 @@ test('applyCragGeminiPromptPolicy normalizes Claude Code dual-use security paren
   )
   // Original request object must remain untouched.
   assert.match(req.systemInstruction.parts[0].text, /C2 frameworks/)
+})
+
+test('applyCragGeminiPromptPolicy honors zero_inject alias on outbound policy preset', () => {
+  const req = {
+    model: 'gemini-3-flash',
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    systemInstruction: { parts: [{ text: 'Respond in JSON.' }] },
+  }
+  const out = applyCragGeminiPromptPolicy(req, { preset: 'zero_inject', globalPrompt: '' })
+  assert.equal(out.system_prompt_mode, 'zero')
 })

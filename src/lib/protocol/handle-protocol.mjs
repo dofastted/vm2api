@@ -72,6 +72,7 @@ import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
+import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { compileWithProtoFront, protoFrontMode, transcodeWithProtoFront } from '../transport/proto-front-client.mjs'
 import { isMultipartFormData, normalizeImageEditBody } from './image-edit-multipart.mjs'
 import { readRawBody } from '../http/respond.mjs'
@@ -394,6 +395,13 @@ export function prepareInboundProtocolContext({
     inboundIdentity,
   }
   return { ctx, inboundIdentity, legacyInboundIdentity }
+}
+
+export function shouldPreserveCliNodeZeroRoleSystem(routing = {}, capabilities = []) {
+  const toggle = routing?.compatibility?.cli_node_preserve_zero_role_system
+  if (toggle === false) return false
+  if (toggle === true) return true
+  return Array.isArray(capabilities) && capabilities.includes('zero_role_system_passthrough_v1')
 }
 
 export function createHandleProtocol(deps) {
@@ -1584,9 +1592,7 @@ export function createHandleProtocol(deps) {
           ...gateArgs,
           body: inbound,
           poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-          zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-            nodeProvider: 'google',
-          }),
+          zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
           channel: 'gemini',
           enforceHardAndJev: true,
           backend: 'oauth',
@@ -1631,7 +1637,7 @@ export function createHandleProtocol(deps) {
           hasPinnedEndpoints
         ) {
           preferGeminiApiChannel = true
-        } else if (apiScheduler?.pick) {
+        } else if (typeof apiScheduler?.matchEndpoints === 'function') {
           const gemScope = {
             ownerScope: ownerScopeFromRequest(req, apiKeyStore?.users),
             allowedEnvIds:
@@ -1652,8 +1658,7 @@ export function createHandleProtocol(deps) {
             }
           }
           if (!hasOwnedGeminiEnv) {
-            const probe = (apiScheduler.matchEndpoints || apiScheduler.pick).call(
-              apiScheduler,
+            const probe = apiScheduler.matchEndpoints(
               inbound?.model,
               Date.now(),
               apiScheduleScope(req, 'all', apiKeyStore?.users),
@@ -1701,9 +1706,7 @@ export function createHandleProtocol(deps) {
               ...gateArgs,
               body: inbound,
               poolJevProfile: bypassPoolAccess.effectivePool?.jev_profile || req.poolJevProfile || null,
-              zeroInject: isPoolZeroInjectMode(bypassPoolAccess.effectivePool, getRouting() || {}, {
-                nodeProvider: 'google',
-              }),
+              zeroInject: resolveCragGeminiPromptPolicy(getRouting() || {}).preset === 'zero',
               channel: 'gemini',
               enforceHardAndJev: true,
               backend: 'oauth',
@@ -2036,9 +2039,11 @@ export function createHandleProtocol(deps) {
     if (inferenceBackend === 'api') ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
     let apiInbound = inferenceBackend === 'api' ? ctx.body : null
     // Pure read-only metadata lookup BEFORE JEV (zero slot reservation prior to JEV).
-    let apiPicked = apiScope
-      ? (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), apiScope)
-      : null
+    const lookupApiEndpoints = (model, scope) =>
+      typeof apiScheduler?.matchEndpoints === 'function'
+        ? apiScheduler.matchEndpoints(model, Date.now(), scope)
+        : { ok: false, code: 'scheduler_unavailable', message: 'API scheduler lookup unavailable' }
+    let apiPicked = apiScope ? lookupApiEndpoints(ctx.body?.model, apiScope) : null
     if (
       apiPicked &&
       !apiPicked.ok &&
@@ -2048,7 +2053,7 @@ export function createHandleProtocol(deps) {
       !apiScope.endpointId
     ) {
       // Allow Stage 4 fallback_pool_id endpoints owned by the same scope when originPool keys are cooling down.
-      apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body?.model, Date.now(), {
+      apiPicked = lookupApiEndpoints(ctx.body?.model, {
         ...apiScope,
         allowedEndpointIds: null,
       })
@@ -2213,10 +2218,24 @@ export function createHandleProtocol(deps) {
         : platform.platform === 'openai'
           ? 'openai'
           : 'anthropic'
-    const poolIsZeroInject = isPoolZeroInjectMode(effectivePool, getRouting() || {}, {
+    const routingForGate = getRouting() || {}
+    const isInternalGateCall = Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))
+    const gatePromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routingForGate, {
       nodeProvider: platform.platform,
-      isInternalCall: Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)),
+      isInternalCall: isInternalGateCall,
     })
+    const gateOfficialPassthrough =
+      officialCcVerdict.allowPassthrough === true &&
+      officialFamilyBodyPassthrough(officialTraffic, routingForGate) &&
+      !(gatePromptPolicy.applies && gatePromptPolicy.mode !== 'official')
+    const poolIsZeroInject =
+      gateChannel === 'gemini'
+        ? !isInternalGateCall &&
+          inferenceBackend !== 'api' &&
+          resolveCragGeminiPromptPolicy(routingForGate).preset === 'zero'
+        : gateOfficialPassthrough
+          ? false
+          : gatePromptPolicy.isZeroInject === true
     if (
       preReviewEnabled &&
       (await applyProtocolIntercept({
@@ -2394,7 +2413,7 @@ export function createHandleProtocol(deps) {
           return unavailable()
         }
         apiInbound = ctx.body
-        apiPicked = (apiScheduler.matchEndpoints || apiScheduler.pick).call(apiScheduler, ctx.body.model, Date.now(), {
+        apiPicked = lookupApiEndpoints(ctx.body.model, {
           groupType: platform.platform,
           endpointId: route.kind === 'endpoint' ? route.target : apiScope.endpointId,
           ownerScope: apiScope.ownerScope,
@@ -4120,9 +4139,30 @@ export function createHandleProtocol(deps) {
                   entrypoint: entrypointNow,
                 })
               } else {
-                const callerInput = !officialTraffic
-                  ? foldThirdPartyRoleSystemMessages(shallowCopyBody(attemptPersonaIn))
-                  : shallowCopyBody(attemptPersonaIn)
+                const cliZeroInject =
+                  effectiveCliPersona === 'zero' ||
+                  (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'zero_inject')
+                const cliCaps =
+                  preparedHop.ready?.health?.capabilities || selected.exec?.workerStatus?.capabilities || []
+                const preserveZeroRoleSystem = cliZeroInject && shouldPreserveCliNodeZeroRoleSystem(routingNow, cliCaps)
+                let callerInput
+                if (officialTraffic) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                } else if (preserveZeroRoleSystem) {
+                  callerInput = shallowCopyBody(attemptPersonaIn)
+                  const hasRoleSystem =
+                    Array.isArray(callerInput.messages) &&
+                    callerInput.messages.some((m) => m?.role === 'system' || m?.role === 'developer')
+                  if (hasRoleSystem) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'preserved' }
+                  }
+                } else {
+                  const rawCopy = shallowCopyBody(attemptPersonaIn)
+                  callerInput = foldThirdPartyRoleSystemMessages(rawCopy)
+                  if (cliZeroInject && callerInput !== rawCopy) {
+                    logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
+                  }
+                }
                 hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(callerInput, effectiveCliPersona), {
                   forceConfigured: true,
                   routingFile: routingConfigPath,
