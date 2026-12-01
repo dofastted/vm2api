@@ -1985,3 +1985,298 @@ test('tool argument disagreement terminates the client stream instead of recordi
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('codex rebuild stand-in hop seeds missing sticky ledger and reuses outbound session across turns', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-seed-'))
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-b')
+  const inbound = 'sess-standin-seed'
+  let leaseSeq = 0
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: 'vm-gpt-b', node_key: 'codex_vm:vm-gpt-b' },
+      stood_in: true,
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runTurn = async (text) => {
+    const envelopes = []
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: text, stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      stickyRouter: sticky,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          envelopes.push(envelope)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    return envelopes[0]
+  }
+  const turn1 = await runTurn('turn 1 spilled on initial turn')
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const turn2 = await runTurn('turn 2 sticky hit with stood_in=true')
+  assert.ok(turn1.session.session_id)
+  assert.equal(turn2.session.session_id, turn1.session.session_id)
+  assert.equal(turn2.body.prompt_cache_key, turn1.session.session_id)
+})
+
+test('codex rebuild stand-in hop replaces expired sticky row instead of resurrecting dead session or reminting', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-expired-'))
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-b')
+  const inbound = 'sess-standin-expired'
+  const stickyKey = `p:openai:${inbound}`
+  const expiredSessionId = '00000000-0000-4000-8000-deadbeef0001'
+  const past = Date.now() - 10_000
+  sticky.repo.upsert(stickyKey, {
+    account_id: 'vm-gpt-b',
+    vm_id: 'vm-gpt-b',
+    session_id: expiredSessionId,
+    device_id: null,
+    bound_at: past - 86_400_000,
+    expires_at: past,
+    hits: 5,
+    generation: 1,
+    slot_index: null,
+  })
+  sticky.reload()
+  assert.equal(sticky.resolve(stickyKey), null)
+
+  let leaseSeq = 0
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: 'vm-gpt-b', node_key: 'codex_vm:vm-gpt-b' },
+      stood_in: true,
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runTurn = async (text) => {
+    const envelopes = []
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: text, stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      stickyRouter: sticky,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          envelopes.push(envelope)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    return envelopes[0]
+  }
+  const recovered1 = await runTurn('turn 1 after 24h sticky expiry')
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  const recovered2 = await runTurn('turn 2 keeps recovered session')
+  assert.notEqual(recovered1.session.session_id, expiredSessionId)
+  assert.equal(recovered2.session.session_id, recovered1.session.session_id)
+  assert.equal(sticky.resolve(stickyKey)?.sessionId, recovered1.session.session_id)
+})
+
+test('codex rebuild stand-in hop renews live home sticky TTL after gap without overwriting home binding', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-renew-'))
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  const inbound = 'sess-standin-renew'
+  const stickyKey = `p:openai:${inbound}`
+  let leaseSeq = 0
+  let nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: nextPick.vmId, node_key: `codex_vm:${nextPick.vmId}` },
+      stood_in: nextPick.stoodIn,
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const runTurn = async (text) => {
+    const envelopes = []
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: text, stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      stickyRouter: sticky,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          envelopes.push(envelope)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    return envelopes[0]
+  }
+
+  const home1 = await runTurn('turn 1 home')
+  const initialRow = sticky.repo.get(stickyKey)
+  assert.equal(initialRow.vm_id, 'vm-gpt-a')
+  assert.equal(initialRow.session_id, home1.session.session_id)
+
+  nextPick = { vmId: 'vm-gpt-b', stoodIn: true }
+  const borrow1 = await runTurn('turn 2 immediate stand-in within 60s')
+  assert.equal(sticky.repo.get(stickyKey).expires_at, initialRow.expires_at)
+
+  // Simulate 23h elapsed (1h remaining on 24h TTL) while scheduler_sticky_bindings stays alive.
+  const nearlyExpired = Date.now() + 3_600_000
+  sticky.repo.upsert(stickyKey, { ...initialRow, expires_at: nearlyExpired })
+  sticky.reload()
+
+  const beforeRenew = Date.now()
+  const borrow2 = await runTurn('turn 3 stand-in after 23h renews home TTL')
+  const renewedRow = sticky.repo.get(stickyKey)
+  assert.equal(renewedRow.vm_id, 'vm-gpt-a')
+  assert.equal(renewedRow.session_id, home1.session.session_id)
+  assert.equal(renewedRow.generation, initialRow.generation)
+  assert.ok(renewedRow.expires_at >= beforeRenew + 86_400_000 - 5_000)
+  assert.equal(borrow2.session.session_id, borrow1.session.session_id)
+
+  nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const home2 = await runTurn('turn 4 back home')
+  assert.equal(home2.session.session_id, home1.session.session_id)
+})
+
+test('codex rebuild stand-in seed updates ledger to succeeding slot after mid-request failover', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-failover-'))
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    resetOpenAIAccountRuntime()
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-b')
+  writeGptVm(root, 'vm-gpt-c')
+  const inbound = 'sess-standin-failover'
+  const stickyKey = `p:openai:${inbound}`
+  let leaseSeq = 0
+  let currentVm = 'vm-gpt-b'
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: currentVm, node_key: `codex_vm:${currentVm}` },
+      stood_in: true,
+    }),
+    switchNode: async () => {
+      currentVm = 'vm-gpt-c'
+      return {
+        lease_id: `lease-${++leaseSeq}`,
+        selected_node: { node_id: 'vm-gpt-c', node_key: 'codex_vm:vm-gpt-c' },
+        stood_in: true,
+      }
+    },
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const envelopes = []
+  const res = emptyCodexRes()
+  await rawHandleCodexProtocol({
+    req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+    res,
+    protocol: 'openai.responses',
+    ctx: { body: { model: 'gpt-5.4', input: 'turn 1 with failover', stream: false } },
+    inbound: { stream: false },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_res, status, payload) => {
+      res.statusCode = status
+      return payload
+    },
+    writeSSEHeaders() {
+      res.headersSent = true
+    },
+    routing: {},
+    projectRoot: root,
+    stickyRouter: sticky,
+    schedulerRuntime: runtime,
+    ops: {
+      writeCodexKernelConfig() {},
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ exec, envelope }) => {
+        envelopes.push(envelope)
+        if (exec.vmId === 'vm-gpt-b') {
+          return {
+            ok: false,
+            status: 429,
+            committed: false,
+            body: { error: { type: 'api_error', code: 'usage_limit_reached', message: '5h' } },
+          }
+        }
+        return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+      },
+    },
+  })
+  assert.equal(envelopes.length, 2)
+  assert.equal(sticky.resolve(stickyKey)?.vmId, 'vm-gpt-c')
+  assert.equal(sticky.resolve(stickyKey)?.sessionId, envelopes[1].session.session_id)
+})
