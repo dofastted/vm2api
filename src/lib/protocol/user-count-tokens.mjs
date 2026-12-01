@@ -65,6 +65,7 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot } from '../vm/codex-slot.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
+import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
 import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
 
@@ -487,7 +488,8 @@ export async function handleUserCountTokens(req, res, deps) {
     Boolean(keyRec?.default_pool_id) ||
     (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0)
   const isGeminiCountTokens =
-    isAntigravityRoutedModel(parsed.body.model) || (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
+    isAntigravityRoutedModel(parsed.body.model, { aliasMap: getGeminiPolicyAliasMap() }) ||
+    (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
 
   if (isGeminiCountTokens) {
     const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)

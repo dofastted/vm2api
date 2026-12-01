@@ -67,6 +67,12 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
     }
     if (prefixes.some((p) => p === 'dash:' || 'dash:'.startsWith(p))) {
       dashboard.snapshotCache.clear()
+    } else {
+      for (const p of prefixes) {
+        if (p.startsWith('dash:') && p.length > 5) {
+          dashboard.snapshotCache.invalidatePrefix(p.slice(5))
+        }
+      }
     }
     if (prefixes.some((p) => p === 'live:' || 'live:'.startsWith(p))) {
       liveLogs.clearLocal()

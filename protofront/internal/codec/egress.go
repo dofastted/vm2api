@@ -227,11 +227,10 @@ func DecodeEvents(proto ir.Protocol, raw string) ([]ir.Event, error) {
 		}
 	case ir.ProtoGemini:
 		for _, f := range frames {
-			var obj map[string]any
-			if json.Unmarshal([]byte(f.data), &obj) != nil {
+			sub, err := decodeSingleJSON(ir.ProtoGemini, []byte(f.data))
+			if err != nil {
 				continue
 			}
-			sub, _ := decodeSingleJSON(ir.ProtoGemini, []byte(f.data))
 			events = append(events, sub...)
 		}
 	}
@@ -686,7 +685,7 @@ func EncodeJSON(proto ir.Protocol, model string, events []ir.Event) (string, err
 	var doc any
 	switch proto {
 	case ir.ProtoAnthropic:
-		var content []any
+		content := []any{}
 		if thinkBuf.Len() > 0 {
 			tb := map[string]any{"type": "thinking", "thinking": thinkBuf.String()}
 			if thinkSig != "" {
@@ -756,7 +755,7 @@ func EncodeJSON(proto ir.Protocol, model string, events []ir.Event) (string, err
 			"usage":   map[string]any{"prompt_tokens": usage.InputTokens, "completion_tokens": usage.OutputTokens, "total_tokens": usage.InputTokens + usage.OutputTokens},
 		}
 	case ir.ProtoResponses:
-		var output []any
+		output := []any{}
 		if thinkBuf.Len() > 0 {
 			rItem := map[string]any{"type": "reasoning", "id": "rs_proto_1", "summary": []any{map[string]any{"type": "summary_text", "text": thinkBuf.String()}}}
 			if thinkSig != "" {

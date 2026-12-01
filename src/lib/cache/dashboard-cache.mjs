@@ -18,8 +18,11 @@ const LOCK_PREFIX = 'leader:lock:'
 
 const NAMESPACE_ALIASES = {
   overview: ['overview', 'usage-overview'],
-  stats: ['stats', 'statistics', 'statistics-leaderboard'],
-  panel: ['panel'],
+  stats: ['stats', 'statistics', 'statistics-leaderboard', 'stats-filtered'],
+  panel: ['panel', 'panel-totals', 'ops-window'],
+  'panel-totals': ['panel-totals'],
+  'ops-window': ['ops-window'],
+  'stats-filtered': ['stats-filtered'],
   'filter-options': ['filter-options'],
   'active-sessions': ['active-sessions'],
   metrics: ['metrics'],

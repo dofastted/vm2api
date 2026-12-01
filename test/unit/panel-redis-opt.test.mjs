@@ -15,7 +15,7 @@ import { DashboardCache } from '../../src/lib/cache/dashboard-cache.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
-import { runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
+import { resetWatermarkBefore, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
@@ -1325,4 +1325,103 @@ test('Stage 2B dashboard: no sync clearExpired, scheduler L1 / PG async runtime 
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('dashboard-aggregator incremental pass pushes UTC .000Z floor without affected CTE, writes new metric cols, aligns actual_cost, and supports resetWatermarkBefore', async () => {
+  const executed = []
+  let activeQueries = 0
+  let maxConcurrentOnClient = 0
+  const fakePool = {
+    async connect() {
+      return {
+        async query(sql, params = []) {
+          activeQueries += 1
+          if (activeQueries > maxConcurrentOnClient) maxConcurrentOnClient = activeQueries
+          const text = String(sql)
+          executed.push({ sql: text, params })
+          await new Promise((r) => setTimeout(r, 2))
+          activeQueries -= 1
+          if (/pg_try_advisory_lock/.test(text)) return { rows: [{ locked: true }] }
+          if (/SELECT last_aggregated_at/.test(text)) {
+            return { rows: [{ last_aggregated_at: '2026-06-15T14:37:12.456Z', last_aggregated_id: 'log-1' }] }
+          }
+          if (/ORDER BY created_at DESC, id DESC LIMIT 1/.test(text)) {
+            return { rows: [{ created_at: '2026-06-15T15:02:00.001Z', id: 'log-2' }] }
+          }
+          return { rows: [], rowCount: 1 }
+        },
+        release() {},
+      }
+    },
+    async query(sql, params = []) {
+      executed.push({ sql: String(sql), params })
+      return { rows: [], rowCount: 1 }
+    },
+  }
+
+  const res = await runDashboardAggregation(fakePool, {
+    cacheRuntime: { dashboard: { invalidateNamespaces: async () => {} } },
+  })
+  assert.equal(res.skipped, false)
+  assert.equal(
+    maxConcurrentOnClient,
+    1,
+    'single PG client must execute outbox pruning sequentially, not via Promise.all',
+  )
+
+  const hourlyInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_hourly ('))
+  const dailyInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_daily ('))
+  const modelInsert = executed.find((q) => q.sql.includes('INSERT INTO usage_dashboard_hourly_models ('))
+  assert.ok(hourlyInsert && dailyInsert && modelInsert)
+
+  // 14:37:12.456Z - 2h = 12:37:12.456Z -> floored to 12:00:00.000Z (hour) and 00:00:00.000Z (day)
+  assert.deepEqual(hourlyInsert.params, ['2026-06-15T12:00:00.000Z'])
+  assert.deepEqual(modelInsert.params, ['2026-06-15T12:00:00.000Z'])
+  assert.deepEqual(dailyInsert.params, ['2026-06-15T00:00:00.000Z'])
+
+  for (const q of [hourlyInsert, dailyInsert, modelInsert]) {
+    assert.doesNotMatch(q.sql, /\bWITH\s+affected\b/i, 'must eliminate affected CTE full-table scan')
+    assert.doesNotMatch(q.sql, /to_char\(/i, 'must not use to_char(...Z) which drops :00:00.xxxZ rows')
+    assert.match(q.sql, /WHERE u\.created_at >= \$1/)
+    assert.match(q.sql, /cache_creation_5m_tokens/)
+    assert.match(q.sql, /cache_creation_1h_tokens/)
+    assert.match(q.sql, /total_ttft_ms/)
+    assert.match(q.sql, /ttft_count/)
+    assert.match(q.sql, /COALESCE\(SUM\(u\.actual_cost\), 0\)/)
+    assert.doesNotMatch(q.sql, /COALESCE\(u\.actual_cost,\s*u\.total_cost\)/)
+  }
+  assert.match(modelInsert.sql, /total_duration_ms/)
+  assert.match(modelInsert.sql, /duration_count/)
+
+  // Step 6 watermark advance must use CAS matching the pre-read watermark so concurrent external resets are never clobbered
+  const wmUpdate = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(wmUpdate, 'aggregator must advance watermark')
+  assert.match(wmUpdate.sql, /AND last_aggregated_at = \$3\s+AND last_aggregated_id = \$4/)
+  assert.deepEqual(wmUpdate.params, ['2026-06-15T15:02:00.001Z', 'log-2', '2026-06-15T14:37:12.456Z', 'log-1'])
+
+  // resetWatermarkBefore acquires pg_advisory_xact_lock and rewinds watermark only when current watermark is later
+  executed.length = 0
+  const rw1 = await resetWatermarkBefore(fakePool, '2026-06-10T05:30:00.000Z')
+  assert.deepEqual(rw1, { reset: true, watermark: '2026-06-10T05:30:00.000Z' })
+  assert.ok(
+    executed.some((q) => /pg_advisory_xact_lock/.test(q.sql)),
+    'resetWatermarkBefore must serialize via pg_advisory_xact_lock',
+  )
+  const rw1Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw1Update)
+  assert.match(rw1Update.sql, /last_aggregated_at > \$1/)
+  assert.deepEqual(rw1Update.params, ['2026-06-10T05:30:00.000Z'])
+
+  // Invalid non-empty timestamp must NOT fall through to clearing the watermark
+  executed.length = 0
+  const rwInvalid = await resetWatermarkBefore(fakePool, 'not-a-date')
+  assert.deepEqual(rwInvalid, { reset: false, watermark: '' })
+  assert.equal(executed.length, 0, 'invalid date input must not touch watermark table')
+
+  executed.length = 0
+  const rw2 = await resetWatermarkBefore(fakePool, null)
+  assert.deepEqual(rw2, { reset: true, watermark: '' })
+  const rw2Update = executed.find((q) => q.sql.includes('UPDATE usage_dashboard_aggregation_watermark'))
+  assert.ok(rw2Update)
+  assert.match(rw2Update.sql, /SET last_aggregated_at = ''/)
 })

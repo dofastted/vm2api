@@ -202,7 +202,7 @@ test('zero inject hides only billing and excludes the preserved caller system', 
   const hide = personaHideInputTokens(before, after)
   const billing = String(after.system[0].text || '')
   assert.ok(billing.startsWith('x-anthropic-billing-header:'))
-  assert.match(billing, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(billing, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.equal(after.system.length, 2)
   assert.deepEqual(after.system[1], { type: 'text', text: before.system })
   assert.equal(hide.official, estimateClaudeInputTokens(billing))
