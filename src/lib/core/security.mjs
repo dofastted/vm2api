@@ -78,19 +78,6 @@ export function createRateLimiter({ capacity = 60, refillPerSec = 1 } = {}) {
   }
 }
 
-export const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailers',
-  'transfer-encoding',
-  'upgrade',
-  'host',
-  'content-length',
-])
-
 /** Panel admin credentials (env override) */
 export function getPanelAdmin() {
   return {

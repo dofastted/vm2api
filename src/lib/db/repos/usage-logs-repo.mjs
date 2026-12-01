@@ -62,7 +62,7 @@ function addKeyUsage(into, row) {
 }
 
 /** settings key: ISO instant before which usage_logs rows may have been pruned. Monotonic. */
-export const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
+const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const BILLING_STATS_CACHE_TTL_MS = 10_000
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
@@ -350,7 +350,7 @@ export function percentile(sorted, p) {
   return sorted[i]
 }
 
-export function summarizeLatency(values) {
+function summarizeLatency(values) {
   const s = (values || [])
     .map((v) => Number(v))
     .filter((v) => Number.isFinite(v))
@@ -2337,6 +2337,3 @@ export class UsageLogsRepo {
     return this.db.prepare('SELECT COUNT(*) c FROM usage_logs').get().c
   }
 }
-
-/** Transitional alias while callers migrate to `UsageLogsRepo`. */
-export { UsageLogsRepo as RequestLogsRepo }

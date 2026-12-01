@@ -29,7 +29,7 @@ const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
 const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
 const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
 
-export const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
+const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
 
 function makeRefreshLockBusyError(key) {
   const err = new Error(`OAuth refresh lock busy for ${key}`)
@@ -119,7 +119,7 @@ export const REFRESH_SKEW_MS = 5 * 60 * 1000
  */
 export const PROACTIVE_REFRESH_SKEW_MS = 15 * 60 * 1000
 
-export const SENSITIVE_CREDENTIAL_KEYS = [
+const SENSITIVE_CREDENTIAL_KEYS = [
   'access_token',
   'refresh_token',
   'session_key',
@@ -142,12 +142,6 @@ export function needsRefresh(expiresAt, now = Date.now(), skewMs = REFRESH_SKEW_
   const ms = expiresAtToMs(expiresAt)
   if (!ms) return true
   return ms - now <= skewMs
-}
-
-export function isFullyExpired(expiresAt, now = Date.now()) {
-  const ms = expiresAtToMs(expiresAt)
-  if (!ms) return true
-  return ms <= now
 }
 
 export function normalizeOauth(cred = {}) {
@@ -199,23 +193,6 @@ export function stripCredentialSecrets(claude = {}) {
   return out
 }
 
-/** Metadata-only apply. Never copies live tokens onto cfg. */
-export function applyOauthToCfg(cfg, cred) {
-  if (!cfg?.vm) return cfg
-  const n = normalizeOauth(cred)
-  if (n.expires_at) cfg.vm.expires_at = n.expires_at
-  if (n.email) cfg.vm.email = n.email
-  if (n.account_uuid) cfg.vm.account_uuid = n.account_uuid
-  if (n.org_uuid) cfg.vm.org_uuid = n.org_uuid
-  cfg.vm.has_access = !!(n.access_token || cred.has_access || cfg.vm.has_access)
-  cfg.vm.has_refresh = !!(n.refresh_token || cred.has_refresh || cfg.vm.has_refresh)
-  cfg.vm.refresh_error = null
-  delete cfg.vm.access_token
-  delete cfg.vm.refresh_token
-  delete cfg.vm.session_key
-  return cfg
-}
-
 /** The Go worker's only credential file. Official CLI name is `.credentials.json`. */
 export function slotWorkerCredentialPath(homeDir) {
   if (!homeDir) return null
@@ -237,7 +214,7 @@ function deleteSlotCredentialEmailKeys(target) {
 }
 
 /** Strip email attributes from an Anthropic slot credentials.json document so the VM never sees them. */
-export function stripSlotCredentialEmail(doc) {
+function stripSlotCredentialEmail(doc) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { changed: false, doc }
   let changed = deleteSlotCredentialEmailKeys(doc)
   if (deleteSlotCredentialEmailKeys(doc.claudeAiOauth)) changed = true
@@ -1011,27 +988,6 @@ export function markVmAuthCooldown(
   if (untilMs > Date.now()) vm.claude.temp_unschedulable_until = untilMs
   vm.claude.temp_unschedulable_reason = reason || 'authentication_failed_after_refresh'
   if (generation != null && generation !== '') vm.claude.oauth_401_generation = generation
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  return vm
-}
-
-/** Panel saw a still-fresh worker ticket: drop leftover 401 park only. Never un-revoke. */
-export function healLeftoverAuthState(vmPath) {
-  if (!vmPath || !fs.existsSync(vmPath)) return null
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  if (!vm.claude) return vm
-  const reason = String(
-    vm.schedule_disabled_reason || vm.claude.refresh_error || vm.claude.temp_unschedulable_reason || '',
-  )
-  if (isQuotaParkReason(vm.claude.temp_unschedulable_reason || vm.temp_unschedulable_reason)) return vm
-  if (/oauth_revoked|oauth_invalid_grant|token has been revoked|token_revoked|invalidated oauth token/i.test(reason))
-    return vm
-  const had =
-    vm.claude.temp_unschedulable_until || vm.claude.temp_unschedulable_reason || vm.claude.oauth_401_generation
-  if (!had) return vm
-  vm.claude = stripCredentialSecrets({ ...vm.claude })
-  clearClaudeAuthCooldown(vm.claude)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm

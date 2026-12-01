@@ -9,9 +9,7 @@ import {
   needsRefresh,
   expiresAtToMs,
   normalizeOauth,
-  applyOauthToCfg,
   persistOauthToVm,
-  healLeftoverAuthState,
   markVmRestriction,
   clearVmQuotaRestriction,
   markVmAuthCooldown,
@@ -75,12 +73,6 @@ test('persist + apply keep other vm fields', () => {
   assert.equal(vm.claude.session_key, undefined)
   assert.equal(vm.claude.expires_at, 99)
   assert.ok(vm.claude._token_version > 0)
-
-  const cfg = { vm: { expires_at: 1 } }
-  applyOauthToCfg(cfg, vm.claude)
-  assert.equal(cfg.vm.access_token, undefined)
-  assert.equal(cfg.vm.has_access, true)
-  assert.equal(cfg.vm.expires_at, 99)
 })
 
 test('persistOauthToVm returns null for a missing vm file', () => {
@@ -200,23 +192,6 @@ test('persistOauthToVm does not un-revoke when the ticket did not rotate', () =>
   assert.equal(vm.claude.refresh_error, 'oauth_revoked')
   assert.equal(vm.schedule_disabled_reason, 'oauth_revoked')
   assert.equal(vm.schedulable, false)
-})
-
-test('healLeftoverAuthState does not clear oauth_revoked', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-heal-revoked-'))
-  const vmPath = path.join(dir, 'vm-50.json')
-  fs.writeFileSync(
-    vmPath,
-    JSON.stringify({
-      id: 'vm-50',
-      schedule_disabled_reason: 'oauth_revoked',
-      claude: { refresh_error: 'oauth_revoked', temp_unschedulable_reason: 'authentication_failed_after_refresh' },
-    }),
-  )
-  healLeftoverAuthState(vmPath)
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  assert.equal(vm.claude.refresh_error, 'oauth_revoked')
-  assert.equal(vm.schedule_disabled_reason, 'oauth_revoked')
 })
 
 test('restoreScheduleAfterLiveCredential heals oauth_revoked only on an operator import', () => {
@@ -710,15 +685,8 @@ test('custom duration quota park (quota_24h_header) is preserved by auth healing
     )
     markVmRestriction(vmPath, { until, reason: 'quota_24h_header' })
 
-    healLeftoverAuthState(vmPath)
-    let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-    assert.equal(vm.temp_unschedulable_reason, 'quota_24h_header')
-    assert.equal(vm.temp_unschedulable_until, until)
-    assert.equal(vm.claude.temp_unschedulable_reason, 'quota_24h_header')
-    assert.equal(vm.claude.temp_unschedulable_until, until)
-
     clearVmAuthCooldown(vmPath)
-    vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    let vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
     assert.equal(vm.temp_unschedulable_reason, 'quota_24h_header')
     assert.equal(vm.claude.temp_unschedulable_reason, 'quota_24h_header')
 
