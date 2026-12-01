@@ -224,6 +224,59 @@ test('P1-04: persistRoutingPatch disables live redaction runtime and PUT /api/pa
   assert.deepEqual(redactionStatus(), { enabled: false, ready: true, error: null })
 })
 
+test('panel routing GET/PUT redact captcha client_key and reject invalid config as 400', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-captcha-solver-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const harness = makePanelHarness({
+    projectRoot: root,
+    routingConfig,
+    persistRoutingPatch: (patch) => runtime.persistRoutingPatch(patch),
+  })
+
+  const put = await harness.invoke('PUT', {
+    oauth: {
+      captcha_solver: { base_url: 'https://solver.example/api', client_key: 'fixture-secret' },
+    },
+  })
+  assert.equal(put.status, 200, JSON.stringify(put.body))
+  assert.deepEqual(put.body.data.oauth.captcha_solver, {
+    base_url: 'https://solver.example/api',
+    client_key: '',
+    client_key_set: true,
+  })
+  assert.equal(JSON.stringify(put.body).includes('fixture-secret'), false)
+
+  const get = await harness.invoke('GET')
+  assert.equal(get.status, 200, JSON.stringify(get.body))
+  assert.deepEqual(get.body.data.oauth.captcha_solver, {
+    base_url: 'https://solver.example/api',
+    client_key: '',
+    client_key_set: true,
+  })
+  assert.equal(JSON.stringify(get.body).includes('fixture-secret'), false)
+
+  const invalid = await harness.invoke('PUT', {
+    oauth: {
+      captcha_solver: { base_url: 'not-a-url', client_key: 'another-secret' },
+    },
+  })
+  assert.equal(invalid.status, 400, JSON.stringify(invalid.body))
+  assert.equal(invalid.body.error.code, 'invalid_captcha_solver')
+  assert.equal(JSON.stringify(invalid.body).includes('another-secret'), false)
+  assert.equal(JSON.stringify(invalid.body).includes('not-a-url'), false)
+})
+
 test('P2-03: eager_tool_streaming defaults to enabled when omitted and turns off only on explicit false', () => {
   assert.equal(eagerToolStreamingEnabled(undefined), true)
   assert.equal(eagerToolStreamingEnabled({}), true)
