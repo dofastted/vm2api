@@ -60,8 +60,10 @@ amd64 默认通过 `deploy/install.sh` 一键安装/升级时会自动完成出�
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.12.01-crag-5.0.0
 # 仅用于历史授权恢复；正常面板版本列表不提供这个版本
 sudo bash /opt/vm2api/deploy/install.sh crag-update --crag-version payload-2026.11.16-crag-3.1.2-legacy
-# 省略 --crag-version：按当前默认策略调用 update-crag.mjs（传入 --latest 可追 GitHub 最新）
+# 省略 --crag-version：按当前默认策略调用 update-crag.mjs（deploy/install.sh 本身不接受 --latest）
 sudo bash /opt/vm2api/deploy/install.sh crag-update
+# 若需直接追 GitHub 最新 CRAG，须直接调用 update-crag.mjs
+node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api --latest
 ```
 
 需要包含 `scripts/seed-crag.mjs`、`scripts/update-crag.mjs` 的消费端源码/镜像；只下载一个新版 shell 到旧镜像不足以补齐 Node 更新器。支持已有 Docker 控制面和主机 Node 部署；读取进程环境或 `.env` 的 `VM2API_API_KEY` / `KIN_API_KEY`。无 `.env` 的主机 systemd 部署可由 root 从既有 `vm2api.service` 进程环境读取 key/port，不复制或打印完整环境；也可用进程环境 `PORT` 指定本地控制面端口。普通 amd64 `install` / `upgrade` 即使没有 CRAG 缓存也执行获取；`--no-start` / `--no-sync-wrap` 跳过，显式 `crag-update --no-start` 报错。当前 CRAG 发行包仅支持 amd64，ARM64 一键安装明确提示并跳过 CRAG 获取，不影响原有安装路径。缺少有效出厂包时，拉取只信任随官方 vm2api 交付的 `deploy/payload.json` 固定公钥摘要；未携带此摘要的部署仍需可信出厂包。
