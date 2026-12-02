@@ -3682,3 +3682,37 @@ test('IR inbound ID locking: id-less Gemini omits synthetic IDs on antigravity b
     (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
   )
 })
+
+test('Responses replay opt-in never rewrites native Gemini history or agent_message roles', (t) => {
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY',
+    prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  const body = {
+    model: 'gemini-4-carbon',
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: [{ type: 'input_text', text: 'sub-agent report: done' }] },
+      { role: 'user', content: 'continue' },
+    ],
+  }
+  const bytes = JSON.stringify(body)
+  for (const mode of ['0', '1']) {
+    process.env[flag] = mode
+    const ir = parseInboundToGemini('openai-responses', body)
+    assert.deepEqual(
+      ir.messages.map((m) => m.role),
+      ['user', 'user', 'user'],
+    )
+    assert.equal(JSON.stringify(body), bytes)
+    const opts = { model: body.model, restoreContext: { includeEncryptedReasoning: true } }
+    const stream = createGeminiProtocolStreamEncoder('openai-responses', opts)
+    stream.push({ kind: 'start', model: body.model })
+    const sse = stream.push({ kind: 'thinking_signature', signature: 'fixture' })
+    const direct = renderGeminiProtocolResponse('openai-responses', { ...stream.result(), thinking: 'summary' }, opts)
+    assert.match(sse, mode === '1' ? /rs_gemini_[a-f0-9]{20}/ : /rs_[a-f0-9]{20}/)
+    assert.match(direct.output[0].id, mode === '1' ? /^rs_gemini_[a-f0-9]{24}$/ : /^rs_[a-f0-9]{24}$/)
+  }
+})
