@@ -191,6 +191,8 @@ WIF_PROVIDER = re.compile(r"[A-Za-z0-9._:/-]{1,512}\Z")
 RELEASE_CODE = re.compile(r"CGG1-[A-Za-z0-9_-]{43}\Z")
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 MANUAL_RELEASE = Path("/etc/vm2api/gemini-release.json")
+GEMINI_POSTGRES_ENV_FILE = Path("/etc/vm2api/gemini-postgres.env")
+SANDBOX_PG_SOCK_DIR = "/run/kin/crag-pg"
 _NATIVE_ALLOWED_TOP = frozenset(
     {
         "model",
@@ -1966,7 +1968,7 @@ NATIVE_CAPABILITIES = (
 )
 _SAFE_ERROR_REASON_RE = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
 _SAFE_ERROR_SECRET_RE = re.compile(
-    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,})",
+    r"(?:Bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|AIza[0-9A-Za-z_-]{20,}|1//[A-Za-z0-9._-]{20,}|postgres(?:ql)?://[^\s\"'<>]+)",
     re.IGNORECASE,
 )
 _SAFE_VALIDATION_ACTION_URL_RE = re.compile(
@@ -4142,6 +4144,343 @@ def read_native_tui_pid(path):
         os.close(descriptor)
 
 
+_PG_ENV_FILE_KEYS = frozenset(
+    {
+        "CRAGGEMINI_PG_URL",
+        "VM2API_GEMINI_PG_URL",
+        "CRAGGEMINI_PG_NAMESPACE",
+        "VM2API_GEMINI_PG_NAMESPACE",
+    }
+)
+_PG_ACCEL_SAFE_BOOL_KEYS = ("enabled", "uuidv7_supported", "returning_old_new_supported")
+_PG_ACCEL_SAFE_INT_KEYS = (
+    "server_version_num",
+    "pool_connections",
+    "enqueued",
+    "flushed_rows",
+    "batches",
+    "pipelined_ops",
+    "invalidation_sent",
+    "invalidation_received",
+    "dropped_overflow",
+    "errors",
+)
+_PG_ACCEL_SAFE_STR_KEYS = ("namespace", "io_method", "io_combine_limit")
+
+
+def _sanitize_pg_accel_telemetry(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("enabled"), bool):
+        return None
+    out = {}
+    for key in _PG_ACCEL_SAFE_BOOL_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    for key in _PG_ACCEL_SAFE_INT_KEYS:
+        val = raw.get(key)
+        if type(val) is int and 0 <= val <= 9007199254740991:
+            out[key] = val
+    for key in _PG_ACCEL_SAFE_STR_KEYS:
+        val = raw.get(key)
+        if isinstance(val, str) and 0 < len(val) <= 64 and val.isprintable():
+            out[key] = val
+    return out
+
+
+def _read_pg_env_file(env_file=GEMINI_POSTGRES_ENV_FILE):
+    if env_file is None:
+        return {}
+    path = Path(env_file)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    raw = None
+    try:
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size <= 0
+                or info.st_size > 8192
+                or (info.st_mode & 0o022) != 0
+                or (os.geteuid() == 0 and info.st_uid != 0)
+            ):
+                return {}
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                raw = stream.read(8193)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    except OSError:
+        return {}
+    if not raw or len(raw) > 8192:
+        return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    parsed = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith(("export ", "export\t")):
+            line = line[6:].lstrip()
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        key = key.strip()
+        if key not in _PG_ENV_FILE_KEYS:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        parsed[key] = val
+    return parsed
+
+
+def resolve_host_pg_config(host, *, env_map=None, env_file=None):
+    source_env = os.environ if env_map is None else env_map
+    file_path = (
+        env_file
+        if env_file is not None
+        else getattr(host, "gemini_postgres_env_file", GEMINI_POSTGRES_ENV_FILE)
+    )
+    file_env = None
+    raw_url = source_env.get("CRAGGEMINI_PG_URL") or source_env.get("VM2API_GEMINI_PG_URL")
+    if not (isinstance(raw_url, str) and raw_url.strip()):
+        file_env = _read_pg_env_file(file_path)
+        raw_url = file_env.get("CRAGGEMINI_PG_URL") or file_env.get("VM2API_GEMINI_PG_URL")
+    if not (isinstance(raw_url, str) and raw_url.strip()):
+        return None
+    native_mod = native_module()
+    parse_fn = getattr(native_mod, "parse_pg_target", None)
+    sanitize_ns_fn = getattr(native_mod, "sanitize_pg_namespace", None)
+    if not callable(parse_fn) or not callable(sanitize_ns_fn):
+        return None
+    parsed_target = parse_fn(raw_url)
+    if parsed_target is None:
+        return None
+    raw_ns = source_env.get("CRAGGEMINI_PG_NAMESPACE") or source_env.get(
+        "VM2API_GEMINI_PG_NAMESPACE"
+    )
+    if not (isinstance(raw_ns, str) and raw_ns.strip()):
+        if file_env is None:
+            file_env = _read_pg_env_file(file_path)
+        raw_ns = file_env.get("CRAGGEMINI_PG_NAMESPACE") or file_env.get(
+            "VM2API_GEMINI_PG_NAMESPACE"
+        )
+    clean_ns = sanitize_ns_fn(raw_ns)
+    if clean_ns is None:
+        host_dir = getattr(host, "directory", None) or "/var/lib/vm2api-gemini"
+        digest = hashlib.sha256(str(host_dir).encode("utf-8")).hexdigest()[:16]
+        clean_ns = f"ns_{digest}"
+    return {"target": parsed_target, "namespace": clean_ns}
+
+
+class _PgUnixRelay:
+    """Host-netns AF_UNIX (.s.PGSQL.5432) -> PostgreSQL stream relay with SO_PEERCRED UID guard."""
+
+    def __init__(self, target, allowed_uid, native_dir):
+        self._target = dict(target)
+        self._allowed_uid = int(allowed_uid)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._active = set()
+        candidate = Path(native_dir).parent / f"{Path(native_dir).name}p"
+        if len(str(candidate / ".s.PGSQL.5432").encode("utf-8")) <= 100:
+            self.sock_dir = candidate
+        else:
+            self.sock_dir = Path(f"/tmp/.cgpg-{secrets.token_hex(6)}")
+        self.sock_dir.mkdir(mode=0o711, exist_ok=True)
+        self.sock_dir.chmod(0o711)
+        self.sock_path = self.sock_dir / ".s.PGSQL.5432"
+        try:
+            self.sock_path.unlink()
+        except OSError:
+            pass
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._srv.bind(str(self.sock_path))
+            if os.geteuid() == 0:
+                os.chown(self.sock_path, self._allowed_uid, self._allowed_uid)
+            os.chmod(self.sock_path, 0o600)
+            self._srv.listen(32)
+            self._srv.settimeout(0.25)
+            self._thread = threading.Thread(
+                target=self._accept_loop, name="gemini-pg-relay", daemon=True
+            )
+            self._thread.start()
+        except BaseException:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+            shutil.rmtree(self.sock_dir, ignore_errors=True)
+            raise
+
+    def _peer_uid_ok(self, conn):
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is None:
+            return True
+        try:
+            raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+            _, peer_uid, _ = struct.unpack("3i", raw)
+            return peer_uid == self._allowed_uid
+        except OSError:
+            return False
+
+    def _dial_upstream(self):
+        if self._target["kind"] == "unix":
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            up.settimeout(5.0)
+            try:
+                up.connect(f"{self._target['host']}/.s.PGSQL.{self._target['port']}")
+                up.settimeout(None)
+                return up
+            except BaseException:
+                up.close()
+                raise
+        up = socket.create_connection(
+            (self._target["host"], self._target["port"]), timeout=5.0
+        )
+        try:
+            up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        up.settimeout(None)
+        return up
+
+    def _pump(self, src, dst):
+        try:
+            while not self._stop.is_set():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            for sock in (src, dst):
+                with self._lock:
+                    self._active.discard(sock)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    break
+                time.sleep(0.05)
+                continue
+            if self._stop.is_set() or not self._peer_uid_ok(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                conn.settimeout(None)
+                upstream = self._dial_upstream()
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            with self._lock:
+                if self._stop.is_set():
+                    for s in (conn, upstream):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                    break
+                self._active.add(conn)
+                self._active.add(upstream)
+            threading.Thread(
+                target=self._pump, args=(conn, upstream), daemon=True
+            ).start()
+            threading.Thread(
+                target=self._pump, args=(upstream, conn), daemon=True
+            ).start()
+
+    def close(self):
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        with self._lock:
+            active = list(self._active)
+            self._active.clear()
+        for sock in active:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=1.0)
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
+
+
+def _attach_pg_passthrough(host, uid, native_dir, crag_mounts, *, env_map=None):
+    pg_cfg = resolve_host_pg_config(host, env_map=env_map)
+    if pg_cfg is None:
+        return None
+    native_mod = native_module()
+    rewrite_fn = getattr(native_mod, "rewrite_pg_url_for_unix_dir", None)
+    bootstrap_name = getattr(native_mod, "PG_BOOTSTRAP_FILE", None)
+    if not callable(rewrite_fn) or not isinstance(bootstrap_name, str):
+        return None
+    sandbox_url = rewrite_fn(pg_cfg["target"], SANDBOX_PG_SOCK_DIR, sandbox_port=5432)
+    if not sandbox_url:
+        return None
+    relay = _PgUnixRelay(pg_cfg["target"], uid, native_dir)
+    try:
+        bootstrap_path = Path(native_dir) / bootstrap_name
+        private_json(
+            bootstrap_path,
+            {"pg_url": sandbox_url, "pg_namespace": pg_cfg["namespace"]},
+        )
+        os.chown(bootstrap_path, uid, uid)
+        crag_mounts.extend(
+            [
+                "--dir",
+                SANDBOX_PG_SOCK_DIR,
+                "--ro-bind",
+                str(relay.sock_dir),
+                SANDBOX_PG_SOCK_DIR,
+            ]
+        )
+        return relay
+    except BaseException:
+        relay.close()
+        raise
+
+
 class NativeAgy(Agy):
     def __init__(self, host, environment, proxy_url, auth, model, prompt, *, egress_options=None):
         self.credentials, _ = auth
@@ -4160,6 +4499,7 @@ class NativeAgy(Agy):
         self.native_tui_start = None
         self.native_invocation = None
         self.native_diagnostic = None
+        self._pg_relay = None
         # CLI onboarding and project state belong to the authorized profile, not the token alone.
         profile = host.directory / environment["id"] / environment["profile"]
         super().__init__(host, environment, proxy_url, profile=profile, egress_options=egress_options)
@@ -4309,6 +4649,9 @@ class NativeAgy(Agy):
                     "/opt/crag-license-public.pem",
                 ]
             )
+        self._pg_relay = _attach_pg_passthrough(
+            self.host, self.uid, self.native_dir, crag_mounts
+        )
 
         argv.extend(
             [
@@ -4344,13 +4687,48 @@ class NativeAgy(Agy):
         )
         self.native_exit_reader = native_module_impl.read_launcher_exit_detail
         spawn = getattr(self.host, "spawn", lambda fn: fn())
-        if self.pool_mode:
-            # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
-            # inside the sandbox, so no host Linux virtual console is needed.
+        try:
+            if self.pool_mode:
+                # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
+                # inside the sandbox, so no host Linux virtual console is needed.
+                try:
+                    self.native_tui = spawn(
+                        lambda: subprocess.Popen(
+                            argv,
+                            env=SYSTEM_ENV,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    )
+                except OSError:
+                    raise Failure(503, "gemini_native_worker_unavailable") from None
+                self.pid = self.native_tui.pid
+                return
+            try:
+                lock, vt = native_module_impl.query_free_vt(
+                    self.host.directory / "native-vt.lock"
+                )
+            except (native_module_impl.NativeFailure, OSError) as error:
+                code = getattr(error, "code", "gemini_native_tty_unavailable")
+                raise Failure(503, code) from None
             try:
                 self.native_tui = spawn(
                     lambda: subprocess.Popen(
-                        argv,
+                        [
+                            "openvt",
+                            "-c",
+                            str(vt),
+                            "-w",
+                            "--",
+                            sys.executable,
+                            "-I",
+                            "-c",
+                            VT_EXEC,
+                            str(self.directory / "tui.pid"),
+                            *argv,
+                        ],
                         env=SYSTEM_ENV,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -4358,75 +4736,46 @@ class NativeAgy(Agy):
                         start_new_session=True,
                     )
                 )
-            except OSError:
-                raise Failure(503, "gemini_native_worker_unavailable") from None
-            self.pid = self.native_tui.pid
-            return
-        try:
-            lock, vt = native_module_impl.query_free_vt(
-                self.host.directory / "native-vt.lock"
-            )
-        except (native_module_impl.NativeFailure, OSError) as error:
-            code = getattr(error, "code", "gemini_native_tty_unavailable")
-            raise Failure(503, code) from None
-        try:
-            self.native_tui = spawn(
-                lambda: subprocess.Popen(
-                    [
-                        "openvt",
-                        "-c",
-                        str(vt),
-                        "-w",
-                        "--",
-                        sys.executable,
-                        "-I",
-                        "-c",
-                        VT_EXEC,
-                        str(self.directory / "tui.pid"),
-                        *argv,
-                    ],
-                    env=SYSTEM_ENV,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            )
-            pid_path = self.directory / "tui.pid"
-            pid_deadline = time.monotonic() + 5
-            while not pid_path.exists() and self.native_tui.poll() is None:
-                if time.monotonic() >= pid_deadline:
+                pid_path = self.directory / "tui.pid"
+                pid_deadline = time.monotonic() + 5
+                while not pid_path.exists() and self.native_tui.poll() is None:
+                    if time.monotonic() >= pid_deadline:
+                        raise Failure(503, "gemini_native_tty_unavailable")
+                    time.sleep(0.02)
+                if self.native_tui.poll() is not None or not pid_path.exists():
                     raise Failure(503, "gemini_native_tty_unavailable")
-                time.sleep(0.02)
-            if self.native_tui.poll() is not None or not pid_path.exists():
-                raise Failure(503, "gemini_native_tty_unavailable")
-            self.native_tui_pid = read_native_tui_pid(pid_path)
-            self.native_tui_pgid, self.native_tui_start = native_process_identity(
-                self.native_tui_pid
-            )
-        except OSError:
-            raise Failure(503, "gemini_native_tty_unavailable") from None
-        finally:
-            os.close(lock)
-        self.pid = self.native_tui_pid
-        if self.prompt is not None:
-            try:
-                self.native_invocation = native_module_impl.NativeInvocation(
-                    {
-                        "socket": str(self.native_dir / "kernel.sock"),
-                        "token": self.native_token,
-                        "model": self.model,
-                        "request_id": self.attempt,
-                        "prompt": self.prompt,
-                        "startup_timeout": 45,
-                        "launcher_uid": self.uid,
-                    },
-                    secrets=self.credentials,
+                self.native_tui_pid = read_native_tui_pid(pid_path)
+                self.native_tui_pgid, self.native_tui_start = native_process_identity(
+                    self.native_tui_pid
                 )
-            except native_module_impl.NativeFailure as error:
-                raise Failure(503, error.code) from None
-            self.prompt = None
-            self.credentials = ()
+            except OSError:
+                raise Failure(503, "gemini_native_tty_unavailable") from None
+            finally:
+                os.close(lock)
+            self.pid = self.native_tui_pid
+            if self.prompt is not None:
+                try:
+                    self.native_invocation = native_module_impl.NativeInvocation(
+                        {
+                            "socket": str(self.native_dir / "kernel.sock"),
+                            "token": self.native_token,
+                            "model": self.model,
+                            "request_id": self.attempt,
+                            "prompt": self.prompt,
+                            "startup_timeout": 45,
+                            "launcher_uid": self.uid,
+                        },
+                        secrets=self.credentials,
+                    )
+                except native_module_impl.NativeFailure as error:
+                    raise Failure(503, error.code) from None
+                self.prompt = None
+                self.credentials = ()
+        except BaseException:
+            if getattr(self, "_pg_relay", None) is not None:
+                self._pg_relay.close()
+                self._pg_relay = None
+            raise
 
     def poll(self):
         if self.egress.poll() is not None:
@@ -4546,14 +4895,19 @@ class NativeAgy(Agy):
                         self.native_diagnostic.close()
                 finally:
                     try:
-                        if (
-                            getattr(self, "_owns_native_dir", False)
-                            and self.native_dir is not None
-                        ):
-                            shutil.rmtree(self.native_dir, ignore_errors=True)
-                            self._owns_native_dir = False
+                        if getattr(self, "_pg_relay", None) is not None:
+                            self._pg_relay.close()
+                            self._pg_relay = None
                     finally:
-                        super().close(preserve)
+                        try:
+                            if (
+                                getattr(self, "_owns_native_dir", False)
+                                and self.native_dir is not None
+                            ):
+                                shutil.rmtree(self.native_dir, ignore_errors=True)
+                                self._owns_native_dir = False
+                        finally:
+                            super().close(preserve)
 
     @staticmethod
     def _stop_process_group(process):
@@ -4763,6 +5117,7 @@ class CragDaemonShard:
         self._owns_native_dir = False
         self.native_token = secrets.token_hex(32)
         self.process = None
+        self._pg_relay = None
         self.members = {}
         self.started_at = now()
         self.last_used = time.monotonic()
@@ -5180,6 +5535,9 @@ class CragDaemonShard:
                     "/opt/crag-license-public.pem",
                 ]
             )
+        self._pg_relay = _attach_pg_passthrough(
+            self.host, self.uid, self.native_dir, crag_mounts
+        )
 
         argv = [
             "setpriv",
@@ -5277,8 +5635,13 @@ class CragDaemonShard:
                     start_new_session=True,
                 )
             )
-        except OSError:
-            raise Failure(503, "gemini_native_worker_unavailable") from None
+        except BaseException:
+            if getattr(self, "_pg_relay", None) is not None:
+                self._pg_relay.close()
+                self._pg_relay = None
+            if isinstance(sys.exc_info()[1], OSError):
+                raise Failure(503, "gemini_native_worker_unavailable") from None
+            raise
 
     def is_alive(self):
         return self.process is not None and self.process.poll() is None
@@ -5549,6 +5912,7 @@ class CragDaemonShard:
             "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
             "shm_enabled": bool(self.policy.get("require_shm", True)),
             "shm_ring_stats": pool.get("shm_ring_stats") or None,
+            "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
             "policy": pool.get("policy") or runtime_policy_to_kernel_patch(self.policy),
             "accounts": pool.get("accounts") if isinstance(pool.get("accounts"), list) else [],
             "fault_isolated": bool(fault_meta and fault_meta.get("isolated")),
@@ -5572,12 +5936,17 @@ class CragDaemonShard:
                         )
             finally:
                 try:
-                    if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
-                        shutil.rmtree(self.native_dir, ignore_errors=True)
-                        self._owns_native_dir = False
+                    if getattr(self, "_pg_relay", None) is not None:
+                        self._pg_relay.close()
+                        self._pg_relay = None
                 finally:
-                    if self.directory.exists():
-                        shutil.rmtree(self.directory, ignore_errors=True)
+                    try:
+                        if getattr(self, "_owns_native_dir", False) and self.native_dir is not None:
+                            shutil.rmtree(self.native_dir, ignore_errors=True)
+                            self._owns_native_dir = False
+                    finally:
+                        if self.directory.exists():
+                            shutil.rmtree(self.directory, ignore_errors=True)
 
 
 class ResidentTestChatRun:
@@ -6471,6 +6840,7 @@ class Host:
                     "circuit_open_accounts": int(pool.get("circuit_open_accounts") or 0),
                     "shm_enabled": bool(self.runtime_policy.get("require_shm", True)),
                     "shm_ring_stats": shm_stats,
+                    "pg_accel": _sanitize_pg_accel_telemetry(pool.get("pg_accel")),
                     "policy": pool.get("policy")
                     or runtime_policy_to_kernel_patch(self.runtime_policy),
                     "accounts": pool.get("accounts")
