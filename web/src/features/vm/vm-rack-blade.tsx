@@ -79,7 +79,7 @@ const TIER_VARS: Record<string, CSSProperties> = {
 
 /** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
-  /^(oauth_|no_credential$|credential_|organization_disabled$)/
+  /^(oauth_|no_credential$|credential_|organization_disabled$|account_missing$|account_disabled$)/
 
 /** 等级只占左沿一截色标与徽标，不再整卡染色——机架是一块底，等级是标签。 */
 export function tierStyle(vm: Vm): CSSProperties | undefined {
@@ -273,10 +273,9 @@ export function VmSeats({
     return <span title='控制面在途请求数未知'>在途 —/{vm.seats_max}</span>
   const used = Number(vm.seats_used) || 0
   const max = Number(vm.seats_max) || 0
-  const grace = Math.min(used, Number(vm.seats_grace) || 0)
   const queued = Number(vm.queue_depth) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
-  const active = share(used - grace)
+  const active = share(used)
   return (
     <span
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
@@ -293,10 +292,6 @@ export function VmSeats({
         <i
           className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
           style={{ width: `${active}%` }}
-        />
-        <i
-          className='absolute inset-y-0 bg-primary/35'
-          style={{ left: `${active}%`, width: `${share(grace)}%` }}
         />
       </span>
       <span className='tabular-nums'>

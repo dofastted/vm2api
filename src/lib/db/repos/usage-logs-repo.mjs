@@ -11,6 +11,8 @@
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../database.mjs'
 import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
+import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
+import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import { collectErrors, enrichLogRow, excludeErrorClassSql, ingressAuthSql } from '../../admin/error-class.mjs'
 import {
@@ -34,7 +36,7 @@ import {
   TOTAL_TOKENS_SQL,
   totalTokens,
 } from './usage-log-preds.mjs'
-import { collapseBlockKeywords, foldInterceptRows } from '../../protocol/intercept-stats.mjs'
+import { foldInterceptRows } from '../../protocol/intercept-stats.mjs'
 
 // Key self-service rows name the model the client sent; mapping targets stay internal.
 const CLIENT_MODEL_SQL = "COALESCE(NULLIF(model, ''), NULLIF(requested_model, ''), NULLIF(upstream_model, ''))"
@@ -62,7 +64,7 @@ function addKeyUsage(into, row) {
 }
 
 /** settings key: ISO instant before which usage_logs rows may have been pruned. Monotonic. */
-export const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
+const DB_CREATED_AT_KEY = 'usage_logs_db_created_at'
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
 const BILLING_STATS_CACHE_TTL_MS = 10_000
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
@@ -95,84 +97,7 @@ function sumCostBuckets(rows) {
   }
 }
 
-const SUMMARY_COLUMNS = [
-  'id',
-  'request_id',
-  'created_at',
-  'log_mode',
-  'method',
-  'path',
-  'protocol',
-  'model',
-  'stream',
-  'status',
-  'duration_ms',
-  'api_key_kind',
-  'api_key_id',
-  'vm_id',
-  'account_id',
-  'workspace',
-  'input_tokens',
-  'output_tokens',
-  'error_code',
-  'error_message',
-  'user_agent',
-  'ip_address',
-  'api_key_presented',
-  'has_tools',
-  'via',
-  'cache_read_tokens',
-  'cache_creation_tokens',
-  'cache_creation_5m_tokens',
-  'cache_creation_1h_tokens',
-  'requested_model',
-  'upstream_model',
-  'model_mismatch',
-  'first_token_ms',
-  'first_byte_ms',
-  'generation_ms',
-  'stop_reason',
-  'attempt_count',
-  'final_state',
-  'final_account_id',
-  'usage_account_id',
-  'input_cost',
-  'output_cost',
-  'cache_read_cost',
-  'cache_creation_cost',
-  'web_search_requests',
-  'web_search_cost',
-  'total_cost',
-  'pricing_model',
-  'price_source',
-  'price_version',
-  'user_id',
-  'group_id',
-  'actual_cost',
-  'rate_multiplier',
-  'service_tier',
-  'upstream_service_tier',
-  'speed',
-  'long_context',
-  'session_id',
-  'outbound_session_id',
-  'reasoning_effort',
-  'inbound_device_id',
-  'upstream_status',
-  'upstream_400_message',
-  'intercept',
-  'jev_state',
-  'vm_owner_user_id',
-  'image_model',
-  'image_usage',
-  'image_input_tokens',
-  'image_output_tokens',
-  'image_cost',
-  'advisor_usage',
-  'advisor_cost',
-  'upstream_type',
-  'error_details',
-]
+const SUMMARY_COLUMNS = USAGE_LOG_COLUMNS
 
 function parseErrorDetails(value) {
   if (value == null || value === '') return null
@@ -185,33 +110,7 @@ function parseErrorDetails(value) {
   }
 }
 
-function toRow(rec) {
-  return SUMMARY_COLUMNS.map((c) => {
-    if (c === 'id') return rec.id ?? rec.request_id ?? globalThis.crypto.randomUUID()
-    if (c === 'created_at') return rec.created_at ?? rec.ts ?? null
-    if (c === 'ip_address') return rec.ip_address ?? rec.ip ?? null
-    if (c === 'stream') return rec.stream ? 1 : 0
-    if (c === 'has_tools') return rec.has_tools == null ? null : rec.has_tools ? 1 : 0
-    if (c === 'error_details' || c === 'advisor_usage') {
-      if (rec[c] == null || rec[c] === '') return null
-      return typeof rec[c] === 'string' ? rec[c] : JSON.stringify(rec[c])
-    }
-    if (c === 'cache_creation_tokens' && rec[c] == null) return null
-    if (
-      c === 'input_tokens' ||
-      c === 'output_tokens' ||
-      c === 'cache_read_tokens' ||
-      c === 'cache_creation_tokens' ||
-      c === 'cache_creation_5m_tokens' ||
-      c === 'cache_creation_1h_tokens' ||
-      c === 'web_search_requests' ||
-      c === 'image_input_tokens' ||
-      c === 'image_output_tokens'
-    )
-      return Number(rec[c]) || 0
-    return rec[c] ?? null
-  })
-}
+const toRow = usageLogToRow
 
 function fromRow(row) {
   if (!row) return null
@@ -350,7 +249,7 @@ export function percentile(sorted, p) {
   return sorted[i]
 }
 
-export function summarizeLatency(values) {
+function summarizeLatency(values) {
   const s = (values || [])
     .map((v) => Number(v))
     .filter((v) => Number.isFinite(v))
@@ -404,9 +303,21 @@ export class UsageLogsRepo {
     this._debugCount = db.prepare('SELECT COUNT(*) AS n FROM request_log_debug')
     this._deleteOldUsage = db.prepare('DELETE FROM usage_logs WHERE created_at < ?')
     this._deleteOldDebug = db.prepare('DELETE FROM request_log_debug WHERE ts < ?')
-    this._deleteOldestDebug = db.prepare(`
-      DELETE FROM request_log_debug WHERE request_id IN (
-        SELECT request_id FROM request_log_debug ORDER BY ts ASC LIMIT ?
+    this._selectPruneBatch = db.prepare(
+      'SELECT id, created_at FROM usage_logs WHERE created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?',
+    )
+    this._trimDebugWindow = db.prepare(`
+      DELETE FROM request_log_debug
+      WHERE request_id IN (
+        SELECT request_id FROM (
+          SELECT request_id,
+                 SUM(OCTET_LENGTH(record_json)) OVER (
+                   ORDER BY ts DESC, request_id DESC
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                 ) AS cum_bytes
+          FROM request_log_debug
+        ) t
+        WHERE cum_bytes > ?
       )
     `)
   }
@@ -724,8 +635,76 @@ export class UsageLogsRepo {
     return { usage, model: row.image_model, only }
   }
 
+  _computeRepriceBatch(rows, { writeActualCost = false } = {}) {
+    let changed = 0
+    let still_unpriced = 0
+    let delta_usd = 0
+    const updates = []
+    for (const r of rows) {
+      const model = r.upstream_model || r.model || r.requested_model
+      const priced = costColumnsFromUsage(
+        this._usageForPrice(r),
+        model,
+        this._imageForPrice(r),
+        Date.parse(r.created_at),
+      )
+      const nextPricingModel = priced.pricing_model ?? UNPRICED_MODEL
+      const nextLongContext = priced.long_context == null ? null : priced.long_context ? 1 : 0
+      const same =
+        (r.input_cost ?? null) === (priced.input_cost ?? null) &&
+        (r.output_cost ?? null) === (priced.output_cost ?? null) &&
+        (r.cache_read_cost ?? null) === (priced.cache_read_cost ?? null) &&
+        (r.cache_creation_cost ?? null) === (priced.cache_creation_cost ?? null) &&
+        (r.web_search_cost ?? null) === (priced.web_search_cost ?? null) &&
+        (r.image_cost ?? null) === (priced.image_cost ?? null) &&
+        (r.advisor_cost ?? null) === (priced.advisor_cost ?? null) &&
+        (r.total_cost ?? null) === (priced.total_cost ?? null) &&
+        (r.pricing_model ?? null) === (priced.pricing_model ?? null) &&
+        (r.price_source ?? null) === (priced.price_source ?? null) &&
+        (r.price_version ?? null) === (priced.price_version ?? null) &&
+        (r.long_context ?? null) === (priced.long_context ?? null)
+      if (priced.pricing_model === UNPRICED_MODEL || priced.total_cost == null) still_unpriced += 1
+      if (!same) {
+        changed += 1
+        delta_usd +=
+          (Number(priced.total_cost) || 0) - (Number.isFinite(Number(r.total_cost)) ? Number(r.total_cost) : 0)
+      }
+      const needsWrite = writeActualCost || !same || (r.pricing_model ?? null) !== nextPricingModel
+      if (!needsWrite) continue
+      const parsedRate = r.rate_multiplier == null ? 1 : Number(r.rate_multiplier)
+      const rate = Number.isFinite(parsedRate) ? parsedRate : 1
+      const actual = writeActualCost ? (priced.total_cost == null ? null : priced.total_cost * rate) : undefined
+      updates.push({
+        id: String(r.id),
+        input_cost: priced.input_cost ?? null,
+        output_cost: priced.output_cost ?? null,
+        cache_read_cost: priced.cache_read_cost ?? null,
+        cache_creation_cost: priced.cache_creation_cost ?? null,
+        web_search_cost: priced.web_search_cost ?? null,
+        image_cost: priced.image_cost ?? null,
+        advisor_cost: priced.advisor_cost ?? null,
+        total_cost: priced.total_cost ?? null,
+        actual_cost: actual,
+        pricing_model: nextPricingModel,
+        price_source: priced.price_source ?? null,
+        price_version: priced.price_version ?? null,
+        long_context: nextLongContext,
+      })
+    }
+    return { rows: rows.length, changed, still_unpriced, delta_usd, updates }
+  }
+
   _repriceRows(rows, { writeActualCost = false } = {}) {
     if (!rows.length) return { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
+    const batch = this._computeRepriceBatch(rows, { writeActualCost })
+    if (!batch.updates.length) {
+      return {
+        rows: batch.rows,
+        changed: batch.changed,
+        still_unpriced: batch.still_unpriced,
+        delta_usd: batch.delta_usd,
+      }
+    }
     const upd = writeActualCost
       ? this.db.prepare(`
       UPDATE usage_logs
@@ -742,73 +721,41 @@ export class UsageLogsRepo {
              pricing_model = ?, price_source = ?, price_version = ?, long_context = ?
        WHERE id = ?
     `)
-    let changed = 0
-    let still_unpriced = 0
-    let delta_usd = 0
     this.db.exec('BEGIN')
     try {
-      for (const r of rows) {
-        const model = r.upstream_model || r.model || r.requested_model
-        const priced = costColumnsFromUsage(
-          this._usageForPrice(r),
-          model,
-          this._imageForPrice(r),
-          Date.parse(r.created_at),
-        )
-        const same =
-          (r.input_cost ?? null) === (priced.input_cost ?? null) &&
-          (r.output_cost ?? null) === (priced.output_cost ?? null) &&
-          (r.cache_read_cost ?? null) === (priced.cache_read_cost ?? null) &&
-          (r.cache_creation_cost ?? null) === (priced.cache_creation_cost ?? null) &&
-          (r.web_search_cost ?? null) === (priced.web_search_cost ?? null) &&
-          (r.image_cost ?? null) === (priced.image_cost ?? null) &&
-          (r.advisor_cost ?? null) === (priced.advisor_cost ?? null) &&
-          (r.total_cost ?? null) === (priced.total_cost ?? null) &&
-          (r.pricing_model ?? null) === (priced.pricing_model ?? null) &&
-          (r.price_source ?? null) === (priced.price_source ?? null) &&
-          (r.price_version ?? null) === (priced.price_version ?? null) &&
-          (r.long_context ?? null) === (priced.long_context ?? null)
-        if (priced.pricing_model === UNPRICED_MODEL || priced.total_cost == null) still_unpriced += 1
-        if (!same) {
-          changed += 1
-          delta_usd +=
-            (Number(priced.total_cost) || 0) - (Number.isFinite(Number(r.total_cost)) ? Number(r.total_cost) : 0)
-        }
+      for (const u of batch.updates) {
         if (writeActualCost) {
-          const parsedRate = r.rate_multiplier == null ? 1 : Number(r.rate_multiplier)
-          const rate = Number.isFinite(parsedRate) ? parsedRate : 1
-          const actual = priced.total_cost == null ? null : priced.total_cost * rate
           upd.run(
-            priced.input_cost ?? null,
-            priced.output_cost ?? null,
-            priced.cache_read_cost ?? null,
-            priced.cache_creation_cost ?? null,
-            priced.web_search_cost ?? null,
-            priced.image_cost ?? null,
-            priced.advisor_cost ?? null,
-            priced.total_cost ?? null,
-            actual,
-            priced.pricing_model ?? UNPRICED_MODEL,
-            priced.price_source ?? null,
-            priced.price_version ?? null,
-            priced.long_context ?? null,
-            r.id,
+            u.input_cost,
+            u.output_cost,
+            u.cache_read_cost,
+            u.cache_creation_cost,
+            u.web_search_cost,
+            u.image_cost,
+            u.advisor_cost,
+            u.total_cost,
+            u.actual_cost,
+            u.pricing_model,
+            u.price_source,
+            u.price_version,
+            u.long_context,
+            u.id,
           )
         } else {
           upd.run(
-            priced.input_cost ?? null,
-            priced.output_cost ?? null,
-            priced.cache_read_cost ?? null,
-            priced.cache_creation_cost ?? null,
-            priced.web_search_cost ?? null,
-            priced.image_cost ?? null,
-            priced.advisor_cost ?? null,
-            priced.total_cost ?? null,
-            priced.pricing_model ?? UNPRICED_MODEL,
-            priced.price_source ?? null,
-            priced.price_version ?? null,
-            priced.long_context ?? null,
-            r.id,
+            u.input_cost,
+            u.output_cost,
+            u.cache_read_cost,
+            u.cache_creation_cost,
+            u.web_search_cost,
+            u.image_cost,
+            u.advisor_cost,
+            u.total_cost,
+            u.pricing_model,
+            u.price_source,
+            u.price_version,
+            u.long_context,
+            u.id,
           )
         }
       }
@@ -819,7 +766,12 @@ export class UsageLogsRepo {
       } catch {}
       throw e
     }
-    return { rows: rows.length, changed, still_unpriced, delta_usd }
+    return {
+      rows: batch.rows,
+      changed: batch.changed,
+      still_unpriced: batch.still_unpriced,
+      delta_usd: batch.delta_usd,
+    }
   }
 
   /**
@@ -877,7 +829,16 @@ export class UsageLogsRepo {
         after = String(rows.at(-1).id)
       }
       out.delta_usd = Math.round(out.delta_usd * 1e8) / 1e8
-      if (out.changed > 0 || out.rows > 0) this.invalidateBillingCache()
+      if (out.changed > 0 || out.rows > 0) {
+        this.invalidateBillingCache()
+        const pgPool = getPgPool()
+        if (pgPool && isDbOpen() && this.db === getDb()) {
+          const sinceIso = since ? new Date(since).toISOString() : null
+          void resetWatermarkBefore(pgPool, sinceIso)
+            .then(() => runDashboardAggregation(pgPool))
+            .catch(() => {})
+        }
+      }
       return out
     }
     const where = cond ? `${cond} AND rowid > ?` : 'WHERE rowid > ?'
@@ -908,6 +869,181 @@ export class UsageLogsRepo {
     }
     out.delta_usd = Math.round(out.delta_usd * 1e8) / 1e8
     if (out.changed > 0 || out.rows > 0) this.invalidateBillingCache()
+    return out
+  }
+
+  /**
+   * Async non-blocking range reprice for PG using `(created_at, id)` composite
+   * keyset pagination (matching `idx_usage_logs_created_id`) and id-sorted
+   * `UNNEST` batch `UPDATE`, then rewinding the dashboard aggregation watermark
+   * and triggering background re-aggregation so pre-aggregated stats stay fresh.
+   */
+  async repriceRangeAsync({ since, until, pgPool = null, awaitAggregation = false } = {}) {
+    const isPg = this.db?.engine === 'postgres'
+    const pool = pgPool || (isPg && isDbOpen() && this.db === getDb() ? getPgPool() : null)
+    if (!isPg || !pool || typeof pool.query !== 'function') {
+      return this.repriceRange({ since, until })
+    }
+    const sinceIso = since ? new Date(since).toISOString() : null
+    const untilIso = until ? new Date(until).toISOString() : null
+    const PAGE_SIZE = 2000
+    const out = { rows: 0, changed: 0, still_unpriced: 0, delta_usd: 0 }
+    let cursorCreatedAt = null
+    let cursorId = null
+
+    for (;;) {
+      const clauses = []
+      const params = []
+      if (sinceIso) {
+        params.push(sinceIso)
+        clauses.push(`created_at >= $${params.length}`)
+      }
+      if (untilIso) {
+        params.push(untilIso)
+        clauses.push(`created_at <= $${params.length}`)
+      }
+      if (cursorCreatedAt !== null && cursorId !== null) {
+        params.push(cursorCreatedAt, cursorId)
+        clauses.push(`(created_at, id) < ($${params.length - 1}, $${params.length})`)
+      }
+      params.push(PAGE_SIZE)
+      const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+      const res = await pool.query(
+        `
+        SELECT id, created_at, model, upstream_model, requested_model,
+               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+               rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
+               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
+               price_source, price_version, long_context
+        FROM usage_logs
+        ${whereSql}
+        ORDER BY created_at DESC, id DESC
+        LIMIT $${params.length}
+      `,
+        params,
+      )
+      const rows = res.rows || []
+      if (!rows.length) break
+
+      const part = this._computeRepriceBatch(rows, { writeActualCost: false })
+      if (part.updates.length) {
+        // Sort by primary key `id` to keep lock acquisition order deterministic and prevent PG 40P01 deadlocks.
+        part.updates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        const ids = []
+        const inputCosts = []
+        const outputCosts = []
+        const cacheReadCosts = []
+        const cacheCreationCosts = []
+        const webSearchCosts = []
+        const imageCosts = []
+        const advisorCosts = []
+        const totalCosts = []
+        const pricingModels = []
+        const priceSources = []
+        const priceVersions = []
+        const longContexts = []
+        for (const u of part.updates) {
+          ids.push(u.id)
+          inputCosts.push(u.input_cost)
+          outputCosts.push(u.output_cost)
+          cacheReadCosts.push(u.cache_read_cost)
+          cacheCreationCosts.push(u.cache_creation_cost)
+          webSearchCosts.push(u.web_search_cost)
+          imageCosts.push(u.image_cost)
+          advisorCosts.push(u.advisor_cost)
+          totalCosts.push(u.total_cost)
+          pricingModels.push(u.pricing_model)
+          priceSources.push(u.price_source)
+          priceVersions.push(u.price_version)
+          longContexts.push(u.long_context)
+        }
+        await pool.query(
+          `
+          UPDATE usage_logs AS u
+             SET input_cost = v.input_cost,
+                 output_cost = v.output_cost,
+                 cache_read_cost = v.cache_read_cost,
+                 cache_creation_cost = v.cache_creation_cost,
+                 web_search_cost = v.web_search_cost,
+                 image_cost = v.image_cost,
+                 advisor_cost = v.advisor_cost,
+                 total_cost = v.total_cost,
+                 pricing_model = v.pricing_model,
+                 price_source = v.price_source,
+                 price_version = v.price_version,
+                 long_context = v.long_context
+            FROM UNNEST(
+              $1::text[],
+              $2::double precision[],
+              $3::double precision[],
+              $4::double precision[],
+              $5::double precision[],
+              $6::double precision[],
+              $7::double precision[],
+              $8::double precision[],
+              $9::double precision[],
+              $10::text[],
+              $11::text[],
+              $12::text[],
+              $13::integer[]
+            ) AS v(
+              id,
+              input_cost,
+              output_cost,
+              cache_read_cost,
+              cache_creation_cost,
+              web_search_cost,
+              image_cost,
+              advisor_cost,
+              total_cost,
+              pricing_model,
+              price_source,
+              price_version,
+              long_context
+            )
+           WHERE u.id = v.id
+        `,
+          [
+            ids,
+            inputCosts,
+            outputCosts,
+            cacheReadCosts,
+            cacheCreationCosts,
+            webSearchCosts,
+            imageCosts,
+            advisorCosts,
+            totalCosts,
+            pricingModels,
+            priceSources,
+            priceVersions,
+            longContexts,
+          ],
+        )
+      }
+
+      out.rows += part.rows
+      out.changed += part.changed
+      out.still_unpriced += part.still_unpriced
+      out.delta_usd += part.delta_usd
+
+      if (rows.length < PAGE_SIZE) break
+      const last = rows.at(-1)
+      cursorCreatedAt = String(last.created_at)
+      cursorId = String(last.id)
+    }
+
+    out.delta_usd = Math.round(out.delta_usd * 1e8) / 1e8
+    if (out.changed > 0 || out.rows > 0) {
+      await resetWatermarkBefore(pool, sinceIso).catch(() => {})
+      this.invalidateBillingCache()
+      if (awaitAggregation) {
+        await runDashboardAggregation(pool).catch(() => {})
+      } else {
+        void runDashboardAggregation(pool).catch(() => {})
+      }
+    }
     return out
   }
 
@@ -1260,12 +1396,7 @@ export class UsageLogsRepo {
     }
   }
 
-  /**
-   * Shanghai-day protocol gate: blocks, passes, and the words that blocked.
-   * `total` is every inbound inference request (warmup answers included) plus
-   * gate blocks on other paths, so each stage's share uses one denominator.
-   */
-  protocolEntryStats({ since = shanghaiDayStartIso() } = {}) {
+  _protocolEntryStatsSql() {
     // COALESCE: a bare `col = x` on NULL yields NULL, and `NOT NULL` drops the row.
     const block = `(
       COALESCE(error_code, '') = 'policy_blocked'
@@ -1273,68 +1404,89 @@ export class UsageLogsRepo {
       OR COALESCE(final_state, '') IN ('policy_blocked', 'distill_blocked', 'refusal_guard', 'refusal_similar', 'refusal_device', 'refusal_session')
     )`
     const inference = `path IN ('/v1/messages', '/v1/responses', '/v1/chat/completions', '/v1/completions')`
-    const row = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN ${inference} OR ${block} THEN 1 ELSE 0 END) AS total,
-           SUM(CASE WHEN ${block} THEN 1 ELSE 0 END) AS blocked,
-           SUM(CASE WHEN ${inference}
-                     AND NOT ${block}
-                     AND COALESCE(via, '') != 'warmup-intercept'
-                THEN 1 ELSE 0 END) AS passed,
-           SUM(CASE WHEN ${inference}
-                     AND NOT ${block}
-                     AND COALESCE(attempt_count, 0) > 0
-                     AND (
-                       COALESCE(error_code, '') IN ('content_filter_refusal', 'refusal_guard')
-                       OR COALESCE(stop_reason, '') = 'refusal'
-                       OR COALESCE(final_state, '') = 'content_filter'
-                     )
-                THEN 1 ELSE 0 END) AS upstream_refusals
-         FROM usage_logs
-         WHERE created_at >= ?`,
-      )
-      .get(since)
-    const keywords = this.db
-      .prepare(
-        `SELECT error_message AS message, COUNT(*) AS count
-         FROM usage_logs
-         WHERE created_at >= ?
-           AND ${block}
-           AND error_message IS NOT NULL
-           AND error_message != ''
-         GROUP BY error_message
-         ORDER BY count DESC
-         LIMIT 50`,
-      )
-      .all(since)
-    const grouped = this.db
-      .prepare(
-        `SELECT intercept, via, error_message AS message,
-                CASE WHEN ${block} THEN 1 ELSE 0 END AS blocked,
-                CASE WHEN COALESCE(attempt_count, 0) > 0 THEN 1 ELSE 0 END AS hopped,
-                COUNT(*) AS count
-         FROM usage_logs
-         WHERE created_at >= ?
-           AND (
-             ${block}
-             OR (${inference} AND COALESCE(via, '') != 'warmup-intercept')
-           )
-         GROUP BY intercept, via, error_message, blocked, hopped`,
-      )
-      .all(since)
-    const folded = foldInterceptRows(grouped)
+    return `SELECT
+       intercept,
+       via,
+       CASE WHEN ${block} AND COALESCE(intercept, '') = '' THEN error_message ELSE NULL END AS message,
+       CASE WHEN ${block} THEN 1 ELSE 0 END AS blocked,
+       CASE WHEN COALESCE(attempt_count, 0) > 0 THEN 1 ELSE 0 END AS hopped,
+       CASE WHEN ${inference} AND NOT ${block} AND COALESCE(via, '') = 'warmup-intercept' THEN 1 ELSE 0 END AS warmup,
+       COUNT(*) AS count,
+       SUM(CASE WHEN ${inference}
+                 AND NOT ${block}
+                 AND COALESCE(attempt_count, 0) > 0
+                 AND (
+                   COALESCE(error_code, '') IN ('content_filter_refusal', 'refusal_guard')
+                   OR COALESCE(stop_reason, '') = 'refusal'
+                   OR COALESCE(final_state, '') = 'content_filter'
+                 )
+            THEN 1 ELSE 0 END) AS upstream_refusals
+     FROM usage_logs
+     WHERE created_at >= ?
+       AND (${inference} OR ${block})
+     GROUP BY 1, 2, 3, 4, 5, 6`
+  }
+
+  _formatProtocolEntryStats(since, rows) {
+    let total = 0
+    let blocked = 0
+    let passed = 0
+    let upstreamRefusals = 0
+    const interceptRows = []
+    for (const r of rows || []) {
+      const count = Number(r?.count || 0)
+      if (!count) continue
+      const isBlocked = Number(r?.blocked) === 1
+      const isWarmup = Number(r?.warmup) === 1
+      total += count
+      upstreamRefusals += Number(r?.upstream_refusals || 0)
+      if (isBlocked) {
+        blocked += count
+        interceptRows.push(r)
+      } else if (!isWarmup) {
+        passed += count
+        interceptRows.push(r)
+      }
+    }
+    const folded = foldInterceptRows(interceptRows)
     return {
       since,
-      total: Number(row?.total || 0),
-      blocked: Number(row?.blocked || 0),
-      passed: Number(row?.passed || 0),
-      upstreamRefusals: Number(row?.upstream_refusals || 0),
-      keywords: collapseBlockKeywords(keywords),
+      total,
+      blocked,
+      passed,
+      upstreamRefusals,
       blocks: folded.blocks,
       passes: folded.passes,
       routes: folded.routes,
     }
+  }
+
+  /**
+   * Shanghai-day protocol gate: blocks, passes, and the words that blocked.
+   * `total` is every inbound inference request (warmup answers included) plus
+   * gate blocks on other paths, so each stage's share uses one denominator.
+   */
+  protocolEntryStats({ since = shanghaiDayStartIso() } = {}) {
+    const rows = this.db.prepare(this._protocolEntryStatsSql()).all(since)
+    return this._formatProtocolEntryStats(since, rows)
+  }
+
+  /**
+   * Async variant of `protocolEntryStats`: prefers non-blocking `_readRowsAsync`
+   * (`pgPool` on PostgreSQL or worker read pool on SQLite), falling back to the
+   * synchronous `protocolEntryStats` when no async backend is active.
+   */
+  async protocolEntryStatsAsync(opts = {}) {
+    const hasAsyncBackend =
+      isDbOpen() &&
+      this.db === getDb() &&
+      ((this.db?.engine === 'postgres' && !!getPgPool()) || (this.db?.engine !== 'postgres' && usagePoolEnabled()))
+    if (!hasAsyncBackend && this._readRowsAsync === UsageLogsRepo.prototype._readRowsAsync) {
+      return this.protocolEntryStats(opts)
+    }
+    const { since = shanghaiDayStartIso() } = opts || {}
+    const rows = await this._readRowsAsync(this._protocolEntryStatsSql(), [since])
+    return this._formatProtocolEntryStats(since, rows)
   }
 
   /** Clear in-process billing snapshot cache and related DashboardCache namespaces. */
@@ -1900,16 +2052,6 @@ export class UsageLogsRepo {
     const cond = where.length ? `WHERE ${where.join(' AND ')}` : ''
     const grouped = groupBy === 'key' ? 'key' : 'vm'
     const groupCol = grouped === 'key' ? 'api_key_id' : 'vm_id'
-    const totalsSql = `
-      SELECT COUNT(*) AS requests,
-             SUM(CASE WHEN ${SUCCESS_PRED} THEN 1 ELSE 0 END) AS ok,
-             SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END) AS fail,
-             COALESCE(SUM(${PROMPT_TOKENS_SQL}), 0) AS tokens_in,
-             COALESCE(SUM(output_tokens), 0) AS tokens_out,
-             COALESCE(SUM(COALESCE(actual_cost, total_cost, 0)), 0) AS cost_usd,
-             COALESCE(SUM(COALESCE(total_cost, 0)), 0) AS official_cost_usd
-      FROM usage_logs ${cond}
-    `
     const itemsSql = `
       SELECT ${groupCol} AS id,
              COUNT(*) AS requests,
@@ -1923,63 +2065,73 @@ export class UsageLogsRepo {
       GROUP BY ${groupCol}
       ORDER BY cost_usd DESC
     `
-    return { grouped, sinceIso, untilIso, params, totalsSql, itemsSql }
+    return { grouped, sinceIso, untilIso, params, itemsSql }
   }
 
-  _formatOwnerBilling({ totals, items, grouped, sinceIso, untilIso }) {
+  _formatOwnerBilling({ items, grouped, sinceIso, untilIso }) {
     const num = (row, key) => Number(row?.[key] || 0)
+    const formattedItems = (items || []).map((row) => ({
+      vm_id: grouped === 'vm' ? row.id || null : undefined,
+      api_key_id: grouped === 'key' ? row.id || null : undefined,
+      requests: num(row, 'requests'),
+      ok: num(row, 'ok'),
+      fail: num(row, 'fail'),
+      tokens_in: num(row, 'tokens_in'),
+      tokens_out: num(row, 'tokens_out'),
+      cost_usd: num(row, 'cost_usd'),
+      official_cost_usd: num(row, 'official_cost_usd'),
+    }))
+    const totals = formattedItems.reduce(
+      (acc, item) => {
+        acc.requests += item.requests
+        acc.ok += item.ok
+        acc.fail += item.fail
+        acc.tokens_in += item.tokens_in
+        acc.tokens_out += item.tokens_out
+        acc.cost_usd += item.cost_usd
+        acc.official_cost_usd += item.official_cost_usd
+        return acc
+      },
+      {
+        requests: 0,
+        ok: 0,
+        fail: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0,
+        official_cost_usd: 0,
+      },
+    )
     return {
       group_by: grouped,
       since: sinceIso,
       until: untilIso,
-      totals: {
-        requests: num(totals, 'requests'),
-        ok: num(totals, 'ok'),
-        fail: num(totals, 'fail'),
-        tokens_in: num(totals, 'tokens_in'),
-        tokens_out: num(totals, 'tokens_out'),
-        cost_usd: num(totals, 'cost_usd'),
-        official_cost_usd: num(totals, 'official_cost_usd'),
-      },
-      items: (items || []).map((row) => ({
-        vm_id: grouped === 'vm' ? row.id || null : undefined,
-        api_key_id: grouped === 'key' ? row.id || null : undefined,
-        requests: num(row, 'requests'),
-        ok: num(row, 'ok'),
-        fail: num(row, 'fail'),
-        tokens_in: num(row, 'tokens_in'),
-        tokens_out: num(row, 'tokens_out'),
-        cost_usd: num(row, 'cost_usd'),
-        official_cost_usd: num(row, 'official_cost_usd'),
-      })),
+      totals,
+      items: formattedItems,
     }
   }
 
   ownerBilling({ ownerUserId = null, since = null, until = null, groupBy = 'vm' } = {}) {
-    const { grouped, sinceIso, untilIso, params, totalsSql, itemsSql } = this._ownerBillingQueryParts({
+    const { grouped, sinceIso, untilIso, params, itemsSql } = this._ownerBillingQueryParts({
       ownerUserId,
       since,
       until,
       groupBy,
     })
-    const totals = this.db.prepare(totalsSql).get(...params)
     const items = this.db.prepare(itemsSql).all(...params)
-    return this._formatOwnerBilling({ totals, items, grouped, sinceIso, untilIso })
+    return this._formatOwnerBilling({ items, grouped, sinceIso, untilIso })
   }
 
   async ownerBillingAsync({ ownerUserId = null, since = null, until = null, groupBy = 'vm', bypass = false } = {}) {
-    const { grouped, sinceIso, untilIso, params, totalsSql, itemsSql } = this._ownerBillingQueryParts({
+    const { grouped, sinceIso, untilIso, params, itemsSql } = this._ownerBillingQueryParts({
       ownerUserId,
       since,
       until,
       groupBy,
     })
     const load = async () => {
-      const [totals, items] = await Promise.all([
-        this._readRowAsync(totalsSql, params),
-        this._readRowsAsync(itemsSql, params),
-      ])
-      return this._formatOwnerBilling({ totals, items, grouped, sinceIso, untilIso })
+      const items = await this._readRowsAsync(itemsSql, params)
+      return this._formatOwnerBilling({ items, grouped, sinceIso, untilIso })
     }
     return getCacheRuntime().dashboard.getOrSetSWR(
       'stats',
@@ -2056,6 +2208,7 @@ export class UsageLogsRepo {
              COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0) AS tokens
       FROM usage_logs ${where}
       GROUP BY minute
+      ORDER BY minute ASC
     `)
       .all(...allParams)
     const peakReq = minuteRows.reduce((m, r) => Math.max(m, Number(r.requests || 0)), 0)
@@ -2256,42 +2409,59 @@ export class UsageLogsRepo {
     }
   }
 
-  /** Delete summaries before `cutoff` and advance the prune boundary in one transaction. */
-  _pruneUsage(cutoff) {
-    this.db.exec('BEGIN')
-    try {
-      this.db
-        .prepare(`
-        INSERT INTO account_lifetime_usage_archive (account_id, total_cost, total_tokens)
-        SELECT ${LIFETIME_ACCOUNT_SQL}, COALESCE(SUM(total_cost), 0), COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0)
-        FROM usage_logs
-        WHERE created_at < ? AND (${LIFETIME_ACCOUNT_SQL}) IS NOT NULL
-        GROUP BY 1
-        ON CONFLICT(account_id) DO UPDATE SET
-          total_cost = account_lifetime_usage_archive.total_cost + excluded.total_cost,
-          total_tokens = account_lifetime_usage_archive.total_tokens + excluded.total_tokens
-      `)
-        .run(cutoff)
-      const deleted = this._deleteOldUsage.run(cutoff).changes
-      if (deleted > 0) {
-        const prev = this._prunedThrough()
-        if (!prev || prev < cutoff) {
-          this.db
-            .prepare(`
-              INSERT INTO settings (key, value, updated_at) VALUES ('${PRUNED_THROUGH_KEY}', ?, ?)
-              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-            `)
-            .run(JSON.stringify(cutoff), new Date().toISOString())
-        }
-      }
-      this.db.exec('COMMIT')
-      return deleted
-    } catch (e) {
+  /** Delete summaries before `cutoff` in bounded transactional batches and advance the prune boundary. */
+  _pruneUsage(cutoff, { batchSize = 500 } = {}) {
+    const size = Math.max(1, Math.min(2000, Number(batchSize) || 500))
+    const upsertPruned = this.db.prepare(`
+      INSERT INTO settings (key, value, updated_at) VALUES ('${PRUNED_THROUGH_KEY}', ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `)
+    let totalDeleted = 0
+    for (;;) {
+      const batch = this._selectPruneBatch.all(cutoff, size)
+      if (!batch.length) break
+      const ids = batch.map((r) => r.id)
+      const ph = ids.map(() => '?').join(', ')
+      const isFinalBatch = batch.length < size
+      const boundary = isFinalBatch ? cutoff : String(batch[batch.length - 1].created_at || cutoff)
+      this.db.exec('BEGIN')
       try {
-        this.db.exec('ROLLBACK')
-      } catch {}
-      throw e
+        this.db
+          .prepare(`
+          INSERT INTO account_lifetime_usage_archive (account_id, total_cost, total_tokens)
+          SELECT ${LIFETIME_ACCOUNT_SQL}, COALESCE(SUM(total_cost), 0), COALESCE(SUM(${TOTAL_TOKENS_SQL}), 0)
+          FROM usage_logs
+          WHERE id IN (${ph}) AND (${LIFETIME_ACCOUNT_SQL}) IS NOT NULL
+          GROUP BY 1
+          ON CONFLICT(account_id) DO UPDATE SET
+            total_cost = account_lifetime_usage_archive.total_cost + excluded.total_cost,
+            total_tokens = account_lifetime_usage_archive.total_tokens + excluded.total_tokens
+        `)
+          .run(...ids)
+        const deleted = this.db.prepare(`DELETE FROM usage_logs WHERE id IN (${ph})`).run(...ids).changes
+        if (deleted > 0) {
+          totalDeleted += deleted
+          const prev = this._prunedThrough()
+          if (!prev || prev < boundary) {
+            upsertPruned.run(JSON.stringify(boundary), new Date().toISOString())
+          }
+        }
+        this.db.exec('COMMIT')
+        if (deleted === 0 || isFinalBatch) break
+      } catch (e) {
+        try {
+          this.db.exec('ROLLBACK')
+        } catch {}
+        throw e
+      }
     }
+    if (totalDeleted > 0) {
+      const prev = this._prunedThrough()
+      if (!prev || prev < cutoff) {
+        upsertPruned.run(JSON.stringify(cutoff), new Date().toISOString())
+      }
+    }
+    return totalDeleted
   }
 
   _cleanupOpts(opts) {
@@ -2314,29 +2484,14 @@ export class UsageLogsRepo {
     return Number(this._debugCount.get().n || 0)
   }
 
-  /** Delete oldest debug rows until the stored JSON bytes fit maxBytes. */
+  /** Delete oldest debug rows until the stored JSON bytes fit maxBytes in a single window scan. */
   trimDebugToMaxBytes(maxBytes) {
     const cap = Math.max(0, Number(maxBytes) || 0)
     if (cap <= 0) return 0
-    let deleted = 0
-    for (let i = 0; i < 8; i++) {
-      const used = this.debugBytes()
-      if (used <= cap) return deleted
-      const count = this.countDebug()
-      if (!count) return deleted
-      const avg = Math.max(1, Math.floor(used / count))
-      const need = Math.min(count, Math.max(1, Math.ceil((used - cap) / avg) + 1))
-      const n = this._deleteOldestDebug.run(need).changes
-      if (!n) return deleted
-      deleted += n
-    }
-    return deleted
+    return this._trimDebugWindow.run(cap).changes
   }
 
   count() {
     return this.db.prepare('SELECT COUNT(*) c FROM usage_logs').get().c
   }
 }
-
-/** Transitional alias while callers migrate to `UsageLogsRepo`. */
-export { UsageLogsRepo as RequestLogsRepo }

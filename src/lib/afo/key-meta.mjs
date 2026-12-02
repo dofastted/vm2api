@@ -522,11 +522,11 @@ export function resolveAfoBuyerResourceScope({
     category === 'api' || groupType === 'gemini'
       ? []
       : (vms || []).filter((vm) => {
-        if (!isAfoTaggedVm(vm, vmTags)) return false
-        if (groupType !== 'all' && vmGroupType(vm) !== groupType) return false
-        if (pinnedVms.length > 0 && !pinnedVms.includes(vm.id)) return false
-        return true
-      })
+          if (!isAfoTaggedVm(vm, vmTags)) return false
+          if (groupType !== 'all' && vmGroupType(vm) !== groupType) return false
+          if (pinnedVms.length > 0 && !pinnedVms.includes(vm.id)) return false
+          return true
+        })
 
   const allowedVms = eligibleVms.map((vm) => vm.id)
   const allowedNodeKeys =
@@ -559,11 +559,11 @@ export function resolveAfoBuyerResourceScope({
     category === 'oauth'
       ? []
       : (apiEndpoints || []).filter((ep) => {
-        if (!isAfoTaggedEndpoint(ep, endpointTags)) return false
-        if (!endpointMatchesGroupType(ep, groupType)) return false
-        if (pinnedEndpoints.length > 0 && !pinnedEndpoints.includes(ep.id)) return false
-        return true
-      })
+          if (!isAfoTaggedEndpoint(ep, endpointTags)) return false
+          if (!endpointMatchesGroupType(ep, groupType)) return false
+          if (pinnedEndpoints.length > 0 && !pinnedEndpoints.includes(ep.id)) return false
+          return true
+        })
   const allowedEndpoints = eligibleEndpoints.map((ep) => ep.id)
 
   return {

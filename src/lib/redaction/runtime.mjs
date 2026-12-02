@@ -48,13 +48,16 @@ function policyView(policy) {
   }
 }
 
-async function waitForFile(file, timeoutMs = 3000) {
+async function waitForFile(file, timeoutMs = 3000, child = null) {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
     try {
       const text = fs.readFileSync(file, 'utf8').trim()
       if (text) return text
     } catch {}
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw unavailable('redaction helper exited before publishing a capability')
+    }
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   throw unavailable('redaction helper did not publish a capability')
@@ -73,6 +76,7 @@ function startHelper({ bin, directory }) {
   const child = spawn(bin, ['-sock', sock, '-key', key, '-capability', capabilityFile], {
     stdio: 'ignore',
   })
+  child.once('error', () => {})
   return { child, sock, capabilityFile }
 }
 
@@ -96,6 +100,19 @@ async function stopChild(child) {
     }),
   ])
   clearTimeout(timer)
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill('SIGKILL')
+    } catch {}
+    await Promise.race([
+      closed,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 500)
+        timer.unref?.()
+      }),
+    ])
+    clearTimeout(timer)
+  }
 }
 
 export async function ensureRedaction(routing, { projectRoot, binPath } = {}) {
@@ -146,13 +163,24 @@ async function bootHelper(policy, { projectRoot, binPath }) {
   const directory = path.join(projectRoot || os.tmpdir(), 'data', 'redact')
   const helper = startHelper({ bin, directory })
   try {
-    const capability = await waitForFile(helper.capabilityFile)
+    const capability = await waitForFile(helper.capabilityFile, 3000, helper.child)
     const client = createRedactionClient({ socketPath: helper.sock, capability })
     const health = await client.health()
     if (JSON.parse(health.body)?.request_body_limit !== true) {
       throw unavailable('redaction helper must be rebuilt to support configurable body limits')
     }
     await client.validate({ policy: policyView(policy) })
+    helper.child.once('exit', () => {
+      if (state.child === helper.child) {
+        state = {
+          ...state,
+          ready: false,
+          client: null,
+          child: null,
+          error: 'redaction_unavailable',
+        }
+      }
+    })
     state = { enabled: true, ready: true, policy, client, child: helper.child, error: null }
     return state
   } catch (error) {
@@ -190,7 +218,7 @@ export async function maskJson(value, ctx = {}) {
   return JSON.parse(body)
 }
 
-export async function restoreJsonText(text, ctx = {}) {
+async function restoreJsonText(text, ctx = {}) {
   if (!state.enabled || text == null) return text
   if (!state.ready || !state.client) throw unavailable('redaction helper is not ready')
   const { principal, session } = identityOf(ctx)
@@ -226,7 +254,7 @@ const TEXT_FIELDS = [
 ]
 
 /** Suffix that can only be the start of a {{R_KIND_<26>}} tag. */
-export function incompleteTagTail(text) {
+function incompleteTagTail(text) {
   const at = String(text).lastIndexOf('{{')
   if (at < 0) return ''
   const tail = String(text).slice(at)

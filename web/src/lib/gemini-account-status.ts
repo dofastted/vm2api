@@ -236,7 +236,21 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_inference_invalid_output: '响应无法解析',
   gemini_inference_output_limit: '响应超过长度限制',
   gemini_inference_tool_blocked: '不支持工具调用',
+  gemini_inference_start_failed: '本地推理进程启动失败',
+  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核不可用',
   gemini_native_config_invalid: 'CRAGGemini 配置被载荷拒绝',
+  gemini_native_tty_unavailable: '宿主机虚拟终端资源耗尽',
+  gemini_native_bridge_timeout: 'CRAGGemini 桥接握手超时',
+  gemini_authorization_unavailable: 'Google 授权服务暂不可用',
+  gemini_terminal_unavailable: '宿主机终端服务不可用',
+  gemini_host_unavailable: 'Gemini 宿主服务暂不可用',
+  gemini_host_protocol_error: 'Gemini 宿主服务协议不兼容',
+  gemini_host_socket_missing: '找不到 Gemini 控制 socket',
+  gemini_host_socket_refused: 'Gemini 控制 socket 拒绝连接',
+  gemini_host_socket_denied: 'Gemini 控制 socket 无访问权限',
+  gemini_host_timeout: 'Gemini 宿主服务响应超时',
+  gemini_host_unsupported_platform: 'Gemini 宿主服务不支持当前平台',
+  gemini_host_invalid_socket: 'Gemini 控制 socket 路径无效',
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
@@ -252,6 +266,86 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
 export const ANTIGRAVITY_MODEL_PREFIX = 'ag-'
+export const GEMINI_EFFORT_ORDER = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const
+
+const GEMINI_EFFORT_RANK = new Map<string, number>(
+  GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
+)
+const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
+const GOOGLE_GEMINI_PAREN_TIER_RE =
+  /\((minimal|low|medium|high|xhigh|extra-high|max)\)$/i
+const GOOGLE_GEMINI_DASH_TIER_RE =
+  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+
+function normalizeGeminiEffortToken(raw: string | undefined | null): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^thinking_level_/, '')
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
+  return GEMINI_EFFORT_RANK.has(s) ? s : ''
+}
+
+export function sortGeminiEfforts(tiers: readonly string[]): string[] {
+  const seen = new Set<string>()
+  for (const tier of tiers) {
+    const norm = normalizeGeminiEffortToken(tier)
+    if (norm) seen.add(norm)
+  }
+  return [...seen].sort(
+    (a, b) =>
+      (GEMINI_EFFORT_RANK.get(a) ?? 99) - (GEMINI_EFFORT_RANK.get(b) ?? 99)
+  )
+}
+
+export function isGoogleGeminiBase(modelId: string): boolean {
+  const stripped = String(modelId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  return GOOGLE_GEMINI_BASE_RE.test(stripped)
+}
+
+export function abstractGoogleGeminiId(rawId: string): {
+  baseId: string
+  effort: string | null
+  isTiered: boolean
+} {
+  const stripped = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  if (!isGoogleGeminiBase(stripped)) {
+    return { baseId: stripped, effort: null, isTiered: false }
+  }
+  const parenMatch = GOOGLE_GEMINI_PAREN_TIER_RE.exec(stripped)
+  if (parenMatch && parenMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(parenMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, parenMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(stripped)
+  if (dashMatch && dashMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(dashMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, dashMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  return { baseId: stripped, effort: null, isTiered: false }
+}
 
 export type GeminiModelProvider = 'google' | 'anthropic' | 'openai'
 
@@ -266,6 +360,7 @@ export type GeminiGroupedModel = {
   publicId: string
   provider: GeminiModelProvider
   quotaGroup: string
+  efforts: string[]
 }
 
 export type GeminiModelGroup = {
@@ -303,18 +398,51 @@ export function groupGeminiModels(
     anthropic: [],
     openai: [],
   }
-  const seen = new Set<string>()
+  const googleByBase = new Map<
+    string,
+    { entry: GeminiGroupedModel; efforts: string[] }
+  >()
+  const seenNonGoogle = new Set<string>()
   for (const raw of models) {
     const rawId = raw?.trim()
-    if (!rawId || seen.has(rawId)) continue
-    seen.add(rawId)
-    const meta = catalogMap.get(rawId)
-    const provider: GeminiModelProvider =
-      meta?.provider === 'google' ||
-      meta?.provider === 'anthropic' ||
-      meta?.provider === 'openai'
-        ? meta.provider
+    if (!rawId) continue
+    const rawMeta = catalogMap.get(rawId)
+    const preliminaryProvider: GeminiModelProvider =
+      rawMeta?.provider === 'google' ||
+      rawMeta?.provider === 'anthropic' ||
+      rawMeta?.provider === 'openai'
+        ? rawMeta.provider
         : inferModelProvider(rawId)
+    if (preliminaryProvider === 'google' && isGoogleGeminiBase(rawId)) {
+      const abs = abstractGoogleGeminiId(rawId)
+      const baseId = abs.baseId
+      const baseKey = baseId.toLowerCase()
+      const meta = rawMeta ?? catalogMap.get(baseId)
+      const quotaGroup =
+        meta?.quota_group ||
+        (baseKey.includes('argon') ? 'gemini-argon-wtu' : 'gemini')
+      let existing = googleByBase.get(baseKey)
+      if (!existing) {
+        const groupedEntry: GeminiGroupedModel = {
+          rawId: baseId,
+          publicId: baseId,
+          provider: 'google',
+          quotaGroup,
+          efforts: [],
+        }
+        existing = { entry: groupedEntry, efforts: [] }
+        googleByBase.set(baseKey, existing)
+        buckets.google.push(groupedEntry)
+      }
+      if (abs.isTiered && abs.effort) {
+        existing.efforts.push(abs.effort)
+        existing.entry.efforts = sortGeminiEfforts(existing.efforts)
+      }
+      continue
+    }
+    if (seenNonGoogle.has(rawId)) continue
+    seenNonGoogle.add(rawId)
+    const provider = preliminaryProvider
     const publicId =
       provider === 'google'
         ? rawId
@@ -322,13 +450,19 @@ export function groupGeminiModels(
           ? rawId
           : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
     const quotaGroup =
-      meta?.quota_group ||
+      rawMeta?.quota_group ||
       (provider !== 'google'
         ? '3p'
         : rawId.toLowerCase().includes('argon')
           ? 'gemini-argon-wtu'
           : 'gemini')
-    buckets[provider].push({ rawId, publicId, provider, quotaGroup })
+    buckets[provider].push({
+      rawId,
+      publicId,
+      provider,
+      quotaGroup,
+      efforts: [],
+    })
   }
   return (['google', 'anthropic', 'openai'] as const)
     .filter((provider) => buckets[provider].length > 0)
@@ -355,16 +489,29 @@ export function defaultGeminiTestModel(models: readonly string[]): string {
   if (!clean.length) return ''
   const usable = clean.filter((id) => !isBlockedTestModel(id))
   const pool = usable.length ? usable : clean
+  const foldedPool: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of pool) {
+    const trimmed = rawId.trim()
+    const provider = inferModelProvider(trimmed)
+    const candidate =
+      provider === 'google' && isGoogleGeminiBase(trimmed)
+        ? abstractGoogleGeminiId(trimmed).baseId
+        : trimmed
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    foldedPool.push(candidate)
+  }
   return (
-    pool.find((id) => id === 'gemini-4-neon') ??
-    pool.find((id) => id === 'gemini-4-neon-high') ??
-    pool.find((id) => id.startsWith('gemini-4-neon')) ??
-    pool.find((id) => id.startsWith('gemini-4-')) ??
-    pool.find((id) => id === 'gemini-3.8-flash-medium') ??
-    pool.find((id) => id.startsWith('gemini-3.8-flash')) ??
-    pool.find((id) => id === 'gemini-3.1-flash-image') ??
-    pool.find((id) => id.startsWith('gemini-')) ??
-    pool[0]
+    foldedPool.find((id) => id === 'gemini-4-neon') ??
+    foldedPool.find((id) => id.startsWith('gemini-4-neon')) ??
+    foldedPool.find((id) => id.startsWith('gemini-4-')) ??
+    foldedPool.find((id) => id === 'gemini-3.8-flash') ??
+    foldedPool.find((id) => id.startsWith('gemini-3.8-flash')) ??
+    foldedPool.find((id) => id === 'gemini-3.1-flash-image') ??
+    foldedPool.find((id) => id.startsWith('gemini-')) ??
+    foldedPool[0] ??
+    ''
   )
 }
 
@@ -657,6 +804,11 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   ineligible: '账号资格受限',
   tos_violation: '违反服务条款 · 已停用',
   suspended: '账号已停用 · 需申诉或换号',
+  env_not_ready: '宿主环境未就绪 · 已暂停调度',
+  quota_restricted: '配额受限 · 已暂停调度',
+  client_unsupported: '客户端版本不受支持 · 已暂停调度',
+  error: '账号检查失败 · 已暂停调度',
+  partial: '账号信息不完整 · 已暂停调度',
 }
 
 export function geminiUnschedulableLabel(

@@ -7,6 +7,8 @@ import {
   publicSlotBoot,
   publicVmBootView,
 } from '../../src/lib/admin/panel-api.mjs'
+import { deriveSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
+import { summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
 test('publicAllocatedProxy uses publicProxy and drops credentials', () => {
   const bound = {
@@ -238,4 +240,45 @@ test('publicPhysicalFeatures falls back to public machine spec', () => {
   assert.equal(features.machine_id_present, false)
   assert.equal(features.observed_at, null)
   assert.equal(features.timezone, 'America/Los_Angeles')
+})
+
+test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits without leaking secret seeds or IDs', () => {
+  for (const [idx, acct] of ['acct-mac-1', 'acct-win-2', 'acct-lin-3'].entries()) {
+    const osOverride = ['darwin', 'win32', 'linux'][idx]
+    const mp = deriveSlotMachineProfile({
+      accountUuid: acct,
+      email: `secret.${idx}@private.corp`,
+      osFamily: osOverride,
+    })
+    const vm = {
+      id: `vm-os-${idx}`,
+      name: `Slot ${osOverride}`,
+      status: 'running',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      timezone: mp.timezone,
+      locale: mp.locale,
+      machine_profile: mp,
+      fingerprint: {},
+      claude: { account_uuid: acct, email: `secret.${idx}@private.corp`, has_access: true },
+    }
+    const features = publicPhysicalFeatures(vm)
+    assert.equal(features.os_family, osOverride)
+    assert.equal(features.stainless_os, mp.stainless_os)
+    assert.equal(features.os_version, mp.os_version)
+    assert.equal(features.machine_home, mp.machine_home)
+    assert.ok(features.cpu_cores >= 8)
+    const rawFeatures = JSON.stringify(features)
+    assert.ok(!rawFeatures.includes(mp.device_id))
+    assert.ok(!rawFeatures.includes(mp.machine_id))
+    assert.ok(!rawFeatures.includes(mp.tool_id_seed))
+    assert.ok(!rawFeatures.includes(mp.session_id_seed))
+    assert.ok(!rawFeatures.includes(`secret.${idx}@private.corp`))
+
+    const summary = summarizeVm(vm)
+    assert.equal(summary.machine_profile.os_family, osOverride)
+    assert.equal(summary.machine_profile.stainless_os, mp.stainless_os)
+    assert.equal(summary.machine_profile.tool_id_seed, undefined)
+    assert.equal(summary.machine_profile.session_id_seed, undefined)
+  }
 })

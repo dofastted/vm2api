@@ -1,7 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
-  SetupTokenSession,
   TestModelsPayload,
   VmCreateOptions,
   VmCredentialResponse,
@@ -341,22 +340,9 @@ export function testModelsQueryOptions(vmId: string) {
   })
 }
 
-export function setupTokenSessionQueryOptions(id: string, enabled = true) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'setup-token-session'] as const,
-    queryFn: () =>
-      api<SetupTokenSession>(
-        `/api/panel/vms/${encodeURIComponent(id)}/oauth/setup-token-session`
-      ),
-    enabled: enabled && !!id,
-    staleTime: 10_000,
-    retry: false,
-  })
-}
-
 export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   return queryOptions({
-    queryKey: ['panel', 'official-cc-bootstrap', id] as const,
+    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
     queryFn: () =>
       api<OfficialCcBootstrapPayload>(
         `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
@@ -364,20 +350,6 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
-  })
-}
-
-export function vmOfficialCcQueryOptions(id: string) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
-    queryFn: async () => {
-      const response = await api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
-      )
-      return response.status || null
-    },
-    refetchInterval: (query) =>
-      query.state.data?.status === 'running' ? 2500 : false,
   })
 }
 

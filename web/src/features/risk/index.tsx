@@ -3,7 +3,13 @@ import { useQuery } from '@tanstack/react-query'
 import { useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
-import { Activity, ChevronRight, ScanText, ShieldCheck } from 'lucide-react'
+import {
+  Activity,
+  ChevronRight,
+  MessageSquareWarning,
+  ScanText,
+  ShieldCheck,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageHeader } from '@/components/page-header'
@@ -30,11 +36,18 @@ import {
   refusalGuardsQueryOptions,
 } from './queries'
 import { RefusalSettings } from './refusal-settings'
+import { SessionBlockCopySettings } from './session-block-copy-settings'
 import { RiskStatus } from './status-panel'
 
 const PAGES = [
   { id: 'preflight', label: '前置', icon: ShieldCheck, hint: '硬规则与封禁' },
-  { id: 'jev', label: 'Jev', icon: ScanText, hint: '模型与降级策略' },
+  { id: 'jev', label: 'JEV', icon: ScanText, hint: '模型与降级策略' },
+  {
+    id: 'copy',
+    label: '封禁文案',
+    icon: MessageSquareWarning,
+    hint: '会话拦截与商用 400',
+  },
   { id: 'status', label: '状态', icon: Activity, hint: '统计与日志' },
 ] as const
 
@@ -61,6 +74,7 @@ export function RiskAuditPage() {
   const [ruleDirty, setRuleDirty] = useState(false)
   const [modelDirty, setModelDirty] = useState(false)
   const [routingDirty, setRoutingDirty] = useState(false)
+  const [copyDirty, setCopyDirty] = useState(false)
   const [focusRule, setFocusRule] = useState<string | null>(null)
   const [detail, setDetail] = useState<DetailState | null>(null)
   const open = useCallback((row: UsageLogRow) => setDetail({ row }), [])
@@ -69,14 +83,16 @@ export function RiskAuditPage() {
   }, [])
 
   useBlocker({
-    enableBeforeUnload: scopeDirty || ruleDirty || modelDirty || routingDirty,
+    enableBeforeUnload:
+      scopeDirty || ruleDirty || modelDirty || routingDirty || copyDirty,
     shouldBlockFn: ({ next }) => {
       const target =
         next.routeId === '/_authenticated/risk' ? riskSearch(next.search) : null
       const leavesPage = !target || target.view !== view
       const leavesRule = leavesPage || (target?.rule ?? 'distill') !== rule
       const discardsDraft =
-        (leavesPage && (scopeDirty || modelDirty || routingDirty)) ||
+        (leavesPage &&
+          (scopeDirty || modelDirty || routingDirty || copyDirty)) ||
         (leavesRule && ruleDirty)
       if (
         discardsDraft &&
@@ -87,6 +103,7 @@ export function RiskAuditPage() {
         setScopeDirty(false)
         setModelDirty(false)
         setRoutingDirty(false)
+        setCopyDirty(false)
       }
       if (leavesRule) setRuleDirty(false)
       return false
@@ -101,7 +118,7 @@ export function RiskAuditPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.risk}
-      description='先执行前置规则，再由 Jev 审核；在状态页查看拦截、放行和上游响应。'
+      description='先执行前置规则，再由 JEV 审核；在状态页查看拦截、放行和上游响应。'
     >
       <PipelineStrip
         activeView={view}
@@ -119,7 +136,7 @@ export function RiskAuditPage() {
       >
         <TabsList
           aria-label='风险审计页面'
-          className='grid h-auto min-h-12 w-full grid-cols-3 border bg-muted/50 p-1 sm:min-h-14'
+          className='grid h-auto min-h-12 w-full grid-cols-2 border bg-muted/50 p-1 sm:min-h-14 sm:grid-cols-4'
         >
           {PAGES.map(({ id, label, icon: Icon, hint }) => (
             <TabsTrigger
@@ -150,6 +167,9 @@ export function RiskAuditPage() {
             onModelDirty={setModelDirty}
             onRoutingDirty={setRoutingDirty}
           />
+        </TabsContent>
+        <TabsContent value='copy' className='min-w-0 space-y-4'>
+          <SessionBlockCopySettings onDirtyChange={setCopyDirty} />
         </TabsContent>
         <TabsContent value='status' className='min-w-0 space-y-4'>
           <RiskStatus
@@ -211,11 +231,27 @@ function PipelineStrip({
     },
     {
       id: 'jev',
-      label: 'Jev 审核模型',
+      label: 'JEV 审核模型',
       tone: jevTone,
       meta: regex.data?.model || null,
       active: activeView === 'jev',
       onClick: () => onNavigate('jev'),
+    },
+    {
+      id: 'copy',
+      label: '封禁文案',
+      tone: ruleTone(
+        refusal.data
+          ? refusal.data.risk_audit?.commercial_400_notice_enabled === true
+          : undefined,
+        refusal.isError
+      ),
+      meta:
+        refusal.data?.risk_audit?.commercial_400_notice_enabled === true
+          ? '商用 400'
+          : null,
+      active: activeView === 'copy',
+      onClick: () => onNavigate('copy'),
     },
   ]
 

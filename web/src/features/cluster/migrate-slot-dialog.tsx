@@ -16,6 +16,8 @@ import {
   migrationMemoryOptions,
   migrationPhase,
 } from '@/features/cluster/slot-migration'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 
 type MigrationJob = {
   id: string
@@ -69,6 +71,7 @@ function MigrationForm({ vm, nodes }: { vm: Vm; nodes: ClusterApiNode[] }) {
     queryKey: key,
     queryFn: () => api<MigrationJob | null>(path),
     refetchInterval: (q) => (q.state.data?.status === 'running' ? 3000 : false),
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     retry: false,
   })
@@ -89,9 +92,9 @@ function MigrationForm({ vm, nodes }: { vm: Vm; nodes: ClusterApiNode[] }) {
     pending || status === 'needs_attention' || job.isPending || !!job.error
   useEffect(() => {
     if (!status || status === 'running') return
-    qc.invalidateQueries({ queryKey: ['panel', 'dashboard'] })
+    qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
     qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
-    qc.invalidateQueries({ queryKey: ['panel', 'vms'] })
+    qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey })
   }, [status, job.data?.id, qc])
   const eligible = nodes.filter(
     (n) => n.platform !== 'darwin' && n.link.state === 'ready'
@@ -105,29 +108,29 @@ function MigrationForm({ vm, nodes }: { vm: Vm; nodes: ClusterApiNode[] }) {
       {local ? (
         <p className='text-xs text-muted-foreground'>主控本机槽：原地扩内存</p>
       ) : (
-      <label className='grid gap-1.5'>
-        目标节点
-        <select
-          aria-label='目标节点'
-          className='h-9 rounded-md border bg-background px-2'
-          value={target}
-          disabled={blocked}
-          onChange={(e) => {
-            setTarget(e.target.value)
-            setConfirmed(false)
-          }}
-        >
-          <option value='' disabled>
-            选择已连接的 Linux 节点
-          </option>
-          {eligible.map((n) => (
-            <option key={n.id} value={n.id}>
-              {n.label || n.id}
-              {n.id === vm.node_id ? '（原节点，仅扩容）' : ''}
+        <label className='grid gap-1.5'>
+          目标节点
+          <select
+            aria-label='目标节点'
+            className='h-9 rounded-md border bg-background px-2'
+            value={target}
+            disabled={blocked}
+            onChange={(e) => {
+              setTarget(e.target.value)
+              setConfirmed(false)
+            }}
+          >
+            <option value='' disabled>
+              选择已连接的 Linux 节点
             </option>
-          ))}
-        </select>
-      </label>
+            {eligible.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.label || n.id}
+                {n.id === vm.node_id ? '（原节点，仅扩容）' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
       )}
       <label className='grid gap-1.5'>
         迁移后内存

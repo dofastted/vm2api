@@ -86,7 +86,7 @@ export const POOL_ROLE_LABELS: Record<PoolRole, string> = {
 
 export const SYSTEM_PROMPT_MODE_LABELS: Record<SystemPromptMode, string> = {
   official: '官方提示词',
-  zero_inject: '0 注入',
+  zero_inject: '0注入',
   override: '自定义覆写',
   append: '尾部追加',
   passthrough: '原样透传',
@@ -788,6 +788,9 @@ const EXCLUDED_REASON_LABELS: Record<string, string> = {
   tenant_mismatch: '租户隔离不匹配',
   member_disabled: '池成员已停用',
   capacity_full: '并发/席位已满',
+  new_session_blocked: '暂停接新会话（每日上限 / 保护区）',
+  new_sessions_blocked: '暂停接新会话（每日上限 / 保护区）',
+  daily_session_limit: '今日新会话上限',
 }
 
 export function formatAffinityWhy(why: string | null | undefined): {
@@ -852,27 +855,18 @@ export function formatExplainSummary(
     gateTone = depth >= max ? 'warn' : 'caution'
   }
 
-  const jevAction = resp.jev_decision?.action
-  let jevLabel = resp.jev_profile
+  const jevLabel = resp.jev_profile
     ? JEV_PROFILE_LABELS[resp.jev_profile as JevProfile] || resp.jev_profile
     : '继承全局'
-  let jevTone: 'ok' | 'caution' | 'bad' | 'neutral' = 'neutral'
-  if (jevAction === 'allow') {
-    jevLabel = `放行 (${jevLabel})`
-    jevTone = 'ok'
-  } else if (jevAction === 'downgrade') {
-    jevLabel = `触发降级 → ${resp.jev_decision?.downgrade_pool_id || '降级池'}`
-    jevTone = 'caution'
-  } else if (jevAction === 'block') {
-    jevLabel = `前置拦截：${resp.jev_decision?.reason || '高风险'}`
-    jevTone = 'bad'
-  }
+  const jevTone: 'ok' | 'caution' | 'bad' | 'neutral' = 'neutral'
 
   let promptLabel = '原样透传（无注入）'
   if (resp.prompt_policy?.mode) {
+    const mode = resp.prompt_policy.mode
     const m =
-      SYSTEM_PROMPT_MODE_LABELS[resp.prompt_policy.mode] ||
-      resp.prompt_policy.mode
+      mode === 'custom'
+        ? '自定义模板（全局）'
+        : SYSTEM_PROMPT_MODE_LABELS[mode] || mode
     promptLabel =
       resp.prompt_policy.applies === false
         ? `${m}（当前节点非 Anthropic，恒透传）`

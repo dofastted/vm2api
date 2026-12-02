@@ -104,3 +104,156 @@ for (const role of ['user', 'super']) {
     assert.equal(getActiveVmId(project), 'vm-01')
   })
 }
+
+test('POST /api/panel/vms/:id/stop re-reads vm.json after await stopSlot so concurrent hot-path fields survive', async () => {
+  const vmPath = path.join(project, 'vms', 'vm-01.json')
+  let stopResponse = {}
+  const stopHandle = createPanelHandler({
+    cfg,
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = 'admin'
+      req.apiKeyKind = 'master'
+      return true
+    },
+    json(_res, status, body) {
+      stopResponse = { status, body }
+      return true
+    },
+    accountQuota: { ensure() {} },
+    kernelPolicyOps: {
+      stopSlot: async () => {
+        // Simulate hot-path cooldown & credential refresh metadata written during stopSlot await
+        const onDisk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+        onDisk.cooldown_until = '2099-01-01T00:00:00.000Z'
+        onDisk.claude = { ...(onDisk.claude || {}), refreshed_at: '2026-12-01T12:00:00.000Z' }
+        fs.writeFileSync(vmPath, JSON.stringify(onDisk))
+        return { ok: true, mode: 'test-stop' }
+      },
+    },
+  })
+  await stopHandle({ method: 'POST', role: 'admin' }, {}, new URL('http://localhost/api/panel/vms/vm-01/stop'))
+  assert.equal(stopResponse.status, 200)
+  const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.cooldown_until, '2099-01-01T00:00:00.000Z', 'hot-path cooldown field must not be clobbered')
+  assert.equal(
+    saved.claude?.refreshed_at,
+    '2026-12-01T12:00:00.000Z',
+    'hot-path credential refresh metadata must not be clobbered',
+  )
+})
+
+test('GET /api/panel/billing validates since/until and GET /api/panel/request-logs/:id/attempts uses belongsToOwner without getDebug', async () => {
+  let getDebugCalls = 0
+  let belongsCalls = 0
+  let resState = {}
+  const h = createPanelHandler({
+    cfg,
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = req.role || 'admin'
+      req.panelUser = req.role === 'user' ? 'alice' : 'admin'
+      req.panelUserId = req.userId || 'u-1'
+      if (req.panelRole === 'admin') req.apiKeyKind = 'master'
+      return true
+    },
+    json(_res, status, body) {
+      resState = { status, body }
+      return true
+    },
+    accountQuota: { ensure() {} },
+    requestLog: {
+      getDebug() {
+        getDebugCalls += 1
+        throw new Error('attempts route must not call getDebug when repo.belongsToOwner exists')
+      },
+      repo: {
+        belongsToOwner(reqId, owner) {
+          belongsCalls += 1
+          return reqId === 'req-owned' && owner === 'u-1'
+        },
+      },
+    },
+    attemptsRepo: {
+      list(id) {
+        return [{ request_id: id, attempt_no: 1 }]
+      },
+    },
+  })
+
+  // Invalid since/until must return 400 invalid_range
+  await h(
+    { method: 'GET', url: '/api/panel/billing?since=invalid', role: 'admin' },
+    {},
+    new URL('http://localhost/api/panel/billing?since=invalid'),
+  )
+  assert.equal(resState.status, 400)
+  assert.equal(resState.body?.error?.code, 'invalid_range')
+
+  await h(
+    { method: 'GET', url: '/api/panel/billing?until=not-a-date', role: 'admin' },
+    {},
+    new URL('http://localhost/api/panel/billing?until=not-a-date'),
+  )
+  assert.equal(resState.status, 400)
+  assert.equal(resState.body?.error?.code, 'invalid_range')
+
+  // Tenant attempts route must use belongsToOwner without parsing full debug JSON
+  await h(
+    { method: 'GET', url: '/api/panel/request-logs/req-owned/attempts', role: 'user', userId: 'u-1' },
+    {},
+    new URL('http://localhost/api/panel/request-logs/req-owned/attempts'),
+  )
+  assert.equal(resState.status, 200)
+  assert.equal(resState.body?.data?.attempts?.length, 1)
+
+  await h(
+    { method: 'GET', url: '/api/panel/request-logs/req-other/attempts', role: 'user', userId: 'u-1' },
+    {},
+    new URL('http://localhost/api/panel/request-logs/req-other/attempts'),
+  )
+  assert.equal(resState.status, 404)
+  assert.equal(belongsCalls, 2)
+  assert.equal(getDebugCalls, 0)
+})
+
+test('GET /api/panel/vms updates total to filteredItems.length when filtering by owner_user_id', async () => {
+  fs.writeFileSync(
+    path.join(project, 'vms', 'vm-01.json'),
+    JSON.stringify({ id: 'vm-01', name: 'vm-01', status: 'running', owner_user_id: 'u-owner-1' }),
+  )
+  fs.writeFileSync(
+    path.join(project, 'vms', 'vm-02.json'),
+    JSON.stringify({ id: 'vm-02', name: 'vm-02', status: 'running', owner_user_id: 'u-owner-2' }),
+  )
+  let resState = {}
+  const h = createPanelHandler({
+    cfg,
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = 'admin'
+      req.apiKeyKind = 'master'
+      return true
+    },
+    json(_res, status, body) {
+      resState = { status, body }
+      return true
+    },
+    accountQuota: { ensure() {}, snapshot: () => ({ accounts: [] }) },
+    requestLog: {
+      repo: { db: null },
+      billingStatsAsync: async () => ({ accounts: [], totals: {} }),
+    },
+    proxyPool: { list: () => [] },
+  })
+  await h(
+    { method: 'GET', url: '/api/panel/vms?owner_user_id=u-owner-1&refresh=1', headers: {} },
+    { setHeader() {}, getHeader() {} },
+    new URL('http://localhost/api/panel/vms?owner_user_id=u-owner-1&refresh=1'),
+  )
+  assert.equal(resState.status, 200)
+  assert.equal(resState.body?.data?.items?.length, 1)
+  assert.equal(resState.body?.data?.total, 1, 'filtered VM list must update total to filteredItems.length')
+  assert.equal(resState.body?.data?.items?.[0]?.id, 'vm-01')
+})

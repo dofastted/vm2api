@@ -5,6 +5,19 @@ const SCOPE_SECRET = randomBytes(32)
 const SESSION_ID = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_MESSAGES = 8192
 
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = Object.freeze([16, 32, 64, 128])
+export const TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB = 32
+export const TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES = TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB * 1024 * 1024
+
+export function normalizeToolResultPruneCacheMib(value) {
+  if (typeof value === 'number' && TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.includes(value)) return value
+  return TOOL_RESULT_PRUNE_CACHE_DEFAULT_MIB
+}
+
+export function toolResultPruneCacheBytes(compat) {
+  return normalizeToolResultPruneCacheMib(compat?.tool_result_prune_cache_mib) * 1024 * 1024
+}
+
 /** A request id is normally ephemeral; only DSH's explicit session UUID is stable. */
 export function dshPruneScope({ headers = {}, apiKey } = {}) {
   const lower = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))
@@ -218,7 +231,7 @@ function scanWithinBudget(body) {
 export class ToolResultPruneCache {
   constructor({
     ttlMs = 3600000,
-    maxBytes = 16 * 1024 * 1024,
+    maxBytes = TOOL_RESULT_PRUNE_CACHE_DEFAULT_BYTES,
     maxEntryBytes = 2 * 1024 * 1024,
     maxTextBytes = 256 * 1024,
     maxSessions = 128,
@@ -244,6 +257,20 @@ export class ToolResultPruneCache {
 
   stats() {
     return { entries: this.entries.size, bytes: this.bytes + this.pendingBytes, pending: this.locks.size }
+  }
+
+  setMaxBytes(maxBytes) {
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0 || maxBytes === this.maxBytes) return
+    this.maxBytes = maxBytes
+    this.evictOverBudget()
+  }
+
+  evictOverBudget() {
+    while (this.bytes + this.pendingBytes > this.maxBytes) {
+      const victim = [...this.entries.keys()].find((entryKey) => !this.locks.has(entryKey))
+      if (!victim) break
+      this.remove(victim)
+    }
   }
 
   remove(key) {
@@ -310,23 +337,27 @@ export class ToolResultPruneCache {
       ...prepared,
       commit: ({ verified, inputTokens, outputTokens = 0, attemptCount = 1 } = {}) => {
         if (!release()) return
-        if (
-          !verified ||
-          attemptCount !== 1 ||
-          !Number.isFinite(inputTokens) ||
-          inputTokens <= 0 ||
-          !Number.isFinite(outputTokens) ||
-          outputTokens < 0
-        )
-          return
-        this.remove(key)
-        // Empty snapshots invalidate older originals after genuine editing/compaction.
-        if (!candidate.records.length) return
-        this.entries.set(key, { ...candidate, at: this.clock(), inputTokens, outputTokens })
-        this.bytes += candidate.bytes
+        try {
+          if (
+            !verified ||
+            attemptCount !== 1 ||
+            !Number.isFinite(inputTokens) ||
+            inputTokens <= 0 ||
+            !Number.isFinite(outputTokens) ||
+            outputTokens < 0
+          )
+            return
+          this.remove(key)
+          // Empty snapshots invalidate older originals after genuine editing/compaction.
+          if (!candidate.records.length) return
+          this.entries.set(key, { ...candidate, at: this.clock(), inputTokens, outputTokens })
+          this.bytes += candidate.bytes
+        } finally {
+          this.evictOverBudget()
+        }
       },
       rollback: () => {
-        release()
+        if (release()) this.evictOverBudget()
       },
     }
   }

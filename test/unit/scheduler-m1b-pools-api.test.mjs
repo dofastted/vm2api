@@ -1099,3 +1099,129 @@ test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on
     h.cleanup()
   }
 })
+
+test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async () => {
+  const h = makeHarness({ vms: SAMPLE_VMS })
+  try {
+    const createRes = await h.callPool('POST', '/api/panel/pools', {
+      name: 'KVM Required Pool',
+      provider_scope: 'anthropic',
+      required_runtime_capabilities: ['os_kvm_native_smbios', 'vsock_transport_v1', 'os_kvm_native_smbios'],
+    })
+    assert.equal(createRes.status, 201)
+    assert.deepEqual(createRes.body.data.pool.required_runtime_capabilities, [
+      'os_kvm_native_smbios',
+      'vsock_transport_v1',
+    ])
+
+    const poolId = createRes.body.data.pool.id
+    assert.deepEqual(h.repo.get(poolId).required_runtime_capabilities, ['os_kvm_native_smbios', 'vsock_transport_v1'])
+
+    const patchRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: ['os_crag_debian13'],
+    })
+    assert.equal(patchRes.status, 200)
+    assert.deepEqual(patchRes.body.data.pool.required_runtime_capabilities, ['os_crag_debian13'])
+    assert.deepEqual(h.repo.get(poolId).required_runtime_capabilities, ['os_crag_debian13'])
+
+    const badRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: ['bad capability!'],
+    })
+    assert.equal(badRes.status, 400)
+    assert.equal(badRes.body.error.code, 'invalid_required_runtime_capabilities')
+
+    const clearRes = await h.callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      required_runtime_capabilities: [],
+    })
+    assert.equal(clearRes.status, 200)
+    assert.deepEqual(clearRes.body.data.pool.required_runtime_capabilities, [])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch without Node StickyRouter state I/O or global/disk wipes (M1/M10)', async () => {
+  const { createIssuedToolReplay, getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sticky-del-sync-'))
+  try {
+    const vmsDir = path.join(dir, 'vms')
+    fs.mkdirSync(vmsDir, { recursive: true })
+    fs.writeFileSync(path.join(vmsDir, 'vm-crag-1.json'), JSON.stringify(SAMPLE_VMS[0], null, 2))
+    const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+    const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+    const replay = createIssuedToolReplay()
+    const pool = repo.insert({ id: 'pool_sticky_sync', name: 'Sticky Sync Pool', provider_scope: 'anthropic' })
+    repo.setMembers(pool.id, [{ node_type: 'claude_vm', node_id: 'vm-crag-1' }])
+
+    const sessionId = '99999999-8888-4777-8666-555555555555'
+    const otherSessionId = '11111111-2222-4333-8444-555555555555'
+    const now = Date.now()
+    for (const sid of [sessionId, otherSessionId]) {
+      repo.upsertStickyBinding({
+        scope_kind: 'session',
+        pool_id: pool.id,
+        model_family: 'claude',
+        identity_id: sid,
+        session_id: sid,
+        machine_id: 'd'.repeat(64),
+        node_type: 'claude_vm',
+        node_id: 'vm-crag-1',
+        bound_at_ms: now,
+        last_seen_ms: now,
+        expires_at_ms: now + 60_000,
+      })
+    }
+
+    const prefix = [{ role: 'user', content: 'run tool' }]
+    const issued = [
+      { type: 'tool_use', id: 'toolu_01AaBbCcDdEeFfGgHhIiJjKk', name: 'Bash', input: { cmd: 'pwd' }, caller: 'model' },
+    ]
+    replay.remember(JSON.stringify(['key1', sessionId, 'claude-sonnet-5-5', 'acct-sticky-1', 0]), prefix, issued)
+    replay.remember(JSON.stringify(['key1', otherSessionId, 'claude-sonnet-5-5', 'acct-sticky-1', 0]), prefix, issued)
+    assert.equal(replay.stats().scopes, 2)
+    const epochBefore = getSlotSessionEpoch({ sessionId, vmId: 'vm-crag-1' })
+    const otherEpochBefore = getSlotSessionEpoch({ sessionId: otherSessionId, vmId: 'vm-crag-1' })
+
+    const handler = createSchedulerPoolsHandler({
+      getDb: () => apiKeyStore.db,
+      getVms: () => [SAMPLE_VMS[0]],
+      cfg: { paths: { project: dir, data: dir } },
+      apiKeyStore,
+      json: (_res, status, payload) => ({ status, body: payload }),
+      readBody,
+    })
+
+    // 1. Targeted session deletion clears ONLY that session's replay/epoch
+    const req = makeRequest('DELETE', `/api/panel/scheduler/sticky?session_id=${sessionId}`)
+    const u = new URL(`http://localhost/api/panel/scheduler/sticky?session_id=${sessionId}`)
+    const res = await handler(req, {}, u.pathname, u)
+    assert.equal(res.status, 200)
+    assert.equal(res.body.ok, true)
+    assert.ok(
+      getSlotSessionEpoch({ sessionId, vmId: 'vm-crag-1' }) > epochBefore,
+      'targeted session slotEpoch must advance on session sticky delete',
+    )
+    assert.equal(
+      getSlotSessionEpoch({ sessionId: otherSessionId, vmId: 'vm-crag-1' }),
+      otherEpochBefore,
+      'unrelated session epoch must remain untouched',
+    )
+    assert.equal(replay.stats().scopes, 1, 'only deleted session replay scope must be purged')
+
+    // 2. Bulk sticky deletion (`?all=1`) must NOT trigger global resetSlotSessionState({ all: true }) (M10)
+    const reqAll = makeRequest('DELETE', '/api/panel/scheduler/sticky?all=1')
+    const uAll = new URL('http://localhost/api/panel/scheduler/sticky?all=1')
+    const resAll = await handler(reqAll, {}, uAll.pathname, uAll)
+    assert.equal(resAll.status, 200)
+    assert.equal(
+      getSlotSessionEpoch({ sessionId: otherSessionId, vmId: 'vm-crag-1' }),
+      otherEpochBefore,
+      'bulk sticky delete must NOT bump globalSlotEpoch',
+    )
+    assert.equal(replay.stats().scopes, 1, 'bulk sticky delete must NOT wipe all issuedTools replay scopes')
+
+    apiKeyStore.db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

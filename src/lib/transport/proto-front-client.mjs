@@ -177,10 +177,16 @@ export async function ensureProtoFront(cfg) {
   const { socketPath } = protoFrontPaths(cfg)
   let pending = readyPromises.get(socketPath)
   if (!pending) {
-    pending = bootProtoFront(cfg, { waitMs: 5000, detached: false, fatal: false }).then((res) => {
-      if (!res.ok) readyPromises.delete(socketPath)
-      return res
-    })
+    pending = bootProtoFront(cfg, { waitMs: 5000, detached: false, fatal: false }).then(
+      (res) => {
+        if (!res.ok && readyPromises.get(socketPath) === pending) readyPromises.delete(socketPath)
+        return res
+      },
+      (err) => {
+        if (readyPromises.get(socketPath) === pending) readyPromises.delete(socketPath)
+        throw err
+      },
+    )
     readyPromises.set(socketPath, pending)
   }
   return pending
@@ -197,15 +203,6 @@ export function shutdownProtoFront(socketPath = null) {
     } catch {}
     managedProcesses.delete(sock)
     readyPromises.delete(sock)
-  }
-}
-
-export function protoFrontSnapshot(cfg) {
-  const { socketPath, binPath } = protoFrontPaths(cfg)
-  return {
-    mode: protoFrontMode(),
-    bin: fs.existsSync(binPath),
-    socket: fs.existsSync(socketPath),
   }
 }
 
@@ -281,6 +278,13 @@ async function postProtoFront(cfg, endpoint, bodyObj, { timeoutMs = 15_000, sign
     reqHeaders['x-internal-token'] = token
   }
   return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
+    }
     const req = http.request(
       {
         socketPath,
@@ -294,9 +298,12 @@ async function postProtoFront(cfg, endpoint, bodyObj, { timeoutMs = 15_000, sign
         const chunks = []
         let size = 0
         res.on('data', (c) => {
+          if (settled) return
           size += c.length
           if (size > MAX_BODY) {
-            req.destroy(new Error('proto-front response too large'))
+            const err = new Error('proto-front response too large')
+            req.destroy(err)
+            finish(reject, err)
             return
           }
           chunks.push(c)
@@ -304,9 +311,23 @@ async function postProtoFront(cfg, endpoint, bodyObj, { timeoutMs = 15_000, sign
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           try {
-            resolve(JSON.parse(text))
+            finish(resolve, JSON.parse(text))
           } catch (err) {
-            reject(Object.assign(new Error(`proto-front invalid JSON: ${err.message}`), { raw: text.slice(0, 200) }))
+            finish(
+              reject,
+              Object.assign(new Error(`proto-front invalid JSON: ${err.message}`), { raw: text.slice(0, 200) }),
+            )
+          }
+        })
+        res.on('error', (err) => finish(reject, err))
+        res.once('close', () => {
+          if (!settled && !res.complete) {
+            finish(
+              reject,
+              Object.assign(new Error('proto-front response stream closed prematurely'), {
+                code: 'proto_front_stream_closed',
+              }),
+            )
           }
         })
       },
@@ -322,11 +343,10 @@ async function postProtoFront(cfg, endpoint, bodyObj, { timeoutMs = 15_000, sign
     timer.unref?.()
     req.once('close', () => clearTimeout(timer))
     req.once('error', (err) => {
-      clearTimeout(timer)
       if (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED') {
         readyPromises.delete(socketPath)
       }
-      reject(err)
+      finish(reject, err)
     })
     req.write(payload)
     req.end()

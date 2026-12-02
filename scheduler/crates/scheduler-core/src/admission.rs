@@ -253,6 +253,8 @@ pub fn filter_members_for<'a>(
                 continue;
             }
             let continuing = continuing_node == Some(&node.node_key);
+            let continuing_known_session =
+                continuing || req.continuing_node_keys.contains(&node.node_key);
             if st.host_memory_pressure && !continuing {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -262,7 +264,7 @@ pub fn filter_members_for<'a>(
                 });
                 continue;
             }
-            if st.new_sessions_blocked && !continuing {
+            if st.new_sessions_blocked && !continuing_known_session {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
                     node: node.node_key.clone(),
@@ -438,7 +440,11 @@ fn quota_soft_exhausted(
     // Claude window validity and global/VM/tier quota policy are resolved by
     // control-plane telemetry. A second fixed 95% gate would override disabled
     // or higher configured limits; schedulable carries the resolved decision.
-    if node.node_type == NodeType::ClaudeVm {
+    // Gemini quota is per model group (a depleted Gemini window must not take
+    // third-party `ag-claude-*` traffic off the same account), so the node-wide
+    // `quota_util_5h_pct` is display/ranking only; the control plane applies the
+    // model-aware group gate before dispatch.
+    if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
         return false;
     }
     let (lim5, lim7) = effective_quota_thresholds_pct(node, policy);
@@ -463,4 +469,147 @@ fn temp_park_detail_snapshot(node: &BackendNodeConfig, now_ms: u64) -> Option<St
         node.temp_unschedulable_reason.as_deref(),
         now_ms,
     )
+}
+
+pub(crate) enum LiveMemberState<'a> {
+    Eligible(AdmittedCandidate<'a>),
+    Excluded {
+        node_key: NodeKey,
+        node_id: CompactString,
+        tier: u16,
+        metrics: NodeMetricsSnapshot,
+        reason: &'static str,
+    },
+}
+
+/// Read-only, single-lock evaluation of a pool member's live admission status
+/// for `/internal/v1/live` without requiring a concrete request.
+pub(crate) fn evaluate_pool_member_live<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &PoolConfig,
+    member: &scheduler_proto::PoolMemberConfig,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    now_ms: u64,
+) -> LiveMemberState<'a> {
+    let base_tier = member.weight_tier_override.unwrap_or(5).clamp(1, 10);
+    let Some(node) = snap.get_node(&member.node_key) else {
+        return LiveMemberState::Excluded {
+            node_key: member.node_key.clone(),
+            node_id: member.node_id.clone(),
+            tier: base_tier,
+            metrics: NodeMetricsSnapshot::default(),
+            reason: if !member.enabled {
+                "disabled"
+            } else {
+                "node_missing"
+            },
+        };
+    };
+
+    let effective_weight_tier = member
+        .weight_tier_override
+        .unwrap_or_else(|| node.effective_base_weight_tier())
+        .clamp(1, 10);
+    let sub_weight = member
+        .sub_weight_override
+        .unwrap_or(node.sub_weight)
+        .clamp(1, 1000);
+
+    let (metrics, exclude_reason) = if let Some(rt) = nodes.get(&node.node_key) {
+        let st = rt.inner.lock();
+        let m = st.snapshot_metrics(&node.capacity);
+        let park_until = if st.temp_park_live_authoritative {
+            st.temp_unschedulable_until_ms
+        } else {
+            st.temp_unschedulable_until_ms
+                .or(node.temp_unschedulable_until_ms)
+        };
+        let park_reason = if st.temp_park_live_authoritative {
+            st.temp_unschedulable_reason.as_deref()
+        } else {
+            st.temp_unschedulable_reason
+                .as_deref()
+                .or(node.temp_unschedulable_reason.as_deref())
+        };
+        let reason = if !member.enabled || !node.enabled {
+            Some("disabled")
+        } else if st.permanent_unschedulable {
+            Some("permanent_ban")
+        } else if !st.schedulable
+            || temp_park_detail_live(park_until, park_reason, now_ms).is_some()
+        {
+            Some("unschedulable")
+        } else if !st.active_hours_ok {
+            Some("inactive_hours")
+        } else if quota_soft_exhausted(node, &st, &snap.raw.codex_quota)
+            || (node.node_type != NodeType::ClaudeVm && st.max_quota_pct() >= 95.0)
+            || st.new_sessions_blocked
+        {
+            Some("quota_exhausted")
+        } else if st.host_memory_pressure {
+            Some("memory_pressure")
+        } else if !st.proxy_ready {
+            Some("proxy_not_ready")
+        } else if !st.crag_license_ok {
+            Some("license_invalid")
+        } else if !pool.required_runtime_capabilities.is_empty()
+            && pool.required_runtime_capabilities.iter().any(|cap| {
+                !st.runtime_capabilities
+                    .get(cap.as_str())
+                    .copied()
+                    .unwrap_or(false)
+            })
+        {
+            Some("missing_capability")
+        } else if st.node_cooldown_until_ms > now_ms {
+            Some("cooldown")
+        } else {
+            None
+        };
+        (m, reason)
+    } else {
+        let m = NodeMetricsSnapshot {
+            in_flight: 0,
+            max_concurrency: node.capacity.max_concurrency,
+            active_sessions: 0,
+            max_sessions: node.capacity.max_sessions,
+            quota_util_5h_pct: 0.0,
+            quota_util_7d_pct: 0.0,
+            sink_seq: 0,
+        };
+        let reason = if !member.enabled || !node.enabled {
+            Some("disabled")
+        } else if temp_park_detail_snapshot(node, now_ms).is_some() {
+            Some("unschedulable")
+        } else if !pool.required_runtime_capabilities.is_empty() {
+            Some("missing_capability")
+        } else {
+            None
+        };
+        (m, reason)
+    };
+
+    if let Some(reason) = exclude_reason {
+        LiveMemberState::Excluded {
+            node_key: node.node_key.clone(),
+            node_id: node.node_id.clone(),
+            tier: effective_weight_tier,
+            metrics,
+            reason,
+        }
+    } else {
+        LiveMemberState::Eligible(AdmittedCandidate {
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            provider: node.provider,
+            effective_weight_tier,
+            sub_weight,
+            member_role: member.member_role,
+            member_order: member.member_order,
+            is_probe_one: false,
+            node_cfg: node,
+            metrics,
+        })
+    }
 }

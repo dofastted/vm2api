@@ -61,6 +61,12 @@ export function VmActionMenu({
   const [packOpen, setPackOpen] = useState(false)
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
+  const restrictedHint =
+    restricted ||
+    vm.restriction_text?.trim() ||
+    (vm.restriction_reason === 'kernel_faulted'
+      ? '内核故障：自动恢复预算已耗尽'
+      : '当前没有冷却或熔断')
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
   if (vm.gemini) {
@@ -152,7 +158,7 @@ export function VmActionMenu({
           <DropdownMenuSeparator />
           <DropdownMenuItem
             disabled={!restricted || actions.recoveringId === vm.id}
-            title={restricted ?? '当前没有冷却或熔断'}
+            title={restrictedHint}
             onSelect={() => actions.recover(vm)}
           >
             <RotateCcw />
@@ -284,7 +290,7 @@ export function VmActionMenu({
           <DropdownMenuSeparator />
           <DropdownMenuItem
             disabled={!restricted || actions.recoveringId === vm.id}
-            title={restricted ?? '当前没有冷却或熔断'}
+            title={restrictedHint}
             onSelect={() => actions.recover(vm)}
           >
             <RotateCcw />

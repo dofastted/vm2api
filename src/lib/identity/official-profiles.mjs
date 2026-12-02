@@ -5,8 +5,8 @@
  * Named official presets use 2.1.303. Empty and legacy presets retain 2.1.296.
  */
 import { createRequire } from 'node:module'
-import { OFFICIAL_SLOT_CWD, officialProjectSlug, sanitizeInboundCwd } from './official-cc-system-2.1.241.mjs'
-import { OFFICIAL_303_PRESET, normalizePersonaPreset } from './persona-template.mjs'
+import { officialProjectSlug, sanitizeInboundCwd } from './official-cc-system-2.1.241.mjs'
+import { OFFICIAL_303_PRESET } from './persona-template.mjs'
 
 const require = createRequire(import.meta.url)
 const FIXTURE_303 = require('./official-cc-system-2.1.303.json')
@@ -169,18 +169,24 @@ const INTERACTIVE_GUIDANCE_BULLET =
   ' - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt \u2014 the `!` prefix runs the command in this session so its output lands directly in the conversation.\n'
 
 /** `cli` keeps the interactive `!` bullet. `sdk-cli` is the --print capture and drops it. */
-export function renderOfficial303Guidance({ cwd = '', entrypoint = 'cli' } = {}) {
+export function renderOfficial303Guidance({ cwd = '', memoryDir = '', entrypoint = 'cli' } = {}) {
   const home = sanitizeInboundCwd(cwd)
   const slug = officialProjectSlug(home)
   let text = OFFICIAL_303_GUIDANCE
-  if (home && slug) text = text.replace('{{memory_dir}}', `${home}/.claude/projects/${slug}/memory/`)
+  const resolvedMemoryDir =
+    typeof memoryDir === 'string' && memoryDir.trim()
+      ? memoryDir.trim()
+      : home && slug
+        ? `${home}/.claude/projects/${slug}/memory/`
+        : ''
+  if (resolvedMemoryDir) text = text.replace('{{memory_dir}}', resolvedMemoryDir)
   else text = text.replace(/\n# Memory\n[\s\S]*?(?=\n# Environment\n)/, '')
   if (entrypoint !== 'cli') text = text.replace(INTERACTIVE_GUIDANCE_BULLET, '')
   return text
 }
 
-export function renderOfficial303MainPrompt({ cwd = '', entrypoint = 'cli' } = {}) {
-  return `${OFFICIAL_303_HARNESS}${renderOfficial303Guidance({ cwd, entrypoint })}`
+export function renderOfficial303MainPrompt({ cwd = '', memoryDir = '', entrypoint = 'cli' } = {}) {
+  return `${OFFICIAL_303_HARNESS}${renderOfficial303Guidance({ cwd, memoryDir, entrypoint })}`
 }
 
 /**

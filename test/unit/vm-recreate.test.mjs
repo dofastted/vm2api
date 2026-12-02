@@ -429,3 +429,109 @@ test('bare ARM64 host with amd64 CRAG preflights unstaged slots and recreates sl
     code: 'crag_v2_arch_mismatch',
   })
 })
+
+test('keep mode recreate preserves physical guest_machine_id and vms/<id>/machine-id when machine_profile is present', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-recreate-keep-mid-'))
+  try {
+    const vmId = 'vm-keep-kvm-mid'
+    const slotDir = path.join(root, 'vms', vmId)
+    fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+    const template = path.join(root, 'share', 'wrap-cli')
+    fs.mkdirSync(template, { recursive: true })
+    for (const name of ['kin-kernel.bin', 'cli-node']) fs.writeFileSync(path.join(template, name), name)
+    seedEncryptedPackage(root)
+    const physicalMid = '11223344556677889900aabbccddeeff'
+    fs.writeFileSync(path.join(slotDir, 'machine-id'), `${physicalMid}\n`)
+
+    const profile = deriveSlotMachineProfile({
+      accountUuid: 'acct-keep-mid-1',
+      email: 'keep-mid@example.com',
+      osFamily: 'darwin',
+    })
+    assert.notEqual(profile.guest_machine_id, physicalMid)
+
+    const prev = {
+      id: vmId,
+      name: 'keep-kvm',
+      kernel: 'ubuntu-24.04',
+      runtime: { type: 'kvm' },
+      claude: { account_uuid: 'acct-keep-mid-1', has_access: true },
+      machine_profile: profile,
+      fingerprint: {
+        hostname: 'physical-kvm-host',
+        device_id: profile.device_id,
+        guest_machine_id: physicalMid,
+      },
+    }
+    const { vm } = recreateVmFiles(root, prev, { mode: 'keep' })
+    assert.equal(vm.fingerprint.guest_machine_id, physicalMid)
+    assert.equal(fs.readFileSync(path.join(slotDir, 'machine-id'), 'utf8').trim(), physicalMid)
+    assert.equal(vm.machine_profile.device_id, profile.device_id)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('traits mode recreate rotates machine_profile, persists profile_generation/slot_epoch, and re-derives distinct identity on same account rebind (M4/M8)', async () => {
+  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-recreate-traits-mp-'))
+  try {
+    const vmId = 'vm-traits-rotate'
+    const slotDir = path.join(root, 'vms', vmId)
+    fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+    const template = path.join(root, 'share', 'wrap-cli')
+    fs.mkdirSync(template, { recursive: true })
+    for (const name of ['kin-kernel.bin', 'cli-node']) fs.writeFileSync(path.join(template, name), name)
+    seedEncryptedPackage(root)
+
+    const initialProfile = deriveSlotMachineProfile({
+      accountUuid: 'acct-traits-same-1',
+      email: 'same@example.com',
+      osFamily: 'darwin',
+      pepper: 'test-pepper-traits',
+    })
+    const prev = {
+      id: vmId,
+      name: 'traits-slot',
+      kernel: 'ubuntu-24.04',
+      runtime: { type: 'docker' },
+      claude: { account_uuid: 'acct-traits-same-1', email: 'same@example.com', has_access: true },
+      machine_profile: initialProfile,
+      fingerprint: {
+        hostname: initialProfile.hostname,
+        device_id: initialProfile.device_id,
+      },
+    }
+
+    const { vm } = recreateVmFiles(root, prev, { mode: 'traits' })
+    assert.equal(vm.machine_profile_opt_in, true)
+    assert.equal(vm.profile_generation, 1)
+    assert.equal(vm.slot_epoch, 1)
+    assert.ok(vm.profile_reseed_nonce)
+    assert.ok(vm.machine_profile, 'traits recreate on 3-OS slot should rotate machine_profile')
+    assert.notEqual(
+      vm.machine_profile.device_id,
+      initialProfile.device_id,
+      'traits rebuild must rotate machine_profile device_id',
+    )
+
+    // Re-importing the exact same account into the rebuilt slot must still derive a distinct profile
+    const rebound = ensureVmSlotMachineProfile(
+      vm,
+      { accountUuid: 'acct-traits-same-1', email: 'same@example.com' },
+      { pepper: 'test-pepper-traits' },
+    )
+    assert.equal(rebound.changed, true)
+    assert.notEqual(
+      rebound.profile.device_id,
+      initialProfile.device_id,
+      're-binding same account after traits rebuild must produce a distinct device_id',
+    )
+    assert.notEqual(rebound.profile.tool_id_seed, initialProfile.tool_id_seed)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

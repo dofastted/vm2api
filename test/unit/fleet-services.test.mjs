@@ -505,6 +505,23 @@ test('reconcileFleet verifies requested tags against the cache before skipping o
     assert.equal(current.items[0].reason, 'up_to_date')
     assert.deepEqual(installs, [])
   }
+
+  const seenPullOpts = []
+  const pullOps = {
+    ...ops,
+    pullKernelRelease: async (_root, pullOpts) => {
+      seenPullOpts.push(pullOpts)
+      return { ok: true, release: {} }
+    },
+  }
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, latest: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], cragTag: oldRelease, pullCrag: true, latest: true, ops: pullOps })
+  assert.deepEqual(seenPullOpts, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+    { kernel: 'crag', tag: oldRelease, latest: false },
+  ])
 })
 
 function runScript(scriptPath, args = [], env = {}) {
@@ -930,7 +947,7 @@ test('maintainFleet reconciles DB inventory drift and clears stale circuits and 
   assert.deepEqual(resetApiCalls, ['vm-10'])
   assert.ok(new VmsRepo(db).get('vm-10'))
   const rtAfter = rtRepo.get('acc-10')
-  assert.equal(rtAfter.model_states.__circuit.state, 'closed')
+  assert.equal(rtAfter.model_states.__circuit, undefined)
   assert.equal(rtAfter.cooldown_until, null)
   assert.equal(rtAfter.cooldown_reason, null)
 })

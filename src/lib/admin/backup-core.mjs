@@ -31,7 +31,13 @@ export function buildPgToolInvocation(dsn) {
       env.PGPASSWORD = decodeURIComponent(u.password)
       u.password = ''
     }
-    return { uri: u.toString(), env }
+    // libpq parses query parameters per RFC 3986 (%20 for spaces, literal '+'),
+    // whereas URLSearchParams serializes spaces as '+' (breaking e.g. options=-c search_path=...).
+    const rawSearch = u.searchParams.toString()
+    u.search = ''
+    const base = u.toString()
+    const uri = rawSearch ? `${base}?${rawSearch.replace(/\+/g, '%20')}` : base
+    return { uri, env }
   } catch {
     return { uri: dsn, env }
   }
@@ -194,10 +200,6 @@ export function resolvePgTool(
   }
 
   return null
-}
-
-export function pgDumpAvailable(opts = {}) {
-  return resolvePgTool('pg_dump', opts) !== null
 }
 
 export function pgRestoreAvailable(opts = {}) {

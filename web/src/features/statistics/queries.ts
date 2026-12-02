@@ -6,24 +6,19 @@ import type {
   StatsDimension,
   StatsRange,
 } from '@/types/panel-statistics'
-import type {
-  ActiveSessionsData,
-  UsageLogsOverview,
-} from '@/types/panel-usage-logs'
+import type { ActiveSessionsData } from '@/types/panel-usage-logs'
 import { api } from '@/lib/api'
+import {
+  activeSessionsQueryOptions as logsActiveSessionsQueryOptions,
+  usageLogsOverviewQueryOptions,
+} from '@/features/logs/queries'
 
 const STATS_KEY = ['panel', 'statistics'] as const
 
 export function usageOverviewQueryOptions(tz: string) {
   return queryOptions({
-    queryKey: ['panel', 'usage-logs-overview', tz] as const,
-    queryFn: () =>
-      api<UsageLogsOverview>(
-        `/api/panel/usage-logs/overview?tz=${encodeURIComponent(tz)}`
-      ),
-    refetchInterval: 15_000,
+    ...usageLogsOverviewQueryOptions(tz, 15_000),
     staleTime: 10_000,
-    refetchOnWindowFocus: false,
   })
 }
 
@@ -40,7 +35,8 @@ export function statisticsQueryOptions(
     },
     staleTime: 30_000,
     placeholderData: keepPreviousData,
-    refetchInterval: 5000,
+    refetchInterval: range === 'today' ? 15_000 : false,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
 }
@@ -70,14 +66,12 @@ export function leaderboardQueryOptions(
   })
 }
 
-export function activeSessionsQueryOptions(minutes = 5, limit = 12) {
+export function activeSessionsQueryOptions(_minutes = 5, limit = 12) {
   return queryOptions({
-    queryKey: ['panel', 'usage-logs-active-sessions', minutes, limit] as const,
-    queryFn: () =>
-      api<ActiveSessionsData>(
-        `/api/panel/usage-logs/active-sessions?minutes=${minutes}&limit=${limit}`
-      ),
-    refetchInterval: 5000,
-    refetchOnWindowFocus: false,
+    ...logsActiveSessionsQueryOptions(true, 5000),
+    select: (data: ActiveSessionsData): ActiveSessionsData =>
+      data.sessions.length > limit
+        ? { ...data, sessions: data.sessions.slice(0, limit) }
+        : data,
   })
 }

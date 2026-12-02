@@ -257,6 +257,12 @@ export class RateLimitService {
 
   async _applyWindowBatchToPg(pgPool, batch) {
     if (!batch.length) return 0
+    // Sort deterministically by accountId to prevent cross-instance 40P01 deadlocks.
+    const sorted = [...batch].sort((a, b) => {
+      const ka = String(a.accountId)
+      const kb = String(b.accountId)
+      return ka < kb ? -1 : ka > kb ? 1 : 0
+    })
     const nowIso = new Date().toISOString()
     const ids = []
     const vmIds = []
@@ -277,7 +283,7 @@ export class RateLimitService {
     const rtVmIds = []
     const rtUpdated = []
 
-    for (const w of batch) {
+    for (const w of sorted) {
       const id = String(w.accountId)
       const vmId = w.vmId ? String(w.vmId) : null
       const upd = w.updatedAt || nowIso

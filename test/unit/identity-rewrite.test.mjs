@@ -17,7 +17,17 @@ import {
   uuidFromSeed,
   UNOFFICIAL_SESSION_SEED,
   parseUserId,
+  derivePurifiedParentSessionId,
 } from '../../src/lib/identity/identity-rewrite.mjs'
+import {
+  createToolIdOwnerTracker,
+  decodeToolIdFromAccount,
+  deriveAccountToolIdKey,
+  encodeToolIdForAccount,
+  purifySessionPayloadForSlot,
+  restoreToolIdsInMessage,
+  restoreToolIdsInSSELine,
+} from '../../src/lib/identity/session-switch-purify.mjs'
 import { stampBillingPromptId } from '../../src/lib/identity/crs-persona.mjs'
 
 const SLOT = {
@@ -455,4 +465,189 @@ test('resolveSeatIdentity: cache_control ephemeral content outranks the client f
 test('resolveSeatIdentity: a short one-shot probe takes no seat', () => {
   const probe = { max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }
   assert.deepEqual(resolveSeatIdentity({ inbound: probe, clientIp: '10.0.0.7' }), { key: null, source: 'probe' })
+})
+
+test('resolveOutboundSessionId purifies session on same-VM account swap and passthrough slot switch', () => {
+  const bound = '11111111-1111-4111-8111-111111111111'
+  // Same VM + same account reuses boundSessionId
+  assert.equal(
+    resolveOutboundSessionId('caller-sid', {
+      boundSessionId: bound,
+      boundVmId: 'vm-01',
+      vmId: 'vm-01',
+      boundAccountId: 'acct-a',
+      accountId: 'acct-a',
+      epoch: 100,
+    }),
+    bound,
+  )
+  // Same VM + DIFFERENT account must never reuse boundSessionId
+  const swappedAcct = resolveOutboundSessionId('caller-sid', {
+    boundSessionId: bound,
+    boundVmId: 'vm-01',
+    vmId: 'vm-01',
+    boundAccountId: 'acct-a',
+    accountId: 'acct-b',
+    epoch: 100,
+  })
+  assert.notEqual(swappedAcct, bound)
+  assert.notEqual(swappedAcct, 'caller-sid')
+
+  // Passthrough mode still forces a fresh purified session when slotSwitched is true
+  const passSwitched = resolveOutboundSessionId('caller-sid', {
+    officialClient: true,
+    mode: 'passthrough',
+    slotSwitched: true,
+    accountId: 'acct-b',
+    vmId: 'vm-02',
+    epoch: 'slot:acct-b:vm-02:1:200',
+  })
+  assert.notEqual(passSwitched, 'caller-sid')
+  assert.notEqual(passSwitched, bound)
+  assert.match(passSwitched, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+
+  // Purified parent session ID is deterministic within target slot and distinct across slots/accounts
+  const parentB = derivePurifiedParentSessionId('parent-orig', {
+    accountId: 'acct-b',
+    vmId: 'vm-02',
+    outboundSessionId: passSwitched,
+  })
+  const parentC = derivePurifiedParentSessionId('parent-orig', {
+    accountId: 'acct-c',
+    vmId: 'vm-03',
+    outboundSessionId: passSwitched,
+  })
+  assert.notEqual(parentB, 'parent-orig')
+  assert.notEqual(parentB, parentC)
+})
+
+test('tool-id-mapping Feistel bijection preserves format across even/odd/punctuated IDs and isolates accounts', () => {
+  const keyA = deriveAccountToolIdKey('00000000-0000-4000-8000-0000000000aa', 'test-pepper-1')
+  const keyB = deriveAccountToolIdKey('00000000-0000-4000-8000-0000000000bb', 'test-pepper-1')
+  const samples = [
+    'toolu_01XBPoBaQ41jJfipVBMFEt62', // standard 22-base62 (even)
+    'toolu_01CaptureAutoModeTest', // 19-base62 (odd)
+    'toolu_bdrk_Abc123-Def456_7890XyZ', // punctuated separators preserved
+    'srvtoolu_019876543210abcdefghij',
+    'mcptoolu_01ZzYyXxWwVvUuTtSsRrQq',
+    'call_AbCdEfGhIjKlMnOpQrStUvWx',
+  ]
+  for (const orig of samples) {
+    const encA = encodeToolIdForAccount(orig, keyA)
+    const encB = encodeToolIdForAccount(orig, keyB)
+    assert.notEqual(encA, orig)
+    assert.notEqual(encB, orig)
+    assert.notEqual(encA, encB)
+    assert.equal(encA.length, orig.length)
+    assert.equal(decodeToolIdFromAccount(encA, keyA), orig)
+    assert.equal(encodeToolIdForAccount(decodeToolIdFromAccount(orig, keyB), keyB), orig)
+  }
+  // Short synthetic IDs (<8 base62 digits after prefix) pass through untouched
+  assert.equal(encodeToolIdForAccount('toolu_01REPRO', keyA), 'toolu_01REPRO')
+  assert.equal(decodeToolIdFromAccount('toolu_01REPRO', keyA), 'toolu_01REPRO')
+})
+
+test('purifySessionPayloadForSlot and SSE/JSON restorers scrub previous-slot artifacts and roundtrip safeguards', () => {
+  const keyB = deriveAccountToolIdKey('acct-uuid-b', 'pepper-secret')
+  const origId = 'toolu_01XBPoBaQ41jJfipVBMFEt62'
+  const mappedB = encodeToolIdForAccount(origId, keyB)
+  const inbound = {
+    model: 'claude-sonnet-5-5',
+    thread: { type: 'continue', id: 'thr_slot1_stale' },
+    diagnostics: { previous_message_id: 'msg_slot1_prev' },
+    safeguards: [
+      {
+        type: 'dangerous_tool_use',
+        classifier_context: {
+          prior_turn_context: [{ tool_use_ids: [origId] }],
+        },
+      },
+    ],
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is old-slot@example.com.\n# gitStatus\nCurrent branch: main\n</system-reminder>",
+          },
+          { type: 'text', text: 'Inspect /run/kin/bridge/shm-workers/shm-w12-deadbeef/home/file.txt' },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: origId,
+            name: 'Read',
+            input: { file_path: '/tmp/a.txt' },
+            extension: { crag_continuation: 'slot1-token' },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: origId, content: 'ok' },
+          { type: 'text', text: `[tool call Read ${origId}] -> [tool result ${origId}]` },
+        ],
+      },
+    ],
+  }
+
+  const purified = purifySessionPayloadForSlot(inbound, {
+    toolKey: keyB,
+    purifyTools: true,
+    slotSwitched: true,
+    targetAccountId: 'acct-b',
+    targetEmail: '',
+  })
+
+  assert.equal('thread' in purified, false)
+  assert.equal('diagnostics' in purified, false)
+  assert.equal(purified.messages[0].content[0].text.includes('old-slot@example.com'), false)
+  assert.equal(purified.messages[0].content[0].text.includes('# userEmail'), false)
+  assert.equal(purified.messages[0].content[0].text.includes('# gitStatus'), true)
+  assert.equal(purified.messages[0].content[1].text.includes('shm-w12-deadbeef'), false)
+  assert.equal(purified.messages[1].content[0].id, mappedB)
+  assert.equal('extension' in purified.messages[1].content[0], false)
+  assert.equal(purified.messages[2].content[0].tool_use_id, mappedB)
+  assert.equal(purified.messages[2].content[1].text, `[tool call Read ${mappedB}] -> [tool result ${mappedB}]`)
+  assert.equal(purified.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids[0], mappedB)
+
+  // Outbound new tool call minted by Account B decodes to public ID and re-encodes back to exact Account B ID on next turn
+  const mintedByB = 'toolu_01MintedByAccountB998877'
+  const sseStart = `data: ${JSON.stringify({
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'tool_use', id: mintedByB, name: 'Bash', input: {} },
+  })}\n`
+  const restoredSse = restoreToolIdsInSSELine(sseStart, keyB)
+  const publicId = JSON.parse(restoredSse.slice(5)).content_block.id
+  assert.notEqual(publicId, mintedByB)
+  assert.equal(encodeToolIdForAccount(publicId, keyB), mintedByB)
+
+  const sseDelta = `data: ${JSON.stringify({
+    type: 'message_delta',
+    delta: {
+      stop_reason: 'tool_use',
+      safeguard_results: [
+        { type: 'dangerous_tool_use', status: { type: 'available', tool_uses: { [mintedByB]: { ok: 1 } } } },
+      ],
+    },
+  })}`
+  const restoredDelta = JSON.parse(restoreToolIdsInSSELine(sseDelta, keyB).slice(5))
+  assert.deepEqual(restoredDelta.delta.safeguard_results[0].status.tool_uses, { [publicId]: { ok: 1 } })
+
+  const restoredMsg = restoreToolIdsInMessage(
+    { role: 'assistant', content: [{ type: 'tool_use', id: mintedByB, name: 'Bash', input: {} }] },
+    keyB,
+  )
+  assert.equal(restoredMsg.content[0].id, publicId)
+
+  const tracker = createToolIdOwnerTracker()
+  tracker.recordId(origId, 'acct-a')
+  assert.equal(tracker.hasForeignToolIds(inbound, 'acct-a'), false)
+  assert.equal(tracker.hasForeignToolIds(inbound, 'acct-b'), true)
 })

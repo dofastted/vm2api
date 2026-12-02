@@ -156,3 +156,17 @@ test('thrown upstream errors are negatively cached and counted once', async () =
   assert.equal(stats.upstream_fetches, 1)
   assert.equal(stats.upstream_failures, 1)
 })
+
+test('createUsageCache bounds store size by sweeping stale entries then oldest', async () => {
+  const t = clock()
+  const cache = createUsageCache({ now: t.now, jitter: false, maxEntries: 2 })
+  await cache.load('acc-1', async () => ({ ok: true }))
+  t.advance(1000)
+  await cache.load('acc-2', async () => ({ ok: true }))
+  t.advance(1000)
+  await cache.load('acc-3', async () => ({ ok: true }))
+  assert.equal(cache.size(), 2)
+  assert.equal(cache.peek('acc-1'), null)
+  assert.equal(cache.peek('acc-2')?.hit, 'ok')
+  assert.equal(cache.peek('acc-3')?.hit, 'ok')
+})

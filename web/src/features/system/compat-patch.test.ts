@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { compatibilityPatch, systemPromptSaveToast } from './compat-patch'
+import { cragGeminiPersonaFromCompat } from './google-prompt'
 
 describe('system prompt save body', () => {
   it('sends only compatibility, never other routing sections', () => {
@@ -90,5 +91,31 @@ describe('system prompt save body', () => {
     expect(systemPage).not.toContain('wrap/crag')
     expect(vmEditor).not.toContain('CRAG v2 print')
     expect(vmEditor).not.toContain('resolved_crag_print_persona')
+  })
+
+  it('normalizes Google zero aliases consistently and formats zero_inject save toast', () => {
+    for (const alias of [
+      'zero',
+      'zero_inject',
+      'ZERO_INJECT',
+      '0',
+      '0-inject',
+      '0inject',
+      'replace',
+    ]) {
+      expect(
+        cragGeminiPersonaFromCompat({ craggemini_persona_preset: alias })
+      ).toBe('zero')
+    }
+    for (const officialVal of ['official_full', '', undefined]) {
+      expect(
+        cragGeminiPersonaFromCompat({ craggemini_persona_preset: officialVal })
+      ).toBe('official_full')
+    }
+    expect(
+      systemPromptSaveToast('google', {
+        craggemini_persona_preset: 'zero_inject',
+      })
+    ).toBe('已保存 · Google · 0注入')
   })
 })

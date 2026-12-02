@@ -87,6 +87,8 @@ fn base_req(
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
     }
 }
 
@@ -2970,6 +2972,72 @@ async fn quota_guard_band_keeps_pinned_conversations_and_refuses_new_ones() {
 }
 
 #[tokio::test]
+async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_continuing_node_keys() {
+    let eng = two_node_engine();
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                new_sessions_blocked: Some(true),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm2"),
+                new_sessions_blocked: Some(true),
+                ..Default::default()
+            },
+        ],
+    });
+
+    // Ephemeral probes without a pinned or continuing session MUST still be excluded
+    // by `new_sessions_blocked` (zero behavior change when daily_session_gate is off).
+    let mut probe = base_req(
+        "r_probe_blocked",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_probe_new",
+        None,
+    );
+    probe.is_ephemeral_probe = true;
+    let err = eng.acquire(probe).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    match err {
+        ScheduleError::PoolExhausted { explain } => {
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "claude_vm:vm1"
+                        && e.reason == ExcludeReason::NewSessionBlocked)
+            );
+            assert!(
+                explain
+                    .excluded
+                    .iter()
+                    .any(|e| e.node == "claude_vm:vm2"
+                        && e.reason == ExcludeReason::NewSessionBlocked)
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Verified cross-day committed session passed via `continuing_node_keys` is admitted.
+    let mut resume = base_req(
+        "r_resume_xday",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_old_committed",
+        None,
+    );
+    resume.continuing_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    let ok = eng.acquire(resume).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng, &ok.lease_id);
+}
+
+#[tokio::test]
 async fn host_memory_pressure_keeps_pinned_conversations_and_refuses_new_ones() {
     continuing_only_case(
         NodeTelemetryUpdate {
@@ -2980,4 +3048,562 @@ async fn host_memory_pressure_keeps_pinned_conversations_and_refuses_new_ones() 
         ExcludeReason::MemoryPressure,
     )
     .await;
+}
+
+#[tokio::test]
+async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_readonly_swrr() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                queue_wait_ms: 400,
+                queue_max: 10,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    2,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    2,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
+    let s1 = eng.live_snapshot();
+    let s2 = eng.live_snapshot();
+    let r1: Vec<_> = s1.pools[0]
+        .ranked_nodes
+        .iter()
+        .map(|n| (n.node_key.clone(), n.rank))
+        .collect();
+    let r2: Vec<_> = s2.pools[0]
+        .ranked_nodes
+        .iter()
+        .map(|n| (n.node_key.clone(), n.rank))
+        .collect();
+    assert_eq!(r1, r2);
+    assert_eq!(r1[0].1, Some(1));
+    assert_eq!(r1[1].1, Some(2));
+
+    // Occupy vm1 with sess-1, then cool down vm2 via an error release.
+    let l1 = eng
+        .acquire(base_req(
+            "req-1",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "sess-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l1.selected_node.node_key, "claude_vm:vm1");
+
+    let l2 = eng
+        .acquire(base_req(
+            "req-2",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "sess-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l2.selected_node.node_key, "claude_vm:vm2");
+    eng.release(ReleaseRequest {
+        lease_id: l2.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(502),
+        error_class: Some(ErrorClass::Server5xx),
+        error_signature: None,
+        error_message: Some("upstream_502".to_owned()),
+        retry_after_sec: Some(15),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
+    let eng_wait = Arc::clone(&eng);
+    let waiter = tokio::spawn(async move {
+        eng_wait
+            .acquire(base_req(
+                "req-wait",
+                "pool_1",
+                "claude-opus-4-6",
+                ModelFamily::Claude,
+                "sess-3",
+                None,
+            ))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let live = eng.live_snapshot();
+    assert!(live.ok);
+    assert_eq!(live.global_queue_depth, 1);
+    let pool = live.pools.iter().find(|p| p.pool_id == "pool_1").unwrap();
+    assert_eq!(pool.queue_depth, 1);
+
+    let vm1 = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(vm1.in_flight, 1);
+    assert_eq!(vm1.active_sessions, 1);
+    assert_eq!(vm1.sessions.len(), 1);
+    assert_eq!(vm1.sessions[0].session_id, "sess-1");
+    assert_eq!(vm1.sessions[0].inflight, 1);
+    assert!(vm1.sessions[0].is_primary);
+
+    let vm2 = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm2")
+        .unwrap();
+    assert!(vm2.cooldown_left_ms > 0);
+    assert_eq!(vm2.consecutive_failures, 1);
+
+    let vm1_rank = pool
+        .ranked_nodes
+        .iter()
+        .find(|r| r.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(vm1_rank.rank, None);
+    assert_eq!(vm1_rank.exclude_reason.as_deref(), Some("full"));
+
+    let vm2_rank = pool
+        .ranked_nodes
+        .iter()
+        .find(|r| r.node_key == "claude_vm:vm2")
+        .unwrap();
+    assert_eq!(vm2_rank.rank, None);
+    assert_eq!(vm2_rank.exclude_reason.as_deref(), Some("cooldown"));
+
+    // Release l1 so waiter wakes up and finishes cleanly.
+    release_ok(&eng, &l1.lease_id);
+    let l3 = waiter.await.unwrap().unwrap();
+    release_ok(&eng, &l3.lease_id);
+}
+
+#[tokio::test]
+async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    1,
+                    1,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    8,
+                    2,
+                    2,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    // Session "s-home" commits on vm1.
+    let r1 = eng
+        .acquire(base_req(
+            "r1",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+    release_ok(&eng, &r1.lease_id);
+
+    // Occupy vm1 with another session so "s-home" must spill to vm2.
+    let mut hold_req = base_req(
+        "r-hold",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder = eng.acquire(hold_req).await.unwrap();
+    assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
+
+    // 1. session_affinity_first = false -> commit on spillover node vm2 keeps pin on vm1.
+    let mut spill_req = base_req(
+        "r2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-home",
+        None,
+    );
+    spill_req.session_affinity_first = false;
+    let r2 = eng.acquire(spill_req).await.unwrap();
+    assert_eq!(r2.selected_node.node_key, "claude_vm:vm2");
+    assert!(r2.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: r2.lease_id.clone(),
+    });
+    release_ok(&eng, &r2.lease_id);
+    release_ok(&eng, &holder.lease_id);
+
+    // Next turn of "s-home" returns to vm1!
+    let r3 = eng
+        .acquire(base_req(
+            "r3",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &r3.lease_id);
+
+    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2.
+    let mut hold_req2 = base_req(
+        "r-hold2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other2",
+        None,
+    );
+    hold_req2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder2 = eng.acquire(hold_req2).await.unwrap();
+    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+
+    let r4 = eng
+        .acquire(base_req(
+            "r4",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r4.selected_node.node_key, "claude_vm:vm2");
+    eng.commit(CommitRequest {
+        lease_id: r4.lease_id.clone(),
+    });
+    release_ok(&eng, &r4.lease_id);
+    release_ok(&eng, &holder2.lease_id);
+
+    let r5 = eng
+        .acquire(base_req(
+            "r5",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r5.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng, &r5.lease_id);
+}
+
+#[tokio::test]
+async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_prompt_fallback_to_official()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            global_prompt_policy: GlobalPromptPolicy {
+                mode: SystemPromptMode::Custom,
+                preset: CompactString::const_new("custom"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_inherit"),
+                    provider_scope: ProviderScope::Mixed,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    queue_wait_ms: 0,
+                    members: vec![
+                        member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1),
+                        member_cfg("codex_vm:o1", NodeType::CodexVm, "o1", 2),
+                        member_cfg("gemini_env:g1", NodeType::GeminiEnv, "g1", 3),
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_anth"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_official")),
+                    allow_cross_prompt_fallback: false,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_official"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::Official,
+                    members: vec![member_cfg("claude_vm:v2", NodeType::ClaudeVm, "v2", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_cross_allowed"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_official")),
+                    allow_cross_prompt_fallback: true,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_peer"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    fallback_pool_id: Some(CompactString::const_new("p_custom_target")),
+                    allow_cross_prompt_fallback: false,
+                    queue_wait_ms: 0,
+                    members: vec![member_cfg("claude_vm:v1", NodeType::ClaudeVm, "v1", 1)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_custom_target"),
+                    provider_scope: ProviderScope::Anthropic,
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    members: vec![member_cfg("claude_vm:v2", NodeType::ClaudeVm, "v2", 1)],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:v1",
+                    NodeType::ClaudeVm,
+                    "v1",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:v2",
+                    NodeType::ClaudeVm,
+                    "v2",
+                    Provider::Anthropic,
+                    5,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "codex_vm:o1",
+                    NodeType::CodexVm,
+                    "o1",
+                    Provider::Openai,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "gemini_env:g1",
+                    NodeType::GeminiEnv,
+                    "g1",
+                    Provider::Google,
+                    8,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+    });
+
+    let r_anth = eng
+        .acquire(base_req(
+            "r_custom_anth",
+            "p_custom_inherit",
+            "claude-sonnet-4-6",
+            ModelFamily::Claude,
+            "s_custom_1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_anth.prompt_policy.mode, SystemPromptMode::Custom);
+    assert_eq!(r_anth.prompt_policy.preset.as_deref(), Some("custom"));
+    assert_eq!(r_anth.prompt_policy.source, PromptPolicySource::Global);
+
+    let r_openai = eng
+        .acquire(base_req(
+            "r_custom_oai",
+            "p_custom_inherit",
+            "gpt-5",
+            ModelFamily::Openai,
+            "s_custom_2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_openai.prompt_policy.mode, SystemPromptMode::Passthrough);
+    assert_eq!(
+        r_openai.prompt_policy.source,
+        PromptPolicySource::ProviderExempt
+    );
+
+    let r_gem = eng
+        .acquire(base_req(
+            "r_custom_gem",
+            "p_custom_inherit",
+            "gemini-2.5-pro",
+            ModelFamily::Gemini,
+            "s_custom_3",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_gem.prompt_policy.mode, SystemPromptMode::Passthrough);
+    assert_eq!(
+        r_gem.prompt_policy.source,
+        PromptPolicySource::ProviderExempt
+    );
+
+    release_ok(&eng, &r_anth.lease_id);
+    release_ok(&eng, &r_openai.lease_id);
+    release_ok(&eng, &r_gem.lease_id);
+
+    // Put v1 unschedulable so p_custom_inherit tries fallback -> must NOT cross to Official.
+    eng.update_telemetry(TelemetryBatchRequest {
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:v1"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+
+    let mut req_blocked = base_req(
+        "r_custom_fb_block",
+        "p_custom_anth",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb1",
+        None,
+    );
+    req_blocked.api_key_scope.default_pool_id = Some(CompactString::const_new("p_custom_anth"));
+    req_blocked.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_anth"),
+        CompactString::const_new("p_official"),
+    ];
+    let fb_err = eng.acquire(req_blocked).await.unwrap_err();
+    assert_eq!(fb_err.code(), ErrorCode::PoolExhausted);
+
+    let mut req_cross_ok = base_req(
+        "r_custom_fb_allow",
+        "p_custom_cross_allowed",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb2",
+        None,
+    );
+    req_cross_ok.api_key_scope.default_pool_id =
+        Some(CompactString::const_new("p_custom_cross_allowed"));
+    req_cross_ok.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_cross_allowed"),
+        CompactString::const_new("p_official"),
+    ];
+    let fb_ok = eng.acquire(req_cross_ok).await.unwrap();
+    assert_eq!(fb_ok.resolved_pool_id, "p_official");
+    assert_eq!(fb_ok.prompt_policy.mode, SystemPromptMode::Official);
+    release_ok(&eng, &fb_ok.lease_id);
+
+    let mut req_peer_ok = base_req(
+        "r_custom_peer_ok",
+        "p_custom_peer",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_custom_fb3",
+        None,
+    );
+    req_peer_ok.api_key_scope.default_pool_id = Some(CompactString::const_new("p_custom_peer"));
+    req_peer_ok.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("p_custom_peer"),
+        CompactString::const_new("p_custom_target"),
+    ];
+    let peer_ok = eng.acquire(req_peer_ok).await.unwrap();
+    assert_eq!(peer_ok.resolved_pool_id, "p_custom_target");
+    assert_eq!(peer_ok.prompt_policy.mode, SystemPromptMode::Custom);
+    assert_eq!(peer_ok.prompt_policy.source, PromptPolicySource::Global);
+    release_ok(&eng, &peer_ok.lease_id);
 }

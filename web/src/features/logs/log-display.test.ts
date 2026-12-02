@@ -1,5 +1,6 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
   cacheCostSplit,
@@ -514,5 +515,19 @@ describe('in-flight log helpers and stable row key', () => {
     ])
     expect(deduped).toHaveLength(1)
     expect(deduped[0].id).toBe('log_final')
+  })
+
+  it('maps gateway_protocol error class to caution tone instead of bad fallback', () => {
+    expect(ERROR_CLASS_TONE.gateway_protocol).toBe('caution')
+    expect(
+      errorClassTone({
+        error_class: 'gateway_protocol',
+        error_label: '协议不兼容',
+      })
+    ).toMatchObject({
+      key: 'gateway_protocol',
+      cls: 'caution',
+      label: '协议不兼容',
+    })
   })
 })

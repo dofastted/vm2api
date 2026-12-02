@@ -9,11 +9,10 @@ import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { gatewayModelCatalog } from '../../src/lib/protocol/models.mjs'
-import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -130,7 +129,6 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
 }
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
@@ -450,4 +448,77 @@ test('generations supports gpt-image-2.6-flare and gpt-image-2.6-sunburst', asyn
     assert.equal(res.statusCode, 200)
     assert.equal(logBag.image_model, model)
   }
+})
+
+test('images parks explicit 401/403 revocation, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
+  writeGptVm('vm-1')
+  writeGptVm('vm-2')
+  writeGptVm('vm-3')
+  writeGptVm('vm-4')
+  const responses = [
+    upstream(403, { error: { code: 'token_revoked', message: 'Token has been revoked' } }),
+    upstream(401, { error: { code: 'invalid_grant', message: 'Token has been revoked' } }),
+    upstream(403, { error: { code: 'workspace_deactivated' } }),
+    upstream(200, { created: 1, data: [] }),
+  ]
+  const seen = []
+  const fetchImpl = async (_url, init) => {
+    const id = init.headers['chatgpt-account-id']
+    const idx = seen.length
+    seen.push(id)
+    return responses[idx] || upstream(200, { created: 1, data: [] })
+  }
+  const { res } = await images({ ops: { fetchImpl } })
+  assert.equal(res.statusCode, 200)
+  assert.equal(seen.length, 4)
+  assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')
+
+  // Reset to a single 503 slot to test client 503->429 rewrite vs master panelDiagnostics=true
+  for (const id of ['vm-1', 'vm-2', 'vm-3', 'vm-4']) {
+    fs.rmSync(path.join(root, 'vms', `${id}.json`), { force: true })
+    fs.rmSync(path.join(root, 'vms', id), { recursive: true, force: true })
+  }
+  writeGptVm('vm-503')
+  await syncProjectVms()
+  const hdrs = {}
+  const clientRes = {
+    statusCode: 0,
+    body: null,
+    setHeader(k, v) {
+      hdrs[k] = v
+    },
+  }
+  await handleCodexImages({
+    req: { headers: { 'user-agent': 'codex_exec/0.163.0' }, apiKeyKind: 'managed' },
+    res: clientRes,
+    kind: 'generations',
+    body: { model: 'gpt-image-2.5-flare', prompt: 'a cat', size: '1024x1024' },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((clientRes.statusCode = s), (clientRes.body = b)),
+    routing: {},
+    projectRoot: root,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(clientRes.statusCode, 429)
+  assert.ok(Number(hdrs['retry-after']) >= 1)
+
+  const diagRes = { statusCode: 0, body: null, setHeader() {} }
+  await handleCodexImages({
+    req: { headers: { 'user-agent': 'codex_exec/0.163.0', 'x-kin-vm': 'vm-503' }, apiKeyKind: 'master' },
+    res: diagRes,
+    kind: 'generations',
+    body: { model: 'gpt-image-2.5-flare', prompt: 'a cat', size: '1024x1024' },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((diagRes.statusCode = s), (diagRes.body = b)),
+    routing: {},
+    projectRoot: root,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(diagRes.statusCode, 503)
 })

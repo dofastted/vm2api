@@ -77,25 +77,6 @@ export function isSub2apiAccountExport(doc) {
   return false
 }
 
-export function panelImportFromOauth(oauth, existing = {}) {
-  const n = normalizeOauth(oauth)
-  const scopes = Array.isArray(oauth.scopes)
-    ? oauth.scopes.filter(Boolean)
-    : String(n.scope || '')
-        .split(/\s+/)
-        .filter(Boolean)
-  return {
-    access_token: n.access_token,
-    refresh_token: n.refresh_token || null,
-    expires_at: n.expires_at || null,
-    email: n.email || existing.claude?.email || null,
-    account_uuid: n.account_uuid || existing.claude?.account_uuid || null,
-    org_uuid: n.org_uuid || existing.claude?.org_uuid || null,
-    scopes,
-    source: n.source || oauth.source || null,
-  }
-}
-
 function oauthScopes(cred = {}, n = {}) {
   return Array.isArray(cred.scopes)
     ? cred.scopes.filter(Boolean)

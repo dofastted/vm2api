@@ -79,7 +79,77 @@ function stainlessOs(goos) {
   return 'Linux'
 }
 
-export function mergeGuestFingerprint(prev = {}, guest = {}) {
+export function mergeGuestFingerprint(prev = {}, guest = {}, { machineProfile = null } = {}) {
+  const mp = machineProfile && typeof machineProfile === 'object' ? machineProfile : null
+  const profileOsFamily = mp?.os_family || prev.os_family || null
+  const profileActive = Boolean(profileOsFamily)
+
+  if (profileActive) {
+    const deviceId = mp?.device_id || prev.device_id || guest.device_id || ''
+    const machineId = mp?.machine_id || prev.machine_id || null
+    const sessionId = prev.session_id || guest.session_id || ''
+    const os = mp?.stainless_os || prev.stainless_os || stainlessOs(guest.goos || guest.os || prev.stainless_os)
+    const arch = mp?.stainless_arch || prev.stainless_arch || stainlessArch(guest.arch || prev.stainless_arch)
+    const hostname = mp?.hostname || prev.hostname || guest.hostname || null
+    const guestHostname = guest.hostname && guest.hostname !== hostname ? guest.hostname : prev.guest_hostname || null
+    const outboundKernel =
+      mp?.kernel_release || prev.kernel_release || prev.linux_kernel || guest.kernel_release || null
+    const guestKernel =
+      guest.kernel_release && guest.kernel_release !== outboundKernel
+        ? guest.kernel_release
+        : prev.guest_kernel_release || null
+    const guestMachine = prev.guest_machine_id || guest.machine_id || null
+    const next = {
+      ...prev,
+      device_id: deviceId,
+      ...(machineId ? { machine_id: machineId } : {}),
+      session_id: sessionId,
+      source: prev.source === 'generated' ? 'generated' : 'guest',
+      schema_version: guest.schema_version || GUEST_IDENTITY_SCHEMA,
+      runtime_kind: guest.runtime_kind || prev.runtime_kind || null,
+      os_family: profileOsFamily,
+      platform: mp?.platform || prev.platform || null,
+      platform_raw: mp?.platform_raw || prev.platform_raw || profileOsFamily,
+      os_id: mp?.os_id || prev.os_id || guest.os_id || null,
+      os_pretty: mp?.os_pretty || prev.os_pretty || guest.os_pretty || null,
+      os_version: mp?.os_version || prev.os_version || null,
+      arch: mp?.arch || prev.arch || arch,
+      hostname,
+      guest_hostname: guestHostname,
+      kernel_release: outboundKernel,
+      guest_kernel_release: guestKernel,
+      official_user_id: prev.official_user_id || null,
+      guest_machine_id: guestMachine,
+      timezone: prev.timezone || mp?.timezone || guest.timezone || null,
+      locale: prev.locale || mp?.locale || guest.locale || null,
+      worker_version: guest.worker_version || prev.worker_version || null,
+      collected_at: guest.collected_at || new Date().toISOString(),
+      user_agent: prev.user_agent || null,
+      x_app: prev.x_app || 'cli',
+      stainless_lang: OFFICIAL_STAINLESS.stainless_lang,
+      stainless_os: os,
+      stainless_arch: arch,
+      stainless_runtime: OFFICIAL_STAINLESS.stainless_runtime,
+      stainless_runtime_version: OFFICIAL_STAINLESS.stainless_runtime_version,
+      stainless_package_version: OFFICIAL_STAINLESS.stainless_package_version,
+      reset_at: prev.reset_at || null,
+      updated_at: new Date().toISOString(),
+    }
+    if (profileOsFamily === 'linux') {
+      next.linux_kernel = mp?.linux_kernel || prev.linux_kernel || outboundKernel
+    } else {
+      delete next.linux_kernel
+    }
+    delete next.official_machine_id
+    // Keep machine_profile-authoritative hardware intact; do not overwrite with Linux guest probe facts.
+    if (prev.hardware && typeof prev.hardware === 'object') {
+      next.hardware = { ...prev.hardware }
+    } else if (mp?.hardware && typeof mp.hardware === 'object') {
+      next.hardware = { ...mp.hardware }
+    }
+    return next
+  }
+
   const officialMachine = prev.official_machine_id || null
   const deviceId = officialMachine || prev.device_id || guest.device_id || ''
   const sessionId = prev.session_id || guest.session_id || ''
@@ -171,7 +241,9 @@ export async function collectSlotIdentity(projectRoot, vm, { callGet = readGuest
     return { ok: false, id: vm.id, error: 'vm.json unreadable' }
   }
   if (!guest.runtime_kind) guest.runtime_kind = runtimeKind(current)
-  current.fingerprint = mergeGuestFingerprint(current.fingerprint, guest)
+  current.fingerprint = mergeGuestFingerprint(current.fingerprint, guest, {
+    machineProfile: current.machine_profile || null,
+  })
   current.runtime = {
     ...(current.runtime || {}),
     type: runtimeKind(current),

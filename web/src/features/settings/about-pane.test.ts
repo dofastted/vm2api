@@ -78,4 +78,50 @@ describe('release check display', () => {
     expect(html).toContain('kin-worker / kin-egress')
     expect(html).not.toContain('Go 遥测')
   })
+
+  it('uses kernel sync copy instead of legacy wrap-cli wording while noting the compatible API route', () => {
+    const html = renderStatus({ needs_wrap_cli_sync: true })
+    expect(html).toContain('需要重装槽内 kernel')
+    expect(html).toContain('/api/panel/wrap-cli/sync')
+    expect(html).not.toContain('>wrap-cli/sync<')
+  })
+
+  it('surfaces changelog load error instead of showing empty release notes copy', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(versionQueryOptions().queryKey, {
+      current: '1.3.179',
+      current_tag: 'v1.3.179',
+      latest: '1.3.179',
+      latest_tag: 'v1.3.179',
+      update_available: false,
+      check_status: 'ok',
+      html_url: '',
+      published_at: null,
+      name: null,
+      notes: '',
+      needs_wrap_cli_sync: false,
+      upgrade_command: '',
+      check_command: '',
+      repo: 'dofastted/vm2api',
+      source_error: null,
+      changelog: [],
+    })
+    await client.prefetchQuery({
+      queryKey: changelogQueryOptions().queryKey,
+      queryFn: () => Promise.reject(new Error('changelog 502')),
+      retry: false,
+    })
+    try {
+      const html = renderToStaticMarkup(
+        createElement(QueryClientProvider, { client }, createElement(AboutPane))
+      )
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('无法读取 Changelog：changelog 502')
+      expect(html).not.toContain('没有比当前版本更新的条目')
+    } finally {
+      client.clear()
+    }
+  })
 })

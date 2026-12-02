@@ -155,7 +155,10 @@ export function HardRegexSettings({
     <div className='space-y-8 p-4'>
       <Group title='何时拦截'>
         <ToggleList>
-          <ToggleItem label='硬正则' desc='命中后 403，不 hop'>
+          <ToggleItem
+            label='硬正则'
+            desc='命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 10 分钟。'
+          >
             <Switch
               checked={draft.hard_regex_enabled}
               onCheckedChange={(v) =>

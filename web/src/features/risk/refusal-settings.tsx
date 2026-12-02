@@ -109,7 +109,7 @@ export function RefusalSettings({
           <ToggleList>
             <ToggleItem
               label='封锁拒答会话'
-              desc='上游拒答一次，这个会话（含子 agent）永久不再转发，也不换号重试；不受下面总开关影响'
+              desc='同时控制上游拒答永久封锁、上游 400 10 分钟封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。'
             >
               <Switch
                 checked={data.session_block_enabled !== false}
@@ -281,13 +281,18 @@ export function RefusalRecords({
   })
 
   const unblock = useMutation({
-    mutationFn: (deviceId: string) =>
+    mutationFn: (target: {
+      deviceId: string
+      subjectKind?: RefusalDeviceBlock['subject_kind']
+    }) =>
       api<RefusalGuardConfig>('/api/panel/refusal-device-blocks', {
         method: 'DELETE',
-        body: JSON.stringify({ device_id: deviceId }),
+        body: JSON.stringify({ device_id: target.deviceId }),
       }),
-    onSuccess: async () => {
-      toast.success('已解除 device 封禁')
+    onSuccess: async (_, target) => {
+      toast.success(
+        target.subjectKind === 'session' ? '已解除会话封禁' : '已解除设备封禁'
+      )
       setUnblockId(null)
       await qc.invalidateQueries({
         queryKey: refusalGuardsQueryOptions().queryKey,
@@ -303,7 +308,7 @@ export function RefusalRecords({
         body: JSON.stringify({ confirm: true }),
       }),
     onSuccess: async () => {
-      toast.success('已清空设备与会话封禁')
+      toast.success('已清空全部设备与根会话封禁')
       setClearDevicesOpen(false)
       await qc.invalidateQueries({
         queryKey: refusalGuardsQueryOptions().queryKey,
@@ -654,7 +659,7 @@ export function RefusalRecords({
                     </p>
                   ) : null}
                   <p className='text-xs text-muted-foreground tabular-nums'>
-                    {item.reason || 'upstream_refusal'}
+                    {formatBanReasonLabel(item.reason || 'upstream_refusal')}
                     {item.model ? ` · ${item.model}` : ''} · 命中{' '}
                     {item.hit_count} 次 · {fmtExpiresAt(item.last_seen_at)}
                   </p>
@@ -751,7 +756,7 @@ export function RefusalRecords({
         open={clearOpen}
         onOpenChange={setClearOpen}
         title='清空拒答缓存'
-        desc='清空后同样请求会再次 hop 上游。已封禁的 device 不会一起解除。'
+        desc='清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。'
         confirmText='清空'
         cancelBtnText='取消'
         destructive
@@ -761,8 +766,8 @@ export function RefusalRecords({
       <ConfirmDialog
         open={clearDevicesOpen}
         onOpenChange={setClearDevicesOpen}
-        title='解除全部 device 封禁'
-        desc='解除后这些 device 可以再次请求。拒答指纹还在，相同或足够近似的正文仍会被拦。'
+        title='解除全部设备与会话封禁'
+        desc='将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。'
         confirmText='全部解除'
         cancelBtnText='取消'
         destructive
@@ -800,7 +805,11 @@ export function RefusalRecords({
         destructive
         isLoading={unblock.isPending}
         handleConfirm={() => {
-          if (unblockId) unblock.mutate(unblockId)
+          if (unblockId)
+            unblock.mutate({
+              deviceId: unblockId,
+              subjectKind: unblocking?.subject_kind,
+            })
         }}
       />
       <ConfirmDialog

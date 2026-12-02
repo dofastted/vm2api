@@ -142,11 +142,17 @@ export function PlatformAccountList({
       {items.map((vm) => {
         const hasSource =
           platform === 'claude'
-            ? Object.keys(recordOf(vm.quota_override)).length > 0
+            ? Object.values(recordOf(vm.quota_override)).some((v) => v != null)
             : vm.concurrency_override === true ||
               vm.rpm_override === true ||
               vm.max_sessions_override === true
         const status = vm.availability?.text || vm.status || '状态未知'
+        const daily =
+          platform === 'claude' &&
+          vm.daily_sessions &&
+          vm.daily_sessions.source !== 'unsupported'
+            ? vm.daily_sessions
+            : null
         return (
           <div
             key={vm.id}
@@ -159,6 +165,12 @@ export function PlatformAccountList({
               <div className='mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground'>
                 <span>来源：{hasSource ? '本槽覆盖' : '跟随全局'}</span>
                 <span>状态：{status}</span>
+                {daily ? (
+                  <span className='tabular-nums'>
+                    今日新会话：{daily.used}/
+                    {daily.limit > 0 ? daily.limit : '不限'}
+                  </span>
+                ) : null}
               </div>
             </div>
             <Link

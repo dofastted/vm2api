@@ -68,6 +68,8 @@ test('risk-audit and request-level codes never change the slot state', () => {
     'pre_reset_started_at',
     'pre_reset_probed_at',
     'missing_reset_timing',
+    'license_invalid',
+    'crag_prompt_replace_empty_unsupported',
   ]
   for (const code of stateless) assert.equal(stateOfReason(code)?.state, 'on', code)
 })
@@ -112,6 +114,12 @@ test('deterministic failures are 不可调度, self-healing ones are 受限', ()
   )
   assert.equal(stateOfReason('seats_full').soft, false)
   assert.equal(stateOfReason('sessions_full').scope, 'new_session')
+  assert.deepEqual(stateOfReason('daily_session_limit'), {
+    state: 'restricted',
+    scope: 'new_session',
+    soft: false,
+    text: '今日新会话上限',
+  })
 })
 
 test('mutators keep the legacy trio in step', () => {
@@ -267,6 +275,47 @@ test('resolveSlotState: unschedulable > off > restricted > on', () => {
   const sessions = resolveSlotState({ vm: { schedulable: true }, sessions: { active: 3, max: 3 } })
   assert.equal(sessions.restriction_reason, 'sessions_full')
   assert.equal(resolveSlotState({ vm: { schedulable: true }, sessions: { active: 3, max: 0 } }).schedule_state, 'on')
+
+  const resetMs = now + 12 * 3600_000
+  const daily = resolveSlotState({
+    vm: { schedulable: true },
+    dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+    now,
+  })
+  assert.equal(daily.schedule_state, 'restricted')
+  assert.equal(daily.restriction_reason, 'daily_session_limit')
+  assert.equal(daily.restriction_text, '今日新会话上限')
+  assert.equal(daily.restriction_scope, 'new_session')
+  assert.equal(daily.restriction_soft, false)
+  assert.equal(daily.restriction_until, resetMs)
+
+  // Higher-precedence states outrank dailySessions; unlimited/unblocked stays on
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      dailySessions: { blocked: false, used: 5, limit: 0, reset_at_ms: resetMs },
+      now,
+    }).schedule_state,
+    'on',
+  )
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      availability: { key: 'quota', reason: 'quota_5h_header', until: now + 60_000 },
+      dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+      now,
+    }).restriction_reason,
+    'quota_5h_header',
+  )
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      sessions: { active: 3, max: 3 },
+      dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+      now,
+    }).restriction_reason,
+    'sessions_full',
+  )
 
   const held = { schedulable: true }
   applyHold(held, 'maintenance', { tag: 'kernel_update' })

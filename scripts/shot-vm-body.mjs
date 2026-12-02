@@ -11,7 +11,8 @@
  *   then the same KIN agent + slot Environment blocks (text + cache kept)
  *
  * Headers / thinking / session / tools / cache stay from prepareOutboundEnvelope.
- * Production /v1 rewrite is not changed. Go worker JSON-passthroughs the body.
+ * Production /v1 rewrite is not changed. Transport forwards the body via the
+ * slot cli-hop / CRAG kernel path (go-worker-client is a historical module name).
  *
  *   node scripts/shot-vm-body.mjs --vm vm-13 --dump
  *   node scripts/shot-vm-body.mjs --vm vm-13 --dump --system "调用方 system"
@@ -33,10 +34,14 @@ import {
 } from '../src/lib/identity/crs-persona.mjs'
 import { officialSystemKinds } from '../src/lib/protocol/case-features.mjs'
 import { readSlotCredentialIdentity } from '../src/lib/oauth/oauth-credentials.mjs'
+import { resolveProjectRoot } from '../src/lib/vm/vm-file.mjs'
 import { streamGoWorker, workerPaths } from '../src/lib/transport/go-worker-client.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const DEFAULT_ROOT = fs.existsSync('/opt/kin-gateway/src/server.mjs') ? '/opt/kin-gateway' : path.resolve(HERE, '..')
+const DEFAULT_ROOT = resolveProjectRoot('', {
+  candidates: [path.resolve(HERE, '..'), '/opt/vm2api', '/opt/kin-gateway'],
+  marker: 'src/server.mjs',
+})
 const DEFAULT_MODEL = 'claude-sonnet-5'
 const DEFAULT_PROMPT = 'hello'
 const DEFAULT_MAX_TOKENS = 2048

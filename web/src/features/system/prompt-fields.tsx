@@ -30,6 +30,7 @@ import {
   promptDisplayText,
   promptSourceText,
 } from './prompt-presentation'
+import { ZeroInjectNotice } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
 
@@ -140,8 +141,7 @@ export function PromptFields({
     blocks.flatMap((block, index) => {
       const id = String(block.id ?? '')
       if (isEnvironmentBlock(id) !== environment) return []
-      if (id === 'dynamic_boundary' || (id === 'billing' && preset !== 'zero'))
-        return []
+      if (id === 'dynamic_boundary' || id === 'billing') return []
       const flag = environment
         ? ENV_FLAGS[id]
         : id === 'guidance'
@@ -259,21 +259,26 @@ export function PromptFields({
       ]
     })
 
+  const systemFields = fields(false)
   const environment = fields(true)
   return (
     <div className='space-y-4'>
-      <section aria-label='system'>
-        <div className='flex items-center gap-2 pb-1.5'>
-          <FileText className='size-3.5 text-muted-foreground' aria-hidden />
-          <h4 className='text-xs font-semibold tracking-wide text-muted-foreground'>
-            系统提示词
-          </h4>
-          <span className='ml-auto rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'>
-            system
-          </span>
-        </div>
-        <ul className='divide-y divide-border/50'>{fields(false)}</ul>
-      </section>
+      {preset === 'zero' ? <ZeroInjectNotice /> : null}
+
+      {systemFields.length ? (
+        <section aria-label='system'>
+          <div className='flex items-center gap-2 pb-1.5'>
+            <FileText className='size-3.5 text-muted-foreground' aria-hidden />
+            <h4 className='text-xs font-semibold tracking-wide text-muted-foreground'>
+              系统提示词
+            </h4>
+            <span className='ml-auto rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'>
+              system
+            </span>
+          </div>
+          <ul className='divide-y divide-border/50'>{systemFields}</ul>
+        </section>
+      ) : null}
 
       {environment.length ? (
         <section

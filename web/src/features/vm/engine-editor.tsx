@@ -121,11 +121,11 @@ export function VmEngineEditor({
         )}{' '}
         本槽可在 cli-node 与 CRAG v2
         之间切换。运行中切换会重启内核，必要时重建容器；保留凭证和数据，不影响其他槽。
-        舰队级 cc / crag legacy 仍在{' '}
+        全局默认内核与批量重装在{' '}
         <Link to='/wrap' className='underline underline-offset-4'>
           内核页
         </Link>
-        。Go HTTP 转发不再启用。
+        。
       </p>
       {canEdit && !isCodexVm(vm) ? (
         <SlotKernelSwitch key={id} id={id} vm={vm} remote={remote} />

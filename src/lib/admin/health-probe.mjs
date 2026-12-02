@@ -10,7 +10,8 @@
  */
 import crypto from 'node:crypto'
 import { verifyDirectClaudeCodeHeaders, verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
-import { vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { mergeVmRuntime, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { readVmTempPark } from '../oauth/oauth-credentials.mjs'
 import { isValidVmId } from '../vm/vm-file.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import { slotAllowsModel } from '../pool/slot-model-gate.mjs'
@@ -27,8 +28,7 @@ import { parseAntigravityModelSpec } from '../gemini/model-catalog.mjs'
 export const HEALTH_REAL_HEADER = 'x-kin-health-real'
 export const HEALTH_VIA_CACHE = 'health-cache'
 export const HEALTH_VIA_UNAVAILABLE = 'health_unavailable'
-export const HEALTH_PROBE_UA = 'kin-health-probe/1.0'
-export const HEALTH_PLATFORMS = Object.freeze(['anthropic', 'openai', 'google'])
+const HEALTH_PLATFORMS = Object.freeze(['anthropic', 'openai', 'google'])
 
 const DEFAULT_ANTHROPIC = Object.freeze({
   enabled: false,
@@ -122,7 +122,7 @@ export const DEFAULT_HEALTH_PROBE = Object.freeze({
   }),
 })
 
-export function normalizeHealthPlatform(raw, fallback = 'anthropic') {
+function normalizeHealthPlatform(raw, fallback = 'anthropic') {
   const s = String(raw || '')
     .trim()
     .toLowerCase()
@@ -251,7 +251,7 @@ function googleBaseModelKey(rawModel) {
     .toLowerCase()
 }
 
-export function platformConfigOf(cfg = DEFAULT_HEALTH_PROBE, platform = 'anthropic') {
+function platformConfigOf(cfg = DEFAULT_HEALTH_PROBE, platform = 'anthropic') {
   const p = normalizeHealthPlatform(platform)
   if (cfg && typeof cfg[p] === 'object' && cfg[p]) return cfg[p]
   if (p === 'google' && cfg?.gemini && typeof cfg.gemini === 'object') return cfg.gemini
@@ -286,7 +286,7 @@ export function inboundMatchesCacheModels(body = {}, cfg = DEFAULT_HEALTH_PROBE)
   })
 }
 
-export function resolveCacheResponseModel(inbound = {}, snapshot = {}, cfg = DEFAULT_HEALTH_PROBE) {
+function resolveCacheResponseModel(inbound = {}, snapshot = {}, cfg = DEFAULT_HEALTH_PROBE) {
   const pinned = String(cfg?.cache_model || '').trim()
   if (pinned && (healthPlatformOf(inbound) !== 'google' || isGeminiSeriesId(pinned))) return pinned
   return String(
@@ -565,7 +565,7 @@ function messageText(msg) {
   return blockText(msg).trim()
 }
 
-export function extractProbeUserText(body = {}) {
+function extractProbeUserText(body = {}) {
   if (!body || typeof body !== 'object') return { text: '', messages: 0, users: 0 }
   if (
     typeof body.prompt === 'string' &&
@@ -606,7 +606,7 @@ export function extractProbeUserText(body = {}) {
   }
 }
 
-export function inboundMaxTokens(body = {}) {
+function inboundMaxTokens(body = {}) {
   const n = Number(
     body?.max_tokens ??
       body?.max_completion_tokens ??
@@ -637,7 +637,7 @@ function matchesProbePrompt(text, match) {
  * one "hi" user turn, max_tokens 1024, temperature 1, no tools. It carries a
  * claude-cli UA, so it is matched before the official-client skip.
  */
-export function isSub2apiAccountTest(body = {}) {
+function isSub2apiAccountTest(body = {}) {
   if (!body || typeof body !== 'object') return false
   if (Number(body.max_tokens) !== 1024 || Number(body.temperature) !== 1) return false
   if (Array.isArray(body.tools) ? body.tools.length : body.tools) return false
@@ -702,7 +702,7 @@ export function isHealthShape(headers = {}, body = {}, cfg = DEFAULT_HEALTH_PROB
   return matchesProbePrompt(extracted.text, match)
 }
 
-export function sanitizeCachedMessage(body, fallback = {}) {
+function sanitizeCachedMessage(body, fallback = {}) {
   const src = body && typeof body === 'object' && !body.error ? body : {}
   const content = Array.isArray(src.content) ? src.content.filter((b) => b && typeof b === 'object') : []
   const text = String(fallback.text || '').slice(0, 4000)
@@ -740,13 +740,7 @@ export function isSnapshotValid(snapshot, cfg = DEFAULT_HEALTH_PROBE, now = Date
   return age >= 0 && age <= staleMs
 }
 
-export function viewSnapshot(
-  snapshot,
-  cfg = DEFAULT_HEALTH_PROBE,
-  now = Date.now(),
-  nextAt = null,
-  platform = 'anthropic',
-) {
+function viewSnapshot(snapshot, cfg = DEFAULT_HEALTH_PROBE, now = Date.now(), nextAt = null, platform = 'anthropic') {
   const p = normalizeHealthPlatform(platform)
   const valid = isSnapshotValid(snapshot, cfg, now, p)
   return {
@@ -807,7 +801,7 @@ function modelMatchesSnapshot(platform, requestedModel, snapshot) {
   return false
 }
 
-export function findModelSnapshot(platform, byModel, requestedModel, cfg = DEFAULT_HEALTH_PROBE, now = Date.now()) {
+function findModelSnapshot(platform, byModel, requestedModel, cfg = DEFAULT_HEALTH_PROBE, now = Date.now()) {
   if (!byModel) return null
   const p = normalizeHealthPlatform(platform)
   const key = canonicalHealthModelKey(p, requestedModel)
@@ -878,7 +872,7 @@ export function decideHealthIntercept({
   return { action: 'pass' }
 }
 
-export function cachedClaudeMessage(snapshot = {}, inbound = {}, cfg = DEFAULT_HEALTH_PROBE) {
+function cachedClaudeMessage(snapshot = {}, inbound = {}, cfg = DEFAULT_HEALTH_PROBE) {
   const model = resolveCacheResponseModel(inbound, snapshot, cfg)
   const src = snapshot.body && typeof snapshot.body === 'object' ? snapshot.body : null
   if (!src || !String(src.id || '').trim()) return null
@@ -1054,32 +1048,35 @@ export function formatHealthSse(protocol, inbound, snapshot, cfg = DEFAULT_HEALT
 }
 
 const HARD_UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
+const AUTH_PARK_REASON_RE = /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i
 
-export function isHealthProbeTarget(vm, now = Date.now()) {
+function isHealthProbeTarget(vm, now = Date.now()) {
   if (!vm) return false
-  if (vm.schedulable === false) return false
-  const status = String(vm.status || '').toLowerCase()
+  const effective = mergeVmRuntime(vm)
+  if (effective.schedulable === false) return false
+  const status = String(effective.status || '').toLowerCase()
   if (HARD_UNAVAILABLE.has(status)) return false
-  const grantErr = String(vm.claude?.refresh_error || vm.refresh_error || vm.schedule_disabled_reason || '')
+  const grantErr = String(
+    effective.claude?.refresh_error || effective.refresh_error || effective.schedule_disabled_reason || '',
+  )
   if (
     /invalid_grant|refresh token not found|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token/i.test(
       grantErr,
     )
   )
     return false
-  const coolUntil = Number(vm.cooldown_until || vm.claude?.temp_unschedulable_until) || 0
-  if (
-    coolUntil > now &&
-    /authentication_failed|invalid_grant|oauth_invalid_grant|oauth_revoked/i.test(
-      String(vm.cooldown_reason || vm.claude?.temp_unschedulable_reason || ''),
-    )
-  ) {
+  const park = readVmTempPark(effective, { now })
+  const accountCoolUntil = Number(effective.cooldown_until) || 0
+  if (accountCoolUntil > now && AUTH_PARK_REASON_RE.test(String(effective.cooldown_reason || park.reason || ''))) {
+    return false
+  }
+  if (park.active && AUTH_PARK_REASON_RE.test(String(park.reason || effective.cooldown_reason || ''))) {
     return false
   }
   // Off-shift slots take no real traffic, probes included (a probe is a pinned real chat).
-  if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
-  if (vm.claude) return vmHasClaudeCredential(vm)
-  return !!(vm.has_token || vm.has_refresh)
+  if (!evaluateActiveHours(activeHoursOf(effective), now, effective.timezone).active) return false
+  if (effective.claude) return vmHasClaudeCredential(effective)
+  return !!(effective.has_token || effective.has_refresh)
 }
 
 export function selectHealthProbeTargets(vms = [], cfg = DEFAULT_HEALTH_PROBE, now = Date.now(), platform = null) {

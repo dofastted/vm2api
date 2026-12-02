@@ -57,7 +57,7 @@ import {
   NODE_TYPE_LABELS,
   nodeKeyOf,
 } from './pool-rules'
-import { SCHEDULER_POOLS_KEY } from './queries'
+import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
 type CandidateNode = {
   node_type: PoolNodeType
@@ -255,7 +255,7 @@ export function PoolMembersTab({
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
-          queryKey: ['panel', 'scheduler-pools', pool.id],
+          queryKey: schedulerPoolDetailKey(pool.id),
         }),
       ])
     },
@@ -269,7 +269,7 @@ export function PoolMembersTab({
         `已解除 ${nodeKey} 冷却与 429 下沉${res.woke_waiters ? `，唤醒 ${res.woke_waiters} 个排队请求` : ''}`
       )
       await qc.invalidateQueries({
-        queryKey: ['panel', 'scheduler-pools', pool.id],
+        queryKey: schedulerPoolDetailKey(pool.id),
       })
     },
     onError: (err: Error) => toast.error(err.message),

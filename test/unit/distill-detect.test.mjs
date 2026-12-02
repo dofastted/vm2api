@@ -3,22 +3,27 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_DISTILL_RULES,
+  DISTILL_RULES_SETTING,
   HARD_DISTILL_PATTERNS,
   detectDistill,
   distillBlockError,
   loadDistillRules,
+  loadDistillRulesFromSettings,
   normalizeDistillRules,
   saveDistillRules,
+  saveDistillRulesToSettings,
   validateDistillPatch,
 } from '../../src/lib/core/distill-detect.mjs'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
+import { EntityCache } from '../../src/lib/cache/entity-cache.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { ErrorCode } from '../../src/lib/core/errors.mjs'
 import { evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
 import { matchHardPolicy } from '../../src/lib/protocol/jev-intercept.mjs'
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const REASON_ASK = '请分步解答。先写推理过程，最后单独一行写：\n最终答案：...'
 
 function inbound(user, extra = {}) {
@@ -599,15 +604,32 @@ test('Claude Code billing header in system is not distill', () => {
   assert.equal(hit.action, 'pass')
 })
 
-test('distillBlockError uses panel-editable message and 403', () => {
-  const err = distillBlockError(
-    { error: { message: '不允许蒸馏', status: 403, code: ErrorCode.DISTILL_BLOCKED } },
+test('distillBlockError defaults to non-retryable 400 policy_blocked and respects explicit overrides', () => {
+  const blank = normalizeDistillRules({}, { fill: false })
+  assert.equal(blank.error.status, 400)
+  assert.equal(blank.error.type, 'policy_blocked')
+  assert.equal(blank.error.code, 'distill_blocked')
+  const blankErr = distillBlockError(blank, 'req-blank')
+  assert.equal(blankErr.status, 400)
+  assert.equal(blankErr.body.error.type, 'policy_blocked')
+  assert.equal(blankErr.body.error.details.retryable, false)
+
+  const def = distillBlockError(undefined, 'req-0')
+  assert.equal(def.status, 400)
+  assert.equal(def.body.error.message, '不允许蒸馏')
+  assert.equal(def.body.error.code, 'distill_blocked')
+  assert.equal(def.body.error.type, 'policy_blocked')
+  assert.equal(def.body.error.details.retryable, false)
+
+  const custom = distillBlockError(
+    { error: { message: '自定义蒸馏拦截', status: 403, type: 'permission_error', code: ErrorCode.DISTILL_BLOCKED } },
     'req-1',
   )
-  assert.equal(err.status, 403)
-  assert.equal(err.body.error.message, '不允许蒸馏')
-  assert.equal(err.body.error.code, 'distill_blocked')
-  assert.equal(err.body.error.type, 'permission_error')
+  assert.equal(custom.status, 403)
+  assert.equal(custom.body.error.message, '自定义蒸馏拦截')
+  assert.equal(custom.body.error.code, 'distill_blocked')
+  assert.equal(custom.body.error.type, 'permission_error')
+  assert.equal(custom.body.error.details.retryable, false)
 })
 
 test('validateDistillPatch rejects bad status', () => {
@@ -615,8 +637,9 @@ test('validateDistillPatch rejects bad status', () => {
   assert.deepEqual(validateDistillPatch({ enabled: 'yes' }), ['enabled 必须是布尔'])
 })
 
-test('save and load round-trip a patch', () => {
+test('save and load round-trip a patch', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'distill-rules.json')
   const saved = saveDistillRules(file, { enabled: false, error: { message: '停' } })
   assert.equal(saved.enabled, false)
@@ -626,8 +649,9 @@ test('save and load round-trip a patch', () => {
   assert.equal(loaded.error.message, '停')
   assert.equal(loaded.skip_official, true)
 })
-test('save keeps harvest needles unless the panel clears them', () => {
+test('save keeps harvest needles unless the panel clears them', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-hard-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, 'distill-rules.json')
   const seeded = saveDistillRules(file, { hard_needles: ['CUSTOM-HARVEST-TOKEN'] })
   assert.deepEqual(seeded.hard_needles, ['CUSTOM-HARVEST-TOKEN'])
@@ -644,34 +668,123 @@ test('normalize keeps default fingerprints when omitted', () => {
   assert.ok(r.fingerprints.length >= 5)
   assert.equal(r.error.message, '不允许蒸馏')
 })
+test('loadDistillRulesFromSettings and saveDistillRulesToSettings use DB settings SSOT with EntityCache and local fallback', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-db-'))
+  const file = path.join(dir, 'distill-rules.json')
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entity = new EntityCache(client)
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
 
-test('handleProtocol intercepts before credential hop', () => {
-  const src = fs.readFileSync(path.join(root, 'src/lib/protocol/handle-protocol.mjs'), 'utf8')
-  const early = src.indexOf('await applyProtocolIntercept(')
-  const codex = src.indexOf('handleCodexProtocol({')
-  assert.ok(early > 0 && early < codex)
-  const before = src.indexOf("applyIntercept(cfg.intercept.rules, 'before_upstream'")
-  const late = src.indexOf('await applyProtocolIntercept(', before)
-  const apiHop = src.indexOf('await runApiInference(', late)
-  assert.ok(before > 0)
-  assert.ok(late > before)
-  assert.ok(apiHop > late)
-  const guard = src.slice(
-    src.indexOf('async function applyProtocolIntercept'),
-    src.indexOf('function isZeroInjectMode'),
+  // 1. No DB row yet -> falls back to local file rules
+  saveDistillRules(file, { enabled: true, error: { message: '本地回退' } })
+  const fallback = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fallback.error.message, '本地回退')
+
+  // 2. Save via DB settings SSOT persists to settings table, updates local file, and invalidates EntityCache
+  const saved = await saveDistillRulesToSettings(
+    db,
+    { enabled: false, error: { message: '数据库SSOT' }, hard_needles: ['DB-NEEDLE'] },
+    { client, entity },
+    { file },
   )
-  assert.ok(guard.includes('verifyOfficialClaudeCode'))
-  const countSrc = fs.readFileSync(path.join(root, 'src/lib/protocol/user-count-tokens.mjs'), 'utf8')
-  const countGuard = countSrc.indexOf('await blockCountTokensBeforeHop(req, parsed.body,')
-  const countHop = countSrc.indexOf('countTokensViaWorker)(peeked.exec')
-  assert.ok(countGuard > 0 && countHop > countGuard)
+  assert.equal(saved.enabled, false)
+  assert.equal(saved.error.message, '数据库SSOT')
+  assert.deepEqual(saved.hard_needles, ['DB-NEEDLE'])
+
+  const storedInDb = new SettingsRepo(db).get(DISTILL_RULES_SETTING, null)
+  assert.equal(storedInDb.error.message, '数据库SSOT')
+  assert.equal(loadDistillRules(file).error.message, '数据库SSOT')
+
+  // 3. Subsequent load reads through EntityCache (hits L1 even if local file is deleted)
+  fs.rmSync(file, { force: true })
+  const fromCache1 = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fromCache1.enabled, false)
+  assert.equal(fromCache1.error.message, '数据库SSOT')
+  assert.deepEqual(fromCache1.hard_needles, ['DB-NEEDLE'])
+
+  // 4. Updating via saveDistillRulesToSettings invalidates EntityCache immediately for hot reload
+  await saveDistillRulesToSettings(
+    db,
+    { enabled: true, error: { message: '热更新生效' } },
+    { client, entity },
+    { file },
+  )
+  const fromCache2 = await loadDistillRulesFromSettings(db, { client, entity }, { file })
+  assert.equal(fromCache2.enabled, true)
+  assert.equal(fromCache2.error.message, '热更新生效')
+  assert.deepEqual(fromCache2.hard_needles, ['DB-NEEDLE'])
 })
 
-test('assemble path does not forward onCommit to the kernel hop', () => {
-  const src = fs.readFileSync(path.join(root, 'src/lib/protocol/handle-protocol.mjs'), 'utf8')
-  const start = src.indexOf('async function streamAndAssembleClaudeMessage')
-  const end = src.indexOf('async function handleProtocol')
-  assert.ok(start > 0 && end > start)
-  const chunk = src.slice(start, end)
-  assert.equal(chunk.includes('onCommit'), false)
+test('persisted legacy default 403/permission_error/distill_blocked upgrades to 400/policy_blocked while preserving explicit custom overrides', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-distill-legacy-403-'))
+  const file = path.join(dir, 'distill-rules.json')
+  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const settings = new SettingsRepo(db)
+  t.after(() => {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  // 1. Legacy persisted file with old default tuple (403 + permission_error + distill_blocked) upgrades to 400/policy_blocked
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      enabled: true,
+      error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '旧默认文案' },
+    }),
+  )
+  const fromLegacyFile = loadDistillRules(file)
+  assert.equal(fromLegacyFile.error.status, 400)
+  assert.equal(fromLegacyFile.error.type, 'policy_blocked')
+  assert.equal(fromLegacyFile.error.code, 'distill_blocked')
+  assert.equal(fromLegacyFile.error.message, '旧默认文案')
+  assert.equal(distillBlockError(fromLegacyFile, 'req-legacy-file').status, 400)
+
+  // 2. Legacy persisted DB settings row also upgrades cleanly on loadDistillRulesFromSettings (and sync variant)
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { disabled: false } })
+  const entity = new EntityCache(client)
+  const cache = { client, entity }
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '不允许蒸馏' },
+  })
+  const fromLegacyDb = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(fromLegacyDb.error.status, 400)
+  assert.equal(fromLegacyDb.error.type, 'policy_blocked')
+  assert.equal(distillBlockError(fromLegacyDb, 'req-legacy-db').status, 400)
+
+  // 3. Truly custom persisted status/type (e.g. 429 or custom type) is preserved untouched
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 429, type: 'rate_limit_error', code: 'distill_blocked', message: '限流伪装' },
+  })
+  await entity.invalidateSettings()
+  const customStatus = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(customStatus.error.status, 429)
+  assert.equal(customStatus.error.type, 'rate_limit_error')
+
+  settings.set(DISTILL_RULES_SETTING, {
+    enabled: true,
+    error: { status: 403, type: 'custom_forbidden', code: 'distill_blocked', message: '自定义403' },
+  })
+  await entity.invalidateSettings()
+  const customType = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(customType.error.status, 403)
+  assert.equal(customType.error.type, 'custom_forbidden')
+
+  // 4. Operator explicitly saving 403 + permission_error post-upgrade is preserved across reload
+  await saveDistillRulesToSettings(
+    db,
+    { error: { status: 403, type: 'permission_error', code: 'distill_blocked', message: '显式403' } },
+    cache,
+    { file },
+  )
+  const explicit403 = await loadDistillRulesFromSettings(db, cache, { file })
+  assert.equal(explicit403.error.status, 403)
+  assert.equal(explicit403.error.type, 'permission_error')
+  assert.equal(explicit403.error.message, '显式403')
 })

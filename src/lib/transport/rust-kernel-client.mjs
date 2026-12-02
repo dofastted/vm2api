@@ -167,6 +167,90 @@ export function triggerRustKernelCredentialsSync(vm, slotDir, options = {}) {
     .catch(() => ({ ok: false, swallowed: true, via: 'rust-kernel' }))
 }
 
+/**
+ * Capability-gated slot/session reset signal (`POST /internal/v1/slot/reset`).
+ * Sent only when the target CRAG v2 kernel advertises `slot_machine_profile_v1`
+ * (or when a test provides an explicit `post` transport / `checkCapability: false`).
+ */
+export async function notifyRustKernelSlotReset(
+  exec,
+  {
+    sessionId = null,
+    wipeDisk = true,
+    timeoutMs = 3000,
+    checkCapability = true,
+    health = null,
+    checkSocketExists = true,
+    signal,
+    post = null,
+  } = {},
+) {
+  const paths = rustKernelPaths(exec)
+  if (!post) {
+    if (!paths.socketPath) return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    if (checkSocketExists && !fs.existsSync(paths.socketPath)) {
+      return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    }
+  }
+  try {
+    if (checkCapability && !post) {
+      const liveHealth = health || (await rustKernelHealth(exec, { timeoutMs: Math.min(timeoutMs, 1500), signal }))
+      const caps = liveHealth?.capabilities
+      const hasSlotResetCap =
+        liveHealth?.crag_slot_reset_v1 === true || (Array.isArray(caps) && caps.includes('slot_machine_profile_v1'))
+      if (!hasSlotResetCap) {
+        return { ok: false, skipped: true, reason: 'capability_missing', via: 'rust-kernel' }
+      }
+    }
+    const send =
+      typeof post === 'function'
+        ? post
+        : (targetExec, requestPath, body, opts) =>
+            callWorkerPost(withRustKernelExec(targetExec), requestPath, body, opts)
+    const cleanSession = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const payload = {
+      ...(cleanSession ? { session_id: cleanSession } : {}),
+      wipe_disk: wipeDisk !== false,
+    }
+    const result = await send(exec, '/internal/v1/slot/reset', payload, {
+      timeoutMs,
+      signal,
+      requireInternalToken: true,
+    })
+    return {
+      ok: result?.ok === true,
+      status: Number(result?.status) || 0,
+      body: result?.body ?? null,
+      via: 'rust-kernel',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: String(error?.message || error),
+      via: 'rust-kernel',
+    }
+  }
+}
+
+export function triggerRustKernelSlotReset(vm, slotDir, options = {}) {
+  if (!vm || isCodexVm(vm)) return null
+  if (!slotDir && !vm?.runtime?.kernel_socket && !vm?.runtime?.worker_run_dir) return null
+  const exec = {
+    vmId: vm.id,
+    vm,
+    homeDir: slotDir ? path.join(slotDir, 'cli-home') : '',
+  }
+  if (typeof options.notify !== 'function' && typeof options.post !== 'function') {
+    const { socketPath } = rustKernelPaths(exec)
+    if (!socketPath || !fs.existsSync(socketPath)) return null
+  }
+  const run = typeof options.notify === 'function' ? options.notify : notifyRustKernelSlotReset
+  return Promise.resolve()
+    .then(() => run(exec, options))
+    .catch(() => ({ ok: false, swallowed: true, via: 'rust-kernel' }))
+}
+
 export async function cancelRustKernelRequest(
   exec,
   { requestId = '', sessionId = '', timeoutMs = 3000, post = null } = {},
@@ -531,6 +615,7 @@ export async function dispatchRustAgentSession(opts = {}) {
           let bytes = 0
           res.on('data', (chunk) => {
             if (settled) return
+            armTimer()
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             bytes += buf.length
             if (bytes > AGENT_SESSION_MAX_RESPONSE_BYTES) {
@@ -590,6 +675,11 @@ export async function dispatchRustAgentSession(opts = {}) {
                 },
               },
             })
+          })
+          res.once('close', () => {
+            if (settled || res.complete) return
+            if (signal?.aborted) return onAbort()
+            finish(incomplete())
           })
           return
         }
@@ -694,6 +784,11 @@ export async function dispatchRustAgentSession(opts = {}) {
               },
             },
           })
+        })
+        res.once('close', () => {
+          if (settled || res.complete) return
+          if (signal?.aborted) return onAbort()
+          finish(incomplete())
         })
       },
     )

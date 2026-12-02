@@ -57,7 +57,7 @@ const ARCH_ALIASES = Object.freeze({ amd64: 'amd64', x86_64: 'amd64', x64: 'amd6
 const RELEASE_TAG_RE = /^v?(\d+\.\d+\.\d+)(?:-(amd64|x86_64|arm64|aarch64))?$/i
 
 /** Docker architecture name for uname / Node / Docker spellings; '' when unsupported. */
-export function normalizeArch(value) {
+function normalizeArch(value) {
   return (
     ARCH_ALIASES[
       String(value || '')
@@ -201,10 +201,6 @@ export function upgradeCommand(target) {
   return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade${flag}`
 }
 
-export function defaultUpgradeCommand() {
-  return upgradeCommand()
-}
-
 export function githubApiHeaders(accept = 'application/vnd.github+json') {
   const headers = {
     Accept: accept,
@@ -341,7 +337,7 @@ export function hostRoot(root) {
   return toHostPath(projectRoot(root), { projectRoot: projectRoot(root) })
 }
 
-export function canSpawnHostUpgrade({ dockerBin = which('docker'), sock = DOCKER_SOCK } = {}) {
+function canSpawnHostUpgrade({ dockerBin = which('docker'), sock = DOCKER_SOCK } = {}) {
   return Boolean(dockerBin && fs.existsSync(sock))
 }
 

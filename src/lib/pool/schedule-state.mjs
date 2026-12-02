@@ -11,8 +11,6 @@
  * `schedule_manual` are derived on every write so older readers keep working.
  */
 
-export const SCHEDULE_STATES = Object.freeze(['on', 'off', 'unschedulable', 'restricted'])
-
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',
@@ -82,6 +80,7 @@ const RESTRICTED_NEW_SESSION = [
   { match: /^gate_(5h|7d)_draining$/, text: '临近闸线', soft: true },
   { match: /^seats_full$/, text: '席位满', soft: false },
   { match: /^sessions_full$/, text: '对话窗口满', soft: false },
+  { match: /^daily_session_limit$/, text: '今日新会话上限', soft: false },
   // Machine memory (host-memory-pressure.mjs): tight still takes new conversations when no machine has room.
 ]
 
@@ -100,6 +99,8 @@ const STATELESS = [
   /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed)$/,
   // Quota reset-boundary write-guard rejections (stale pre-reset samples ignored; never restrict a slot).
   /^(pre_reset_generation|pre_reset_started_at|pre_reset_probed_at|missing_reset_timing)$/,
+  // Worker answers that move the request to another slot without cooling this one down (continueWithoutCooldown).
+  /^(license_invalid|crag_prompt_replace_empty_unsupported)$/,
   // Seat placement labels (why this VM was picked), not a slot condition.
   /^sticky$/,
 ]
@@ -360,6 +361,7 @@ export function resolveSlotState({
   circuit = null,
   seats = null,
   sessions = null,
+  dailySessions = null,
   now = Date.now(),
 } = {}) {
   const textOf = (reason) => stateOfReason(reason)?.text || null
@@ -436,6 +438,13 @@ export function resolveSlotState({
   const sessionMax = Number(sessions?.max) || 0
   if (sessionMax > 0 && (Number(sessions?.active) || 0) >= sessionMax) {
     return restricted('sessions_full', null, 'new_session')
+  }
+  const dailyLimit = Number(dailySessions?.limit) || 0
+  const dailyBlocked =
+    dailySessions?.blocked === true ||
+    (dailyLimit > 0 && (Number(dailySessions?.used) || 0) + (Number(dailySessions?.pending) || 0) >= dailyLimit)
+  if (dailyBlocked) {
+    return restricted('daily_session_limit', dailySessions?.reset_at_ms || null, 'new_session', false)
   }
   return { ...base, schedule_state: 'on' }
 }

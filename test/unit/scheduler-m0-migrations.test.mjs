@@ -25,8 +25,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const SQLITE_MIG_DIR = path.join(ROOT, 'src/lib/db/migrations')
 const SQLITE_071 = path.join(SQLITE_MIG_DIR, '071_scheduler_center.sql')
 const SQLITE_072 = path.join(SQLITE_MIG_DIR, '072_scheduler_pool_prompt_default.sql')
+const SQLITE_075 = path.join(SQLITE_MIG_DIR, '075_scheduler_pool_required_capabilities.sql')
 const PG_008 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/008_scheduler_center.sql')
 const PG_009 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/009_scheduler_pool_prompt_default.sql')
+const PG_014 = path.join(ROOT, 'src/lib/db/pg/pg-migrations/014_scheduler_pool_required_capabilities.sql')
 const GUARD_SCRIPT = path.join(ROOT, 'deploy/bluegreen/migration-guard.mjs')
 const PG_URL = process.env.VM2API_TEST_PG_URL || ''
 
@@ -79,6 +81,10 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
     '071_scheduler_center.sql',
     '072_scheduler_pool_prompt_default.sql',
     '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
+    '075_scheduler_pool_required_capabilities.sql',
+    '076_optimize_risk_indexes.sql',
+    '077_vm_daily_session_creations.sql',
   ])
 
   // Re-applying is idempotent
@@ -140,6 +146,7 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
   assert.equal(row.system_prompt_text, '')
   assert.equal(row.client_system_policy, 'prepend_pool')
   assert.equal(row.jev_profile, 'inherit_global')
+  assert.equal(row.required_runtime_capabilities_json, '[]')
   assert.equal(Number(row.config_version), 1)
 
   db.close()
@@ -180,7 +187,8 @@ test('SQLite 071 and PG 008 are pure additive DDL (zero DML), have zero pruned c
     /ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope'/i,
   )
 
-  // Verify exact column-for-column parity between SQLite created tables and PG 008 DDL
+  // Verify exact column-for-column parity between SQLite created tables and PG DDL (008 + additive 014)
+  const pg014Sql = fs.readFileSync(PG_014, 'utf8')
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m0-parity-'))
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
   const db = createDatabase({ dbPath: path.join(tmpDir, 'kin.db') })
@@ -191,12 +199,31 @@ test('SQLite 071 and PG 008 are pure additive DDL (zero DML), have zero pruned c
       assert.ok(createMatch, `PG 008 missing CREATE TABLE ${tbl}`)
       const body = createMatch[1]
       for (const col of cols) {
-        assert.match(body, new RegExp(`\\b${col}\\b`), `PG 008 table ${tbl} missing column ${col}`)
+        const inBase = new RegExp(`\\b${col}\\b`).test(body)
+        const inAlter014 = new RegExp(`ALTER TABLE\\s+${tbl}\\s+ADD COLUMN\\s+IF NOT EXISTS\\s+${col}\\b`, 'i').test(
+          pg014Sql,
+        )
+        assert.ok(inBase || inAlter014, `PG 008/014 table ${tbl} missing column ${col}`)
       }
     }
   } finally {
     db.close()
   }
+
+  // Verify 075 SQLite / 014 PG additive DDL parity for required_runtime_capabilities_json
+  const sqlite075Sql = fs.readFileSync(SQLITE_075, 'utf8')
+  assert.match(sqlite075Sql, /ADD COLUMN\s+required_runtime_capabilities_json\s+TEXT\s+NOT\s+NULL\s+DEFAULT\s+'\[\]'/i)
+  assert.match(
+    pg014Sql,
+    /ADD COLUMN IF NOT EXISTS\s+required_runtime_capabilities_json\s+TEXT\s+NOT\s+NULL\s+DEFAULT\s+'\[\]'/i,
+  )
+  const verdict075 = checkAdditive({
+    engine: 'sqlite',
+    files: [{ name: '075_scheduler_pool_required_capabilities.sql', sql: sqlite075Sql }],
+    tableExists: (tbl) => tbl === 'scheduler_pools',
+    rowCount: () => 10_000_000,
+  })
+  assert.equal(verdict075.additive, true, JSON.stringify(verdict075.reasons))
 
   // Verify all expected indexes exist in both files
   for (const idx of [
@@ -736,7 +763,14 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, ['072_scheduler_pool_prompt_default.sql', '073_api_endpoint_body_policy_default.sql'])
+  assert.deepEqual(applied, [
+    '072_scheduler_pool_prompt_default.sql',
+    '073_api_endpoint_body_policy_default.sql',
+    '074_codex_slot_runtime.sql',
+    '075_scheduler_pool_required_capabilities.sql',
+    '076_optimize_risk_indexes.sql',
+    '077_vm_daily_session_creations.sql',
+  ])
 
   const modeOf = (id) =>
     db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode

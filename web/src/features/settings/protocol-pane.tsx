@@ -2,12 +2,15 @@ import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
 } from '@/types/panel-routing'
 import {
   Brain,
   Check,
   Clock3,
   Database,
+  History,
+  KeyRound,
   Scaling,
   ShieldCheck,
 } from 'lucide-react'
@@ -16,6 +19,7 @@ import {
   detectProxiedOfficialCcFromCompat,
 } from '@/lib/cache-breakpoints'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { OutboundReference } from './outbound-reference'
@@ -24,8 +28,10 @@ import {
   ccEntrypointFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 
@@ -57,18 +63,33 @@ function autoCompactWindowValue(value: unknown) {
 export function ProtocolPane({
   compat,
   inference,
+  oauth,
   onCompatChange,
   onInferenceChange,
+  onOauthChange,
 }: {
   compat: Block
   inference: Block
+  oauth: Block
   onCompatChange: (next: Block) => void
   onInferenceChange: (patch: Block) => void
+  onOauthChange: (next: Block) => void
 }) {
   const strict = compat.claude_code_only === true
+  const captchaSolver =
+    oauth.captcha_solver &&
+    typeof oauth.captcha_solver === 'object' &&
+    !Array.isArray(oauth.captcha_solver)
+      ? (oauth.captcha_solver as Block)
+      : {}
+  const clearCaptchaSolver = captchaSolver.clear_client_key === true
+  const captchaKeySet =
+    captchaSolver.client_key_set === true && !clearCaptchaSolver
   const countTokens = compat.count_tokens === true
   const relay = detectProxiedOfficialCcFromCompat(compat)
   const cch = cchEnabledFromCompat(compat)
+  const preservePrunedTools = preservePrunedToolResultsFromCompat(compat)
+  const toolPruneCacheMib = toolResultPruneCacheMibFromCompat(compat)
   const blockedClients =
     compat.blocked_clients &&
     typeof compat.blocked_clients === 'object' &&
@@ -233,6 +254,54 @@ export function ProtocolPane({
         </p>
       </PaneSection>
       <PaneSection
+        icon={History}
+        title='工具调用历史'
+        desc='槽位推理下在控制面进程内缓存已验证的工具结果原文，避免 DSH 裁剪旧工具输出导致上游缓存失效。API 直连不启用，重启后从自然成功请求重新建立基线。'
+        aside={
+          <Badge variant={preservePrunedTools ? 'default' : 'secondary'}>
+            {preservePrunedTools ? `已开 · ${toolPruneCacheMib} MiB` : '已关'}
+          </Badge>
+        }
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='保护被裁剪的工具调用历史'
+            desc={
+              preservePrunedTools
+                ? '开：在同认证密钥、同 DSH 会话、同模型与完整历史前缀内，精确还原被 middle-pruned 裁剪的旧工具结果原文。'
+                : '已关：原样转发调用方裁剪后的工具结果历史，不写入进程内原文缓存。'
+            }
+          >
+            <Switch
+              checked={preservePrunedTools}
+              onCheckedChange={(on) =>
+                onCompatChange({ ...compat, preserve_pruned_tool_results: on })
+              }
+              aria-label='保护被裁剪的工具调用历史'
+            />
+          </SettingRow>
+          <SettingRow
+            label='历史缓存上限'
+            desc='控制面进程内保存工具调用历史原文的总内存预算（默认 32 MiB；单会话上限 2 MiB，单工具文本 256 KiB，TTL 1 小时）。保存后热生效，无需重启控制面。'
+          >
+            <ChipGroup
+              label='历史缓存上限'
+              value={String(toolPruneCacheMib)}
+              options={TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.map((mib) => [
+                String(mib),
+                `${mib} MiB`,
+              ])}
+              onChange={(value) =>
+                onCompatChange({
+                  ...compat,
+                  tool_result_prune_cache_mib: Number(value),
+                })
+              }
+            />
+          </SettingRow>
+        </div>
+      </PaneSection>
+      <PaneSection
         icon={Database}
         title='出站入口'
         desc='billing 的 cc_entrypoint 和出站 UA 用同一个值。调用方自带的 billing 不改。'
@@ -374,6 +443,93 @@ export function ProtocolPane({
             onInferenceChange({ session_idle_ttl_seconds: value })
           }
         />
+      </PaneSection>
+      <PaneSection
+        icon={KeyRound}
+        title='Setup Token hCaptcha'
+        desc='可选 YesCaptcha 兼容服务。仅换票遇到 missing_client_attestation 时解码，并用同一 PKCE/state 重试一次；普通 OAuth 和其他错误不调用。'
+        aside={
+          <Badge variant={captchaKeySet ? 'default' : 'secondary'}>
+            {captchaKeySet ? '已配置' : '未配置'}
+          </Badge>
+        }
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='解码服务 URL'
+            desc='服务根地址，helper 分别请求 /createTask 和 /getTaskResult；单次挑战最多等待 120 秒。'
+          >
+            <Input
+              aria-label='hCaptcha 解码服务 URL'
+              className='w-full min-w-56 sm:w-80'
+              type='url'
+              placeholder='https://solver.example'
+              disabled={clearCaptchaSolver}
+              value={String(captchaSolver.base_url || '')}
+              onChange={(event) =>
+                onOauthChange({
+                  ...oauth,
+                  captcha_solver: {
+                    ...captchaSolver,
+                    base_url: event.target.value,
+                  },
+                })
+              }
+            />
+          </SettingRow>
+          <SettingRow
+            label='解码服务 client key'
+            desc={
+              captchaKeySet
+                ? '已保存；留空保留现有 key，输入新值则替换。管理 API 不回显明文。'
+                : '仅在缺少 client attestation 时使用；保存后不再回显。'
+            }
+          >
+            <Input
+              aria-label='hCaptcha 解码服务 client key'
+              className='w-full min-w-56 sm:w-80'
+              type='password'
+              autoComplete='new-password'
+              placeholder={
+                captchaKeySet ? '已保存，留空不改' : 'YesCaptcha client key'
+              }
+              disabled={clearCaptchaSolver}
+              value={String(captchaSolver.client_key || '')}
+              onChange={(event) =>
+                onOauthChange({
+                  ...oauth,
+                  captcha_solver: {
+                    ...captchaSolver,
+                    client_key: event.target.value,
+                  },
+                })
+              }
+            />
+          </SettingRow>
+          {captchaKeySet || captchaSolver.base_url || clearCaptchaSolver ? (
+            <SettingRow
+              label='停用并清除解码配置'
+              desc='同时清空 URL 和已保存 key；未配置时缺少 attestation 仍返回原错误。'
+            >
+              <Switch
+                checked={clearCaptchaSolver}
+                aria-label='停用并清除 hCaptcha 解码配置'
+                onCheckedChange={(clear) =>
+                  onOauthChange({
+                    ...oauth,
+                    captcha_solver: {
+                      ...captchaSolver,
+                      base_url: clear ? '' : captchaSolver.base_url,
+                      client_key: '',
+                      client_key_set: clear ? false : captchaKeySet,
+                      clear_client_key: clear,
+                    },
+                  })
+                }
+              />
+            </SettingRow>
+          ) : null}
+        </div>
       </PaneSection>
       <OutboundReference />
     </div>

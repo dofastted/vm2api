@@ -12,6 +12,7 @@ import {
   REDIRECT_URI,
   SCOPE_OAUTH,
   OAUTH_FLAVORS,
+  MAX_OAUTH_SESSIONS,
   linkCredentialFromToken,
 } from '../../src/lib/oauth/oauth-auth-url.mjs'
 
@@ -163,4 +164,16 @@ test('link exchange derives identity from the token when the helper sent none', 
   assert.equal(credential.email, 'x@example.test')
   assert.equal(credential.refresh_token, '')
   assert.equal(credential.flavor, 'cai')
+})
+
+test('generateAuthUrl bounds pending sessions by evicting oldest at MAX_OAUTH_SESSIONS', () => {
+  resetAuthUrlSessions()
+  const first = generateAuthUrl({ vmId: 'vm-01', proxyUrl: '' })
+  let last = first
+  for (let i = 0; i < MAX_OAUTH_SESSIONS; i++) {
+    last = generateAuthUrl({ vmId: 'vm-01', proxyUrl: '' })
+  }
+  assert.equal(peekAuthUrlSession(first.session_id), null)
+  assert.ok(peekAuthUrlSession(last.session_id))
+  resetAuthUrlSessions()
 })

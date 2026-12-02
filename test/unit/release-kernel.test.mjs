@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {
   downloadReleaseKernel,
   isAllowedKernelUrl,
+  listKernelReleaseVersions,
+  parseCragPayloadTag,
   selectKernelAsset,
   selectCliNodeAsset,
   fetchKernelReleaseMetadata,
@@ -296,4 +298,95 @@ test('kernel download follows GitHub asset redirects and refuses other hosts', a
     }).then((r) => r.code),
     'kernel_tag_invalid',
   )
+})
+
+test('downloadReleaseKernel treats absent cc-node and kin-kernel-crag as optional compatibility assets', async () => {
+  const elf = fakeElf64Amd64()
+  const v15Fetch = async (url) => {
+    const href = String(url)
+    if (href.endsWith('/releases/tags/v1.5.1')) {
+      return Response.json({
+        tag_name: 'v1.5.1',
+        assets: [
+          {
+            name: 'kin-kernel',
+            size: elf.length,
+            url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1',
+          },
+          {
+            name: 'cli-node',
+            size: elf.length,
+            url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/2',
+          },
+        ],
+      })
+    }
+    if (href.endsWith('/releases/assets/1') || href.endsWith('/releases/assets/2')) {
+      return new Response(elf, { status: 200 })
+    }
+    throw new Error(`unexpected ${href}`)
+  }
+  const v15 = await downloadReleaseKernel({ tag: 'v1.5.1', fetchImpl: v15Fetch })
+  assert.equal(v15.ok, true, v15.error)
+  assert.equal(v15.tag, 'v1.5.1')
+  assert.equal(v15.ccNode, null)
+  assert.equal(v15.crag, null)
+
+  const badCc = await downloadReleaseKernel({
+    tag: 'v1.5.1',
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/releases/tags/v1.5.1')) {
+        return Response.json({
+          tag_name: 'v1.5.1',
+          assets: [
+            {
+              name: 'kin-kernel',
+              size: elf.length,
+              url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1',
+            },
+            {
+              name: 'cli-node',
+              size: elf.length,
+              url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/2',
+            },
+            { name: 'cc-node', size: 16, url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/3' },
+          ],
+        })
+      }
+      if (String(url).endsWith('/releases/assets/3')) return new Response(Buffer.from('not-an-elf'), { status: 200 })
+      return new Response(elf, { status: 200 })
+    },
+  })
+  assert.equal(badCc.ok, false)
+  assert.equal(badCc.code, 'cc_node_not_elf')
+})
+
+test('explicit -legacy CRAG tags resolve cleanly without changing default listings', async () => {
+  const assets = [
+    { name: CRAG_V2_RELEASE_ASSET, size: 10, url: 'https://api.github.com/repos/dofastted/vm2api/releases/assets/1' },
+  ]
+  const fetchImpl = async () =>
+    Response.json([
+      { tag_name: 'payload-2026.11.15-crag-3.0.5-legacy', draft: false, prerelease: true, assets },
+      { tag_name: 'payload-2026.11.15-crag-3.0.5', draft: false, prerelease: true, assets },
+    ])
+  assert.deepEqual(parseCragPayloadTag('payload-2026.11.15-crag-3.0.5-legacy'), {
+    tag: 'payload-2026.11.15-crag-3.0.5-legacy',
+    baseVersion: '3.0.5',
+    version: '3.0.5-legacy',
+    legacy: true,
+  })
+  assert.equal(
+    (await fetchKernelReleaseMetadata({ kernel: 'crag', tag: 'v3.0.5-legacy', fetchImpl })).payload_tag,
+    'payload-2026.11.15-crag-3.0.5-legacy',
+  )
+  assert.equal(
+    (await fetchKernelReleaseMetadata({ kernel: 'crag', tag: 'v3.0.5', fetchImpl })).payload_tag,
+    'payload-2026.11.15-crag-3.0.5',
+  )
+  assert.deepEqual((await listKernelReleaseVersions({ fetchImpl })).crag, ['payload-2026.11.15-crag-3.0.5'])
+  assert.deepEqual((await listKernelReleaseVersions({ includeLegacy: true, fetchImpl })).crag, [
+    'payload-2026.11.15-crag-3.0.5-legacy',
+    'payload-2026.11.15-crag-3.0.5',
+  ])
 })

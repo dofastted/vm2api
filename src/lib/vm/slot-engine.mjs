@@ -11,11 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import {
-  normalizePersonaPreset,
-  OFFICIAL_303_PRESET,
-  personaPresetFromLegacyMode,
-} from '../identity/persona-template.mjs'
+import { OFFICIAL_303_PRESET, parsePersonaPreset } from '../identity/persona-template.mjs'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isCustomOsSlot, sharedClaudeGuestPath, sharedProfilesGuestDir } from './custom-os-runtime.mjs'
@@ -59,6 +55,44 @@ export function isHeadlessBridgeCaps(caps) {
 
 export function isNativeMultisessionCaps(caps) {
   return Array.isArray(caps) && caps.includes('native_multisession_v51')
+}
+
+export function isSlotMachineProfileCaps(caps) {
+  return Array.isArray(caps) && caps.includes('slot_machine_profile_v1')
+}
+
+function parseCragSemverTuple(raw) {
+  const m = String(raw ?? '')
+    .trim()
+    .match(/^v?(\d+)\.(\d+)\.(\d+)/)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3])]
+}
+
+/**
+ * Capability/version gate for `run/kernel.json` `machine_profile` & 3-OS
+ * `telemetry.identity` fields (protects `crag-v2 <= 5.0.0` kernels that may
+ * reject unknown keys or expect legacy `dmi_dir`).
+ */
+export function supportsSlotMachineProfileKernel({ manifest = null, capabilities = null, version = null } = {}) {
+  const caps = Array.isArray(capabilities)
+    ? capabilities
+    : Array.isArray(manifest?.capabilities)
+      ? manifest.capabilities
+      : null
+  if (isSlotMachineProfileCaps(caps)) return true
+  const rawVer =
+    version ??
+    manifest?.software_version ??
+    manifest?.version ??
+    manifest?.crag_version ??
+    manifest?.kernel_version ??
+    manifest?.release_version ??
+    ''
+  const tuple = parseCragSemverTuple(rawVer)
+  if (!tuple) return false
+  const [maj, min, pat] = tuple
+  return maj > 5 || (maj === 5 && (min > 0 || pat >= 2))
 }
 
 /**
@@ -237,24 +271,7 @@ export function normalizeInferenceEngine(value, { inherit = false } = {}) {
 }
 
 export function normalizeSlotPersonaPreset(value, { inherit = false } = {}) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
-    return inherit ? '' : null
-  }
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  )
-    return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return inherit ? '' : null
+  return parsePersonaPreset(value, { fallback: inherit ? '' : null, allowCustom: false })
 }
 
 function optionalBool(value, fallback) {

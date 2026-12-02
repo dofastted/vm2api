@@ -8,13 +8,37 @@
  */
 import { decodeSignature, REFUSAL_SIMILARITY, signatureSimilarity } from '../../core/refusal-similarity.mjs'
 import { getCacheRuntime, registerLocalCacheClearer } from '../../cache/index.mjs'
-import { getDb, isDbOpen } from '../database.mjs'
+import { getDb, getPgPool, isDbOpen } from '../database.mjs'
 
 const GUARD_CACHE_PREFIX = 'risk:guards:'
 const SNAPSHOT_TTL_MS = 60_000
 
 let dbSnapshots = new WeakMap() // db -> { revision, loadedAt, byFingerprint, signatures }
 const hookedClients = new WeakSet()
+const pendingSelfRememberInvalidations = new WeakMap() // client -> count of in-flight self remember() broadcasts
+
+function normalizeNowIso(nowIso) {
+  if (typeof nowIso === 'string' && nowIso.trim()) return nowIso.trim()
+  if (typeof nowIso === 'number' && Number.isFinite(nowIso)) return new Date(nowIso).toISOString()
+  if (nowIso instanceof Date) return nowIso.toISOString()
+  return new Date().toISOString()
+}
+
+function hasAutomaticDbInvalidation(db) {
+  return Boolean(db && db.engine === 'postgres' && typeof db._onMutation === 'function' && isDbOpen() && db === getDb())
+}
+
+function incrementSelfRememberPending(client) {
+  if (!client) return
+  pendingSelfRememberInvalidations.set(client, (pendingSelfRememberInvalidations.get(client) || 0) + 1)
+}
+
+function decrementSelfRememberPending(client) {
+  if (!client) return
+  const cur = pendingSelfRememberInvalidations.get(client) || 0
+  if (cur <= 1) pendingSelfRememberInvalidations.delete(client)
+  else pendingSelfRememberInvalidations.set(client, cur - 1)
+}
 
 function ensureGuardInvalidationHook(cache) {
   const client = cache?.client
@@ -22,12 +46,18 @@ function ensureGuardInvalidationHook(cache) {
   hookedClients.add(client)
   client.onInvalidate((payload) => {
     if (!payload) return
-    const matchPrefix =
-      Array.isArray(payload.prefixes) &&
-      payload.prefixes.some((p) => p === GUARD_CACHE_PREFIX || GUARD_CACHE_PREFIX.startsWith(p))
-    if (matchPrefix) {
-      invalidateRefusalGuardsSnapshot()
+    const prefixes = Array.isArray(payload.prefixes) ? payload.prefixes : []
+    const matchPrefix = prefixes.some((p) => p === GUARD_CACHE_PREFIX || GUARD_CACHE_PREFIX.startsWith(p))
+    if (!matchPrefix) return
+    // When this instance's own `remember()` incrementally updated its local snapshot
+    // and broadcast `risk:guards:` for peers, skip wiping the fresh local snapshot.
+    const isSelfOnlyGuardEvent =
+      payload.origin === client.instanceId && prefixes.length === 1 && prefixes[0] === GUARD_CACHE_PREFIX
+    if (isSelfOnlyGuardEvent && (pendingSelfRememberInvalidations.get(client) || 0) > 0) {
+      decrementSelfRememberPending(client)
+      return
     }
+    invalidateRefusalGuardsSnapshot()
   })
 }
 
@@ -39,7 +69,11 @@ export function invalidateRefusalGuardsSnapshot(db = null) {
   }
 }
 
-registerLocalCacheClearer(({ db = null } = {}) => {
+registerLocalCacheClearer(({ db = null, prefixes = null } = {}) => {
+  if (Array.isArray(prefixes) && prefixes.length > 0) {
+    const match = prefixes.some((p) => p === GUARD_CACHE_PREFIX || GUARD_CACHE_PREFIX.startsWith(p))
+    if (!match) return
+  }
   invalidateRefusalGuardsSnapshot(db)
 })
 
@@ -61,7 +95,6 @@ function rowToRec(row) {
 export class RefusalGuardsRepo {
   constructor(db = getDb()) {
     this.db = db
-    this._get = db.prepare('SELECT * FROM refusal_guards WHERE fingerprint = ?')
     this._allActive = db.prepare(
       `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
               source_request_id, error_message, preview, expires_at, signature
@@ -91,20 +124,41 @@ export class RefusalGuardsRepo {
     this._list = db.prepare(
       `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
               source_request_id, error_message, preview, expires_at
-       FROM refusal_guards ORDER BY last_seen_at DESC, fingerprint LIMIT ?`,
+       FROM refusal_guards
+       WHERE expires_at IS NULL OR expires_at > ?
+       ORDER BY last_seen_at DESC, fingerprint
+       LIMIT ?`,
     )
     this._signatures = db.prepare(
       `SELECT fingerprint, signature FROM refusal_guards
        WHERE signature IS NOT NULL AND (expires_at IS NULL OR expires_at > ?)`,
     )
-    this._count = db.prepare('SELECT COUNT(*) AS n FROM refusal_guards')
+    this._count = db.prepare('SELECT COUNT(*) AS n FROM refusal_guards WHERE expires_at IS NULL OR expires_at > ?')
+    this._pruneExpired = db.prepare(`
+      DELETE FROM refusal_guards
+      WHERE fingerprint IN (
+        SELECT fingerprint FROM refusal_guards
+        WHERE expires_at IS NOT NULL AND expires_at <= ?
+        ORDER BY expires_at ASC
+        LIMIT ?
+      )
+    `)
     this._remove = db.prepare('DELETE FROM refusal_guards WHERE fingerprint = ?')
     this._clear = db.prepare('DELETE FROM refusal_guards')
   }
 
+  _resolvePgPool() {
+    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
+    if (this.db?.engine === 'postgres') {
+      const pool = getPgPool()
+      if (pool && typeof pool.query === 'function') return pool
+    }
+    return null
+  }
+
   _invalidateSnapshot(broadcast = true) {
     dbSnapshots.delete(this.db)
-    if (broadcast && isDbOpen() && this.db === getDb()) {
+    if (broadcast && isDbOpen() && this.db === getDb() && !hasAutomaticDbInvalidation(this.db)) {
       const client = getCacheRuntime()?.client
       client?.invalidate?.({ prefixes: [GUARD_CACHE_PREFIX] }).catch(() => {})
     }
@@ -167,20 +221,82 @@ export class RefusalGuardsRepo {
   } = {}) {
     const fp = String(fingerprint || '').trim()
     if (!fp) return null
-    const now = new Date().toISOString()
-    this._insert.run(
-      fp,
-      String(model || ''),
-      now,
-      now,
-      requestId,
-      errorMessage ? String(errorMessage).slice(0, 500) : null,
-      preview ? String(preview).slice(0, 240) : null,
-      expiresAt || null,
-      signature || null,
-    )
-    this._invalidateSnapshot(true)
-    return this.get(fp)
+    const nowMs = Date.now()
+    const now = new Date(nowMs).toISOString()
+    const modelStr = String(model || '')
+    const errMsg = errorMessage ? String(errorMessage).slice(0, 500) : null
+    const previewStr = preview ? String(preview).slice(0, 240) : null
+    const expStr = expiresAt || null
+    const sigVal = signature || null
+
+    const cache = getCacheRuntime()
+    ensureGuardInvalidationHook(cache)
+    const client = cache?.client || null
+    const isPrimary = isDbOpen() && this.db === getDb()
+    const autoPg = hasAutomaticDbInvalidation(this.db)
+    const suppressAutoSelf = Boolean(autoPg && isPrimary && client && !this.db.isTransaction)
+
+    if (suppressAutoSelf) incrementSelfRememberPending(client)
+    let res
+    try {
+      res = this._insert.run(fp, modelStr, now, now, requestId, errMsg, previewStr, expStr, sigVal)
+    } catch (err) {
+      if (suppressAutoSelf) decrementSelfRememberPending(client)
+      throw err
+    }
+    if (suppressAutoSelf && !(res?.changes > 0)) {
+      decrementSelfRememberPending(client)
+    }
+
+    // Incrementally maintain any warm in-process snapshot instead of invalidating
+    // and triggering immediate + delayed double full-table rescans.
+    const snap = dbSnapshots.get(this.db)
+    const prev = snap?.byFingerprint?.get(fp)?.rec || null
+    const effectiveExpiresAt = prev ? (prev.expires_at === null || expStr === null ? null : expStr) : expStr
+    const rec = {
+      fingerprint: fp,
+      model: prev ? prev.model : modelStr,
+      first_seen_at: prev ? prev.first_seen_at : now,
+      last_seen_at: now,
+      hit_count: prev ? prev.hit_count : 0,
+      source_request_id: prev ? prev.source_request_id : requestId,
+      error_message: errMsg ?? prev?.error_message ?? null,
+      preview: previewStr ?? prev?.preview ?? null,
+      expires_at: effectiveExpiresAt,
+    }
+    const expiresAtMs = rec.expires_at ? Date.parse(rec.expires_at) : null
+    const expired = expiresAtMs != null && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs
+
+    if (snap) {
+      if (expired) {
+        snap.byFingerprint.delete(fp)
+        const idx = snap.signatures.findIndex((item) => item.fingerprint === fp)
+        if (idx !== -1) snap.signatures.splice(idx, 1)
+      } else {
+        snap.byFingerprint.set(fp, { rec, expiresAtMs })
+        const existingSigIdx = snap.signatures.findIndex((item) => item.fingerprint === fp)
+        if (sigVal != null) {
+          const decoded = decodeSignature(sigVal)
+          if (decoded) {
+            const sigEntry = { fingerprint: fp, sig: decoded, expiresAtMs }
+            if (existingSigIdx !== -1) snap.signatures[existingSigIdx] = sigEntry
+            else snap.signatures.push(sigEntry)
+          }
+        } else if (existingSigIdx !== -1) {
+          snap.signatures[existingSigIdx].expiresAtMs = expiresAtMs
+        }
+      }
+    }
+
+    // Broadcast to peer instances (SQLite / non-auto-PG mode) without wiping this instance's snapshot.
+    if (!autoPg && isPrimary && client?.invalidate) {
+      incrementSelfRememberPending(client)
+      client.invalidate({ prefixes: [GUARD_CACHE_PREFIX] }).catch(() => {
+        decrementSelfRememberPending(client)
+      })
+    }
+
+    return expired ? null : { ...rec }
   }
 
   hit(fingerprint) {
@@ -196,6 +312,32 @@ export class RefusalGuardsRepo {
       return { ...entry.rec }
     }
     return this.get(fp)
+  }
+
+  /** Lightweight fire-and-forget hit counter (async PG pool when available, single UPDATE on SQLite). */
+  recordHit(fingerprint) {
+    const fp = String(fingerprint || '').trim()
+    if (!fp) return
+    const nowIso = new Date().toISOString()
+    const snap = dbSnapshots.get(this.db)
+    const entry = snap?.byFingerprint?.get(fp)
+    if (entry) {
+      entry.rec.hit_count = (Number(entry.rec.hit_count) || 0) + 1
+      entry.rec.last_seen_at = nowIso
+    }
+    const pool = this._resolvePgPool()
+    if (pool) {
+      pool
+        .query('UPDATE refusal_guards SET hit_count = hit_count + 1, last_seen_at = $1 WHERE fingerprint = $2', [
+          nowIso,
+          fp,
+        ])
+        .catch((err) => {
+          console.warn('[refusal-guard] async hit update failed:', err?.message || err)
+        })
+      return
+    }
+    this._hit.run(nowIso, fp)
   }
 
   /** Highest stored user-text signature at or above the threshold (served from in-memory snapshot). */
@@ -218,17 +360,83 @@ export class RefusalGuardsRepo {
     return { ...rec, score: best.score }
   }
 
-  list(limit = 200) {
+  list(limit = 200, nowIso = new Date().toISOString()) {
     const n = Math.min(500, Math.max(1, Number(limit) || 200))
-    const now = Date.now()
-    return this._list
-      .all(n)
-      .map(rowToRec)
-      .filter((rec) => !rec.expires_at || Date.parse(rec.expires_at) > now)
+    return this._list.all(normalizeNowIso(nowIso), n).map(rowToRec)
   }
 
-  count() {
-    return Number(this._count.get()?.n) || 0
+  async listAsync(limit = 200, nowIso = new Date().toISOString()) {
+    const n = Math.min(500, Math.max(1, Number(limit) || 200))
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        `SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
+                source_request_id, error_message, preview, expires_at
+         FROM refusal_guards
+         WHERE expires_at IS NULL OR expires_at > $1
+         ORDER BY last_seen_at DESC, fingerprint
+         LIMIT $2`,
+        [cutoff, n],
+      )
+      return (res?.rows || []).map(rowToRec)
+    }
+    return this.list(n, cutoff)
+  }
+
+  count(nowIso = new Date().toISOString()) {
+    return Number(this._count.get(normalizeNowIso(nowIso))?.n) || 0
+  }
+
+  async countAsync(nowIso = new Date().toISOString()) {
+    const cutoff = normalizeNowIso(nowIso)
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        'SELECT COUNT(*) AS n FROM refusal_guards WHERE expires_at IS NULL OR expires_at > $1',
+        [cutoff],
+      )
+      return Number(res?.rows?.[0]?.n) || 0
+    }
+    return this.count(cutoff)
+  }
+
+  /** Bounded batch GC for expired refusal guards. */
+  async pruneExpired(nowIso = new Date().toISOString(), limit = 500) {
+    const n = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 500)))
+    const cutoff = normalizeNowIso(nowIso)
+    const cutoffMs = Date.parse(cutoff)
+    let deleted = 0
+    const pool = this._resolvePgPool()
+    if (pool) {
+      const res = await pool.query(
+        `DELETE FROM refusal_guards
+         WHERE fingerprint IN (
+           SELECT fingerprint FROM refusal_guards
+           WHERE expires_at IS NOT NULL AND expires_at <= $1
+           ORDER BY expires_at ASC
+           LIMIT $2
+         )`,
+        [cutoff, n],
+      )
+      deleted = Number(res?.rowCount) || 0
+    } else {
+      deleted = Number(this._pruneExpired.run(cutoff, n)?.changes) || 0
+    }
+    if (deleted > 0 && Number.isFinite(cutoffMs)) {
+      const snap = dbSnapshots.get(this.db)
+      if (snap) {
+        for (const [fp, entry] of snap.byFingerprint) {
+          if (entry.expiresAtMs != null && Number.isFinite(entry.expiresAtMs) && entry.expiresAtMs <= cutoffMs) {
+            snap.byFingerprint.delete(fp)
+          }
+        }
+        snap.signatures = snap.signatures.filter(
+          (item) => item.expiresAtMs == null || !Number.isFinite(item.expiresAtMs) || item.expiresAtMs > cutoffMs,
+        )
+      }
+    }
+    return deleted
   }
 
   remove(fingerprint) {

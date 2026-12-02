@@ -1151,7 +1151,7 @@ test('Gemini gateway uses shared account reservations and each selected environm
   assert.equal(pool.inflight.size, 0)
 })
 
-test('a selected Gemini location rejection stays HTTP 403 and counts toward the unit circuit', async () => {
+test('a selected Gemini location rejection stays HTTP 403 and is reported to the scheduler as a node failure', async () => {
   const account = {
     id: 'gemini-location',
     auth_state: 'authorized',
@@ -1162,14 +1162,10 @@ test('a selected Gemini location rejection stays HTTP 403 and counts toward the 
   }
   const pool = new PoolScheduler()
   const accountId = `gemini:${account.id}`
-  let now = 1000
-  pool.unitCircuit.now = () => now
-  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 1000 })
-  pool.unitCircuit.recordFailure(accountId)
-  now = 2001
+  const runtime = createMockSchedulerRuntime({ poolScheduler: pool })
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
-    schedulerRuntime: createMockSchedulerRuntime({ poolScheduler: pool }),
+    schedulerRuntime: runtime,
     resolveProxy: () => proxyUrl,
     callHost: async (operation, input) => {
       if (operation === 'list') return { payload_state: 'installed', environments: [account] }
@@ -1177,7 +1173,6 @@ test('a selected Gemini location rejection stays HTTP 403 and counts toward the 
       if (operation === 'get') return account
       if (operation === 'test-chat') return { run_id: runId }
       if (operation === 'test-chat-status') {
-        assert.equal(pool.unitCircuit.inspect(accountId).reason, 'circuit_probe')
         return { state: 'failed', text: '', error: { code: 'gemini_location_unsupported' } }
       }
       assert.fail(`unexpected Gemini host operation: ${operation}`)
@@ -1201,13 +1196,12 @@ test('a selected Gemini location rejection stays HTTP 403 and counts toward the 
   )
   assert.equal(result.status, 403)
   assert.equal(result.body.error.code, 'gemini_location_unsupported')
-  assert.deepEqual(pool.unitCircuit.inspect(accountId), {
-    ok: false,
-    reason: 'circuit_open',
-    until: 3001,
-    state: 'open',
-  })
-  assert.equal(pool.unitCircuit.snapshot(accountId).failures, 1)
+  // Gemini no longer drives the JS unit circuit (#2461): the rejection is reported to the scheduler on lease release,
+  // and the JS circuit stays untouched.
+  assert.equal(runtime.failures.length, 1)
+  assert.equal(runtime.failures[0].nodeKey, `gemini_env:${account.id}`)
+  assert.equal(runtime.failures[0].failure.http_status, 403)
+  assert.equal(pool.unitCircuit.snapshot(accountId).failures, 0)
   assert.equal(pool.inflight.size, 0)
 })
 
@@ -1284,7 +1278,7 @@ test('client disconnect cancels the Gemini run without recording a circuit failu
   onClose()
   assert.equal(await response, undefined)
   assert.equal(events.failures, 0)
-  assert.deepEqual(events.probeAccountIds, [`gemini:${account.id}`])
+  assert.deepEqual(events.probeAccountIds, [], 'the JS unit circuit is no longer used for Gemini probes')
   assert.equal(events.hostCancelled, 1)
   assert.equal(events.reservationReleased, 1)
 })
@@ -1924,6 +1918,42 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
     assert.equal(authRes.body.error.stage, 'sandbox_denied')
     assert.match(authRes.body.error.message, pattern)
   }
+})
+
+test('callGeminiHost defaults omitted or nullish payload to {} over the host Unix socket', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-default-payload-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const previous = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+  const received = []
+  const server = http.createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const raw = Buffer.concat(chunks).toString()
+    received.push([request.method, request.url, request.headers['content-length'], JSON.parse(raw)])
+    response.writeHead(200, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ environments: [{ id: 'gem-1' }] }))
+  })
+  t.after(async () => {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = previous
+    await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(socketPath, resolve)
+  })
+
+  for (const args of [['list'], ['list', undefined], ['list', null]]) {
+    const res = await callGeminiHost(...args)
+    assert.deepEqual(res, { environments: [{ id: 'gem-1' }] })
+  }
+  assert.deepEqual(received, [
+    ['POST', '/list', '2', {}],
+    ['POST', '/list', '2', {}],
+    ['POST', '/list', '2', {}],
+  ])
 })
 
 test('synchronous host errors and polled test-chat runs report the same resident-pool copy for native worker/tty faults', async () => {

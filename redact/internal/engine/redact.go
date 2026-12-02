@@ -256,9 +256,6 @@ const (
 	secretCh = `[A-Za-z0-9_\-./+=~!@#%^&*]`
 )
 
-// placeholderRe is a placeholder as Mask writes it.
-var placeholderRe = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}`)
-
 // notAVariable turns away what stands in for a value: ${PASS}, <password>, ****.
 func notAVariable(v string) bool {
 	if strings.ContainsAny(v[:1], "$%{<[*") {
@@ -488,8 +485,6 @@ func luhn(v string) bool {
 
 // Values, kinds and the deployment key live on the active Scope (scope.go).
 
-const maxValues = maxScopeValues
-
 func key() []byte {
 	k := cur().deployKey
 	if len(k) != 32 {
@@ -580,7 +575,7 @@ const (
 	ByYours = "yours"
 	ByWord  = "word"
 	ByModel = "model"
-	ByKnown = "cur().known"
+	ByKnown = "known"
 )
 
 // What is done with a value of a kind (Options.Actions) other than
@@ -598,15 +593,6 @@ type Hit struct {
 	Kind, By, Placeholder, Action string
 	Head                          string
 	Len                           int
-}
-
-// Value is the value behind placeholder p, while this process
-// remembers it.
-func Value(p string) (string, bool) {
-	cur().mu.RLock()
-	defer cur().mu.RUnlock()
-	v, ok := cur().values[p]
-	return v, ok
 }
 
 // Hint is as much of v as may be kept where v itself may not: its first
@@ -1066,8 +1052,8 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 	}
 	// nothing inside a placeholder already there, or a made-up key
 	found = outsideShapes(s, found)
-	if strings.Contains(s, "{{") {
-		for _, p := range placeholderRe.FindAllStringIndex(s, -1) {
+	if strings.Contains(s, "{{R_") {
+		for _, p := range exactTag.FindAllStringIndex(s, -1) {
 			found = slices.DeleteFunc(found, func(f span) bool { return f.start < p[1] && f.end > p[0] })
 		}
 		if len(found) == 0 {
@@ -1140,18 +1126,8 @@ func containsAny(s string, subs []string) bool {
 
 // ---- restoring ------------------------------------------------------------------
 
-// placeholderBody is a placeholder without its braces, as a model may write
-// one back: API_KEY_k3v9x2mq, phone_b5puzbfv, PHONE_B5PUZBFV.
-var placeholderBody = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*_[A-Za-z2-7]{8}`)
-
-// Restore puts the cur().values back in s. escaped is for text that is itself
-// JSON (a tool call's arguments), where a value goes in escaped.
-//
-// A model doesn't always write a placeholder back as it was given: it
-// writes {{ PHONE_b5puzbfv }} as a template has it, drops a brace, or the
-// braces, or changes the case. Any of those is put back too when what is
-// left names a placeholder this process made: its kind and the 8 of its
-// hash, which no other text has by chance (shensmart on Discord).
+// Restore puts the active scope's values back in s. escaped is for text that is
+// itself JSON (a tool call's arguments), where a value goes in escaped.
 func Restore(s string, escaped bool) string { return restore(s, escaped, nil) }
 
 // restore is Restore, counting in put, when it isn't nil, each
@@ -1193,125 +1169,4 @@ func restore(s string, escaped bool, put map[string]int) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
-}
-
-// canonical is the placeholder Mask wrote for body, whatever its case.
-func canonical(body string) string {
-	cut := len(body) - 8
-	return "{{" + strings.ToUpper(body[:cut]) + strings.ToLower(body[cut:]) + "}}"
-}
-
-func isWordByte(c byte) bool {
-	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_'
-}
-
-// braces widens s[a:z], a placeholder's body, over the braces the model
-// wrote around it, and the spaces inside them: both of {{ and }}, or one
-// of them dropped ({{X} or {X}}), or just {{ or just }}. A single brace
-// on one side alone is the text's own ({X as in code) and stays.
-func braces(s string, a, z int) (int, int) {
-	la, l := a, 0
-	for la > 0 && (s[la-1] == ' ' || s[la-1] == '\t') {
-		la--
-	}
-	for l < 2 && la > 0 && s[la-1] == '{' {
-		la--
-		l++
-	}
-	rz, r := z, 0
-	for rz < len(s) && (s[rz] == ' ' || s[rz] == '\t') {
-		rz++
-	}
-	for r < 2 && rz < len(s) && s[rz] == '}' {
-		rz++
-		r++
-	}
-	if l == 2 || l == 1 && r >= 1 {
-		a = la
-	}
-	if r == 2 || r == 1 && l >= 1 {
-		z = rz
-	}
-	return a, z
-}
-
-// maxPlaceholder is the longest placeholder Mask writes: {{, a kind (a
-// user's rule may name one up to maxKind long), _, the 8 of the hash, }}.
-const maxPlaceholder = len("{{") + maxKind + len("_") + 8 + len("}}")
-
-// partialTail is how much of the end of s may be the start of a
-// placeholder the next piece of a stream finishes, in any of the ways
-// Restore takes one back: {{API_, {{ phone_b5, PHONE_b5puzbfv} — or, with
-// no brace before it, a last word that starts as a placeholder this process
-// made does (PHO, PHONE_b5pu), or is one whose }} may still come.
-func partialTail(s string) int {
-	if n := braceTail(s); n > 0 {
-		return n
-	}
-	return max(wordTail(s), shapeTail(s))
-}
-
-// braceTail is a tail from {, or {{, on: then spaces, a placeholder's body
-// or the start of one, then spaces and one } at most.
-func braceTail(s string) int {
-	i := strings.LastIndexByte(s, '{')
-	if i < 0 {
-		return 0
-	}
-	if i > 0 && s[i-1] == '{' {
-		i--
-	}
-	t := s[i:]
-	if len(t) >= maxPlaceholder+4 || strings.Contains(t, "}}") {
-		return 0
-	}
-	body := strings.TrimLeft(t, "{")
-	body = strings.TrimLeft(body, " \t")
-	if body == "" {
-		return len(t) // {, {{, {{␠
-	}
-	if c := body[0]; !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
-		return 0
-	}
-	j := 0
-	for j < len(body) && isWordByte(body[j]) {
-		j++
-	}
-	rest := strings.TrimLeft(body[j:], " \t")
-	if rest != "" && rest != "}" {
-		return 0
-	}
-	if j < len(body) && placeholderBody.FindString(body[:j]) != body[:j] {
-		return 0 // a space or a brace after something that is no placeholder
-	}
-	return len(t)
-}
-
-// wordTail is the last word of s, where it may be a placeholder's body as
-// a model writes one without braces: the start of one of the cur().kinds this
-// process has made a placeholder for, up to the 8 of its hash. A word of
-// text that only starts like a kind is held for an event and then goes
-// on, unchanged.
-func wordTail(s string) int {
-	i := len(s)
-	for i > 0 && isWordByte(s[i-1]) {
-		i--
-	}
-	w := s[i:]
-	if w == "" || len(w) > maxKind+9 || !(w[0] >= 'A' && w[0] <= 'Z') {
-		return 0
-	}
-	u := strings.ToUpper(w)
-	cur().mu.RLock()
-	defer cur().mu.RUnlock()
-	for k := range cur().kinds {
-		k += "_"
-		if strings.HasPrefix(k, u) {
-			return len(w)
-		}
-		if strings.HasPrefix(u, k) && len(u)-len(k) <= 8 && strings.Trim(strings.ToLower(u[len(k):]), "abcdefghijklmnopqrstuvwxyz234567") == "" {
-			return len(w)
-		}
-	}
-	return 0
 }

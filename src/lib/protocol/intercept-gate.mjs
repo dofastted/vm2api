@@ -1,11 +1,12 @@
 import { detectDistill, distillBlockError, isOpenaiPlatformModel } from '../core/distill-detect.mjs'
 import { DB_INSTANCE_ID, getDb, isDbOpen } from '../db/database.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
+import { getCacheRuntime, registerLocalCacheClearer } from '../cache/index.mjs'
 import { redactSecrets } from '../core/security.mjs'
 import {
   ErrorType,
   isThirdPartyClientMessage,
-  makeError,
+  makePolicyBlockError,
   makePolicyOverloadError,
   makeRefusalGuardError,
 } from '../core/errors.mjs'
@@ -15,6 +16,7 @@ import {
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
   isUpstream400Reason,
+  isUpstreamSessionBlockReason,
   matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
@@ -24,6 +26,7 @@ import {
   refusalAuditIdentity,
   refusalSessionId,
   resolveAuditSessionIdentity,
+  resolveSessionBlockCopy,
   UPSTREAM_400_SESSION_BLOCK_MS,
   UPSTREAM_400_SESSION_REASON,
 } from '../core/refusal-guard.mjs'
@@ -372,9 +375,69 @@ const RISK_SESSION_PREFIX = 'risk:bans:session:'
 const RISK_DEVICE_PREFIX = 'risk:bans:device:'
 const RISK_BAN_L1_TTL_MS = 10_000
 const RISK_BAN_L2_TTL_MS = 15_000
+const RISK_BAN_NEG_L1_TTL_MS = 3_000
+const RISK_BAN_NEG_MAX_ITEMS = 4_096
 
 const wrappedBanRepos = new WeakSet()
 const wrappedBanProtos = new WeakSet()
+const clientNegCaches = new WeakMap() // MultiTierCacheClient -> BoundedLruCache
+
+function clearNegCacheByPrefixes(neg, prefixes) {
+  if (!neg || !Array.isArray(prefixes) || !prefixes.length) return
+  for (const p of prefixes) {
+    if (!p) continue
+    if (p === RISK_BAN_PREFIX || RISK_BAN_PREFIX.startsWith(p)) {
+      neg.clear()
+      return
+    }
+    if (p.startsWith(RISK_BAN_PREFIX)) {
+      neg.deleteByPrefix(p)
+    }
+  }
+}
+
+function getRiskNegCache(client) {
+  let neg = clientNegCaches.get(client)
+  if (!neg) {
+    neg = new BoundedLruCache(RISK_BAN_NEG_MAX_ITEMS)
+    clientNegCaches.set(client, neg)
+    if (typeof client.onInvalidate === 'function') {
+      client.onInvalidate((payload) => {
+        if (!payload) return
+        if (Array.isArray(payload.keys)) {
+          for (const k of payload.keys) {
+            if (typeof k === 'string' && k.startsWith(RISK_BAN_PREFIX)) neg.delete(k)
+          }
+        }
+        clearNegCacheByPrefixes(neg, payload.prefixes)
+      })
+    }
+  }
+  return neg
+}
+
+registerLocalCacheClearer(({ prefixes = null } = {}) => {
+  const client = getCacheRuntime()?.client
+  const neg = client ? clientNegCaches.get(client) : null
+  if (!neg) return
+  if (Array.isArray(prefixes) && prefixes.length > 0) {
+    clearNegCacheByPrefixes(neg, prefixes)
+  } else {
+    neg.clear()
+  }
+})
+
+function hasAutomaticDbInvalidation(db) {
+  return Boolean(db && db.engine === 'postgres' && typeof db._onMutation === 'function' && isDbOpen() && db === getDb())
+}
+
+function maybeInvalidateBanCacheAfterWrite(repo, kind) {
+  if (!repo) return
+  if (hasAutomaticDbInvalidation(repo.db)) return
+  const proto = Object.getPrototypeOf(repo)
+  if ((proto && wrappedBanProtos.has(proto)) || wrappedBanRepos.has(repo)) return
+  invalidateRiskBanCache({ kind, db: repo.db || null })
+}
 
 function riskScopePrefix(db) {
   if (!db) return 'mock:'
@@ -398,6 +461,8 @@ export function invalidateRiskBanCache(opts = {}) {
       : kind === 'device'
         ? `${RISK_DEVICE_PREFIX}${db ? riskScopePrefix(db) : ''}`
         : `${RISK_BAN_PREFIX}`
+  const neg = clientNegCaches.get(client)
+  if (neg) clearNegCacheByPrefixes(neg, [prefix])
   return client.invalidate({ prefixes: [prefix] }).catch(() => {})
 }
 
@@ -406,7 +471,7 @@ function attachBanRepoInvalidationHooks(repo, kind) {
   const methods =
     kind === 'session'
       ? ['block', 'remove', 'clear']
-      : ['block', 'blockSession', 'recordViolation', 'remove', 'clear', 'linkAlias']
+      : ['block', 'blockSession', 'recordViolation', 'remove', 'removeSessionByValue', 'clear', 'clearSessions']
   const proto = Object.getPrototypeOf(repo)
   if (proto && proto !== Object.prototype) {
     if (wrappedBanProtos.has(proto)) return
@@ -416,7 +481,9 @@ function attachBanRepoInvalidationHooks(repo, kind) {
       if (typeof orig !== 'function') continue
       proto[name] = function wrappedRiskBanWrite(...args) {
         const out = orig.apply(this, args)
-        if (this?.db) invalidateRiskBanCache({ kind, db: this.db })
+        if (this?.db && !hasAutomaticDbInvalidation(this.db)) {
+          invalidateRiskBanCache({ kind, db: this.db })
+        }
         return out
       }
     }
@@ -429,30 +496,30 @@ function attachBanRepoInvalidationHooks(repo, kind) {
     const orig = repo[name].bind(repo)
     repo[name] = (...args) => {
       const out = orig(...args)
-      invalidateRiskBanCache({ kind, db: repo.db })
+      if (!hasAutomaticDbInvalidation(repo.db)) {
+        invalidateRiskBanCache({ kind, db: repo.db })
+      }
       return out
     }
   }
 }
 
-function deviceBanCacheKey(db, identity, policy) {
+export function deviceBanCacheKey(db, identity, policy) {
   const scope = riskScopePrefix(db)
   const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
+    identity?.machineId || '',
     identity?.sessionId || '',
-    identity?.ip || '',
-    identity?.keyId || '',
-    identity?.userId || '',
-    ...(Array.isArray(identity?.aliases) ? identity.aliases : []),
   ]
   return `${RISK_DEVICE_PREFIX}${scope}${policyKey}:${parts.join('|')}`
 }
 
 async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now }) {
   if (!sessions) return null
-  const useCache = Boolean(sessions.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(sessions.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   if (!useCache) {
     return matchRefusalSession({ inbound, body, headers, sessions })
   }
@@ -461,42 +528,41 @@ async function cachedMatchRefusalSession({ inbound, body, headers, sessions, now
   if (!sessionId) return null
   const scope = riskScopePrefix(sessions.db)
   const key = `${RISK_SESSION_PREFIX}${scope}${sessionId}`
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'session', db: sessions.db })
-      return null
-    }
-    return cached
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const matched = matchRefusalSession({ inbound, body, headers, sessions })
+      if (!matched) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: matched }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.row?.expires_at && Date.parse(cached.row.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'session', db: sessions.db })
+    return null
   }
-  const matched = matchRefusalSession({ inbound, body, headers, sessions })
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: matched || null },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_SESSION_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: matched || null }, RISK_BAN_L1_TTL_MS)
-  }
-  return matched
+  return cached
 }
 
 async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   if (!devices?.findBan) return null
-  const useCache = Boolean(devices.db && getCacheRuntime()?.client?.enabled && Math.abs(now - Date.now()) <= 60_000)
+  const client = getCacheRuntime()?.client
+  const useCache = Boolean(devices.db && client?.enabled && Math.abs(now - Date.now()) <= 60_000)
   const accepts = (row) => enforcesBan(policy, row)
   if (!useCache) {
     return devices.findBan(identity, now, accepts)
@@ -504,37 +570,35 @@ async function cachedFindDeviceBan({ devices, identity, policy, now }) {
   attachBanRepoInvalidationHooks(devices, 'device')
   const scope = riskScopePrefix(devices.db)
   const key = deviceBanCacheKey(devices.db, identity, policy)
-  const client = getCacheRuntime().client
   const isPrimary = scope === ''
-  const hit = await client.get(key, {
-    useL2: isPrimary,
-    prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-    maxL1TtlMs: RISK_BAN_L1_TTL_MS,
-  })
-  if (hit.hit) {
-    const cached = hit.value?.v ?? null
-    if (!cached) return null
-    if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
-      invalidateRiskBanCache({ kind: 'device', db: devices.db })
-    } else {
-      return cached
-    }
+  const negCache = getRiskNegCache(client)
+  if (negCache.get(key).hit) return null
+
+  const env = await client.getOrLoad(
+    key,
+    () => {
+      const found = devices.findBan(identity, now, accepts) || null
+      if (!found) {
+        negCache.set(key, null, RISK_BAN_NEG_L1_TTL_MS)
+        return undefined
+      }
+      return { v: found }
+    },
+    {
+      useL2: isPrimary,
+      ttlMs: RISK_BAN_L2_TTL_MS,
+      l1TtlMs: RISK_BAN_L1_TTL_MS,
+      maxL1TtlMs: RISK_BAN_L1_TTL_MS,
+      prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
+    },
+  )
+  const cached = env?.v ?? null
+  if (!cached) return null
+  if (cached.expires_at && Date.parse(cached.expires_at) <= now) {
+    invalidateRiskBanCache({ kind: 'device', db: devices.db })
+    return devices.findBan(identity, now, accepts) || null
   }
-  const found = devices.findBan(identity, now, accepts) || null
-  if (isPrimary) {
-    await client.set(
-      key,
-      { v: found },
-      {
-        ttlMs: RISK_BAN_L2_TTL_MS,
-        l1TtlMs: RISK_BAN_L1_TTL_MS,
-        prefixes: [RISK_BAN_PREFIX, RISK_DEVICE_PREFIX],
-      },
-    )
-  } else {
-    client.setL1(key, { v: found }, RISK_BAN_L1_TTL_MS)
-  }
-  return found
+  return cached
 }
 
 function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
@@ -556,12 +620,12 @@ function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
           now,
           accepts: (row) => enforcesBan(policy, row),
         }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
     if (identity.deviceId) {
       const ban = store?.block?.({ ...evidence, deviceId: identity.deviceId }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: store.db || null })
+      if (ban) maybeInvalidateBanCacheAfterWrite(store, 'device')
       return ban
     }
   } catch {
@@ -683,7 +747,7 @@ export function recordUpstream400SessionBlock({
         ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
         now,
       }) || null
-    if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
+    if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
     if (ban && ban.expires_at) {
       mergeLogErrorDetails(logBag, {
         upstream_400_category: verdict.category,
@@ -729,6 +793,7 @@ export function observeUpstreamRisk({
     result.body?.message ||
     (typeof result.body === 'string' ? result.body : '')
   const classified = classifyUpstreamError(result, policy?.risk_audit?.upstream_policy_phrases)
+  logBag._riskPunishment = { sessionBlocked: false, deviceBlocked: false }
   const isBadRequest = classified.status === 400 && result.ok !== true
   const reason = classified.bucket === 'policy' ? classified.reason : ''
   if (
@@ -745,7 +810,7 @@ export function observeUpstreamRisk({
     logBag.audit_upstream_400 = true
     logBag.audit_upstream_400_message ||= message
     if (blockSessionOn400) {
-      recordUpstream400SessionBlock({
+      const ban = recordUpstream400SessionBlock({
         inbound,
         body,
         headers,
@@ -758,6 +823,7 @@ export function observeUpstreamRisk({
         classifier,
         now,
       })
+      logBag._riskPunishment.sessionBlocked = !!ban
     }
   }
   if (classified.bucket === 'protocol') {
@@ -798,7 +864,9 @@ export function observeUpstreamRisk({
   // (no global MinHash pollution and no device strike yet).
   const suspectOverRefusal =
     !!logBag._jevPassed &&
-    reason === 'upstream:usage_policy' &&
+    (reason === 'upstream:usage_policy' ||
+      reason === 'upstream:api_error_refusal' ||
+      reason === 'upstream:unable_to_respond') &&
     minScore !== null &&
     minScore >= OVER_REFUSAL_SAFE_FLOOR &&
     !alreadyKnown
@@ -821,11 +889,19 @@ export function observeUpstreamRisk({
   } catch {
     console.warn('[risk-audit] failed to persist upstream refusal')
   }
-  if (reason !== 'upstream:billing_refusal' && !suspectOverRefusal) {
+  if (!suspectOverRefusal) {
     const escalated = recordBan(
       { identity: effectiveIdentity, fingerprint, reason, banDevice: true },
       { devices, policy, requestId, now },
     )
+    if (escalated) {
+      logBag._riskPunishment.deviceBlocked = escalated.subject_kind === 'device' || !escalated.subject_kind
+      logBag._riskPunishment.sessionBlocked ||=
+        escalated.subject_kind === 'session' ||
+        (typeof devices?.recordViolation === 'function' &&
+          policy?.session_block_enabled !== false &&
+          !!effectiveIdentity.sessionId)
+    }
     if (isBadRequest && blockSessionOn400 && escalated && logBag?.error_details) {
       const nextDetails = { ...logBag.error_details, upstream_400_action: 'permanent_kept' }
       delete nextDetails.punishment
@@ -835,15 +911,36 @@ export function observeUpstreamRisk({
   return reason
 }
 
-export function upstreamRiskClientError(reason, requestId) {
-  return makeRefusalGuardError({
-    requestId,
-    message:
-      reason === 'upstream:flagged_session'
-        ? '上游已标记此会话，请勿继续使用此会话。'
+export function refusalSessionBlockDecision(reason, classifier = null) {
+  if (!isUpstreamSessionBlockReason(reason)) return { block: false }
+  if (classifier?.purpose === 'auto_mode_classifier') return { block: false, skipped: 'auto_mode_classifier' }
+  return { block: true }
+}
+
+export function upstreamRiskClientError(reason, requestId, policy = null, punishment = {}) {
+  if (policy?.risk_audit?.commercial_400_notice_enabled === true || reason === 'upstream:api_error_refusal') {
+    const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
+    return makeRefusalGuardError({
+      requestId,
+      message: resolved.message,
+      details: {
+        ban_reason: String(reason || '').slice(0, 80),
+        session_block_scenario: resolved.scenario,
+        ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      },
+    })
+  }
+  const message =
+    reason === 'upstream:flagged_session'
+      ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
+      : reason === 'upstream:unable_to_respond'
+        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
         : reason === 'upstream:configured_policy'
           ? '上游因内容策略拒绝了此请求，请勿重试。'
-          : '上游因使用政策拒绝了此请求，请勿重试。',
+          : '上游因使用政策拒绝了此请求，请勿重试。'
+  return makeRefusalGuardError({
+    requestId,
+    message,
   })
 }
 
@@ -874,7 +971,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   if (!decision || decision.action !== 'block') return
   if (decision.kind === 'session') {
     try {
-      sessions?.hit?.(decision.sessionId)
+      if (typeof sessions?.recordHit === 'function') sessions.recordHit(decision.sessionId)
+      else sessions?.hit?.(decision.sessionId)
     } catch {
       /* counter is best-effort */
     }
@@ -882,7 +980,8 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if (decision.kind === 'device') {
     try {
-      devices?.hit?.(decision.deviceId)
+      if (typeof devices?.recordHit === 'function') devices.recordHit(decision.deviceId)
+      else devices?.hit?.(decision.deviceId)
     } catch {
       console.warn('[risk-audit] failed to record ban hit')
     }
@@ -890,25 +989,41 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   }
   if ((decision.kind === 'exact' || decision.kind === 'similar') && decision.fingerprint) {
     try {
-      repo?.hit?.(decision.fingerprint)
+      if (typeof repo?.recordHit === 'function') repo.recordHit(decision.fingerprint)
+      else repo?.hit?.(decision.fingerprint)
     } catch {
       console.warn('[risk-audit] failed to record refusal cache hit')
     }
   }
   if (decision.banSession && Number(decision.sessionBlockMs) > 0 && !decision.banDevice) {
-    if (policy?.session_block_enabled === false) return
-    try {
-      const ban =
-        devices?.blockSession?.(decision.identity, {
-          requestId,
-          fingerprint: decision.fingerprint || null,
-          reason: decision.sessionBlockReason || decision.reason || 'jev:distill',
-          ttlMs: Number(decision.sessionBlockMs),
-          now,
-        }) || null
-      if (ban) invalidateRiskBanCache({ kind: 'device', db: devices?.db || null })
-    } catch {
-      console.warn('[risk-audit] failed to persist session block')
+    let ban = null
+    if (policy?.session_block_enabled !== false) {
+      try {
+        ban =
+          devices?.blockSession?.(decision.identity, {
+            requestId,
+            fingerprint: decision.fingerprint || null,
+            reason: decision.sessionBlockReason || decision.reason || 'jev:distill',
+            ttlMs: Number(decision.sessionBlockMs),
+            now,
+          }) || null
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+      } catch {
+        console.warn('[risk-audit] failed to persist session block')
+      }
+    }
+    if (decision.kind === 'jev' && decision.reason === 'jev:distill') {
+      if (ban) {
+        const mins = Math.max(1, Math.round(Number(decision.sessionBlockMs) / 60_000))
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（已封锁当前会话 ${mins} 分钟）`
+      } else {
+        decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: distill（本次请求已拦截，未封锁会话）`
+        if (decision.errorDetails && typeof decision.errorDetails === 'object') {
+          const nextDetails = { ...decision.errorDetails }
+          delete nextDetails.session_block_ms
+          decision.errorDetails = nextDetails
+        }
+      }
     }
     return
   }
@@ -918,7 +1033,7 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
   const ban = recordBan(decision, { devices, policy, requestId, now })
   if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'device') {
     if (!ban.expires_at) {
-      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban })
+      decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
       decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
     } else {
       decision.error = makePolicyOverloadError({
@@ -945,14 +1060,7 @@ function block(fields) {
 }
 
 function hardPolicyError(requestId, code, message, details = {}) {
-  return makeError({
-    type: ErrorType.POLICY,
-    code,
-    message,
-    status: 400,
-    request_id: requestId,
-    details: { ...details, retryable: false },
-  })
+  return makePolicyBlockError({ requestId, code, message, details })
 }
 
 export const JEV_PROFILES = Object.freeze(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
@@ -1040,7 +1148,6 @@ export async function evaluateProtocolIntercept({
   const audit = policy?.risk_audit
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
-  const rootSessionId = effectiveIdentity.sessionId || ''
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
   let scanPair = null
@@ -1064,7 +1171,7 @@ export async function evaluateProtocolIntercept({
     if (policy?.session_block_enabled !== false && sessions) {
       const refused = await cachedMatchRefusalSession({ inbound, body, headers, sessions, now })
       if (refused) {
-        const error = refusalGuardError(requestId, refused)
+        const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
           via: 'refusal-guard',
@@ -1072,22 +1179,23 @@ export async function evaluateProtocolIntercept({
           error,
           logErrorCode: 'refusal_guard',
           errorMessage: error.body?.error?.message,
+          errorDetails: error.errorDetails || error.body?.error?.details || null,
           intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'session' }),
           sessionId: refused.sessionId,
           banDevice: false,
-          remember: false,
           reason: 'refusal_session',
         })
       }
     }
     const banned = await cachedFindDeviceBan({ devices, identity: effectiveIdentity, policy, now })
     if (banned) {
-      const tempJevBan = banned.subject_kind === 'device' && isJevReason(banned.reason) && !!banned.expires_at
+      const tempJevBan = isJevReason(banned.reason) && !!banned.expires_at
       const error = tempJevBan
         ? makePolicyOverloadError({ requestId, retryAfterSec: retryAfterFromExpiry(banned.expires_at, now) })
-        : refusalGuardError(requestId, { kind: 'device', row: banned })
+        : refusalGuardError(requestId, { kind: 'device', row: banned }, policy)
+      const subjectLabel = banned.subject_kind === 'session' ? '此会话' : '此设备'
       const errorMessage = tempJevBan
-        ? `此设备因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
+        ? `${subjectLabel}因 ${banned.reason} 临时封禁至 ${banned.expires_at}（第 ${banned.violations || 1} 次违规）`
         : error.body.error.message
       return reject({
         kind: 'device',
@@ -1098,7 +1206,7 @@ export async function evaluateProtocolIntercept({
         error,
         logErrorCode: 'refusal_guard',
         errorMessage,
-        errorDetails: error.body?.error?.details || null,
+        errorDetails: error.errorDetails || error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: banned.subject_kind }),
       })
     }
@@ -1115,6 +1223,9 @@ export async function evaluateProtocolIntercept({
         via: 'hard-regex',
         final_state: 'policy_blocked',
         error,
+        logErrorCode: 'risk_tool_blocked',
+        errorMessage: error.body.error.message,
+        errorDetails: error.body?.error?.details || null,
         intercept: gateVerdict({ kind: 'block', by: 'hard-regex', keyword: tool.name, rule: 'blocked_tool' }),
         banDevice: true,
         reason: `blocked_tool:${tool.name}`,
@@ -1231,10 +1342,9 @@ export async function evaluateProtocolIntercept({
         })
       }
       if (hard) {
-        const error = policyBlockError(requestId)
+        const error = policyBlockError(requestId, { details: { reason: `hard_regex:${hard.category}` } })
         const label =
           hard.keyword && hard.keyword !== hard.category ? `${hard.category}: ${hard.keyword}` : hard.category
-        error.body.error.details = { reason: `hard_regex:${hard.category}`, retryable: false }
         return reject({
           kind: 'hard_regex',
           via: 'hard-regex',
@@ -1277,7 +1387,7 @@ export async function evaluateProtocolIntercept({
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
     if (match) {
-      const error = refusalGuardError(requestId, match)
+      const error = refusalGuardError(requestId, match, policy)
       return reject({
         kind: match.kind,
         via: 'refusal-guard',
@@ -1330,7 +1440,6 @@ export async function evaluateProtocolIntercept({
           category: 'unavailable',
           banSession: false,
           banDevice: false,
-          forceDeviceBan: false,
           reason: 'jev:unavailable',
         })
       }
@@ -1363,7 +1472,7 @@ export async function evaluateProtocolIntercept({
             session_block_ms: DISTILL_SESSION_BLOCK_MS,
             ...jevScoreDetails(verdict.scores),
           },
-          errorMessage: `${POLICY_BLOCK_MESSAGE}: distill（已封锁当前会话 10 分钟）`,
+          errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
           intercept: gateVerdict({
             kind: 'block',
             by: 'jev',
@@ -1371,12 +1480,8 @@ export async function evaluateProtocolIntercept({
           }),
           jevState: verdict.state || '',
           category: 'distill',
-          sessionId: rootSessionId,
-          model: body?.model || inbound?.model || '',
-          preview: refusalPreview(body, inbound),
           banSession: true,
           banDevice: false,
-          forceDeviceBan: false,
           sessionBlockMs: DISTILL_SESSION_BLOCK_MS,
           sessionBlockReason: 'jev:distill',
           reason: 'jev:distill',
@@ -1411,12 +1516,8 @@ export async function evaluateProtocolIntercept({
         // Exact payload.state. Context the model scored, not a span it named.
         jevState: verdict.state || '',
         category,
-        sessionId: rootSessionId,
-        model: body?.model || inbound?.model || '',
-        preview: refusalPreview(body, inbound),
         banSession: escalateBan,
         banDevice: escalateBan,
-        forceDeviceBan: escalateBan,
         reason: `jev:${category}`,
       })
     }

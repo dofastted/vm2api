@@ -1135,3 +1135,48 @@ test('StickyRouter PG mode statsAsync() & cached stats() eliminate sync DELETE a
   assert.equal(syncAllCalls, 0)
   router.db?.close?.()
 })
+
+test('StickyRouter.deleteByFilter purges SQLite & PG bindings and marks key for generation >= 2 purification', async () => {
+  const dir = tmpDir()
+  const r = new StickyRouter({ dataDir: dir, config: { sticky: { enabled: true, ttl_seconds: 300 } } })
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-old-1' })
+  r.bind('sess:keep-other', { accountId: 'acc-2', vmId: 'vm-2', sessionId: 'out-keep-2' })
+  assert.equal(r.resolve('sess:purify-target')?.sessionId, 'out-old-1')
+
+  const deleted = await r.deleteByFilter({ session_id: 'purify-target' })
+  assert.equal(deleted, 1)
+  assert.equal(r.resolve('sess:purify-target'), null)
+  assert.equal(r.peekResetMarker('sess:purify-target'), true)
+  assert.equal(r.resolve('sess:keep-other')?.sessionId, 'out-keep-2')
+
+  // Even when re-bound onto the exact same VM after reset, generation starts at 2 (purified)
+  r.bind('sess:purify-target', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'out-fresh-1' }, { replaceSession: true })
+  const rebound = r.resolve('sess:purify-target')
+  assert.equal(rebound?.sessionId, 'out-fresh-1')
+  assert.equal(rebound?.generation, 2)
+  assert.equal(r.peekResetMarker('sess:purify-target'), false)
+  r.db?.close?.()
+
+  // PG mode parameterized DELETE RETURNING key
+  const pgDir = tmpDir()
+  const pgQueries = []
+  const pgRouter = new StickyRouter({
+    dataDir: pgDir,
+    config: { sticky: { enabled: true, ttl_seconds: 300 } },
+    pgPool: {
+      async query(sql, params = []) {
+        pgQueries.push({ sql, params })
+        if (/DELETE FROM sticky_sessions/i.test(sql)) {
+          return { rowCount: 1, rows: [{ key: 'sess:pg-reset-1' }] }
+        }
+        return { rowCount: 0, rows: [] }
+      },
+    },
+  })
+  await pgRouter.flushPendingWrites()
+  const pgDeleted = await pgRouter.deleteByFilter({ session_id: 'pg-reset-1', node_key: 'claude_vm:vm-9' })
+  assert.equal(pgDeleted, 1)
+  assert.equal(pgRouter.peekResetMarker('sess:pg-reset-1'), true)
+  assert.ok(pgQueries.some((q) => q.sql.includes('DELETE FROM sticky_sessions WHERE') && q.params.includes('vm-9')))
+  pgRouter.db?.close?.()
+})

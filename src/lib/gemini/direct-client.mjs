@@ -103,6 +103,7 @@ const LICENSE_ERROR_CODES = new Set([
   'license_binding_mismatch',
   'license_payload_key_mismatch',
   'license_unconfigured',
+  'license_format_superseded',
 ])
 
 const TRANSPORT_FALLBACK_CODES = new Set([
@@ -501,6 +502,7 @@ export const WORKER_BUSY_503_CODES = new Set(['queue_full', 'input_busy', 'ring_
 
 export const WORKER_UNAVAILABLE_503_CODES = new Set([
   'acp_worker_draining',
+  'memory_pressure',
   'native_unavailable',
   'kernel_stopping',
   'worker_channel_closed',
@@ -558,12 +560,25 @@ export function extractCragErrorFields(payload) {
     (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
     (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
     null
+  let detailRetryable = null
+  let detailFailoverable = null
+  const parseOptionalBool = (val) => {
+    if (typeof val === 'boolean') return val
+    if (typeof val === 'string') {
+      const lower = val.trim().toLowerCase()
+      if (lower === 'true') return true
+      if (lower === 'false') return false
+    }
+    return null
+  }
   for (const item of details) {
     if (!item || typeof item !== 'object') continue
     if (typeof item.reason === 'string' && item.reason.trim()) {
       detailReasons.push(item.reason.trim())
     }
     if (item.metadata && typeof item.metadata === 'object') {
+      if (detailRetryable == null) detailRetryable = parseOptionalBool(item.metadata.retryable)
+      if (detailFailoverable == null) detailFailoverable = parseOptionalBool(item.metadata.failoverable)
       if (!appealUrl) {
         for (const key of ['appeal_url', 'appealUrl']) {
           const cand = item.metadata[key]
@@ -617,13 +632,22 @@ export function extractCragErrorFields(payload) {
     (typeof obj.type === 'string' && obj.type.trim().toLowerCase()) ||
     null
 
+  const isLocalWorker503Code =
+    Boolean(rawCode) && (WORKER_BUSY_503_CODES.has(rawCode) || WORKER_UNAVAILABLE_503_CODES.has(rawCode))
+  const inferredErrorTypeStatus =
+    errorType && ERROR_TYPE_TO_HTTP[errorType]
+      ? isLocalWorker503Code && ERROR_TYPE_TO_HTTP[errorType] === 529
+        ? 503
+        : ERROR_TYPE_TO_HTTP[errorType]
+      : null
+
   const upstreamStatus =
     validHttpErrorStatus(obj.upstream_status) ??
     validHttpErrorStatus(nested?.upstream_status) ??
     validHttpErrorStatus(nested?.code) ??
     validHttpErrorStatus(obj.status) ??
     (grpcStatus && GRPC_STATUS_TO_HTTP[grpcStatus]) ??
-    (errorType && ERROR_TYPE_TO_HTTP[errorType]) ??
+    inferredErrorTypeStatus ??
     null
 
   const explicitReason =
@@ -650,7 +674,7 @@ export function extractCragErrorFields(payload) {
         ? nested.retryable
         : typeof nestedDetailsObj?.retryable === 'boolean'
           ? nestedDetailsObj.retryable
-          : null
+          : detailRetryable
 
   const failoverable =
     typeof obj.failoverable === 'boolean'
@@ -659,7 +683,7 @@ export function extractCragErrorFields(payload) {
         ? nested.failoverable
         : typeof nestedDetailsObj?.failoverable === 'boolean'
           ? nestedDetailsObj.failoverable
-          : null
+          : detailFailoverable
 
   const contentRejected =
     obj.content_rejected === true ||
@@ -834,6 +858,21 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
 }
 
 /**
+ * CRAGGemini reports the `prompt_part_too_long` byte bounds as top-level `limit` / `actual`
+ * (raw envelope) or inside a nested `error` object. Only a safe-integer pair is trusted.
+ */
+function promptPartBounds(payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}
+  const nested = obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error) ? obj.error : {}
+  for (const src of [obj, nested]) {
+    if (Number.isSafeInteger(src.limit) && Number.isSafeInteger(src.actual)) {
+      return { limit: src.limit, actual: src.actual }
+    }
+  }
+  return null
+}
+
+/**
  * Map a CRAGGemini kernel JSON error response identically to
  * `scripts/gemini_host_native.py::_map_worker_error`.
  */
@@ -859,6 +898,10 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
+    if (code === 'prompt_part_too_long') {
+      const bounds = promptPartBounds(obj)
+      if (bounds) err.details = { reason: 'prompt_part_too_long', ...bounds }
+    }
     return err
   }
   const markNonRetryableRequestError = (err) => {
@@ -907,12 +950,10 @@ export function mapCragWorkerError(httpStatus, payload) {
     return makeErr(502, 'gemini_inference_invalid_output', message)
   }
   if (code && (WORKER_BUSY_503_CODES.has(code) || WORKER_UNAVAILABLE_503_CODES.has(code))) {
-    const err = makeErr(
-      503,
-      WORKER_BUSY_503_CODES.has(code) ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable',
-      message,
-    )
+    const isBusy = WORKER_BUSY_503_CODES.has(code)
+    const err = makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
     if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
+    if (isBusy) err.tripCircuit = false
     return err
   }
   if ((code && WORKER_TIMEOUT_CODES.has(code)) || effectiveStatus === 504 || effectiveStatus === 408) {
@@ -962,7 +1003,9 @@ export function mapCragWorkerError(httpStatus, payload) {
     (code && SESSION_CONFLICT_WORKER_CODES.has(code)) ||
     (effectiveStatus === 409 && (!code || code === 'ABORTED' || code === 'ALREADY_EXISTS' || code === 'conflict_error'))
   ) {
-    return makeErr(409, 'gemini_session_conflict', message)
+    const err = makeErr(409, 'gemini_session_conflict', message)
+    err.tripCircuit = false
+    return err
   }
   if (effectiveStatus === 409) {
     return makeErr(409, 'gemini_inference_failed', message || `Upstream HTTP 409 (${code})`)
@@ -1076,6 +1119,22 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
   const internalWireProtocols = Array.isArray(pc.internal_wire_protocols)
     ? pc.internal_wire_protocols.filter((p) => typeof p === 'string' && VALID_WIRE_PROTOCOLS.has(p))
     : []
+  const extraAllowedBodyKeys = Array.isArray(pc.extra_allowed_body_keys)
+    ? [
+        ...new Set(pc.extra_allowed_body_keys.map((k) => (typeof k === 'string' ? k.trim() : '')).filter(Boolean)),
+      ].slice(0, 64)
+    : null
+  const maxAcpPromptTextBytes =
+    typeof pc.max_acp_prompt_text_bytes === 'number' &&
+    Number.isInteger(pc.max_acp_prompt_text_bytes) &&
+    pc.max_acp_prompt_text_bytes >= 16_384 &&
+    pc.max_acp_prompt_text_bytes <= 4 * 1024 * 1024
+      ? pc.max_acp_prompt_text_bytes
+      : null
+  const promptOverflowPolicy =
+    pc.prompt_overflow_policy === 'truncate' || pc.prompt_overflow_policy === 'reject'
+      ? pc.prompt_overflow_policy
+      : null
   const extraProtoCaps = {}
   for (const [key, val] of Object.entries(pc)) {
     if (
@@ -1083,6 +1142,14 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
       key === 'internal_wire_protocols' ||
       key === 'provider_result_v2' ||
       key === 'per_session_mcp' ||
+      key === 'extra_allowed_body_keys' ||
+      key === 'max_acp_prompt_text_bytes' ||
+      key === 'prompt_overflow_policy' ||
+      key === 'kernel_version' ||
+      key === 'agy_version' ||
+      key === 'min_agy_version' ||
+      key === 'agy_version_compatible' ||
+      key === 'acp_spec_sha256' ||
       key === '__proto__' ||
       key === 'constructor' ||
       key === 'prototype'
@@ -1106,8 +1173,46 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
     ...(pc.acp_admission_v1 === true ? { acp_admission_v1: true } : {}),
     ...(pc.error_failoverable_v1 === true ? { error_failoverable_v1: true } : {}),
+    ...(typeof pc.kernel_version === 'string' && pc.kernel_version.trim()
+      ? { kernel_version: pc.kernel_version.trim() }
+      : {}),
+    ...(typeof pc.agy_version === 'string' && pc.agy_version.trim() ? { agy_version: pc.agy_version.trim() } : {}),
+    ...(typeof pc.min_agy_version === 'string' && pc.min_agy_version.trim()
+      ? { min_agy_version: pc.min_agy_version.trim() }
+      : {}),
+    ...(typeof pc.agy_version_compatible === 'boolean' ? { agy_version_compatible: pc.agy_version_compatible } : {}),
+    ...(typeof pc.acp_spec_sha256 === 'string' && /^[a-f0-9]{64}$/i.test(pc.acp_spec_sha256.trim())
+      ? { acp_spec_sha256: pc.acp_spec_sha256.trim().toLowerCase() }
+      : {}),
+    ...(maxAcpPromptTextBytes != null ? { max_acp_prompt_text_bytes: maxAcpPromptTextBytes } : {}),
+    ...(promptOverflowPolicy != null ? { prompt_overflow_policy: promptOverflowPolicy } : {}),
+    ...(extraAllowedBodyKeys && extraAllowedBodyKeys.length ? { extra_allowed_body_keys: extraAllowedBodyKeys } : {}),
   }
   return { capabilities, protocolCapabilities }
+}
+
+export function resolveTargetAcpCapabilities(target) {
+  const pc =
+    target?.protocolCapabilities && typeof target.protocolCapabilities === 'object'
+      ? target.protocolCapabilities
+      : target?.protocol_capabilities && typeof target.protocol_capabilities === 'object'
+        ? target.protocol_capabilities
+        : null
+  if (!pc) return null
+  const out = {}
+  if (typeof pc.kernel_version === 'string' && pc.kernel_version) out.kernel_version = pc.kernel_version
+  if (typeof pc.agy_version === 'string' && pc.agy_version) out.agy_version = pc.agy_version
+  if (typeof pc.min_agy_version === 'string' && pc.min_agy_version) out.min_agy_version = pc.min_agy_version
+  if (typeof pc.agy_version_compatible === 'boolean') out.agy_version_compatible = pc.agy_version_compatible
+  if (typeof pc.acp_spec_sha256 === 'string' && pc.acp_spec_sha256) out.acp_spec_sha256 = pc.acp_spec_sha256
+  if (Number.isInteger(pc.max_acp_prompt_text_bytes)) out.max_acp_prompt_text_bytes = pc.max_acp_prompt_text_bytes
+  if (pc.prompt_overflow_policy === 'truncate' || pc.prompt_overflow_policy === 'reject') {
+    out.prompt_overflow_policy = pc.prompt_overflow_policy
+  }
+  if (Array.isArray(pc.extra_allowed_body_keys) && pc.extra_allowed_body_keys.length) {
+    out.extra_allowed_body_keys = pc.extra_allowed_body_keys
+  }
+  return Object.keys(out).length ? out : null
 }
 
 function validTarget(raw) {

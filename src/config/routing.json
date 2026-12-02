@@ -69,9 +69,7 @@
     "max_primary_sessions": null,
     "queue_max": 50,
     "fallback_wait_timeout_ms": 30000,
-    "worker_health_ttl_ms": 5000,
-    "circuit_failure_threshold": 3,
-    "circuit_open_ms": 30000
+    "worker_health_ttl_ms": 5000
   },
   "failover": {
     "max_total_attempts": 12,
@@ -93,6 +91,7 @@
   },
   "codex": {
     "enabled": true,
+    "skip_session_gate": false,
     "catalog_client_version": "auto",
     "user_agent": "auto",
     "upstream_transport": "prefer_websocket",
@@ -149,7 +148,7 @@
       "timeout_ms": 120000,
       "first_byte_timeout_ms": 90000,
       "idle_timeout_ms": 15000,
-      "circuit_failure_threshold": 3,
+      "circuit_failure_threshold": 0,
       "circuit_open_ms": 30000,
       "eligibility_probe_interval_secs": 180
     },
@@ -176,6 +175,8 @@
     "persona_park": false,
     "cache_ttl": "1h",
     "crag_strict_passthrough": false,
+    "preserve_pruned_tool_results": false,
+    "tool_result_prune_cache_mib": 32,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {
