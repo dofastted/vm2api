@@ -3815,3 +3815,183 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   })
   assert.equal(followRes.ok, true)
 })
+
+test('issue #2316: request_attempts.upstreamStatus prefers providerResult.http_status and upstreamStatus over synthetic 502 on native_handoff_invalid', async () => {
+  const runCase = async ({ result, abortBeforeReturn = false }) => {
+    const completedAttempts = []
+    const scheduler = new Scheduler([candidate(1)])
+    const attemptsRepo = {
+      begin() {},
+      complete(reqId, attemptNo, data) {
+        completedAttempts.push({ reqId, attemptNo, data })
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      attemptsRepo,
+      config: { max_attempts: 1, max_account_switches: 0, same_account_retry_delay_ms: 0 },
+    })
+    const ac = new AbortController()
+    const res = await runner.run({
+      requestId: 'req-2316',
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      signal: ac.signal,
+      callAttempt: async ({ onCommit }) => {
+        if (result.committed) onCommit?.()
+        if (abortBeforeReturn) ac.abort()
+        return result
+      },
+    })
+    return { res, completedAttempts }
+  }
+
+  // Case 1: Real go-worker-client V2 post-stream native_handoff_invalid shape (HTTP 200 SSE, synthesized status 502)
+  const v2Invalid = await runCase({
+    result: {
+      ok: false,
+      status: 502,
+      via: 'go-worker-stream',
+      committed: true,
+      terminalState: 'incomplete',
+      nativeHandoff: true,
+      providerResult: {
+        schema_version: 2,
+        http_status: 200,
+        provider_complete: true,
+        handoff_complete: true,
+      },
+      body: {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          code: 'native_handoff_invalid',
+          message: 'Native tool batch has invalid identity or arguments (tool_use #1: empty name)',
+        },
+      },
+    },
+  })
+  assert.equal(v2Invalid.res.status, 502, 'synthetic gateway status remains 502')
+  assert.equal(v2Invalid.completedAttempts.length, 1)
+  assert.equal(
+    v2Invalid.completedAttempts[0].data.upstreamStatus,
+    200,
+    'request_attempts must record real providerResult.http_status=200 instead of synthetic 502',
+  )
+
+  // Case 2: V1 / no providerResult.http_status, response.statusCode captured as upstreamStatus=200 with synthetic 502
+  const v1Fallback = await runCase({
+    result: {
+      ok: false,
+      status: 502,
+      upstreamStatus: 200,
+      via: 'go-worker-stream',
+      committed: true,
+      terminalState: 'incomplete',
+      nativeHandoff: true,
+      providerResult: { schema_version: 1 },
+      body: {
+        type: 'error',
+        error: { type: 'api_error', code: 'native_handoff_invalid', message: 'invalid tool batch' },
+      },
+    },
+  })
+  assert.equal(v1Fallback.completedAttempts[0].data.upstreamStatus, 200)
+
+  // Case 3: Cancelled attempt path (shouldCancelAttempt) also preserves providerResult.http_status=200 over synthetic 502
+  const cancelled = await runCase({
+    abortBeforeReturn: true,
+    result: {
+      ok: false,
+      status: 502,
+      committed: true,
+      providerResult: { schema_version: 2, http_status: 200 },
+      body: { type: 'error', error: { type: 'api_error', code: 'native_handoff_invalid', message: 'cancelled' } },
+    },
+  })
+  assert.equal(cancelled.completedAttempts[0].data.terminalState, 'cancelled')
+  assert.equal(cancelled.completedAttempts[0].data.upstreamStatus, 200)
+
+  // Case 4: Real upstream 502 continues to record 502
+  const real502 = await runCase({
+    result: {
+      ok: false,
+      status: 502,
+      committed: false,
+      terminalState: 'rejected',
+      providerResult: { schema_version: 2, http_status: 502 },
+      body: { type: 'error', error: { type: 'api_error', code: 'upstream_502', message: 'bad gateway' } },
+    },
+  })
+  assert.equal(real502.completedAttempts[0].data.upstreamStatus, 502)
+})
+
+test('FailoverRunner records lifecycleTracker.recordAttemptError on pre-failover hops without double-counting terminal errors', async () => {
+  const attemptErrors = []
+  const nodes = [
+    { vmId: 'vm-a', accountId: 'acc-a', nodeKey: 'claude_vm:vm-a' },
+    { vmId: 'vm-b', accountId: 'acc-b', nodeKey: 'claude_vm:vm-b' },
+  ]
+  const rt = {
+    acquireNode: async () => ({
+      lease_id: 'l-1',
+      selected_node: { node_id: 'vm-a', node_key: 'claude_vm:vm-a', account_id: 'acc-a' },
+    }),
+    switchNode: async () => ({
+      lease_id: 'l-2',
+      selected_node: { node_id: 'vm-b', node_key: 'claude_vm:vm-b', account_id: 'acc-b' },
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const scheduler = {
+    resolveCandidateForNode: (node) => nodes.find((n) => n.vmId === node?.node_id) || null,
+    markSuccess() {},
+    markCooldown() {},
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: rt,
+    config: { max_account_switches: 2, max_total_attempts: 4 },
+  })
+  runner.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+  let hop = 0
+  const res = await runner.run({
+    requestId: 'req-fr-attempt-err',
+    canonicalBody: { model: 'claude-sonnet-4', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4',
+    callAttempt: async ({ selected }) => {
+      hop += 1
+      if (hop === 1) {
+        return {
+          ok: false,
+          status: 429,
+          committed: false,
+          terminalState: 'rejected',
+          body: { type: 'error', error: { type: 'rate_limit_error', message: 'rate limited' } },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        committed: true,
+        terminalState: 'verified',
+        body: {
+          id: 'msg_ok',
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 5, output_tokens: 3 },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.vmId, 'vm-b')
+  assert.deepEqual(attemptErrors, [{ slotId: 'vm-a', provider: 'anthropic', statusCode: 429 }])
+})

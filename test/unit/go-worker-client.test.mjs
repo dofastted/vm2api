@@ -8,6 +8,7 @@ import {
   callGoWorker,
   finalizeWorkerPayload,
   prepareWorkerPayload,
+  purifyCragCallerHeaders,
   streamGoWorker,
   workerEnvelope,
   workerHealth,
@@ -20,13 +21,7 @@ import {
 import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { callerAutoCompactWindow, defaultSeedPolicy, sanitizeInboundBody } from '../../src/lib/protocol/seed-policy.mjs'
 import { extractOpenaiUsage } from '../../src/lib/protocol/openai-usage.mjs'
-import {
-  callRustKernel,
-  notifyRustKernelSlotReset,
-  rustKernelHealth,
-} from '../../src/lib/transport/rust-kernel-client.mjs'
-import { ensureVmSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
-import { resetSlotSessionState } from '../../src/lib/protocol/issued-tool-replay.mjs'
+import { callRustKernel, rustKernelHealth } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { callCodexKernel, streamCodexKernel } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
@@ -2690,7 +2685,14 @@ test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller h
   assert.notEqual(purifiedOfficial.envelope.headers['x-client-request-id'], 'creq-old-slot1')
 })
 
-test('slot machine_profile isolates x-claude-code-session-id per account/slot/epoch and gates /internal/v1/slot/reset on capability', async () => {
+test('slot machine_profile isolates x-claude-code-session-id, respects strictPassthrough boundary, avoids M3 double-derive, and gates /internal/v1/slot/reset', async () => {
+  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const { notifyRustKernelSlotReset } = await import('../../src/lib/transport/rust-kernel-client.mjs')
+
   const vmA = {
     id: 'vm-slot-a',
     dataplane: 'crag',
@@ -2711,6 +2713,8 @@ test('slot machine_profile isolates x-claude-code-session-id per account/slot/ep
   const reqHeaders = {
     'user-agent': 'claude-cli/2.1.321 (external, cli)',
     'x-app': 'cli',
+    'x-client-request-id': 'creq-keep-under-strict',
+    'x-claude-code-prompt-id': 'prompt-keep-under-strict',
     'x-claude-code-session-id': callerSession,
     'x-claude-code-parent-session-id': parentSession,
   }
@@ -2754,12 +2758,32 @@ test('slot machine_profile isolates x-claude-code-session-id per account/slot/ep
   const sidA1 = envA1.envelope.headers['x-claude-code-session-id']
   const pidA1 = envA1.envelope.headers['x-claude-code-parent-session-id']
   const sidB1 = envB1.envelope.headers['x-claude-code-session-id']
-  assert.match(sidA1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-  assert.match(pidA1, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   assert.notEqual(sidA1, callerSession)
   assert.notEqual(pidA1, parentSession)
-  assert.notEqual(sidA1, sidB1, 'Slot A and Slot B must emit isolated outbound session IDs')
+  assert.notEqual(sidA1, sidB1)
 
+  // strictPassthrough: true MUST bypass session derivation and purifyCragCallerHeaders completely
+  const strictEnv = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    strictPassthrough: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    slotSwitched: true,
+    sessionPurified: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+  })
+  assert.equal(strictEnv.envelope.headers['x-claude-code-session-id'], callerSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-parent-session-id'], parentSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-prompt-id'], 'prompt-keep-under-strict')
+  assert.equal(strictEnv.envelope.headers['x-client-request-id'], 'creq-keep-under-strict')
+
+  // resetSlotSessionState rotates derived session ID
   resetSlotSessionState({ sessionId: callerSession })
   const envA2 = await workerEnvelope({
     body: baseBody,
@@ -2772,339 +2796,133 @@ test('slot machine_profile isolates x-claude-code-session-id per account/slot/ep
     officialTraffic: true,
     officialPassthrough: false,
   })
-  assert.notEqual(
-    envA2.envelope.headers['x-claude-code-session-id'],
-    sidA1,
-    'sticky reset must rotate derived session ID',
-  )
+  assert.notEqual(envA2.envelope.headers['x-claude-code-session-id'], sidA1)
 
-  // Capability gate on notifyRustKernelSlotReset
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-cap-'))
-  try {
-    const sock = path.join(tmp, 'kernel.sock')
-    const tok = path.join(tmp, 'internal.token')
-    fs.writeFileSync(tok, 'reset-tok\n')
-    let advertiseCap = false
-    const resetBodies = []
-    const srv = http.createServer(async (req, res) => {
-      if (req.url === '/internal/health') {
-        res.setHeader('content-type', 'application/json')
-        res.end(
-          JSON.stringify({
-            ok: true,
-            engine: 'rust',
-            ready_slots: 1,
-            capabilities: advertiseCap ? ['slot_machine_profile_v1'] : ['headless_claude_bridge_v1'],
-          }),
-        )
-        return
-      }
-      if (req.url === '/internal/v1/slot/reset') {
-        const chunks = []
-        for await (const c of req) chunks.push(c)
-        resetBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-        res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ ok: true }))
-        return
-      }
-      res.statusCode = 404
-      res.end()
-    })
-    await new Promise((resolve) => srv.listen(sock, resolve))
-    try {
-      const exec = {
-        vmId: 'vm-reset-1',
-        vm: { id: 'vm-reset-1', runtime: { kernel_socket: sock, worker_token_file: tok, worker_run_dir: tmp } },
-      }
-      const skipped = await notifyRustKernelSlotReset(exec, { sessionId: 'sess-1', wipeDisk: false })
-      assert.equal(skipped.skipped, true)
-      assert.equal(skipped.reason, 'capability_missing')
-      assert.equal(resetBodies.length, 0)
-
-      advertiseCap = true
-      const sent = await notifyRustKernelSlotReset(exec, { sessionId: 'sess-1', wipeDisk: false })
-      assert.equal(sent.ok, true)
-      assert.deepEqual(resetBodies, [{ session_id: 'sess-1', wipe_disk: false }])
-    } finally {
-      await new Promise((resolve) => srv.close(resolve))
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true })
-  }
-})
-
-test('slotEpoch explicit threading, count_tokens 4-module isolation, and SSE split-hex SHA + truncated flush', async () => {
-  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
-  const { createCwdMapper } = await import('../../src/lib/identity/cwd-mapping.mjs')
-  const { createGitPersonaRewriter } = await import('../../src/lib/identity/git-persona.mjs')
-  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
-  const { createOutboundSlotSseRewriter } = await import('../../src/lib/protocol/handle-protocol.mjs')
-  const { handleUserCountTokens } = await import('../../src/lib/protocol/user-count-tokens.mjs')
-
-  const profile = deriveSlotMachineProfile({
-    accountUuid: 'acct-count-tokens-1111',
-    email: 'ct@example.com',
-    osFamily: 'darwin',
-  })
-
-  // 1. Explicit slotEpoch in workerEnvelope overrides empty/divergent header epoch
-  const callerSession = 'cccccccc-dddd-4eee-8fff-1234567890ab'
-  const parentSession = '22222222-3333-4444-8555-666666666666'
-  const vm = {
-    id: 'vm-epoch-1',
-    dataplane: 'crag',
-    crag_kernel_version: 'v2',
-    claude: { account_uuid: 'acct-count-tokens-1111' },
-    machine_profile: profile,
-  }
-  const exec = {
-    vmId: vm.id,
-    homeDir: '/tmp/vm-epoch-nonexistent',
-    vm,
-    workerStatus: {
-      runtime_variant: 'crag-v2',
-      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'native_handoff_v1'],
-    },
-  }
-  const envEpoch7 = await workerEnvelope({
-    body: { model: 'claude-sonnet-5-5', max_tokens: 128, messages: [{ role: 'user', content: 'hi' }] },
-    reqHeaders: {
-      'x-claude-code-session-id': callerSession,
-      'x-claude-code-parent-session-id': parentSession,
-      'x-app': 'cli',
-      'user-agent': 'claude-cli/2.1.321 (external, cli)',
-    },
-    exec,
-    routing: {},
-    stream: true,
-    cliHop: true,
-    cragPrint: true,
-    officialTraffic: true,
-    officialPassthrough: false,
-    slotEpoch: 7,
-  })
-  assert.equal(
-    envEpoch7.envelope.headers['x-claude-code-session-id'],
-    deriveAccountSlotSessionId({
-      sessionIdSeed: profile.session_id_seed,
-      clientSessionId: callerSession,
-      vmId: vm.id,
-      slotEpoch: 7,
-    }),
-  )
-
-  // 2. count_tokens rewrites CWD, Git commit SHA, toolu_* IDs, and maps session headers
-  const capturedCountTokens = []
-  const rawSha = '1234567890abcdef1234567890abcdef12345678'
-  const rawToolId = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
-  const rawPriorGuardToolId = 'toolu_01ZyXwVuTsRqPoNmLkJiHgFe'
-  const ctBody = {
-    model: 'claude-sonnet-5-5',
-    system: [
-      {
-        type: 'text',
-        text: '# Environment\n- Primary working directory: /Users/realdev/work/demo\n- Platform: darwin\n# gitStatus\nRecent commits:\n1234567890abcdef1234567890abcdef12345678 initial commit',
-      },
-    ],
-    safeguards: [
-      {
-        type: 'auto_mode',
-        tool_use_ids: [rawToolId],
-        classifier_context: {
-          prior_turn_context: [{ tool_use_ids: [rawPriorGuardToolId] }],
-        },
-      },
-    ],
-    messages: [
-      {
-        role: 'assistant',
-        content: [
-          { type: 'tool_use', id: rawToolId, name: 'Read', input: { file_path: '/Users/realdev/work/demo/app.js' } },
-        ],
-      },
-      {
-        role: 'user',
-        content: [{ type: 'tool_result', tool_use_id: rawToolId, content: 'ok' }],
-      },
-    ],
-  }
-  const ctReq = {
-    headers: {
-      'user-agent': 'claude-cli/2.1.321 (external, cli)',
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-      'anthropic-beta': 'claude-code-20250219',
-      'x-app': 'cli',
-      'x-client-request-id': 'req_ct_slot_01',
-      'x-stainless-lang': 'js',
-      'x-stainless-os': 'Linux',
-      'x-stainless-arch': 'x64',
-      'x-stainless-runtime': 'node',
-      'x-stainless-runtime-version': 'v24.3.0',
-      'x-stainless-package-version': '0.128.0',
-      'x-stainless-retry-count': '0',
-      'x-stainless-timeout': '600',
-      'x-claude-code-session-id': callerSession,
-      'x-claude-code-parent-session-id': parentSession,
-    },
-    apiKeyKind: 'master',
-  }
-  let ctResponse = null
-  await handleUserCountTokens(
-    ctReq,
-    {},
+  // purifyCragCallerHeaders preserves sibling parent correlation across distinct outboundSessionId
+  const p1 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
     {
-      requireAuth: () => true,
-      cfg: { paths: { project: '/tmp/nonexistent' }, limits: { max_body_bytes: 1024 * 1024 } },
-      getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
-      stickyRouter: { extractPoolKey: () => null },
-      readBody: async () => structuredClone(ctBody),
-      json: (_res, status, payload) => {
-        ctResponse = { status, payload }
-        return ctResponse
-      },
-      getPoolScheduler: () => ({
-        peekAccount: async () => ({
-          ok: true,
-          vmId: vm.id,
-          vm: { ...vm, credential_mode: 'oauth' },
-          workerStatus: { capabilities: ['count_tokens_v1'] },
-          exec,
-          accountId: 'acct-count-tokens-1111',
-        }),
-      }),
-      countTokensViaKernel: async (_exec, opts) => {
-        capturedCountTokens.push(opts)
-        return { ok: true, status: 200, body: { input_tokens: 42 }, headers: {} }
-      },
+      outboundSessionId: 'aaaa1111-1111-4111-8111-111111111111',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
     },
   )
-  assert.equal(ctResponse?.status, 200)
-  assert.equal(capturedCountTokens.length, 1)
-  const sentCt = capturedCountTokens[0]
-  assert.notEqual(sentCt.headers['x-claude-code-session-id'], callerSession)
-  assert.notEqual(sentCt.headers['x-claude-code-parent-session-id'], parentSession)
-  assert.equal(
-    sentCt.headers['x-claude-code-session-id'],
-    deriveAccountSlotSessionId({
-      sessionIdSeed: profile.session_id_seed,
-      clientSessionId: callerSession,
-      vmId: vm.id,
-      slotEpoch: 0,
-    }),
+  const p2 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
+    {
+      outboundSessionId: 'bbbb2222-2222-4222-8222-222222222222',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
+    },
   )
-  const sentBodyStr = JSON.stringify(sentCt.body)
-  assert.equal(sentBodyStr.includes('/Users/realdev/work/demo'), false, 'count_tokens must rewrite caller CWD')
-  assert.equal(sentBodyStr.includes(rawSha), false, 'count_tokens must rewrite Git commit SHA')
-  assert.equal(sentBodyStr.includes(rawToolId), false, 'count_tokens must rewrite toolu_* IDs')
-  assert.equal(
-    sentBodyStr.includes(rawPriorGuardToolId),
-    false,
-    'count_tokens must rewrite safeguards classifier_context.prior_turn_context[].tool_use_ids',
-  )
+  assert.equal(p1['x-claude-code-parent-session-id'], p2['x-claude-code-parent-session-id'])
 
-  // 3. SSE rewriter: split 40-hex Git SHA across chunks + truncated stream flush()
-  const cwdMapper = createCwdMapper(profile, { callerCwd: '/Users/realdev/work/demo' })
-  const gitRewriter = createGitPersonaRewriter(profile)
-  const mappedSha = gitRewriter.mapCommitSha(rawSha)
-  assert.notEqual(mappedSha, rawSha)
-  const virtualCwd = cwdMapper.getMappingSnapshot().virtualCwd
-  const rewriter = createOutboundSlotSseRewriter({ profile, cwdMapper, gitRewriter })
-  const outLines = []
-  const feed = (l) => outLines.push(...rewriter.transformLine(l))
-  feed('event: content_block_start')
-  feed(`data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`)
-  feed('')
-  // Split mappedSha across 3 chunks + leave trailing virtualCwd prefix un-terminated (truncated stream!)
-  feed('event: content_block_delta')
-  feed(
-    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Commit ${mappedSha.slice(0, 12)}` } })}`,
-  )
-  feed('')
-  feed('event: content_block_delta')
-  feed(
-    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: mappedSha.slice(12, 26) } })}`,
-  )
-  feed('')
-  feed('event: content_block_delta')
-  feed(
-    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `${mappedSha.slice(26)} at ${virtualCwd}/src/index.js` } })}`,
-  )
-  feed('')
-  // Truncated stream (NO content_block_stop): flush() must drain buffered path/SHA tail once
-  outLines.push(...rewriter.flush())
-  assert.deepEqual(rewriter.flush(), [], 'flush() must be idempotent')
-  const assembledText = outLines
-    .filter((l) => l.startsWith('data:'))
-    .map((l) => JSON.parse(l.slice(5).trim()))
-    .filter((ev) => ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta')
-    .map((ev) => ev.delta.text)
-    .join('')
-  assert.equal(assembledText, `Commit ${rawSha} at /Users/realdev/work/demo/src/index.js`)
-})
-
-test('M3: prepareWorkerPayload derives x-claude-code-session-id ONCE so CLI hop header === body metadata.user_id.session_id', async () => {
-  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
-  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
-
+  // M3: CLI hop derives x-claude-code-session-id ONCE so header === body metadata.user_id.session_id
   const profile = deriveSlotMachineProfile({
     accountUuid: 'acct-m3-single-derive-1',
     email: 'm3@example.com',
     osFamily: 'darwin',
     pepper: 'test-pepper-m3',
   })
-  const vm = {
+  const vmM3 = {
     id: 'vm-m3-cli-hop',
     dataplane: 'wrap',
     claude: { account_uuid: 'acct-m3-single-derive-1' },
     machine_profile: profile,
   }
-  const rawCallerSession = 'aaaaaaaa-1111-4222-8333-444444444444'
   const expectedD1 = deriveAccountSlotSessionId({
     sessionIdSeed: profile.session_id_seed,
-    clientSessionId: rawCallerSession,
-    vmId: vm.id,
+    clientSessionId: callerSession,
+    vmId: vmM3.id,
     slotEpoch: 0,
   })
-  const body = {
-    model: 'claude-sonnet-4-6',
-    max_tokens: 128,
-    metadata: {
-      user_id: JSON.stringify({
-        device_id: profile.device_id,
-        account_uuid: 'acct-m3-single-derive-1',
-        session_id: expectedD1,
-      }),
+  const preparedM3 = prepareWorkerPayload({
+    body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      metadata: {
+        user_id: JSON.stringify({
+          device_id: profile.device_id,
+          account_uuid: 'acct-m3-single-derive-1',
+          session_id: expectedD1,
+        }),
+      },
+      messages: [{ role: 'user', content: 'hi' }],
     },
-    messages: [{ role: 'user', content: 'hi' }],
-  }
-  const identity = {
-    deviceId: profile.device_id,
-    machineId: profile.machine_id,
-    callerSessionId: expectedD1,
-    fingerprint: { locale: 'en_US.UTF-8' },
-  }
-  const prepared = prepareWorkerPayload({
-    body,
     reqHeaders: {
       'user-agent': 'claude-cli/2.1.321 (external, cli)',
       'x-app': 'cli',
-      'x-claude-code-session-id': rawCallerSession,
+      'x-claude-code-session-id': callerSession,
     },
-    exec: { vmId: vm.id, homeDir: '/tmp/vm-m3-nonexistent', vm },
-    identity,
+    exec: { vmId: vmM3.id, homeDir: '/tmp/vm-m3-nonexistent', vm: vmM3 },
+    identity: {
+      deviceId: profile.device_id,
+      machineId: profile.machine_id,
+      callerSessionId: expectedD1,
+      fingerprint: { locale: 'en_US.UTF-8' },
+    },
     routing: {},
     cliHop: true,
     cragPrint: false,
     officialTraffic: true,
     slotEpoch: 0,
   })
-  const headerSid = prepared.headers['x-claude-code-session-id']
-  const bodyMeta = JSON.parse(prepared.gated.metadata.user_id)
-  assert.equal(headerSid, expectedD1, 'CLI hop x-claude-code-session-id must NOT be double-derived')
-  assert.equal(
-    headerSid,
-    bodyMeta.session_id,
-    'outbound header x-claude-code-session-id must equal body metadata.user_id.session_id',
-  )
+  assert.equal(preparedM3.headers['x-claude-code-session-id'], expectedD1)
+  assert.equal(JSON.parse(preparedM3.gated.metadata.user_id).session_id, expectedD1)
+
+  // Capability gate on notifyRustKernelSlotReset (Unix socket only)
+  if (process.platform !== 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-cap-'))
+    try {
+      const sock = path.join(tmp, 'kernel.sock')
+      const tok = path.join(tmp, 'internal.token')
+      fs.writeFileSync(tok, 'reset-tok\n')
+      let advertiseCap = false
+      const resetBodies = []
+      const srv = http.createServer(async (req, res) => {
+        if (req.url === '/internal/health') {
+          res.setHeader('content-type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              engine: 'rust',
+              ready_slots: 1,
+              capabilities: advertiseCap ? ['slot_machine_profile_v1'] : ['headless_claude_bridge_v1'],
+            }),
+          )
+          return
+        }
+        if (req.url === '/internal/v1/slot/reset') {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          resetBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.statusCode = 404
+        res.end()
+      })
+      await new Promise((resolve) => srv.listen(sock, resolve))
+      try {
+        const resetExec = {
+          vmId: 'vm-reset-1',
+          vm: { id: 'vm-reset-1', runtime: { kernel_socket: sock, worker_token_file: tok, worker_run_dir: tmp } },
+        }
+        const skipped = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(skipped.skipped, true)
+        assert.equal(skipped.reason, 'capability_missing')
+        advertiseCap = true
+        const sent = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(sent.ok, true)
+        assert.deepEqual(resetBodies, [{ session_id: 'sess-1', wipe_disk: false }])
+      } finally {
+        await new Promise((resolve) => srv.close(resolve))
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
 })

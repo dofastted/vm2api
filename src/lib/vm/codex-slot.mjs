@@ -17,6 +17,21 @@ import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/cod
 
 export { isCodexVm }
 
+let activeCodexLifecycleTracker = null
+let activeCodexSlotRegistry = null
+
+export function setCodexSlotTrackers({ slotRegistry = null, lifecycleTracker = null } = {}) {
+  activeCodexSlotRegistry = slotRegistry || null
+  activeCodexLifecycleTracker = lifecycleTracker || null
+}
+
+export function getCodexSlotTrackers() {
+  return {
+    slotRegistry: activeCodexSlotRegistry,
+    lifecycleTracker: activeCodexLifecycleTracker,
+  }
+}
+
 export function openaiUsageAccountId(accountId) {
   return accountId ? `openai:${accountId}` : null
 }
@@ -330,6 +345,11 @@ export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCrede
       { critical: replaceCredentials },
     )
   }
+  if (cur.email && activeCodexSlotRegistry) {
+    try {
+      activeCodexSlotRegistry.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cur.email })
+    } catch {}
+  }
   return cur
 }
 
@@ -414,7 +434,12 @@ export function persistCodexCredentialState(projectRoot, vmId, { error = null, a
  * 挡不住，必须落盘摘池，面板才能显示「不可调度 · 凭证吊销」。
  * 已有其他 unschedulable 诊断（如 organization_disabled）不覆盖，保留原判词。
  */
-export function markCodexGrantDead(projectRoot, vmId, detail = null, { tokenVersion = null } = {}) {
+export function markCodexGrantDead(
+  projectRoot,
+  vmId,
+  detail = null,
+  { tokenVersion = null, lifecycleTracker = null } = {},
+) {
   if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   let vm
@@ -446,10 +471,25 @@ export function markCodexGrantDead(projectRoot, vmId, detail = null, { tokenVers
       { critical: true },
     )
   }
+  const tracker = lifecycleTracker || activeCodexLifecycleTracker
+  if (tracker) {
+    try {
+      tracker.onCredentialEnded?.({
+        slotId: vmId,
+        provider: 'openai',
+        status: 'revoked',
+        reason: 'oauth_revoked',
+      })
+    } catch {}
+  }
   return vm
 }
 
-export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredits, credits, planType, now } = {}) {
+export function persistCodexQuotaSnapshot(
+  projectRoot,
+  vmId,
+  { extra, resetCredits, credits, planType, email, now, slotRegistry = null, lifecycleTracker = null } = {},
+) {
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
   const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
@@ -477,6 +517,10 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
   }
   const plan = String(planType || '').trim()
   if (plan) vm.codex.plan_type = plan
+  const cleanEmail = firstString(email)
+  if (cleanEmail && cleanEmail !== firstString(vm.codex.email)) {
+    vm.codex.email = cleanEmail
+  }
   if (resetCredits && typeof resetCredits === 'object') {
     vm.codex.reset_credits = {
       available_count: Math.max(0, Number(resetCredits.available_count) || 0),
@@ -504,6 +548,35 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
     if (store) {
       store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
     }
+  }
+  if (cleanEmail) {
+    try {
+      const accounts = readCodexAccounts(projectRoot, vmId)
+      if (accounts.length && firstString(accounts[0]?.email) !== cleanEmail) {
+        const nextFirst = { ...accounts[0], email: cleanEmail }
+        if (!nextFirst.id || nextFirst.id === 'codex') nextFirst.id = cleanEmail
+        accounts[0] = nextFirst
+        writeCodexAccounts(projectRoot, vmId, accounts)
+      }
+    } catch {}
+    const reg = slotRegistry || activeCodexSlotRegistry
+    const tracker = lifecycleTracker || activeCodexLifecycleTracker
+    try {
+      reg?.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cleanEmail })
+    } catch {}
+    try {
+      const active = tracker?.getSlotLifecycleSummary?.(vmId)
+      if (active && (!active.email || active.email !== cleanEmail)) {
+        tracker?.onCredentialLoaded?.({
+          slotId: vmId,
+          provider: 'openai',
+          credentialKey: active.credential_key,
+          authMethod: active.auth_method,
+          externalAccountId: vm?.codex?.chatgpt_account_id || null,
+          email: cleanEmail,
+        })
+      }
+    } catch {}
   }
   return vm
 }

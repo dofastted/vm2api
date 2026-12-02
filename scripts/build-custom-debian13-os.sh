@@ -261,7 +261,8 @@ mmdebstrap \
 # Install Self-Probe-safe read-only managed-settings baseline and OS identity markers.
 install -m 0644 -o root -g root "$MANAGED_SETTINGS_SRC" "${ROOTFS_DIR}/etc/claude-code/managed-settings.json"
 printf '%s\n' 'debian-13' > "${ROOTFS_DIR}/etc/kin-os"
-printf '%s\n' 'claude-code=2.1.321' > "${ROOTFS_DIR}/etc/kin-claude"
+# Claude Code version dynamically follows the active CRAG release via /opt/kin/store/claude/current.
+printf '%s\n' 'claude-code=store-managed' > "${ROOTFS_DIR}/etc/kin-claude"
 rm -f "${ROOTFS_DIR}/etc/claude-code/CLAUDE.md"
 
 ensure_regular_etc_targets() {

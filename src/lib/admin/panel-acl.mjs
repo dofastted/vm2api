@@ -85,6 +85,7 @@ const USER_EXACT_GET = new Set([
   '/api/panel/onboarding',
   '/api/panel/vms',
   '/api/panel/vms/create-options',
+  '/api/panel/credentials/lifecycles',
   '/api/panel/pool/stream',
   '/api/panel/api-keys',
   '/api/panel/request-logs',
@@ -240,6 +241,11 @@ export function authorizePanelRoute(method, path, role) {
   if (p === '/api/panel/test-schedule/default' && m === 'PUT') {
     return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
   }
+  // Gemini `/usage` probe status, batch trigger, and per-environment probe are admin-only
+  // (mirrors `/api/panel/usage-probe` and `/api/panel/gemini/environments/*`).
+  if (p === '/api/panel/gemini/usage-probe' || /^\/api\/panel\/gemini\/environments\/[^/]+\/usage$/.test(p)) {
+    return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
 
   if (r === 'user' && isUserAllowed(m, p)) return { ok: true, role: r }
   if (p === '/api/panel/onboarding' && (m === 'GET' || m === 'PUT')) return { ok: true, role: r }
@@ -249,6 +255,7 @@ export function authorizePanelRoute(method, path, role) {
     (p === '/api/panel/dashboard' ||
       p === '/api/panel/usage' ||
       p === '/api/panel/vms' ||
+      p === '/api/panel/credentials/lifecycles' ||
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||

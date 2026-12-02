@@ -1,8 +1,12 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -438,6 +442,103 @@ for (const [code, status, committed, expectedHops] of [
   })
 }
 
+// Drive a real client disconnect through the handler; only the scheduler and kernel are simulated.
+function leaseHandoff(t, { beforeSwitch, onSwitch = ({ grant }) => grant() } = {}) {
+  const hops = []
+  const releases = []
+  const live = new Set(['codex-lease-1', 'unrelated'])
+  const fx = fixture(t, {
+    hop: async ({ exec }) => {
+      hops.push(exec.vmId)
+      if (hops.length > 1) return { ok: true, status: 200, body: response }
+      beforeSwitch?.(abort)
+      return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  const abort = () => fx.args.req.emit('aborted')
+  const rt = fx.args.schedulerRuntime
+  const switchNode = t.mock.method(rt, 'switchNode', async ({ release_lease_id, next_attempt }) => {
+    const consume = () => assert.ok(live.delete(release_lease_id))
+    const grant = async () => {
+      consume()
+      const next = await rt.acquireNode(next_attempt)
+      live.add(next.lease_id)
+      return next
+    }
+    return onSwitch({ abort, consume, grant })
+  })
+  rt.releaseLease = async (id, { outcome }) => {
+    const released = live.delete(id)
+    releases.push([id, outcome, released])
+    return { ok: true, released }
+  }
+  return { ...fx, run: () => handleCodexProtocol(fx.args), hops, releases, live, switchNode }
+}
+
+test('lease handoff: cancellation before switch skips the RPC and releases the original lease', async (t) => {
+  const fx = leaseHandoff(t, { beforeSwitch: (abort) => abort() })
+  await fx.run()
+  assert.equal(fx.switchNode.mock.callCount(), 0)
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', true]])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+for (const consumed of [false, true]) {
+  test(`lease handoff: cancellation during switch, old lease consumed=${consumed}`, async (t) => {
+    const fx = leaseHandoff(t, {
+      onSwitch({ abort, consume }) {
+        if (consumed) consume()
+        abort()
+        throw new DOMException('client disconnected', 'AbortError')
+      },
+    })
+    await fx.run()
+    assert.deepEqual(fx.hops, ['gpt-a'])
+    assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', !consumed]])
+    assert.deepEqual([...fx.live], ['unrelated'])
+    assert.equal(fx.args.logBag.final_state, 'cancelled')
+  })
+}
+
+test('lease handoff: cancellation as switch acknowledges releases the replacement without dispatch', async (t) => {
+  const fx = leaseHandoff(t, {
+    async onSwitch({ abort, grant }) {
+      const next = await grant()
+      abort()
+      return next
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'aborted', true]])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+test('lease handoff: successful switch uses the replacement and releases it after the hop', async (t) => {
+  const fx = leaseHandoff(t, { onSwitch: ({ grant }) => grant() })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a', 'gpt-b'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'ok', true]])
+  assert.equal(fx.res.statusCode, 200)
+})
+
+test('lease handoff: ordinary switch rejection after consumption keeps the original failure', async (t) => {
+  const fx = leaseHandoff(t, {
+    onSwitch({ consume }) {
+      consume()
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'no replacement' })
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.res.body.error.code, 'no_capacity')
+})
+
 test('busy failover respects the attempt budget and preserves the last error', async (t) => {
   let hops = 0
   const fx = fixture(t, {
@@ -515,6 +616,42 @@ test('upstream_sent=unknown halts both same-account retry and cross-slot failove
   assert.equal(fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.length, 1)
   assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
 })
+
+for (const [scenario, status, errorCode, abort] of [
+  ['client disconnect', 499, 'upstream_closed', true],
+  ['kernel-reported client cancellation', 499, 'client_cancelled', false],
+  ['upstream failure', 502, 'upstream_stream_error', false],
+]) {
+  test(`Codex committed stream releases its lease: ${scenario}`, async (t) => {
+    const fx = fixture(t, {
+      body: { stream: true },
+      hop: async ({ onEvent }) => {
+        await onEvent(
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        )
+        if (abort) fx.args.req.emit('aborted')
+        return { ok: false, committed: true, status, body: { error: { code: errorCode } } }
+      },
+    })
+    fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+    const release = t.mock.method(fx.args.schedulerRuntime, 'releaseLease')
+    const switchNode = t.mock.method(fx.args.schedulerRuntime, 'switchNode')
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.args.logBag.attempt_count, 1)
+    assert.equal(switchNode.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    const [lease, payload] = release.mock.calls[0].arguments
+    assert.equal(lease, 'codex-lease-1')
+    if (status === 499) {
+      assert.deepEqual(payload, { outcome: 'aborted' })
+    } else {
+      assert.equal(payload.outcome, 'error')
+      assert.equal(payload.http_status, 502)
+      assert.equal(payload.error_class, 'unknown')
+      assert.equal(payload.error_signature, errorCode)
+    }
+  })
+}
 
 test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
   let captured = null
@@ -757,4 +894,245 @@ test('Codex 401 token-expired with a revoked refresh token parks the slot and as
     const parked = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', `${id}.json`), 'utf8'))
     assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
   }
+})
+
+for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
+  test(`Codex /v1/responses stream bills api_keys and persists one 200 verified usage_logs row (${closeMode}, #2370)`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-close-log-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(root, 'vms', 'gpt-a'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a.json'),
+      JSON.stringify({
+        id: 'gpt-a',
+        platform: 'openai',
+        family: 'codex',
+        schedulable: true,
+        status: 'running',
+        has_token: true,
+      }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a', 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: 'gpt-a', access_token: 'test-only', refresh_token: 'test-only', chatgpt_account_id: 'gpt-a' }],
+      }),
+    )
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify({}))
+
+    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+    t.after(() => store.close())
+    let abortCalls = 0
+    const origAbort = store.abort.bind(store)
+    store.abort = (ctx) => {
+      abortCalls++
+      return origAbort(ctx)
+    }
+
+    const billed = []
+    const codexResponse = {
+      id: 'resp_codex_close',
+      object: 'response',
+      model: 'gpt-5.5',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+      usage: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
+    }
+    const inbound = { model: 'gpt-5.5', input: 'hi', stream: true }
+    const handler = createHandleProtocol({
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      writeSSEHeaders: (res) =>
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }),
+      readBody: async () => inbound,
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: store,
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: {
+        acquire: () => ({ ok: true }),
+        release() {},
+        recordUsage: (key, cost, usage) => billed.push({ id: key.id, cost, usage }),
+      },
+      schedulerRuntime: {
+        async acquireNode() {
+          return {
+            lease_id: 'codex-close-lease-1',
+            lease_ttl_ms: 30_000,
+            resolved_pool_id: '__default_codex__',
+            selected_node: { node_type: 'codex_vm', node_id: 'gpt-a', node_key: 'codex_vm:gpt-a' },
+          }
+        },
+        async commitLease() {},
+        async releaseLease() {},
+      },
+      refusalGuards: { get: () => undefined, remember() {} },
+      settings: { get: (_key, fallback) => fallback },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      codexOps: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response: codexResponse })}\n\n`)
+          if (closeMode === 'terminal_hangup') {
+            await new Promise((r) => setTimeout(r, 120))
+          }
+          return {
+            ok: true,
+            status: 200,
+            body: codexResponse,
+            usage: codexResponse.usage,
+            terminalState: 'verified',
+          }
+        },
+      },
+    })
+
+    const thrown = []
+    let handlerDone = null
+    const handlerFinished = new Promise((resolve) => {
+      handlerDone = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-codex-1', group_id: 1, group_type: 'all' }
+      let holdClose = null
+      if (closeMode === 'post_end_close_before_finish') {
+        res.end = () => {
+          Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+          Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+          holdClose = () => {
+            res.socket?.destroy()
+          }
+          return res
+        }
+      }
+      try {
+        await handler.handleProtocol(req, res, 'openai.responses', '/v1/responses')
+      } catch (error) {
+        thrown.push(String(error?.message || error))
+      } finally {
+        if (holdClose) holdClose()
+        handlerDone()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: '/v1/responses',
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (closeMode === 'terminal_hangup' && seen.includes('response.completed')) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(inbound))
+    })
+    await handlerFinished
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    assert.deepEqual(thrown, [])
+    assert.equal(billed.length, 1, 'managed key must be billed exactly once')
+    assert.equal(billed[0].id, 'key-codex-1')
+    if (closeMode === 'post_end_close_before_finish') {
+      assert.equal(abortCalls, 0, 'bindLifecycle abort must not wipe live state before close fallback persists')
+    }
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, input_tokens, output_tokens, api_key_id FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', input_tokens: 120, output_tokens: 30, api_key_id: 'key-codex-1' }],
+    )
+  })
+}
+
+test('Responses history: disabled by default; opt-in filters only gateway-marked opaque state', async (t) => {
+  const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
+    '../../src/lib/protocol/responses-replay.mjs'
+  )
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY'
+  const prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  delete process.env[flag]
+  const suffix = 'a'.repeat(24)
+  const marked = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    summary: [],
+    encrypted_content: 'fixture',
+  }
+  const pure = {
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: 'agent report' },
+      { role: 'user', content: 'continue' },
+      { ...marked, id: 'rs_' + suffix },
+      { ...marked, id: 'rs_unknown_format' },
+      { type: 'function_call_output', call_id: 'c', output: 'fixture' },
+    ],
+  }
+  const uncertain = [
+    { ...marked, summary: [{ type: 'summary_text', text: 'keep' }] },
+    { ...marked, content: ['keep'] },
+    { ...marked, future_field: 'keep' },
+  ]
+  const mixed = { input: [...pure.input, marked, ...uncertain] }
+  const bytes = JSON.stringify(pure)
+  assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
+  assert.equal(codexViewOfResponsesHistory(mixed), mixed)
+  process.env[flag] = '1'
+  assert.equal(geminiResponsesReasoningId(suffix), marked.id)
+  assert.equal(codexViewOfResponsesHistory(pure), pure)
+  assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
+  const fx = fixture(t, {
+    body: { input: mixed.input },
+    hop: async ({ body }) => {
+      assert.deepEqual(body.input, [...pure.input, ...uncertain])
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(mixed.input[pure.input.length], marked)
 })

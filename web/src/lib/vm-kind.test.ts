@@ -2,7 +2,9 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   catalogForVm,
+  compareSlotOrder,
   indexVms,
+  isAutoSlotName,
   isCodexVm,
   isGptCatalogId,
   kindFromModel,
@@ -11,11 +13,17 @@ import {
   clipLabel,
   formatSlotEmail,
   slotAccountLabel,
+  slotCodeOf,
   slotCredentialLabel,
+  slotCustomName,
   slotDisplayTitle,
+  slotNameLabel,
   slotRawEmail,
+  slotSeqOf,
+  slotUnboundLabel,
   vmKindOf,
 } from '@/lib/vm-kind'
+import { parseSlotCode, parseVmNum, vmIdOf } from '@/lib/vm-name'
 
 describe('vmKindOf', () => {
   it('defaults unmarked slots to Claude', () => {
@@ -94,16 +102,17 @@ describe('kindFromModel / slotAccountLabel', () => {
     expect(formatSlotEmail('  ')).toBe('')
   })
 
-  it('prefers custom name, then full email (admin review surfaces), then id', () => {
-    // 自定义名称优先（识别靠名称体系）
+  it('prefers email first, then custom name, then slot code, then id', () => {
+    // 邮箱优先展示，避免不同账号靠编号/前缀撞名
     expect(
       slotDisplayTitle({
         id: 'vm-01',
+        slot_code: 'vm-a-01',
         name: 'Claude 01',
         email: '12345678@gmail21321.com',
       })
-    ).toBe('Claude 01')
-    // 无名称的详情面展示完整邮箱供管理员审阅
+    ).toBe('12345678@gmail21321.com')
+    // Gemini 多来源邮箱兜底（top-level / account.email / account.principal_email / computer_profile）
     expect(
       slotDisplayTitle({
         id: 'gem-01',
@@ -112,11 +121,178 @@ describe('kindFromModel / slotAccountLabel', () => {
         } as Vm['gemini'],
       })
     ).toBe('12345678@gmail21321.com')
+    expect(
+      slotRawEmail({
+        gemini: {
+          account: { principal_email: 'principal@gmail.com' },
+        } as Vm['gemini'],
+      })
+    ).toBe('principal@gmail.com')
+    expect(
+      slotRawEmail({
+        gemini: {
+          computer_profile: { account: { principal_email: 'cp@gmail.com' } },
+        } as Vm['gemini'],
+      })
+    ).toBe('cp@gmail.com')
     expect(slotRawEmail({})).toBe('')
+    // 无邮箱时退回自定义名称 → 槽位编号 → ID
     expect(slotDisplayTitle({ id: 'vm-01', name: 'Claude 01' })).toBe(
       'Claude 01'
     )
+    expect(
+      slotDisplayTitle({ id: 'vm-01', slot_code: 'vm-a-01', name: '01' })
+    ).toBe('vm-a-01')
     expect(slotDisplayTitle({ id: 'vm-01' })).toBe('vm-01')
+  })
+
+  it('parses slot codes, extracts custom names without duplicating codes, and orders naturally', () => {
+    expect(parseSlotCode('vm-a-01')).toMatchObject({
+      prefix: 'vm-a',
+      seq: 1,
+      code: 'vm-a-01',
+    })
+    expect(parseSlotCode('vm-c-12')).toMatchObject({
+      prefix: 'vm-c',
+      seq: 12,
+      code: 'vm-c-12',
+    })
+    expect(parseSlotCode('gemini:g-02')).toMatchObject({
+      prefix: 'g',
+      seq: 2,
+      code: 'g-02',
+    })
+    expect(parseVmNum('g-09')).toBe(9)
+    expect(vmIdOf('vm-a-01')).toBe('vm-a-01')
+    expect(vmIdOf('7')).toBe('vm-07')
+
+    expect(
+      slotCodeOf({ id: 'gemini-abc', slot_code: 'g-02', slot_seq: 2 })
+    ).toBe('g-02')
+    expect(
+      slotSeqOf({ id: 'gemini-abc', slot_code: 'g-10', slot_seq: 10 })
+    ).toBe(10)
+    expect(
+      slotCustomName({ id: 'vm-01', slot_code: 'vm-a-01', name: '01' })
+    ).toBe('')
+    expect(
+      slotCustomName({ id: 'vm-01', slot_code: 'vm-a-01', name: '主力槽' })
+    ).toBe('主力槽')
+    // 历史槽位升级后 vm.name === vm.slot_code 或旧纯数字/vm-NN 均不算自定义备注
+    for (const auto of [
+      'vm-a-01',
+      'vm-c-01',
+      'VM-C-01',
+      'g-01',
+      'vm-01',
+      'vm-31',
+      '01',
+      '31',
+      'gemini-01',
+      'gemini:g-02',
+    ]) {
+      expect(isAutoSlotName(auto)).toBe(true)
+      expect(
+        slotCustomName({
+          id: 'vm-31',
+          slot_code: 'vm-c-01',
+          slot_seq: 1,
+          name: auto,
+        })
+      ).toBe('')
+    }
+    for (const realName of ['主号-Pro', 'team-us', 'Claude 01', 'desk']) {
+      expect(isAutoSlotName(realName)).toBe(false)
+    }
+    expect(
+      slotCustomName({
+        id: 'vm-31',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: '主号-Pro',
+        email: 'pro@example.com',
+      })
+    ).toBe('主号-Pro')
+    expect(slotCodeOf({ id: 'vm-31', name: 'vm-c-01' })).toBe('vm-c-01')
+    expect(
+      slotDisplayTitle({
+        id: 'vm-31',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: '31',
+      })
+    ).toBe('vm-c-01')
+    expect(
+      slotDisplayTitle({
+        id: 'vm-31',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: 'vm-c-01',
+      })
+    ).toBe('vm-c-01')
+    expect(
+      slotDisplayTitle({
+        id: 'vm-31',
+        slot_code: 'vm-c-01',
+        slot_seq: 1,
+        name: '主号-Pro',
+      })
+    ).toBe('主号-Pro')
+    expect(
+      slotNameLabel({ id: 'vm-31', slot_code: 'vm-c-01', name: 'vm-c-01' })
+    ).toBe('未绑定账号')
+    expect(
+      slotNameLabel({ id: 'vm-31', slot_code: 'vm-c-01', name: '31' })
+    ).toBe('未绑定账号')
+    expect(
+      slotNameLabel({ id: 'vm-31', slot_code: 'vm-c-01', name: '主号-Pro' })
+    ).toBe('主号-Pro')
+    expect(slotUnboundLabel({ has_token: false })).toBe('空槽')
+    expect(slotUnboundLabel({ has_token: true })).toBe('未绑定邮箱')
+
+    const mixed: Vm[] = [
+      {
+        id: 'gem-10',
+        slot_code: 'g-10',
+        slot_seq: 10,
+        gemini: {} as Vm['gemini'],
+      },
+      { id: 'vm-c2', platform: 'openai', slot_code: 'vm-c-02', slot_seq: 2 },
+      {
+        id: 'gem-2',
+        slot_code: 'g-02',
+        slot_seq: 2,
+        gemini: {} as Vm['gemini'],
+      },
+      {
+        id: 'vm-a10',
+        platform: 'anthropic',
+        slot_code: 'vm-a-10',
+        slot_seq: 10,
+      },
+      { id: 'vm-a1', platform: 'anthropic', slot_code: 'vm-a-01', slot_seq: 1 },
+      { id: 'vm-c1', platform: 'openai', slot_code: 'vm-c-01', slot_seq: 1 },
+      {
+        id: 'gem-1',
+        slot_code: 'g-01',
+        slot_seq: 1,
+        gemini: {} as Vm['gemini'],
+      },
+    ]
+    expect(
+      mixed
+        .slice()
+        .sort(compareSlotOrder)
+        .map((v) => v.slot_code)
+    ).toEqual([
+      'vm-a-01',
+      'vm-a-10',
+      'vm-c-01',
+      'vm-c-02',
+      'g-01',
+      'g-02',
+      'g-10',
+    ])
   })
 })
 

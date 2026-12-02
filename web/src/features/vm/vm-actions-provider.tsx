@@ -5,6 +5,7 @@ import type { Vm } from '@/types/panel-vm'
 import { BarChart3 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import { poolStatus } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
@@ -311,8 +312,13 @@ export function VmActionsProvider({
             <DialogHeader className='space-y-2'>
               <div className='flex flex-wrap items-center gap-2 pr-8'>
                 <PlatformChip kind='gemini' />
-                <DialogTitle className='font-mono'>
-                  {liveGeminiTarget.name || liveGeminiTarget.id}
+                {slotCodeOf(liveGeminiTarget) ? (
+                  <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums'>
+                    {slotCodeOf(liveGeminiTarget)}
+                  </span>
+                ) : null}
+                <DialogTitle className='truncate'>
+                  {slotDisplayTitle(liveGeminiTarget)}
                 </DialogTitle>
                 <StatusMark
                   variant='pill'
@@ -336,7 +342,12 @@ export function VmActionsProvider({
                 </div>
               </div>
               <DialogDescription>
-                Gemini 宿主环境 · {liveGeminiTarget.id}
+                Gemini 宿主环境
+                {slotCodeOf(liveGeminiTarget)
+                  ? ` · ${slotCodeOf(liveGeminiTarget)}`
+                  : ''}
+                {' · '}
+                {liveGeminiTarget.id}
               </DialogDescription>
             </DialogHeader>
             <GeminiEnvironments

@@ -21,7 +21,14 @@ import {
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { isCodexVm, slotNameLabel, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isAutoSlotName,
+  isCodexVm,
+  slotCodeOf,
+  slotCustomName,
+  slotNameLabel,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -53,6 +60,7 @@ import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
@@ -262,11 +270,25 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               </span>
             </Field>
           </div>
+          <CredentialLifecycleStrip
+            lifecycle={vm.credential_lifecycle}
+            className='mt-2'
+          />
         </Section>
         <Section title='槽位'>
           <div className='divide-y'>
+            {slotCodeOf(vm) ? (
+              <Field label='编号' compact>
+                <span className='font-mono text-xs'>{slotCodeOf(vm)}</span>
+              </Field>
+            ) : null}
             <Field label='名称' compact>
-              <span className='text-xs'>{slotNameLabel(vm)}</span>
+              <span className='text-xs'>
+                {slotCustomName(vm) ||
+                  (slotRawEmail(vm) && isAutoSlotName(vm.name)
+                    ? '—'
+                    : slotNameLabel(vm))}
+              </span>
             </Field>
             <Field label='ID' compact>
               <span className='font-mono text-xs'>{vm.id}</span>
@@ -390,7 +412,7 @@ export function VmDetailCard({
       >
         <DialogHeader>
           <DialogTitle className='flex min-w-0 items-center gap-1.5 text-base'>
-            {vm ? <SlotIdentity vm={vm} compact /> : '槽位详情'}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '槽位详情'}
             {vm ? <RuntimeChip vm={vm} /> : null}
             {vm ? <NodeChip nodeId={vm.node_id} /> : null}
           </DialogTitle>

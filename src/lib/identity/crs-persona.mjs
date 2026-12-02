@@ -67,8 +67,10 @@ import {
 } from './official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from './official-cc-system-2.1.303-full.mjs'
 import {
+  DEFAULT_AGENT_STANDING,
   DEFAULT_OVERLAY_PRESET,
   DEFAULT_PERSONA_PRESET,
+  DEFAULT_PERSONA_TEMPLATES,
   agentStandingVar,
   canonicalPersonaCompat,
   extractTemplateVars,
@@ -98,6 +100,7 @@ import {
   OFFICIAL_303_ENV_INSTRUCTIONS,
   buildOfficial303Environment,
   officialModelLine,
+  profileForPreset,
   renderOfficial303Guidance,
   renderOfficial303MainPrompt,
 } from './official-profiles.mjs'
@@ -110,6 +113,10 @@ export {
   CRS_OFFICIAL_AGENT_PROMPT_303,
   CRS_OFFICIAL_CONTINUATION,
   CRS_REPORTING_OUTCOMES,
+  OFFICIAL_303_AGENT_IDENTITY,
+  OFFICIAL_303_ENV_INSTRUCTIONS,
+  OFFICIAL_303_HARNESS,
+  DEFAULT_AGENT_STANDING,
 }
 
 export const CRS_OFFICIAL_CLI_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
@@ -1476,7 +1483,7 @@ export function overlayPresetFromCompat(compat = {}) {
   return normalizePersonaPark(compat?.persona_park) ? 'official' : 'off'
 }
 
-function personaTemplateSettingsFallback() {
+export function personaTemplateSettingsFallback() {
   return {
     explicit: false,
     preset: DEFAULT_PERSONA_PRESET,
@@ -1585,7 +1592,19 @@ export function personaHidesUsageFromRoutingFile(filePath, mode) {
   return preset === 'zero' || templateHidesAnything(resolvePersonaTemplate(preset, settings.templates))
 }
 
-/** Whether the selected preset returns upstream usage without gateway deductions. */
+/**
+ * Whether response system-prompt masking + injected-token billing/usage deduction is enabled
+ * for the selected preset (`usage_passthrough_presets[preset] === true`).
+ * Default `false` = off (no response masking, no usage/billing deduction).
+ */
+export function personaUsagePassthroughFromRouting(routing = {}, mode) {
+  const settings = personaTemplateSettingsFromRouting(routing)
+  const hopPreset = mode != null ? personaPresetFromHopMode(mode) : null
+  const preset = templatePresetFor(hopPreset || settings.preset)
+  return settings.switches.usage_passthrough_presets?.[preset] === true
+}
+
+/** File-backed variant of `personaUsagePassthroughFromRouting`. */
 export function personaUsagePassthroughFromRoutingFile(filePath, mode) {
   const settings = personaTemplateSettingsFromRoutingFile(filePath)
   const hopPreset = mode != null ? personaPresetFromHopMode(mode) : null
@@ -2408,4 +2427,211 @@ export function renderCragCustomSystemBlocks(
   const changedMessages =
     Array.isArray(rendered?.messages) && rendered.messages !== body?.messages ? rendered.messages : undefined
   return changedMessages ? { blocks, promptVersion, messages: changedMessages } : { blocks, promptVersion }
+}
+
+/**
+ * Render the configured `0注入` (`zero`) template text (excluding caller placeholders)
+ * used to replace leaked injected system prompts in responses when masking is enabled.
+ */
+export function renderZeroPersonaTemplateText({
+  routing = null,
+  routingFile = null,
+  identity = null,
+  cliVersion = DEFAULT_CLI_VERSION,
+  sessionId = '',
+  model = '',
+  entrypoint = 'cli',
+  messages = null,
+} = {}) {
+  let resolvedRouting = routing && typeof routing === 'object' ? routing : null
+  if (!resolvedRouting && routingFile) {
+    try {
+      resolvedRouting = readJsonParsedCached(routingFile)
+    } catch {
+      resolvedRouting = null
+    }
+  }
+  const settings = resolvedRouting
+    ? personaTemplateSettingsFromRouting(resolvedRouting)
+    : personaTemplateSettingsFallback()
+  const hasCustomZero = Array.isArray(settings.templates?.zero) && settings.templates.zero.length > 0
+  const rawBlocks = hasCustomZero ? settings.templates.zero : DEFAULT_PERSONA_TEMPLATES.zero
+  const zc = resolveZeroBillingConfig(settings.switches)
+  const zeroField = formatZeroBillingField(zc.value, zc)
+  const blocks = (
+    hasCustomZero
+      ? rawBlocks
+      : rawBlocks.map((block) =>
+          block?.id === 'billing' ? { ...block, text: `{{billing_semi}} ${zeroField}` } : block,
+        )
+  ).filter((block) => {
+    const id = String(block?.id || '')
+    if (id === 'caller_system' || id === 'caller_agent' || id === 'dynamic_boundary') return false
+    const vars = extractTemplateVars(block?.text)
+    if (vars.some((name) => ['caller_system', 'caller_agent', 'agent_official'].includes(name))) return false
+    return true
+  })
+  const firstUserText = extractFirstUserText(messages)
+  const vars = personaTemplateVars({
+    firstUserText,
+    cliVersion: cliVersion || profileForPreset('zero').cliVersion,
+    sessionId,
+    env: identity && typeof identity === 'object' ? identity : {},
+    sourceTexts: [],
+    agentStanding: '',
+    withEnv: false,
+    callerAgent: '',
+    agentOfficial: '',
+    leftover: '',
+    preset: 'zero',
+    model,
+    compat: settings.switches,
+    messages,
+    entrypoint,
+  })
+  const rendered = renderPersonaTemplate(blocks, vars)
+    .map((block) => String(block?.text || '').trim())
+    .filter((text) => text && text !== '\u200b' && text !== '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+  if (rendered.length) return rendered.join('\n\n')
+  return buildZeroBillingText(
+    firstUserText,
+    cliVersion || profileForPreset('zero').cliVersion,
+    sessionId,
+    entrypoint,
+    settings.switches,
+  )
+}
+
+/**
+ * Reconstruct kernel-injected prompt blocks (`crag-print` / `cli-hop`) from
+ * `SystemPromptSpec` + rendered `outbound` so Node can account for tokens and
+ * response leaks without modifying closed-source binaries.
+ */
+export function extractPromptSpecInjectedBlocks({
+  promptSpec = null,
+  outbound = null,
+  routing = null,
+  routingFile = null,
+  mode = null,
+  identity = null,
+  cliVersion = DEFAULT_CLI_VERSION,
+  sessionId = '',
+  model = '',
+  entrypoint = 'cli',
+  callerTexts = null,
+} = {}) {
+  const uncachedBlocks = []
+  const cachedBlocks = []
+  if (!promptSpec || promptSpec.passthrough === true) {
+    return { uncachedBlocks, cachedBlocks }
+  }
+  const outboundSystem = Array.isArray(outbound?.system)
+    ? outbound.system
+    : typeof outbound?.system === 'string' && outbound.system
+      ? [{ type: 'text', text: outbound.system }]
+      : []
+  const outboundSystemTexts = outboundSystem.map((b) => (typeof b === 'string' ? b : b?.text || '')).filter(Boolean)
+  const outboundJoined = outboundSystemTexts.join('\n')
+  const outboundMsgsJoined = (Array.isArray(outbound?.messages) ? outbound.messages : [])
+    .filter((m) => m?.role === 'system')
+    .map((m) => (typeof m.content === 'string' ? m.content : systemToText(m.content)))
+    .join('\n')
+
+  let resolvedRouting = routing && typeof routing === 'object' ? routing : null
+  if (!resolvedRouting && routingFile) {
+    try {
+      resolvedRouting = readJsonParsedCached(routingFile)
+    } catch {
+      resolvedRouting = null
+    }
+  }
+  const settings = resolvedRouting
+    ? personaTemplateSettingsFromRouting(resolvedRouting)
+    : personaTemplateSettingsFallback()
+  const preset = templatePresetFor(mode || promptSpec.mode || settings.preset)
+  const firstUserText = extractFirstUserText(outbound?.messages)
+  const messages = Array.isArray(outbound?.messages) ? outbound.messages : null
+  const billingLine = promptSpec.identity?.in_billing
+    ? buildZeroBillingText(firstUserText, cliVersion, sessionId, entrypoint, settings.switches)
+    : buildBillingAttributionText(
+        firstUserText,
+        cliVersion,
+        sessionId,
+        billingIndexesFromMessages(messages, entrypoint),
+        entrypoint,
+      )
+
+  if (!outboundSystemTexts.some((t) => /^\s*x-anthropic-billing-header:/i.test(t))) {
+    uncachedBlocks.push(billingLine)
+  }
+
+  if (promptSpec.identity?.in_system) {
+    const idText = String(promptSpec.identity?.text || CRS_OFFICIAL_CLI_SYSTEM).trim()
+    if (idText && !outboundSystemTexts.some((t) => t.trim() === idText)) {
+      uncachedBlocks.push(idText)
+    }
+  }
+
+  if (promptSpec.sections?.core_prompt) {
+    const core = OFFICIAL_303_HARNESS
+    if (core && !outboundJoined.includes(core.slice(0, 80))) {
+      cachedBlocks.push(core)
+    }
+  }
+
+  if (promptSpec.sections?.behavior_guidance) {
+    const guidance = renderOfficial303Guidance({
+      cwd: identity?.cwd || '',
+      entrypoint,
+    })
+    if (guidance && !outboundJoined.includes(guidance.slice(0, 80))) {
+      cachedBlocks.push(guidance)
+    }
+  }
+
+  const envCfg = promptSpec.sections?.environment
+  if (envCfg?.enabled && !outboundJoined.includes('# Environment') && !outboundMsgsJoined.includes('# Environment')) {
+    const envLines = []
+    if (envCfg.model_extra) {
+      const mLine = modelEnvExtra(settings.switches, model || outbound?.model)
+      if (mLine) envLines.push(mLine)
+    }
+    if (envCfg.instructions && OFFICIAL_303_ENV_INSTRUCTIONS) {
+      envLines.push(OFFICIAL_303_ENV_INSTRUCTIONS)
+    }
+    if (envCfg.timezone && envCfg.timezone_value) {
+      envLines.push(` - Timezone: ${envCfg.timezone_value}`)
+    }
+    if (envCfg.locale && envCfg.locale_value) {
+      envLines.push(` - Locale: ${envCfg.locale_value}`)
+    }
+    if (!envLines.length) {
+      envLines.push(buildOfficial303Environment(identity || {}, { model: model || outbound?.model }))
+    }
+    const envText = envLines.join('\n')
+    if (envText) uncachedBlocks.push(envText)
+  }
+
+  const standing = agentStandingVar(settings.switches, preset).trim()
+  if (standing && preset !== 'zero' && !outboundJoined.includes(standing) && !outboundMsgsJoined.includes(standing)) {
+    uncachedBlocks.push(standing)
+  }
+
+  const cragPrompt = outbound?.crag_prompt
+  const extraBlocks = [
+    ...(Array.isArray(promptSpec.custom_blocks?.blocks) ? promptSpec.custom_blocks.blocks : []),
+    ...(Array.isArray(cragPrompt?.blocks) ? cragPrompt.blocks : []),
+    ...(typeof cragPrompt?.text === 'string' && cragPrompt.text ? [{ type: 'text', text: cragPrompt.text }] : []),
+  ]
+  for (const block of extraBlocks) {
+    const text = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
+    const trimmed = text.trim()
+    if (!trimmed || trimmed === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') continue
+    if (callerTexts?.has(trimmed) || callerTexts?.has(text)) continue
+    if (outboundSystemTexts.some((t) => t === text || t.trim() === trimmed)) continue
+    if (block && typeof block === 'object' && block.cache_control != null) cachedBlocks.push(text)
+    else uncachedBlocks.push(text)
+  }
+
+  return { uncachedBlocks, cachedBlocks }
 }

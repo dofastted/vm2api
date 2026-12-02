@@ -1,8 +1,12 @@
 import type { BillingAccountRow } from '@/types/panel-overview'
 import type { WindowEstimate } from '@/types/panel-pricing'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { Vm, VmClosedWindow } from '@/types/panel-vm'
-import { fmtNum, fmtUsd } from '@/lib/format'
+import type {
+  CredentialLifecycleSummary,
+  Vm,
+  VmClosedWindow,
+} from '@/types/panel-vm'
+import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 
 function num(v: unknown): number {
   const n = Number(v)
@@ -248,7 +252,10 @@ export function vmWindowTokens(
 }
 
 export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
-  if (vm.lifetime_usage) return vm.lifetime_usage.cost
+  if (vm.credential_lifecycle != null) {
+    return num(vm.credential_lifecycle.total_cost)
+  }
+  if (vm.lifetime_usage) return num(vm.lifetime_usage.cost)
   return Math.max(
     num(vm.total_cost),
     num(usageAccountForVm(vm, accounts)?.total_cost)
@@ -257,11 +264,66 @@ export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
 
 /** 累计 token，与 `vmTotalCost` 同源同取舍。 */
 export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
-  if (vm.lifetime_usage) return vm.lifetime_usage.tokens
+  if (vm.credential_lifecycle != null) {
+    return num(vm.credential_lifecycle.total_tokens)
+  }
+  if (vm.lifetime_usage) return num(vm.lifetime_usage.tokens)
   return Math.max(
     num(vm.total_tokens),
     num(usageAccountForVm(vm, accounts)?.total_tokens)
   )
+}
+
+/** 累计请求数，与 `vmTotalCost` 同源同取舍。 */
+export function vmTotalRequests(vm: Vm, accounts?: UsageAccountRow[]): number {
+  if (vm.credential_lifecycle != null) {
+    return num(vm.credential_lifecycle.requests)
+  }
+  if (vm.lifetime_usage?.requests != null) {
+    return num(vm.lifetime_usage.requests)
+  }
+  return Math.max(
+    num(vm.requests),
+    num(usageAccountForVm(vm, accounts)?.requests)
+  )
+}
+
+/** 将生命周期毫秒时长格式化为紧凑中文时长（如 `3天4时` / `2时15分` / `45分`）。 */
+export function formatLifecycleDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+  if (ms === 0) return '0秒'
+  if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))}秒`
+  const mins = Math.floor(ms / 60_000)
+  if (mins < 60) return `${mins}分`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  if (hours < 24) return remMins > 0 ? `${hours}时${remMins}分` : `${hours}时`
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return remHours > 0 ? `${days}天${remHours}时` : `${days}天`
+}
+
+/** 凭证全生命周期悬停摘要（用于列表与账本总计行 tooltip）。 */
+export function credentialLifecycleTooltip(
+  lc: CredentialLifecycleSummary | null | undefined
+): string {
+  if (!lc) return '凭证累计'
+  const parts: string[] = ['凭证全生命周期统计']
+  if (lc.loaded_at) parts.push(`加载于 ${fmtExpiresAt(lc.loaded_at)}`)
+  if (lc.active_ms != null && lc.active_ms >= 0) {
+    parts.push(`活跃 ${formatLifecycleDuration(lc.active_ms)}`)
+  }
+  const reqs = num(lc.requests)
+  const succ = num(lc.success_requests)
+  if (reqs > 0) {
+    const rate = ((succ / reqs) * 100).toFixed(1)
+    parts.push(`${fmtNum(reqs)} 请求 (成功率 ${rate}%)`)
+  } else {
+    parts.push('0 请求')
+  }
+  parts.push(`${fmtNum(num(lc.total_tokens))} tok`)
+  parts.push(fmtUsd(num(lc.total_cost), 2))
+  return parts.join(' · ')
 }
 
 export type VmLedgerRow = {
@@ -273,26 +335,30 @@ export type VmLedgerRow = {
   tokens: number
 }
 
-/** 一台槽位的费用与 token 只走这一份：5H / 7D 窗口 + 账号总计。 */
+/** 一台槽位的费用与 token 只走这一份：5H / 7D 窗口 + 凭证累计/账号总计。 */
 export function vmCostLedger(
   vm: Vm,
   accounts?: UsageAccountRow[]
 ): VmLedgerRow[] {
   const cost = vmWindowCosts(vm, accounts)
   const tok = vmWindowTokens(vm, accounts)
+  const hasLifecycle = vm.credential_lifecycle != null
   return [
     { key: '5h', label: '5H', cost: cost.h5, tokens: tok.h5 },
     { key: '7d', label: '7D', cost: cost.d7, tokens: tok.d7 },
     {
       key: 'total',
-      // 两种口径不能共用一个标签：`账号总计` 是账号全生命周期的真实总额，
-      // `日志合计` 只是尚未被裁剪的日志之和，是个下界。把两者都写成「总计」会把
-      // 一个下界说成全部，而区分只留在 `note`（`title` 原生提示）里——触屏没有悬停、
-      // 这里是 `<td>`/`<span>` 本就不可聚焦、屏幕阅读器对非交互元素的 `title`
-      // 播报也不一致，于是「这个数完不完整」在这些场景里直接消失。
-      // 可见文本保留区分，同时让最长的标签从 `保留日志合计`(6) 缩到 4 个字。
-      label: vm.lifetime_usage ? '账号总计' : '日志合计',
-      note: vm.lifetime_usage ? '账号总计' : '保留日志合计',
+      // 可见标签直接区分口径：凭证累计（全生命周期）> 账号总计（归档累计）> 日志合计（保留日志下界）。
+      label: hasLifecycle
+        ? '凭证累计'
+        : vm.lifetime_usage
+          ? '账号总计'
+          : '日志合计',
+      note: hasLifecycle
+        ? credentialLifecycleTooltip(vm.credential_lifecycle)
+        : vm.lifetime_usage
+          ? '账号总计'
+          : '保留日志合计',
       cost: vmTotalCost(vm, accounts),
       tokens: vmTotalTokens(vm, accounts),
     },

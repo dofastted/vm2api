@@ -24,6 +24,23 @@ export const DEFAULT_GEMINI_CONFIG = Object.freeze({
 })
 
 const UNSCHEDULABLE_REASON_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const SLOT_CODE_RE = /^g-\d{2,}$/i
+
+export function parseGeminiSlotCode(value) {
+  if (value === null || value === undefined || value === '') return { ok: true, value: null }
+  if (typeof value !== 'string') return { ok: false, value: null }
+  const trimmed = value.trim().toLowerCase()
+  if (!trimmed) return { ok: true, value: null }
+  if (!SLOT_CODE_RE.test(trimmed)) return { ok: false, value: null }
+  return { ok: true, value: trimmed }
+}
+
+export function parseGeminiSlotSeq(value) {
+  if (value === null || value === undefined || value === '') return { ok: true, value: null }
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
+  if (Number.isSafeInteger(n) && n >= 1) return { ok: true, value: n }
+  return { ok: false, value: null }
+}
 
 export function parseGeminiTelemetryEnabled(value) {
   if (value === null || value === undefined) return { ok: true, value: null }
@@ -102,6 +119,10 @@ function sanitizeEntry(raw) {
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
   const name = parseGeminiDisplayName(raw.display_name)
   if (name.ok && name.value != null) out.display_name = name.value
+  const slotCode = parseGeminiSlotCode(raw.slot_code)
+  if (slotCode.ok && slotCode.value != null) out.slot_code = slotCode.value
+  const slotSeq = parseGeminiSlotSeq(raw.slot_seq)
+  if (slotSeq.ok && slotSeq.value != null) out.slot_seq = slotSeq.value
   if (typeof raw.telemetry_enabled === 'boolean') out.telemetry_enabled = raw.telemetry_enabled
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
@@ -190,6 +211,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         schedulable: true,
         schedule_level: null,
         display_name: null,
+        slot_code: null,
+        slot_seq: null,
         telemetry_enabled: null,
         unschedulable: null,
         subscription_expires_at: null,
@@ -201,6 +224,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       schedulable: raw.schedulable !== false,
       schedule_level: raw.schedule_level ?? null,
       display_name: raw.display_name ?? null,
+      slot_code: raw.slot_code ?? null,
+      slot_seq: raw.slot_seq ?? null,
       telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
       unschedulable: raw.unschedulable ?? null,
       subscription_expires_at: raw.subscription_expires_at ?? null,
@@ -216,6 +241,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       schedule_level: raw.schedule_level ?? DEFAULT_GEMINI_SCHEDULE_LEVEL,
       schedule_level_mode: raw.schedule_level != null ? 'manual' : 'auto',
       display_name: raw.display_name,
+      slot_code: raw.slot_code,
+      slot_seq: raw.slot_seq,
       telemetry_enabled: raw.telemetry_enabled,
       effective_telemetry_enabled: resolveEffectiveTelemetryEnabled(raw.telemetry_enabled, globalConfig),
       unschedulable: raw.unschedulable,
@@ -272,6 +299,16 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       }
       if (parsed.value != null) current.display_name = parsed.value
       else delete current.display_name
+    }
+    if (Object.hasOwn(update, 'slot_code')) {
+      const parsed = parseGeminiSlotCode(update.slot_code)
+      if (parsed.ok && parsed.value != null) current.slot_code = parsed.value
+      else delete current.slot_code
+    }
+    if (Object.hasOwn(update, 'slot_seq')) {
+      const parsed = parseGeminiSlotSeq(update.slot_seq)
+      if (parsed.ok && parsed.value != null) current.slot_seq = parsed.value
+      else delete current.slot_seq
     }
     if (Object.hasOwn(update, 'telemetry_enabled')) {
       const parsed = parseGeminiTelemetryEnabled(update.telemetry_enabled)
@@ -357,4 +394,59 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
     clearUnschedulable,
     remove,
   }
+}
+
+/**
+ * Merge persisted `slot_code` / `slot_seq` from `gemini_slot_prefs` onto Gemini
+ * environment snapshots before running `slotRegistry.backfillSlots(...)` so
+ * Pass 1 preserves deterministic `g-XX` numbers even if `slot_identities` is rebuilt.
+ */
+export function mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs) {
+  if (!Array.isArray(environments) || !environments.length || !slotPrefs) return environments || []
+  const allPrefs = typeof slotPrefs.all === 'function' ? slotPrefs.all() : null
+  return environments.map((env) => {
+    if (!env?.id) return env
+    const pref = allPrefs ? allPrefs[env.id] : slotPrefs.get?.(env.id)
+    const code = parseGeminiSlotCode(pref?.slot_code)
+    const seq = parseGeminiSlotSeq(pref?.slot_seq)
+    const slotCode = env.slot_code || (code.ok ? code.value : null)
+    const slotSeq = Number.isSafeInteger(env.slot_seq) && env.slot_seq >= 1 ? env.slot_seq : seq.ok ? seq.value : null
+    if (!slotCode && slotSeq == null) return env
+    return {
+      ...env,
+      ...(slotCode ? { slot_code: slotCode } : {}),
+      ...(slotSeq != null ? { slot_seq: slotSeq } : {}),
+    }
+  })
+}
+
+/**
+ * Idempotently persist missing or updated `slot_code` / `slot_seq` from
+ * `slotRegistry` back into `gemini_slot_prefs` (0 writes when already synced).
+ */
+export function syncGeminiSlotPrefsFromRegistry(environments, slotRegistry, slotPrefs) {
+  if (!Array.isArray(environments) || !slotRegistry || !slotPrefs?.patch) {
+    return { checked: 0, updated: 0 }
+  }
+  const allPrefs = typeof slotPrefs.all === 'function' ? slotPrefs.all() : null
+  let checked = 0
+  let updated = 0
+  for (const env of environments) {
+    if (!env?.id) continue
+    checked += 1
+    const ident = slotRegistry.resolveSlotIdentity?.(env.id) || slotRegistry.getByRawId?.(env.id) || null
+    const nextCode = typeof ident?.slot_code === 'string' && ident.slot_code.trim() ? ident.slot_code.trim() : null
+    const nextSeq = Number.isSafeInteger(ident?.slot_seq) && ident.slot_seq >= 1 ? ident.slot_seq : null
+    if (!nextCode && nextSeq == null) continue
+    const cur = allPrefs ? allPrefs[env.id] || {} : slotPrefs.get?.(env.id) || {}
+    const codeChanged = Boolean(nextCode) && cur.slot_code !== nextCode
+    const seqChanged = nextSeq != null && cur.slot_seq !== nextSeq
+    if (!codeChanged && !seqChanged) continue
+    const update = {}
+    if (codeChanged) update.slot_code = nextCode
+    if (seqChanged) update.slot_seq = nextSeq
+    slotPrefs.patch(env.id, update)
+    updated += 1
+  }
+  return { checked, updated }
 }

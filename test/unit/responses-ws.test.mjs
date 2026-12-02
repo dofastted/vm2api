@@ -1986,3 +1986,54 @@ test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per 
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('sessionless Responses WS previous_response_id chain propagates stable _responsesWsChainSessionId without mutating _responsesWsReplay', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    handleProtocol: async (req, res) => {
+      const idx = seen.length + 1
+      seen.push({
+        replay: req._responsesWsReplay,
+        chainSid: req._responsesWsChainSessionId || null,
+      })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_chain_${idx}`,
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `ok-${idx}` }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'turn 1' }))
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_chain_1')
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_chain_1',
+        input: 'turn 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_chain_2')
+    assert.equal(seen.length, 2)
+    assert.ok(seen[0].chainSid, 'turn 1 must mint a chain session id when no explicit session header/body exists')
+    assert.equal(seen[1].chainSid, seen[0].chainSid, 'turn 2 must inherit turn 1 chain session id')
+    assert.deepEqual(seen[1].replay, { previous_response_id: 'resp_chain_1' })
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})

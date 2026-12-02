@@ -1,6 +1,10 @@
 import { useState, type ComponentProps } from 'react'
 import type { Dashboard } from '@/types/panel-overview'
-import type { Vm } from '@/types/panel-vm'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  Vm,
+} from '@/types/panel-vm'
 import {
   type CredType,
   authSchemeLabel,
@@ -28,6 +32,7 @@ import { AuthSchemeEditor } from '@/features/vm/auth-scheme-editor'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { CredentialPanel } from '@/features/vm/credential-panel'
 import { Field, Meter } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
@@ -58,6 +63,9 @@ type VmAccountTabProps = {
   todayWriteCache: number
   todayHit: number | null
   today: VmTodayCounts
+  lifecycle?: CredentialLifecycleSummary | null
+  aggregate?: CredentialLifecycleAggregate | null
+  history?: CredentialLifecycleSummary[]
   canRefresh: boolean
   refreshBlocked: string
   busy: (path: string) => boolean
@@ -233,6 +241,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   </div>
                 </Field>
               )}
+              {gpt ? null : (
+                <Field label='邮箱' compact>
+                  <span className='text-sm break-all'>
+                    {slotRawEmail(vm) || '—'}
+                  </span>
+                </Field>
+              )}
               <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
                 {gpt ? (
                   // 详情面管理员审阅用：完整邮箱，不做脱敏
@@ -369,6 +384,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
           </div>
         </div>
       </div>
+
+      <CredentialLifecyclePanel
+        lifecycle={props.lifecycle ?? vm.credential_lifecycle}
+        aggregate={props.aggregate ?? vm.credential_aggregate}
+        history={props.history ?? vm.credential_history}
+        compact
+      />
 
       {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard

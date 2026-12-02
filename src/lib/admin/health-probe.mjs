@@ -23,7 +23,8 @@ import { listPolicyModels, resolvePolicyModelId } from '../protocol/model-policy
 import { canonicalizeDottedClaudeId } from '../protocol/models.mjs'
 import { stripClaudeCode1mSuffix } from '../protocol/context-1m.mjs'
 import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
-import { parseAntigravityModelSpec } from '../gemini/model-catalog.mjs'
+import { indexAccountModelCatalog, parseAntigravityModelSpec, resolveUpstreamModel } from '../gemini/model-catalog.mjs'
+import { evaluateGeminiQuota } from '../gemini/quota-admission.mjs'
 
 export const HEALTH_REAL_HEADER = 'x-kin-health-real'
 export const HEALTH_VIA_CACHE = 'health-cache'
@@ -1129,29 +1130,67 @@ export function selectHealthProbeTargetsForModel(
   })
 }
 
-function extractOnlineGeminiModelIds(catalog = null) {
+function googleAccountServesModelWithQuota(account, rawModel, now = Date.now()) {
+  const models = Array.isArray(account?.models) ? account.models : []
+  if (!models.length) return false
+  const quotaSource =
+    Array.isArray(account?.quotas) || Array.isArray(account?.quota_groups)
+      ? account
+      : account?.account && typeof account.account === 'object'
+        ? account.account
+        : account
+  const catalogIndex =
+    account?.catalogIndex instanceof Map ? account.catalogIndex : indexAccountModelCatalog(quotaSource)
+  const resolved = resolveUpstreamModel(rawModel, models, { catalogIndex })
+  if (!resolved) {
+    const targetExact = canonicalHealthModelKey('google', rawModel)
+    const targetBase = googleBaseModelKey(rawModel)
+    const matched = models.find((m) => {
+      const mExact = canonicalHealthModelKey('google', m)
+      return mExact === targetExact || googleBaseModelKey(m) === targetBase
+    })
+    if (!matched) return false
+    const fallbackResolved = resolveUpstreamModel(matched, models, { catalogIndex })
+    if (!fallbackResolved) return true
+    return evaluateGeminiQuota(quotaSource, fallbackResolved, now).exhausted !== true
+  }
+  return evaluateGeminiQuota(quotaSource, resolved, now).exhausted !== true
+}
+
+function extractOnlineGeminiModelIds(catalog = null, now = Date.now()) {
   const out = []
   const seen = new Set()
+  const accounts = Array.isArray(catalog?.accounts) ? catalog.accounts : null
+  const accountsWithModels = accounts
+    ? accounts.filter((acc) => Array.isArray(acc?.models) && acc.models.length > 0)
+    : []
   const push = (raw) => {
     const id = String(typeof raw === 'string' ? raw : raw?.id || '').trim()
     if (!id || !isGeminiSeriesId(id)) return
+    if (accounts && accountsWithModels.length > 0) {
+      if (!accountsWithModels.some((acc) => googleAccountServesModelWithQuota(acc, id, now))) return
+    } else if (accounts && accounts.length === 0) {
+      return
+    }
     const key = canonicalHealthModelKey('google', id)
     if (!key || seen.has(key)) return
     seen.add(key)
     out.push(id)
   }
+  // Prefer collapsed canonical IDs from `catalog.models` before raw per-account variants so
+  // `probe_id` aligns with the public display `id` whenever available.
   for (const m of Array.isArray(catalog?.models) ? catalog.models : []) push(m)
-  for (const acc of Array.isArray(catalog?.accounts) ? catalog.accounts : []) {
-    for (const m of Array.isArray(acc?.models) ? acc.models : []) push(m)
+  for (const acc of accountsWithModels) {
+    for (const m of acc.models) push(m)
   }
   return out
 }
 
-export function selectGeminiProbeModel(catalog = null, cfg = DEFAULT_HEALTH_PROBE) {
+export function selectGeminiProbeModel(catalog = null, cfg = DEFAULT_HEALTH_PROBE, now = Date.now()) {
   const googleCfg = platformConfigOf(cfg, 'google')
   const configured = String(googleCfg?.models?.[0] || cfg?.gemini?.model || '').trim()
   if (configured) return configured
-  const ids = extractOnlineGeminiModelIds(catalog)
+  const ids = extractOnlineGeminiModelIds(catalog, now)
   if (!ids.length) return null
   return ids.find((id) => /flash[-._]?lite/i.test(id)) || ids.find((id) => /flash/i.test(id)) || ids[0]
 }
@@ -1161,9 +1200,13 @@ export function selectGeminiProbeModel(catalog = null, cfg = DEFAULT_HEALTH_PROB
  * - anthropic: enabled Claude policy models excluding `auto` and GPT ids, deduplicated by canonical key.
  * - openai: enabled GPT policy chat models (naturally excludes image_tools).
  * - google: enabled Gemini policy models; when `geminiCatalog` carries live discovered models,
- *   annotates `online` and maps each base model to the best live callable id.
+ *   annotates `online` (accounting for per-model quota exhaustion) and maps each base model to
+ *   a normalized live callable id.
  */
-export function listPlatformCatalogModels(platform, { geminiCatalog = null, listPlatformModels = null } = {}) {
+export function listPlatformCatalogModels(
+  platform,
+  { geminiCatalog = null, listPlatformModels = null, now = Date.now() } = {},
+) {
   const p = normalizeHealthPlatform(platform)
   const custom = typeof listPlatformModels === 'function' ? listPlatformModels(p) : null
 
@@ -1234,8 +1277,9 @@ export function listPlatformCatalogModels(platform, { geminiCatalog = null, list
           return []
         }
       })()
-  const onlineIds = extractOnlineGeminiModelIds(geminiCatalog)
-  const hasOnlineCatalog = onlineIds.length > 0
+  const onlineIds = extractOnlineGeminiModelIds(geminiCatalog, now)
+  const hasOnlineCatalog =
+    onlineIds.length > 0 || (Array.isArray(geminiCatalog?.accounts) && geminiCatalog.accounts.length > 0)
   const onlineByExact = new Map()
   const onlineByBase = new Map()
   for (const oid of onlineIds) {
@@ -1272,15 +1316,15 @@ export function listPlatformCatalogModels(platform, { geminiCatalog = null, list
 export function resolvePlatformProbeModels(
   platform,
   cfg = DEFAULT_HEALTH_PROBE,
-  { geminiCatalog = null, listPlatformModels = null } = {},
+  { geminiCatalog = null, listPlatformModels = null, now = Date.now() } = {},
 ) {
   const p = normalizeHealthPlatform(platform)
   const pCfg = platformConfigOf(cfg, p)
 
   if (pCfg?.all_models === true) {
-    const catalog = listPlatformCatalogModels(p, { geminiCatalog, listPlatformModels })
+    const catalog = listPlatformCatalogModels(p, { geminiCatalog, listPlatformModels, now })
     if (p === 'google') {
-      const onlineIds = extractOnlineGeminiModelIds(geminiCatalog)
+      const onlineIds = extractOnlineGeminiModelIds(geminiCatalog, now)
       if (onlineIds.length > 0) {
         const intersected = []
         const seenBase = new Set()
@@ -1294,6 +1338,7 @@ export function resolvePlatformProbeModels(
         }
         return intersected
       }
+      if (Array.isArray(geminiCatalog?.accounts)) return []
     }
     return catalog.map((item) => item.id)
   }
@@ -1302,7 +1347,7 @@ export function resolvePlatformProbeModels(
   if (configured.length) return configured
 
   if (p === 'google') {
-    const auto = selectGeminiProbeModel(geminiCatalog, cfg)
+    const auto = selectGeminiProbeModel(geminiCatalog, cfg, now)
     if (auto) return [auto]
     return geminiCatalog ? [] : ['gemini-2.5-flash']
   }
@@ -1608,18 +1653,11 @@ export function createHealthProbeMonitor(opts = {}) {
     }
   }
 
-  const googleAccountSupportsModel = (accounts, model) => {
+  const googleAccountSupportsModel = (accounts, model, now = nowFn()) => {
     if (!Array.isArray(accounts) || !accounts.length) return false
     const withModels = accounts.filter((a) => Array.isArray(a?.models) && a.models.length > 0)
     if (!withModels.length) return true
-    const targetExact = canonicalHealthModelKey('google', model)
-    const targetBase = googleBaseModelKey(model)
-    return withModels.some((a) =>
-      a.models.some((m) => {
-        const mExact = canonicalHealthModelKey('google', m)
-        return mExact === targetExact || googleBaseModelKey(m) === targetBase
-      }),
-    )
+    return withModels.some((a) => googleAccountServesModelWithQuota(a, model, now))
   }
 
   const probeSingleGoogleModel = async (model, pCfg, started) => {
@@ -1694,10 +1732,11 @@ export function createHealthProbeMonitor(opts = {}) {
           : resolvePlatformProbeModels('google', config, {
               geminiCatalog: catalog,
               listPlatformModels: opts.listPlatformModels,
+              now: nowFn(),
             })
-        const markList = modelsToMark.length ? modelsToMark : pCfg.models.length ? pCfg.models : ['gemini']
+        const markList = modelsToMark.length ? modelsToMark : pCfg.models
         if (!singleModel) {
-          states.google.plannedModels = modelsToMark.length ? [...modelsToMark] : []
+          states.google.plannedModels = [...markList]
           pruneUnmanagedSnapshots('google', markList)
         }
         for (const m of markList) {
@@ -1712,22 +1751,20 @@ export function createHealthProbeMonitor(opts = {}) {
       : resolvePlatformProbeModels('google', config, {
           geminiCatalog: catalog,
           listPlatformModels: opts.listPlatformModels,
+          now: nowFn(),
         })
     if (!singleModel) {
       states.google.plannedModels = [...models]
       pruneUnmanagedSnapshots('google', models)
     }
     if (!models.length) {
-      if (!singleModel) {
-        recordFailedModelSnapshot('google', 'gemini', nowFn(), { error: 'no_schedulable_credential' })
-      }
       return
     }
 
     const accounts = Array.isArray(catalog?.accounts) ? catalog.accounts : null
     for (const model of models) {
       const modelStarted = nowFn()
-      if (accounts && !googleAccountSupportsModel(accounts, model)) {
+      if (accounts && !googleAccountSupportsModel(accounts, model, modelStarted)) {
         recordFailedModelSnapshot('google', model, modelStarted, { error: 'no_schedulable_credential' })
         continue
       }

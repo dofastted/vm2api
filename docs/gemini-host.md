@@ -47,7 +47,7 @@ Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CL
 
 公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
 
-OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
+OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 
 ### 管理员诊断接口
 
@@ -59,9 +59,12 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 | `POST /proxy/probe`         | 无                                                   | `ok`、`latency_ms`，失败附 `code`                                       |
 | `PUT /proxy`                | `{proxy_id}`                                         | 环境视图                                                                |
 | `POST /models`              | 无                                                                | 环境视图，含 `models`、`models_discovered` 及可选 `model_efforts`       |
+| `POST /usage`               | 无（单账号单飞去重，宿主在独立临时沙箱 `HOME` 执行 `agy -p /usage --output-format json`，失败保留上次有效额度） | `{ok,id,source:'agy_usage',environment,probe}`                          |
 | `POST /test-chat`           | `{model,prompt,effort?}`，限现拉模型和 4096 UTF-8 字节提示词；`effort` 可选 | `{run_id}`                                                              |
 | `GET /test-chat/:run_id`    | 无                                                   | `{state,text,usage?,error?}`，状态为 `running`、`completed` 或 `failed` |
 | `DELETE /test-chat/:run_id` | 无                                                   | `{cancelled:true}`                                                      |
+
+另有监控器全局端点（同样仅面板管理员可访问）：`GET /api/panel/gemini/usage-probe` 返回定时监控器状态与当前 `usage_probe_*` 策略；`POST /api/panel/gemini/usage-probe` 支持 `{id}` 单账号触发或 `{account_ids?}` / `{}` 立即执行一轮探测。
 
 `run_id` 绑定环境，结果只在宿主内存短暂保留。这不是公开模型网关，不接收工具、多轮历史或多模态请求。上游未返回计数时不推算用量。
 
@@ -117,3 +120,13 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 宿主只在内存中保留各环境最近一次回合的证据，不是永久可用性保证。授权、模型或配置变化会使旧证据失效；相同代理 ID 下修改端点/凭据也会因内部指纹不匹配而不显示旧证据。恢复完全相同配置时，仍保留的历史记录可能再次显示，原时间不变。宿主重启后重新显示未验证。
 
 状态页只读取既有回合，不会为了显示状态自动发起 Google 请求。用户显式试聊结束后刷新库存，页面会显示所观察到的宿主结果；当前没有生产 Google 推理成功或公共 API 验收的新结论。
+
+## 验收 Codex 的大工具清单
+
+为定位 [#2443](https://github.com/dofastted/vm2api/issues/2443)，分开测两个问题：原生组件能否在长工具清单中选对客户端工具；选对以后，真实客户端能否执行并把结果交还模型。只返回 HTTP 200 不能回答任何一个问题。
+
+1. 记录面板版本、宿主实际加载的 CRAGGemini/agy 版本、模型与客户端版本。在隔离测试环境用官方路由作基线，关闭客户端自动重试；不要在有流量的实例上为对照测试切换镜像。
+2. 为一个只读测试工具声明固定名称和 schema，其余均为同一模板生成的无副作用填充工具。固定提示、模型、工具顺序和目标工具的位置，仅增减填充工具，按 namespace 展开后的叶子数分别组成 100、200、400、582 四档。每档各做 10 个独立首轮请求，使用 `tool_choice: auto`，不要强制选工具。只把完整终态中正确的客户端工具调用计作“选对”；没有调用、调用其他工具、流内错误和缺失终态分别记录。
+3. 对明确标为可重试的失败，保持该次请求正文不变，仅重试一次，并将结果与原失败配对。每档报告“首轮选对次数 / 10”和“重试选对次数 / 实际重试次数”；没有重试写“未发生”，不要记为 0%。
+4. 再做真实 Codex 客户端回环验收：使用独立的临时工作区、临时客户端配置和只读测试 MCP 服务。一个参考清单由 575 个合成 MCP 工具与 16 个客户端内置工具组成，共 591 项；不同客户端版本的内置工具数可能变化，应记录实际数量。分别测试「终端读取工作区里的随机码」和「指定 MCP 工具返回另一个随机码」。随机码只存放在客户端，首次请求与工具声明都不包含答案。依次断言：客户端确实执行了相应工具、后续请求回传其输出、流出现 `response.completed` 且最终答案等于该随机码。
+5. 汇报时只保留每档计数、故障分类、版本与匿名样本编号。无需上传真实账户、提示、工具输出、原始请求头或密文。模型选择具有随机性，单次成功不能证明根因已经修复；本地的确定性回环只能验证测试夹具，不能代替真实组件对照。

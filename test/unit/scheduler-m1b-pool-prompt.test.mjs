@@ -7,6 +7,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { HEALTH_REAL_HEADER } from '../../src/lib/admin/health-probe.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
@@ -2122,4 +2123,126 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
   await zeroHandler.handleProtocol(explicitZeroReq, resExplicitZero, 'anthropic.messages', '/v1/messages')
   assert.equal(anthInterceptPassed, true)
   assert.equal(resExplicitZero.statusCode, 200)
+})
+
+test('master HEALTH_REAL_HEADER probe does not bypass pool system prompt policy (no internal_exempt)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm1b-health-real-prompt-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const routingFile = path.join(root, 'routing.json')
+  const routing = {
+    compatibility: {
+      persona_inject: 'official_full',
+    },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routing, null, 2))
+  const poolsRepo = makePoolsRepo(t)
+  const poolId = 'pool_a1b2c3d4'
+  seedPool(poolsRepo, {
+    id: poolId,
+    name: 'Anthropic Override Health Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'override',
+    system_prompt_text: 'POOL_OVERRIDE_SYSTEM',
+    client_system_policy: 'prepend_pool',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-hp-01' }],
+  })
+  const finished = []
+  const seenPrompts = []
+  const handler = createHandleProtocol({
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    poolsRepo,
+    vms: [{ id: 'vm-hp-01', platform: 'anthropic', status: 'running', schedulable: true }],
+    requestLog: {
+      start: () => ({ request_id: 'req-hp-prompt-1', t0: Date.now() }),
+      finish: (_ctx, bag) => finished.push(bag),
+    },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    getRoutingConfig: () => routing,
+    groupsRepo: { rateMultiplier: () => 1 },
+    failoverRunner: {
+      async run({ applyAttempt, canonicalBody }) {
+        const selected = {
+          vmId: 'vm-hp-01',
+          accountId: 'acc-hp-01',
+          vm: {
+            id: 'vm-hp-01',
+            platform: 'anthropic',
+            status: 'running',
+            schedulable: true,
+            claude: { access_token: 't' },
+          },
+          exec: { vmId: 'vm-hp-01', homeDir: path.join(root, 'vms', 'vm-hp-01', 'cli-home') },
+          promptPolicy: {
+            pool_id: poolId,
+            mode: 'override',
+            preset: 'official_full',
+            text: 'POOL_OVERRIDE_SYSTEM',
+            client_system_policy: 'prepend_pool',
+            source: 'pool',
+          },
+        }
+        const attempt = await applyAttempt(canonicalBody, selected, {})
+        seenPrompts.push(attempt?.body?.system)
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: {
+            id: 'msg_hp_prompt_ok',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-haiku-4-5',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }
+      },
+    },
+  })
+
+  const req = Object.assign(new EventEmitter(), {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: {
+      'user-agent': 'kin-console-test/1.0',
+      'x-kin-vm': 'vm-hp-01',
+      'x-vm2api-pool': poolId,
+      [HEALTH_REAL_HEADER]: '1',
+    },
+    apiKeyKind: 'master',
+    body: {
+      model: 'claude-haiku-4-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+  })
+  const res = makeRes()
+  await handler.handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+  assert.equal(res.statusCode, 200)
+  assert.equal(finished.length, 1)
+  assert.notEqual(finished[0].prompt_policy?.source, 'internal_exempt')
+  assert.equal(finished[0].prompt_policy?.mode, 'override')
+  assert.ok(
+    Array.isArray(seenPrompts[0]) && seenPrompts[0].some((b) => String(b?.text || '').includes('POOL_OVERRIDE_SYSTEM')),
+    'health probe must receive pool override prompt like test-chat',
+  )
 })

@@ -1350,3 +1350,451 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P1-1 + P1-2 + P2-2: credential/clear preserves 3-OS opt-in (no legacy downgrade/device_id inheritance), M6 gates reset-fingerprint/seed-settings/vm-package, and fromNativeLogin without manifest keeps machineProfile', async () => {
+  await import('../fixtures/kin-computer-test-env.mjs')
+  const { Readable } = await import('node:stream')
+  const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
+  const { deriveSlotMachineProfile, projectProfileToVmFingerprint, toPublicSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { buildVmPackage, commitVmPackage, parseVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-review-p1-p2-'))
+  const prevMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  try {
+    // 1. P1-1: 3-OS slot WITHOUT machine_profile_opt_in -> credential/clear -> re-import Account B -> fresh device_id (no inheritance!)
+    const vmId = 'vm-p1-clear-rebind'
+    const slotDir = path.join(root, 'vms', vmId)
+    const homeDir = path.join(slotDir, 'cli-home')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.kin', 'crag-v2'), { recursive: true })
+    fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+    fs.writeFileSync(
+      path.join(homeDir, '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.2',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['slot_machine_profile_v1'],
+      }),
+    )
+    const profileA = deriveSlotMachineProfile({
+      accountUuid: 'acct-p1-alpha',
+      email: 'alpha@example.com',
+      osFamily: 'darwin',
+    })
+    const physicalMid = '11223344556677889900aabbccddeeff'
+    const vmPath = path.join(root, 'vms', `${vmId}.json`)
+    fs.writeFileSync(
+      vmPath,
+      JSON.stringify({
+        id: vmId,
+        name: vmId,
+        kernel: 'ubuntu-24.04',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        runtime: { type: 'docker' },
+        timezone: profileA.timezone,
+        locale: profileA.locale,
+        claude: { account_uuid: 'acct-p1-alpha', email: 'alpha@example.com', has_access: true },
+        machine_profile: profileA,
+        // Intentionally NO machine_profile_opt_in: true before credential/clear
+        fingerprint: projectProfileToVmFingerprint(profileA, { guest_machine_id: physicalMid }),
+      }),
+    )
+
+    const responses = []
+    let nextBody = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: root, data: root } },
+      routingConfig: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+      readBody: async () => nextBody,
+      requireAuth(req) {
+        req.panelUser = 'admin'
+        req.panelRole = 'admin'
+        return true
+      },
+      json(_res, status, body) {
+        responses.push({ status, body })
+        return { status, body }
+      },
+    })
+
+    const reqClear = Readable.from([])
+    reqClear.method = 'POST'
+    await handlePanel(reqClear, {}, new URL(`http://localhost/api/panel/vms/${vmId}/credential/clear`))
+    assert.equal(responses[0].status, 200)
+    const afterClear = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.equal(afterClear.machine_profile, undefined)
+    assert.equal(afterClear.machine_profile_opt_in, true, 'credential/clear must preserve 3-OS opt-in')
+    assert.equal(afterClear.fingerprint.device_id, undefined, 'credential/clear must scrub old account device_id')
+    assert.equal(afterClear.fingerprint.os_family, undefined, 'credential/clear must scrub old account os_family')
+    assert.equal(afterClear.fingerprint.guest_machine_id, physicalMid, 'physical guest_machine_id must survive clear')
+
+    const { commitImportedOauth } = createImportCommit({
+      cfg: { paths: { project: root } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred, { includeMachineProfile: Boolean(cred.machineProfile) })
+        return { ok: true, status: 200 }
+      },
+    })
+    const rebindRes = await commitImportedOauth({
+      vmId,
+      vmPath,
+      existing: afterClear,
+      oauth: {
+        access_token: 'sk-ant-oat01-BETA-P1',
+        refresh_token: 'sk-ant-ort01-BETA-P1',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        email: 'beta@example.org',
+        account_uuid: 'acct-p1-beta',
+        org_uuid: 'org-p1-beta',
+      },
+      skipOfficialCc: true,
+    })
+    assert.equal(rebindRes.ok, true)
+    const afterRebind = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    assert.ok(afterRebind.machine_profile, 're-importing Account B must derive a new 3-OS machine_profile')
+    assert.notEqual(
+      afterRebind.machine_profile.device_id,
+      profileA.device_id,
+      'Account B must never inherit Account A device_id after credential/clear',
+    )
+    assert.equal(afterRebind.fingerprint.device_id, afterRebind.machine_profile.device_id)
+
+    // 2. P1-2: crag-v2 <= 5.0.0 M6 gating across reset-fingerprint, PUT /seed-settings, and vm-package
+    const oldId = 'vm-p1-2-old-crag'
+    const oldSlotDir = path.join(root, 'vms', oldId)
+    const oldHomeDir = path.join(oldSlotDir, 'cli-home')
+    fs.mkdirSync(path.join(oldHomeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(oldHomeDir, '.kin', 'crag-v2'), { recursive: true })
+    fs.mkdirSync(path.join(oldSlotDir, 'run'), { recursive: true })
+    fs.writeFileSync(
+      path.join(oldHomeDir, '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.0',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['headless_claude_bridge_v1'],
+      }),
+    )
+    const oldVmPath = path.join(root, 'vms', `${oldId}.json`)
+    fs.writeFileSync(
+      oldVmPath,
+      JSON.stringify({
+        id: oldId,
+        name: oldId,
+        kernel: 'ubuntu-24.04',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        runtime: { type: 'docker' },
+        timezone: profileA.timezone,
+        locale: profileA.locale,
+        claude: { account_uuid: 'acct-p1-alpha', email: 'alpha@example.com', has_access: true },
+        machine_profile: profileA,
+        fingerprint: projectProfileToVmFingerprint(profileA),
+      }),
+    )
+    writeWorkerCredentialFile(
+      oldHomeDir,
+      {
+        access_token: 'sk-ant-oat01-OLD',
+        refresh_token: 'sk-ant-ort01-OLD',
+        expires_at: Date.now() + 3600_000,
+        account_uuid: 'acct-p1-alpha',
+      },
+      { includeMachineProfile: false },
+    )
+    fs.writeFileSync(path.join(oldSlotDir, 'run', 'kernel.json'), JSON.stringify({ timezone: profileA.timezone }))
+
+    const reqOldReset = Readable.from([])
+    reqOldReset.method = 'POST'
+    await handlePanel(reqOldReset, {}, new URL(`http://localhost/api/panel/vms/${oldId}/reset-fingerprint`))
+    assert.equal(responses[1].status, 200)
+    const oldAfterReset = JSON.parse(fs.readFileSync(oldVmPath, 'utf8'))
+    assert.equal(oldAfterReset.machine_profile_opt_in, true, 'reset-fingerprint must stamp machine_profile_opt_in=true')
+    const oldCredAfterReset = JSON.parse(fs.readFileSync(path.join(oldHomeDir, '.claude', 'credentials.json'), 'utf8'))
+    assert.equal(oldCredAfterReset.machineProfile, undefined, 'reset-fingerprint must respect M6 on crag-v2 <= 5.0.0')
+
+    nextBody = { timezone: 'Europe/Berlin' }
+    const reqSeed = Readable.from([])
+    reqSeed.method = 'PUT'
+    await handlePanel(reqSeed, {}, new URL(`http://localhost/api/panel/vms/${oldId}/seed-settings`))
+    assert.equal(responses[2].status, 200)
+    const oldCredAfterSeed = JSON.parse(fs.readFileSync(path.join(oldHomeDir, '.claude', 'credentials.json'), 'utf8'))
+    const oldKernelAfterSeed = JSON.parse(fs.readFileSync(path.join(oldSlotDir, 'run', 'kernel.json'), 'utf8'))
+    assert.equal(oldCredAfterSeed.machineProfile, undefined, 'PUT /seed-settings must respect M6 on crag-v2 <= 5.0.0')
+    assert.equal(oldKernelAfterSeed.machine_profile, undefined, 'kernel.json must stay aligned without machine_profile')
+
+    // vm-package import: sets machine_profile_opt_in=true and respects M6 (no 5.0.2 manifest -> no credentials.machineProfile)
+    const pkgDoc = buildVmPackage({
+      vm: {
+        id: 'vm-pkg-src',
+        name: 'pkg-slot',
+        platform: 'anthropic',
+        family: 'claude',
+        kernel: 'ubuntu-24.04',
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        timezone: 'America/New_York',
+        locale: 'en_US.UTF-8',
+        claude: { auth_scheme: 'authorization_bearer', mode: 'oauth' },
+      },
+      claudeCred: {
+        access_token: 'sk-ant-oat01-PKG',
+        refresh_token: 'sk-ant-ort01-PKG',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: 'acct-pkg-1',
+        email: 'pkg@example.com',
+      },
+    })
+    const pkgOut = await commitVmPackage({
+      projectRoot: root,
+      parsed: parseVmPackage(pkgDoc),
+      mode: 'create',
+      proxyPool: {},
+    })
+    assert.equal(pkgOut.ok, true, JSON.stringify(pkgOut))
+    const pkgVm = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${pkgOut.vm.id}.json`), 'utf8'))
+    assert.equal(pkgVm.machine_profile_opt_in, true, 'vm-package import must stamp machine_profile_opt_in=true')
+    const pkgCred = JSON.parse(
+      fs.readFileSync(path.join(root, 'vms', pkgOut.vm.id, 'cli-home', '.claude', 'credentials.json'), 'utf8'),
+    )
+    assert.equal(pkgCred.machineProfile, undefined, 'vm-package without >=5.0.2 manifest must gate credentials.json')
+
+    // 3. P2-2: fromNativeLogin=true without manifest.json keeps machineProfile (while explicit 5.0.0 manifest still strips)
+    const nativeId = 'vm-p2-2-native'
+    const nativeSlotDir = path.join(root, 'vms', nativeId)
+    fs.mkdirSync(path.join(nativeSlotDir, 'cli-home', '.claude'), { recursive: true })
+    const nativeVmPath = path.join(root, 'vms', `${nativeId}.json`)
+    const nativeExisting = {
+      id: nativeId,
+      kernel: 'ubuntu-24.04',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker' },
+      machine_profile_opt_in: true,
+      claude: {},
+    }
+    fs.writeFileSync(nativeVmPath, JSON.stringify(nativeExisting))
+    let capturedNativeCred = null
+    const { commitImportedOauth: commitNative } = createImportCommit({
+      cfg: { paths: { project: root } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
+      importWorkerCredential: async (exec, cred) => {
+        capturedNativeCred = cred
+        writeWorkerCredentialFile(exec.homeDir, cred, { includeMachineProfile: Boolean(cred.machineProfile) })
+        return { ok: true, status: 200 }
+      },
+    })
+    const nativeRes = await commitNative({
+      vmId: nativeId,
+      vmPath: nativeVmPath,
+      existing: nativeExisting,
+      oauth: {
+        access_token: 'sk-ant-oat01-NAT',
+        refresh_token: 'sk-ant-ort01-NAT',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: 'acct-native-1',
+        email: 'native@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(nativeRes.ok, true)
+    assert.ok(
+      capturedNativeCred?.machineProfile?.device_id,
+      'fromNativeLogin without manifest.json must not silently strip machineProfile',
+    )
+
+    // With explicit 5.0.0 manifest present, fromNativeLogin still enforces M6 and strips machineProfile
+    fs.mkdirSync(path.join(nativeSlotDir, 'cli-home', '.kin', 'crag-v2'), { recursive: true })
+    fs.writeFileSync(
+      path.join(nativeSlotDir, 'cli-home', '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.0',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['headless_claude_bridge_v1'],
+      }),
+    )
+    capturedNativeCred = null
+    const nativeOldRes = await commitNative({
+      vmId: nativeId,
+      vmPath: nativeVmPath,
+      existing: JSON.parse(fs.readFileSync(nativeVmPath, 'utf8')),
+      oauth: {
+        access_token: 'sk-ant-oat01-NAT2',
+        refresh_token: 'sk-ant-ort01-NAT2',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: 'acct-native-1',
+        email: 'native@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(nativeOldRes.ok, true)
+    assert.equal(
+      capturedNativeCred?.machineProfile,
+      undefined,
+      'fromNativeLogin with explicit 5.0.0 manifest must still strip machineProfile',
+    )
+
+    // 4. Non-Mock P2-2 + real importWorkerCredential downgrade P1-2:
+    // (a) Unset KIN_CRS_MOCK + unreachable socket + no manifest.json -> rustKernelHealth returns { ok: false, status: 0 }
+    //     (truthy object!), and fromNativeLogin must STILL preserve machineProfile via !rustKernelProcessUp(liveKernelHealth).
+    // (b) Downgrade to explicit 5.0.0 manifest while credentials.json ALREADY has machineProfile -> real importWorkerCredential
+    //     must pass includeMachineProfile=false and NOT inherit stale prevDoc.machineProfile back into credentials.json.
+    delete process.env.KIN_CRS_MOCK
+    const realId = 'vm-real-import-downgrade'
+    const realSlotDir = path.join(root, 'vms', realId)
+    const realHomeDir = path.join(realSlotDir, 'cli-home')
+    const realRunDir = path.join(realSlotDir, 'run')
+    fs.mkdirSync(path.join(realHomeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(realRunDir, { recursive: true })
+    const realVmPath = path.join(root, 'vms', `${realId}.json`)
+    const realExisting = {
+      id: realId,
+      kernel: 'ubuntu-24.04',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker', worker_run_dir: realRunDir },
+      machine_profile_opt_in: true,
+      claude: {},
+    }
+    fs.writeFileSync(realVmPath, JSON.stringify(realExisting))
+    const { commitImportedOauth: commitReal } = createImportCommit({
+      cfg: { paths: { project: root } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
+      // Deliberately omit importWorkerCredential to exercise the real go-worker-client importWorkerCredential!
+    })
+    const realNativeNoManifest = await commitReal({
+      vmId: realId,
+      vmPath: realVmPath,
+      existing: realExisting,
+      oauth: {
+        access_token: 'sk-ant-oat01-REAL-1',
+        refresh_token: 'sk-ant-ort01-REAL-1',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: 'acct-real-1',
+        email: 'real@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(realNativeNoManifest.ok, true)
+    const realCredBeforeDowngrade = JSON.parse(
+      fs.readFileSync(path.join(realHomeDir, '.claude', 'credentials.json'), 'utf8'),
+    )
+    assert.ok(
+      realCredBeforeDowngrade.machineProfile?.device_id,
+      'non-mock fromNativeLogin with unreachable socket and no manifest must keep machineProfile in credentials.json',
+    )
+
+    // Now downgrade the slot to crag-v2 5.0.0 while credentials.json still holds the old machineProfile
+    fs.mkdirSync(path.join(realHomeDir, '.kin', 'crag-v2'), { recursive: true })
+    fs.writeFileSync(
+      path.join(realHomeDir, '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.0',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['headless_claude_bridge_v1'],
+      }),
+    )
+    const realDowngradeRes = await commitReal({
+      vmId: realId,
+      vmPath: realVmPath,
+      existing: JSON.parse(fs.readFileSync(realVmPath, 'utf8')),
+      oauth: {
+        access_token: 'sk-ant-oat01-REAL-2',
+        refresh_token: 'sk-ant-ort01-REAL-2',
+        expires_at: Math.floor(Date.now() / 1000) + 7200,
+        account_uuid: 'acct-real-1',
+        email: 'real@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(realDowngradeRes.ok, true)
+    const realCredAfterDowngrade = JSON.parse(
+      fs.readFileSync(path.join(realHomeDir, '.claude', 'credentials.json'), 'utf8'),
+    )
+    assert.equal(
+      realCredAfterDowngrade.machineProfile,
+      undefined,
+      'real importWorkerCredential after downgrade to crag-v2 <= 5.0.0 must not inherit stale prevDoc.machineProfile',
+    )
+  } finally {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('slotHost resetSessionState preserves credentials and .claude.json while wipeSlotCredentials clears them', async () => {
+  const { slotHost } = await import('../../src/lib/vm/slot-host.mjs')
+  const { syncSlotClaudeProfileJson } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-split-'))
+  try {
+    const home = path.join(dir, 'cli-home')
+    const claudeDir = path.join(home, '.claude')
+    const cragSessionsDir = path.join(dir, 'run', 'work', '.crag-sessions', 'sessions', 's1')
+    fs.mkdirSync(path.join(claudeDir, 'crag-v3-continuations'), { recursive: true })
+    fs.mkdirSync(path.join(claudeDir, 'telemetry'), { recursive: true })
+    fs.mkdirSync(cragSessionsDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(claudeDir, 'credentials.json'),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'tok-keep' } }),
+    )
+    fs.writeFileSync(path.join(claudeDir, 'crag-v3-continuations', 'c1.json'), '{"old":true}\n')
+    fs.writeFileSync(path.join(claudeDir, 'telemetry', 't1.json'), '{"old":true}\n')
+    fs.writeFileSync(path.join(cragSessionsDir, 'state.json'), '{}')
+
+    const profile = deriveSlotMachineProfile({
+      accountUuid: 'acct-reset-split',
+      email: 'split@example.com',
+      osFamily: 'linux',
+      pepper: 'test-pepper-split',
+    })
+    const vm = {
+      id: 'vm-reset-split',
+      runtime: { type: 'docker' },
+      machine_profile: profile,
+      claude: { account_uuid: 'acct-reset-split' },
+    }
+    syncSlotClaudeProfileJson(home, vm, { profile })
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), true)
+
+    const host = slotHost(vm)
+    await host.resetSessionState(vm, dir)
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'credentials.json')),
+      true,
+      'resetSessionState must keep credentials.json',
+    )
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), true, 'resetSessionState must keep .claude.json')
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'crag-v3-continuations')),
+      false,
+      'resetSessionState must clear continuations',
+    )
+    assert.equal(fs.existsSync(path.join(claudeDir, 'telemetry')), false, 'resetSessionState must clear telemetry')
+    assert.equal(
+      fs.existsSync(path.join(dir, 'run', 'work', '.crag-sessions')),
+      false,
+      'resetSessionState must clear .crag-sessions',
+    )
+
+    await host.wipeSlotCredentials(vm, dir)
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'credentials.json')),
+      false,
+      'wipeSlotCredentials must remove credentials.json',
+    )
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), false, 'wipeSlotCredentials must remove .claude.json')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

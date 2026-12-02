@@ -879,6 +879,62 @@ with tempfile.TemporaryDirectory(prefix="gemini-shard-fallback-") as fb_tmp:
         assert fb_host._shard_faults["shard-0"]["failures"] == 0
         assert fb_host._is_shard_isolated("shard-0") is False
 
+        # 8c (#2436). Both shard and single-slot _stream_native_infer paths forward strict-int limit/actual.
+        ppl_err = native_mod.mapCragWorkerError(
+            400,
+            {
+                "code": "prompt_part_too_long",
+                "error": "prompt exceeds single-part limit",
+                "limit": 190000,
+                "actual": 196215,
+            },
+        )
+        shard_err_calls = []
+
+        class _CapturingHandler(_FakeHandler):
+            def send_json_error(self, status, code=None, message=None, **kwargs):
+                shard_err_calls.append((status, code, kwargs))
+
+        ppl_shard = Mock()
+        ppl_shard.members = {fb_id: {}}
+        ppl_shard.is_alive.return_value = True
+        ppl_shard.is_severely_unhealthy.return_value = False
+        ppl_shard.open_stream.side_effect = ppl_err
+        fb_host.daemon_shards["shard-0"] = ppl_shard
+        with patch.object(impl, "native_module", return_value=native_mod):
+            st_shard, ec_shard = fb_host._stream_native_infer(ctx_fb, _CapturingHandler())
+        assert (st_shard, ec_shard) == ("failed", "gemini_invalid_request")
+        assert len(shard_err_calls) == 1
+        assert shard_err_calls[0][2]["worker_code"] == "prompt_part_too_long"
+        assert shard_err_calls[0][2]["limit"] == 190000
+        assert shard_err_calls[0][2]["actual"] == 196215
+
+        # Single-slot sibling path (isolate shard so _stream_native_infer falls through to _acquire_native_session).
+        fb_host.daemon_shards.pop("shard-0", None)
+        fb_host._shard_faults["shard-0"]["isolated_until"] = _time.monotonic() + 300.0
+        single_err_calls = []
+
+        class _CapturingSingleHandler(_FakeHandler):
+            def send_json_error(self, status, code=None, message=None, **kwargs):
+                single_err_calls.append((status, code, kwargs))
+
+        ppl_session = Mock()
+        ppl_session.is_alive.return_value = True
+        ppl_session.is_severely_unhealthy.return_value = False
+        ppl_session.native_diagnostic = None
+        ppl_session.open_stream.side_effect = ppl_err
+        with (
+            patch.object(fb_host, "_acquire_native_session", return_value=ppl_session),
+            patch.object(impl, "native_module", return_value=native_mod),
+            patch.object(impl, "session_diagnostic", return_value=None),
+        ):
+            st_single, ec_single = fb_host._stream_native_infer(ctx_fb, _CapturingSingleHandler())
+        assert (st_single, ec_single) == ("failed", "gemini_invalid_request")
+        assert len(single_err_calls) == 1
+        assert single_err_calls[0][2]["worker_code"] == "prompt_part_too_long"
+        assert single_err_calls[0][2]["limit"] == 190000
+        assert single_err_calls[0][2]["actual"] == 196215
+
 # 9. Step 2: 1800s default TTL alignment + 4-path capability gating against 0.5.7
 # #[serde(deny_unknown_fields)] schemas and V2 capabilities (account_rules_v1, acp_process_per_session_v1).
 assert impl.NATIVE_SESSION_TTL == 1800

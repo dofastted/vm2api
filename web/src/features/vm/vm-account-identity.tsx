@@ -7,10 +7,12 @@ import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
-  clipLabel,
-  formatSlotEmail,
+  isAutoSlotName,
   isCodexVm,
+  slotCodeOf,
+  slotCustomName,
   slotRawEmail,
+  slotUnboundLabel,
 } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
@@ -34,33 +36,74 @@ export function PlatformMark({ vm }: { vm: Vm }) {
   )
 }
 
-export function VmAccountIdentity({ vm, now }: { vm: Vm; now?: number }) {
+export function SlotCodeBadge({
+  code,
+  className,
+}: {
+  code: string
+  className?: string
+}) {
+  if (!code) return null
+  return (
+    <span
+      data-slot-code={code}
+      className={cn(
+        'shrink-0 rounded-[4px] border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] font-medium text-muted-foreground tabular-nums',
+        className
+      )}
+    >
+      {code}
+    </span>
+  )
+}
+
+export function VmAccountIdentity({
+  vm,
+  showSlotCode = true,
+  now,
+}: {
+  vm: Vm
+  showSlotCode?: boolean
+  now?: number
+}) {
   const email = slotRawEmail(vm)
+  const code = slotCodeOf(vm)
+  const customName = slotCustomName(vm)
   const registration = credentialRegistrationOf(vm)
   const crag =
     (vm.resolved_dataplane ?? vm.dataplane) === 'crag' ||
     vm.gemini?.auth_method === 'oauth'
   const node = vm.node_name || vm.node_id || 'local'
+  const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
+  const primary = email || customName || nonAutoId || slotUnboundLabel(vm)
+  const isUnbound = !email && !customName && !nonAutoId
+  const primaryTitle = Array.from(
+    new Set([code, email, customName, vm.id].filter(Boolean))
+  ).join(' · ')
   return (
     <div className='min-w-0 space-y-0.5'>
-      <div className='flex min-w-0 items-center gap-1.5 text-[11px]'>
-        <PlatformMark vm={vm} />
-        <span
-          className='truncate font-mono font-medium'
-          title={vm.name ? `${vm.name} · ${vm.id}` : vm.id}
-        >
-          {clipLabel(vm.name || vm.id, 16)}
-        </span>
-      </div>
       <div className='flex min-w-0 items-center gap-1.5'>
+        <PlatformMark vm={vm} />
+        {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
         <div
-          className='truncate text-xs font-semibold'
-          title={email || undefined}
+          className={cn(
+            'min-w-0 flex-1 truncate text-xs',
+            isUnbound ? 'font-medium text-muted-foreground' : 'font-semibold'
+          )}
+          title={primaryTitle || undefined}
         >
-          {email ? formatSlotEmail(email) : '未绑定邮箱'}
+          {primary}
         </div>
         <ActiveVmBadge vm={vm} />
       </div>
+      {email && customName ? (
+        <div
+          className='truncate ps-5 text-[11px] text-muted-foreground'
+          title={`${customName} · ${vm.id}`}
+        >
+          {customName}
+        </div>
+      ) : null}
       <div className='flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] text-muted-foreground'>
         <span
           className={cn('rounded px-1 font-semibold', tierVisual(vm).badge)}
@@ -88,7 +131,7 @@ export function VmAccountIdentity({ vm, now }: { vm: Vm; now?: number }) {
           )}
           title='当前内核'
         >
-          {vm.gemini ? 'CRAGAnti' : crag ? 'crag' : '默认'}
+          {vm.gemini ? 'CRAGGemini' : crag ? 'crag' : '默认'}
         </span>
         <span className='truncate' title={node}>
           {node}

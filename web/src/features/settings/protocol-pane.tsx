@@ -40,6 +40,7 @@ type Block = Record<string, unknown>
 /** Mirrors BLOCKABLE_CLIENTS in src/lib/identity/blocked-clients.mjs. */
 const BLOCKABLE_CLIENTS: [string, string, string][] = [
   ['openclaw', 'OpenClaw', 'system 自述 OpenClaw 或带 mcp__openclaw__ 工具'],
+  ['t3_code', 'T3 Code', 'system 带 T3 Code 运行标记或带 mcp__t3-code__ 工具'],
 ]
 
 /** Mirrors `verifyOfficialClaudeCode` in src/lib/identity/official-cc-verifier.mjs. */

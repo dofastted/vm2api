@@ -21,11 +21,12 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
+  type GeminiEnvironmentMutationResponse,
   geminiResource,
   syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
@@ -64,10 +65,13 @@ export function SubscriptionExpiryDialog({
     mutationFn: async (nextValue: string | null) => {
       if (!vm) throw new Error('missing slot')
       if (vm.gemini) {
-        const updated = await api<GeminiEnvironment>(geminiResource(vm.id), {
-          method: 'PATCH',
-          body: JSON.stringify({ subscription_expires_at: nextValue }),
-        })
+        const updated = await api<GeminiEnvironmentMutationResponse>(
+          geminiResource(vm.id),
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ subscription_expires_at: nextValue }),
+          }
+        )
         return { kind: 'gemini' as const, updated }
       }
       await api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
@@ -81,12 +85,9 @@ export function SubscriptionExpiryDialog({
       onOpenChange(false)
       if (!vm) return
       if (res.kind === 'gemini') {
-        if (
-          res.updated &&
-          typeof res.updated === 'object' &&
-          'id' in res.updated
-        ) {
-          await syncGeminiEnvironment(qc, res.updated)
+        const env = unwrapGeminiEnvironment(res.updated)
+        if (env) {
+          await syncGeminiEnvironment(qc, env)
         } else {
           await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
         }

@@ -656,8 +656,31 @@ function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {})
   }
   const identity = flattenOauthIdentity(cred)
   const nextUuid = String(identity.account_uuid || cred?.account_uuid || cred?.accountUuid || '').trim()
+  let slotVmDoc = null
+  let slotManifest = null
+  if (homeDir) {
+    try {
+      const slotDir = path.dirname(path.resolve(homeDir))
+      const vmsDir = path.dirname(slotDir)
+      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
+        const projectRoot = path.dirname(vmsDir)
+        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
+        if (fs.existsSync(vmPath)) {
+          slotVmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          slotManifest = activeCragManifestForSlot(projectRoot, slotVmDoc, homeDir)
+        }
+      }
+    } catch {}
+  }
+  const slotExplicitlyUnsupported =
+    slotManifest != null &&
+    !supportsSlotMachineProfileKernel({
+      manifest: slotManifest,
+      capabilities: options?.capabilities || slotVmDoc?.workerStatus?.capabilities || null,
+      version: options?.cragVersion || null,
+    })
   const file = slotWorkerCredentialPath(homeDir)
-  if (file) {
+  if (file && !slotExplicitlyUnsupported) {
     try {
       const prevDoc = JSON.parse(fs.readFileSync(file, 'utf8'))
       const prevUuid = String(prevDoc?.claudeAiOauth?.accountUuid || prevDoc?.claudeAiOauth?.account_uuid || '').trim()
@@ -667,31 +690,18 @@ function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {})
       }
     } catch {}
   }
-  if (homeDir) {
-    try {
-      const slotDir = path.dirname(path.resolve(homeDir))
-      const vmsDir = path.dirname(slotDir)
-      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
-        const projectRoot = path.dirname(vmsDir)
-        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
-        if (fs.existsSync(vmPath)) {
-          const vmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-          const vmUuid = String(vmDoc?.claude?.account_uuid || vmDoc?.account_uuid || '').trim()
-          if (vmDoc?.machine_profile && (!nextUuid || !vmUuid || vmUuid === nextUuid)) {
-            const manifest = activeCragManifestForSlot(projectRoot, vmDoc, homeDir)
-            if (
-              supportsSlotMachineProfileKernel({
-                manifest,
-                capabilities: options?.capabilities || vmDoc?.workerStatus?.capabilities || null,
-                version: options?.cragVersion || null,
-              })
-            ) {
-              return toPublicSlotMachineProfile(vmDoc.machine_profile)
-            }
-          }
-        }
-      }
-    } catch {}
+  if (slotVmDoc?.machine_profile) {
+    const vmUuid = String(slotVmDoc?.claude?.account_uuid || slotVmDoc?.account_uuid || '').trim()
+    if (
+      (!nextUuid || !vmUuid || vmUuid === nextUuid) &&
+      supportsSlotMachineProfileKernel({
+        manifest: slotManifest,
+        capabilities: options?.capabilities || slotVmDoc?.workerStatus?.capabilities || null,
+        version: options?.cragVersion || null,
+      })
+    ) {
+      return toPublicSlotMachineProfile(slotVmDoc.machine_profile)
+    }
   }
   return null
 }
@@ -1441,13 +1451,20 @@ export function clearUpgradeRequired(vmPath) {
   return true
 }
 
+let activeLifecycleTracker = null
+
+export function setOauthLifecycleTracker(tracker) {
+  activeLifecycleTracker = tracker || null
+}
+
 /** Persist a fatal/failed refresh onto vm.json. Dead tickets leave the pool even if 调度 was manually on. */
-export function markVmRefreshError(vmPath, result) {
+export function markVmRefreshError(vmPath, result, { lifecycleTracker = null } = {}) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
-  if (classifyCredentialRefresh(result) === 'fatal') {
+  const isFatal = classifyCredentialRefresh(result) === 'fatal'
+  if (isFatal) {
     migrateScheduleRecord(vm)
     const code = vm.claude.refresh_error
     applyUnschedulable(vm, code === 'oauth_revoked' ? 'oauth_revoked' : 'oauth_invalid_grant', { refresh_error: code })
@@ -1456,5 +1473,20 @@ export function markVmRefreshError(vmPath, result) {
 
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
+  if (isFatal) {
+    const tracker = lifecycleTracker || activeLifecycleTracker
+    const slotId = vm.id || path.basename(vmPath, '.json')
+    if (tracker && slotId) {
+      const provider = vm?.platform === 'openai' || vm?.family === 'openai' ? 'openai' : 'anthropic'
+      try {
+        tracker.onCredentialEnded?.({
+          slotId,
+          provider,
+          status: 'revoked',
+          reason: vm.claude.refresh_error || 'oauth_revoked',
+        })
+      } catch {}
+    }
+  }
   return vm
 }

@@ -605,6 +605,7 @@ export const VmBlade = memo(function VmBlade({
   accounts,
   size,
   now,
+  showSlotCode = true,
   selected = false,
   onToggleSelect,
 }: {
@@ -612,6 +613,7 @@ export const VmBlade = memo(function VmBlade({
   accounts?: UsageAccountRow[]
   size: Exclude<RackSize, 's'>
   now: number
+  showSlotCode?: boolean
   selected?: boolean
   onToggleSelect?: (shiftKey: boolean) => void
 }) {
@@ -667,7 +669,7 @@ export const VmBlade = memo(function VmBlade({
             onToggleSelect ? 'col-span-1' : 'col-span-2'
           )}
         >
-          <VmAccountIdentity vm={vm} now={now} />
+          <VmAccountIdentity vm={vm} now={now} showSlotCode={showSlotCode} />
         </div>
         {onToggleSelect ? (
           <span

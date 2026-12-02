@@ -266,3 +266,124 @@ test('resetting another account 2FA is admin-only', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'super').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'user').ok, false)
 })
+
+test('credentials/lifecycles GET is allowed for all roles and filters by slot_id / credential_key / tenant', async (t) => {
+  for (const role of ['user', 'super', 'admin']) {
+    assert.equal(authorizePanelRoute('GET', '/api/panel/credentials/lifecycles', role).ok, true, `${role} GET`)
+  }
+  for (const role of ['user', 'super']) {
+    assert.equal(authorizePanelRoute('POST', '/api/panel/credentials/lifecycles', role).ok, false, `${role} POST`)
+    assert.equal(authorizePanelRoute('DELETE', '/api/panel/credentials/lifecycles', role).ok, false, `${role} DELETE`)
+  }
+
+  const os = await import('node:os')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-panel-lc-'))
+  fs.mkdirSync(path.join(tmpDir, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(tmpDir, 'vms', 'vm-01.json'),
+    JSON.stringify({ id: 'vm-01', name: 'vm-01', owner_user_id: 'u-alice', claude: { account_uuid: 'acc-a' } }),
+  )
+  fs.writeFileSync(
+    path.join(tmpDir, 'vms', 'vm-02.json'),
+    JSON.stringify({
+      id: 'vm-02',
+      name: 'vm-02',
+      platform: 'openai',
+      owner_user_id: 'u-bob',
+      codex: { chatgpt_account_id: 'acc-b' },
+    }),
+  )
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.sqlite') })
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+  t.after(async () => {
+    await lifecycleTracker.stop()
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'alice@example.com' })
+  slotRegistry.ensureSlot({ rawId: 'vm-02', provider: 'openai', email: 'bob@example.com' })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-01',
+    provider: 'anthropic',
+    credentialKey: 'claude:acc-a',
+    authMethod: 'oauth',
+    externalAccountId: 'acc-a',
+    email: 'alice@example.com',
+  })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-02',
+    provider: 'openai',
+    credentialKey: 'openai:acc-b',
+    authMethod: 'oauth',
+    externalAccountId: 'acc-b',
+    email: 'bob@example.com',
+  })
+  await lifecycleTracker.flush()
+
+  const callLifecycles = async (query, { role = 'admin', userId = null } = {}) => {
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: tmpDir } },
+      slotRegistry,
+      lifecycleTracker,
+      requireAuth(req) {
+        req.panelUser = userId || role
+        req.panelRole = role
+        req.panelUserId = userId
+        if (role === 'admin') req.apiKeyKind = 'master'
+        return true
+      },
+      json(_res, status, body) {
+        response.status = status
+        response.body = body
+      },
+    })
+    await handlePanel({ method: 'GET' }, {}, new URL(`http://localhost/api/panel/credentials/lifecycles${query}`))
+    return response
+  }
+
+  const bySlot = await callLifecycles('?slot_id=vm-01', { role: 'admin' })
+  assert.equal(bySlot.status, 200)
+  assert.equal(bySlot.body.data.total, 1)
+  assert.equal(bySlot.body.data.lifecycles.length, 1)
+  assert.equal(bySlot.body.data.lifecycles[0].slot_id, 'vm-01')
+
+  const byCred = await callLifecycles('?credential_key=openai:acc-b', { role: 'admin' })
+  assert.equal(byCred.status, 200)
+  assert.equal(byCred.body.data.total, 1)
+  assert.equal(byCred.body.data.lifecycles[0].slot_id, 'vm-02')
+  assert.equal(byCred.body.data.lifecycles[0].credential_key, 'openai:acc-b')
+
+  const superAll = await callLifecycles('', { role: 'super' })
+  assert.equal(superAll.status, 200)
+  assert.equal(superAll.body.data.total, 2)
+
+  const aliceAll = await callLifecycles('', { role: 'user', userId: 'u-alice' })
+  assert.equal(aliceAll.status, 200)
+  assert.equal(aliceAll.body.data.total, 1)
+  assert.equal(aliceAll.body.data.lifecycles[0].slot_id, 'vm-01')
+
+  const aliceOtherSlot = await callLifecycles('?slot_id=vm-02', { role: 'user', userId: 'u-alice' })
+  assert.equal(aliceOtherSlot.status, 200)
+  assert.equal(aliceOtherSlot.body.data.total, 0)
+  assert.deepEqual(aliceOtherSlot.body.data.lifecycles, [])
+})
+
+test('Gemini usage-probe endpoints are strictly admin-only', () => {
+  const routes = [
+    ['POST', '/api/panel/gemini/environments/gem-01/usage'],
+    ['GET', '/api/panel/gemini/usage-probe'],
+    ['POST', '/api/panel/gemini/usage-probe'],
+  ]
+  for (const [method, routePath] of routes) {
+    assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
+  }
+})

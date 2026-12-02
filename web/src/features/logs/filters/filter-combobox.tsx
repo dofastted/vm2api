@@ -27,7 +27,7 @@ export function FilterCombobox({
   onChange,
 }: {
   value: string | undefined
-  options: { id: string; name: string }[]
+  options: { id: string; name: string; searchText?: string }[]
   allLabel: string
   searchPlaceholder: string
   emptyLabel: string
@@ -79,7 +79,7 @@ export function FilterCombobox({
               {options.map((option) => (
                 <CommandItem
                   key={option.id}
-                  value={`${option.name} ${option.id}`}
+                  value={option.searchText || `${option.name} ${option.id}`}
                   onSelect={() => {
                     onChange(option.id)
                     setOpen(false)

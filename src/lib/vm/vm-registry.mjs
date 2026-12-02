@@ -42,6 +42,8 @@ import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/res
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
 import { toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+import { normalizeSlotProvider, resolveMigratedVmName } from './slot-code.mjs'
+import { slotSupportsMachineProfileKernel } from './slot-engine.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from '../oauth/oauth-identity.mjs'
@@ -140,6 +142,8 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
   return {
     id: vm.id,
     name: vm.name,
+    slot_code: typeof vm.slot_code === 'string' && vm.slot_code.trim() ? vm.slot_code.trim() : null,
+    slot_seq: Number.isInteger(vm.slot_seq) && vm.slot_seq >= 1 ? vm.slot_seq : null,
     status: vm.status || 'unknown',
     kernel: vm.kernel || null,
     runtime_type: runtimeKind(vm),
@@ -301,7 +305,7 @@ export function getActiveVmId(projectRoot) {
 
 export function persistVmSubscription(projectRoot, vmId, profile, { accountUuid = null, orgUuid = null } = {}) {
   const identity = flattenOauthIdentity(profile)
-  if (!identity.subscription_type) return null
+  if (!identity.subscription_type && !identity.email && !identity.account_uuid && !identity.org_uuid) return null
   let matched = true
   const vm = patchVmRecord(projectRoot, vmId, (rec) => {
     rec.claude = rec.claude || {}
@@ -314,8 +318,29 @@ export function persistVmSubscription(projectRoot, vmId, profile, { accountUuid 
       matched = false
       return false
     }
-    rec.claude.subscription_type = identity.subscription_type
-    rec.claude.rate_limit_tier = identity.rate_limit_tier
+    if (identity.account_uuid && rec.claude.account_uuid && rec.claude.account_uuid !== identity.account_uuid) {
+      matched = false
+      return false
+    }
+    let changed = false
+    if (identity.subscription_type) {
+      rec.claude.subscription_type = identity.subscription_type
+      rec.claude.rate_limit_tier = identity.rate_limit_tier
+      changed = true
+    }
+    if (identity.email && rec.claude.email !== identity.email) {
+      rec.claude.email = identity.email
+      changed = true
+    }
+    if (identity.account_uuid && !rec.claude.account_uuid) {
+      rec.claude.account_uuid = identity.account_uuid
+      changed = true
+    }
+    if (identity.org_uuid && !rec.claude.org_uuid) {
+      rec.claude.org_uuid = identity.org_uuid
+      changed = true
+    }
+    if (!changed) return false
   })
   return matched ? vm : null
 }
@@ -1092,6 +1117,7 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
   }
   const slotDir = path.join(projectRoot, 'vms', id)
   const homeDir = path.join(slotDir, 'cli-home')
+  const kernelSupportsMp = !isCodexVm(vm) && slotSupportsMachineProfileKernel(projectRoot, vm, { homeDir })
   const credPath = path.join(homeDir, '.claude', 'credentials.json')
   if (fs.existsSync(credPath)) {
     try {
@@ -1102,10 +1128,10 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
       const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
       if (cred && typeof cred === 'object' && !Array.isArray(cred)) {
         let credChanged = false
-        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
           cred.machineProfile = toPublicSlotMachineProfile(vm.machine_profile)
           credChanged = true
-        } else if (cred.machineProfile && typeof cred.machineProfile === 'object') {
+        } else if (kernelSupportsMp && cred.machineProfile && typeof cred.machineProfile === 'object') {
           cred.machineProfile = {
             ...cred.machineProfile,
             timezone: zone,
@@ -1137,9 +1163,9 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
       if (kcfg && typeof kcfg === 'object' && !Array.isArray(kcfg)) {
         kcfg.timezone = zone
         if (vm.locale) kcfg.locale = vm.locale
-        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
           kcfg.machine_profile = toPublicSlotMachineProfile(vm.machine_profile)
-        } else if (kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
+        } else if (kernelSupportsMp && kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
           kcfg.machine_profile = {
             ...kcfg.machine_profile,
             timezone: zone,
@@ -1207,4 +1233,95 @@ export function reclaimAssignedVms(projectRoot, ownerIds, { onError = null } = {
     }
   }
   return reclaimed
+}
+
+/**
+ * Idempotent upgrade migration for historical VM records:
+ *   1. Appends canonical `slot_code` + `slot_seq` from `slotRegistry` onto `vms/<id>.json`
+ *      (and DB mirror via `vm-db-sync` write-through or explicit `syncVmToDb`).
+ *   2. Resets legacy auto-generated default `vm.name` (`""`, `"01"`, `"31"`, `"vm-01"`, etc.)
+ *      to `slot_code` (`vm-a-01` / `vm-c-01`) while preserving genuine user custom names.
+ *
+ * Second run is a strict no-op (`migrated === 0`, 0 disk writes).
+ */
+export function migrateHistoricalVmRecords({
+  projectRoot = null,
+  vms = null,
+  slotRegistry = null,
+  writeVmRecord = null,
+  syncVmToDb = null,
+} = {}) {
+  const summary = { checked: 0, migrated: 0, namesReset: 0, codesAppended: 0 }
+  if (!slotRegistry) return summary
+
+  const vmsDir = projectRoot ? path.join(projectRoot, 'vms') : null
+  const records = []
+  if (Array.isArray(vms)) {
+    for (const item of vms) {
+      if (!item?.id) continue
+      if (vmsDir && typeof writeVmRecord !== 'function') {
+        const file = path.join(vmsDir, `${item.id}.json`)
+        if (fs.existsSync(file)) {
+          try {
+            const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+            if (raw?.id) {
+              records.push({ vm: raw, file })
+              continue
+            }
+          } catch {
+            continue
+          }
+        }
+      }
+      records.push({ vm: item, file: vmsDir ? path.join(vmsDir, `${item.id}.json`) : null })
+    }
+  } else if (vmsDir && fs.existsSync(vmsDir)) {
+    for (const fname of listVmRecordFiles(vmsDir)) {
+      const file = path.join(vmsDir, fname)
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (raw?.id) records.push({ vm: raw, file })
+      } catch {}
+    }
+  }
+
+  for (const { vm, file } of records) {
+    summary.checked += 1
+    const ident = slotRegistry.getBySlotId?.(vm.id) || slotRegistry.getByRawId?.(vm.id) || null
+    const slotCode = typeof ident?.slot_code === 'string' && ident.slot_code.trim() ? ident.slot_code.trim() : null
+    const slotSeq = Number.isInteger(ident?.slot_seq) && ident.slot_seq >= 1 ? ident.slot_seq : null
+    if (!slotCode || slotSeq == null) continue
+
+    const nextName = resolveMigratedVmName(vm.name, vm.id, slotCode)
+    const codeChanged = vm.slot_code !== slotCode || vm.slot_seq !== slotSeq
+    const nameChanged = vm.name !== nextName
+    if (!codeChanged && !nameChanged) continue
+
+    const updated = {
+      ...vm,
+      slot_code: slotCode,
+      slot_seq: slotSeq,
+      name: nextName,
+      updated_at: new Date().toISOString(),
+    }
+
+    if (typeof writeVmRecord === 'function') {
+      writeVmRecord(vm.id, updated, vm)
+    } else if (file) {
+      atomicWriteJson(file, updated, { mode: 0o600 })
+    }
+    if (typeof syncVmToDb === 'function') {
+      syncVmToDb(file || vm.id, updated)
+    }
+    const provider = ident.provider || normalizeSlotProvider(vm)
+    try {
+      slotRegistry.syncSlotMetadata?.({ rawId: vm.id, provider, displayName: nextName })
+    } catch {}
+
+    summary.migrated += 1
+    if (nameChanged) summary.namesReset += 1
+    if (codeChanged) summary.codesAppended += 1
+  }
+
+  return summary
 }

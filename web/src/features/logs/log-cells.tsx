@@ -22,6 +22,7 @@ export function StatusBadge({
   statusCode,
   finalState = null,
   errorCode = null,
+  errorLabel = null,
   inFlight = false,
   livePhase = null,
   attemptCount = null,
@@ -30,6 +31,7 @@ export function StatusBadge({
   statusCode: number | null
   finalState?: string | null
   errorCode?: string | null
+  errorLabel?: string | null
   inFlight?: boolean
   livePhase?: string | null
   attemptCount?: number | null
@@ -73,7 +75,12 @@ export function StatusBadge({
       {statusCode ?? '未知'}
     </Badge>
   )
-  const title = statusBadgeTooltip(statusCode, finalState, errorCode)
+  const title = statusBadgeTooltip(
+    statusCode,
+    finalState,
+    errorCode,
+    errorLabel
+  )
   if (!title) return badge
   return (
     <Tooltip delayDuration={250}>

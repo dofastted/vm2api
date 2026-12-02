@@ -934,7 +934,11 @@ export function CreateVmForm({
           aria-describedby='slot-name-help'
           value={d.name}
           onChange={(e) => d.setName(e.target.value)}
-          placeholder='留空自动编号，如 vm-08'
+          placeholder={
+            d.platform === 'openai'
+              ? '留空自动编号，如 vm-c-01'
+              : '留空自动编号，如 vm-a-01'
+          }
           className='max-w-sm'
         />
         <p id='slot-name-help' className='text-xs text-muted-foreground'>

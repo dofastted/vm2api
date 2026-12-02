@@ -8,7 +8,8 @@ Protocol (SSOT):
   - Response: {"id":"<req_id>","ok":true,"result":{...}}
            or {"id":"<req_id>","ok":false,"error":"<code>","message":"<msg>"}
   - Supported ops:
-      sync_file, publish, publish_universal, block, clear, status, core_check, restart_crag
+      sync_file, sync_preset_tz, reset_session_state, wipe_slot_credentials, clear_slot_state,
+      publish, publish_universal, block, clear, status, core_check, restart_crag
   - Zero external dependencies (Python 3 stdlib only), zero reverse-pull.
 """
 
@@ -594,7 +595,9 @@ class SlotAgentService:
         handlers = {
             "sync_file": self._op_sync_file,
             "sync_preset_tz": self._op_sync_preset_tz,
-            "clear_slot_state": self._op_clear_slot_state,
+            "reset_session_state": self._op_reset_session_state,
+            "wipe_slot_credentials": self._op_wipe_slot_credentials,
+            "clear_slot_state": self._op_wipe_slot_credentials,
             "publish": self._op_publish,
             "publish_universal": self._op_publish_universal,
             "block": self._op_block,
@@ -756,13 +759,10 @@ class SlotAgentService:
             os.rmdir(str(d))
         return True
 
-    def _op_clear_slot_state(self, _params: dict[str, Any]) -> dict[str, Any]:
-        claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+    def _op_reset_session_state(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Reset session/continuation/telemetry caches while preserving slot credentials and profile."""
+        claude_dir, _home_dir = self._resolve_claude_and_home_dirs()
         targets: tuple[tuple[str, Path, bool], ...] = (
-            ("credentials", claude_dir / "credentials.json", False),
-            ("credentials_alias", claude_dir / ".credentials.json", False),
-            ("claude_profile", claude_dir / ".claude.json", False),
-            ("home_claude_profile", home_dir / ".claude.json", False),
             ("crag_v3_continuations", claude_dir / "crag-v3-continuations", True),
             ("telemetry", claude_dir / "telemetry", True),
             ("crag_sessions", self.cfg.run_dir / "work" / ".crag-sessions", True),
@@ -771,6 +771,23 @@ class SlotAgentService:
         for label, target_path, allow_dir in targets:
             if self._remove_path_nofollow(target_path, allow_dir=allow_dir):
                 cleared.append(label)
+        return {"cleared": cleared}
+
+    def _op_wipe_slot_credentials(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Wipe credentials, claude profile, and all session/telemetry caches on slot swap/clear."""
+        claude_dir, home_dir = self._resolve_claude_and_home_dirs()
+        targets: tuple[tuple[str, Path, bool], ...] = (
+            ("credentials", claude_dir / "credentials.json", False),
+            ("credentials_alias", claude_dir / ".credentials.json", False),
+            ("claude_profile", claude_dir / ".claude.json", False),
+            ("home_claude_profile", home_dir / ".claude.json", False),
+        )
+        cleared: list[str] = []
+        for label, target_path, allow_dir in targets:
+            if self._remove_path_nofollow(target_path, allow_dir=allow_dir):
+                cleared.append(label)
+        session_res = self._op_reset_session_state({})
+        cleared.extend(session_res.get("cleared", []))
         return {"cleared": cleared}
 
     def _op_sync_preset_tz(self, params: dict[str, Any]) -> dict[str, Any]:

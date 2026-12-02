@@ -64,13 +64,18 @@ function pickTightestWindow(
   }
 }
 
+const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
 export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
+  // Hide numeric readings when no OAuth subscription exists or the snapshot
+  // was explicitly marked unknown. Stale snapshots retain their last valid
+  // non-expired window readings while surfacing stale copy via
+  // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'stale' ||
     environment.quota_status?.snapshot_state === 'unknown'
   ) {
     return {
@@ -86,12 +91,26 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   const weeklyEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === 'weekly')
   )
+  const quotas = environment.account?.quotas ?? []
   const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
   const fiveHour =
     fiveHourFromGroups.utilization != null
       ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [], now)
-  const weekly = pickTightestWindow(weeklyEntries, now)
+      : pickTightestWindow(quotas, now)
+  const weeklyFromGroups = pickTightestWindow(weeklyEntries, now)
+  const longHorizonQuotas =
+    weeklyFromGroups.utilization == null && weeklyEntries.length === 0
+      ? quotas.filter((entry) => {
+          const reset = Date.parse(entry.reset_at ?? '')
+          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+        })
+      : []
+  const weekly =
+    weeklyFromGroups.utilization != null
+      ? weeklyFromGroups
+      : longHorizonQuotas.length > 0
+        ? pickTightestWindow(longHorizonQuotas, now)
+        : weeklyFromGroups
   return { fiveHour, weekly }
 }
 
@@ -167,6 +186,8 @@ export function geminiSlot(
         : null
   return {
     id: environment.id,
+    slot_code: environment.slot_code ?? null,
+    slot_seq: environment.slot_seq ?? null,
     name: environment.name,
     gemini: environment,
     owner_user_id: environment.owner_user_id ?? null,
@@ -209,10 +230,25 @@ export function geminiSlot(
       : {}),
     ...(circuit ? { circuit } : {}),
     email:
+      environment.email ||
       account?.email ||
+      account?.principal_email ||
       environment.computer_profile?.account?.principal_email ||
+      environment.credential_lifecycle?.email ||
       undefined,
     expires_at: account?.expires_at || undefined,
+    ...(environment.lifetime_usage
+      ? { lifetime_usage: environment.lifetime_usage }
+      : {}),
+    ...(environment.credential_lifecycle !== undefined
+      ? { credential_lifecycle: environment.credential_lifecycle }
+      : {}),
+    ...(environment.credential_aggregate !== undefined
+      ? { credential_aggregate: environment.credential_aggregate }
+      : {}),
+    ...(environment.credential_history !== undefined
+      ? { credential_history: environment.credential_history }
+      : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
       id: environment.proxy_id,
@@ -278,7 +314,10 @@ export function geminiSlot(
           last_probe: {
             at: account.checked_at,
             ok: account.state === 'ok' || account.state === 'partial',
-            source: 'gemini_account_check',
+            source:
+              account.usage_source === 'agy_usage'
+                ? 'agy_usage'
+                : 'gemini_account_check',
             ...(account.error_code ? { code: account.error_code } : {}),
             ...(accountError ? { error: accountError } : {}),
             ...(typeof account.http_status === 'number'

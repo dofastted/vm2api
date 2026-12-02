@@ -43,6 +43,7 @@ import {
   buildZeroBillingText,
   overlayPresetFromCompat,
   personaHidesUsageFromRoutingFile,
+  personaUsagePassthroughFromRouting,
   personaUsagePassthroughFromRoutingFile,
   personaPresetFromHopMode,
   personaTemplateSettingsFromRouting,
@@ -312,6 +313,34 @@ test('usage passthrough is isolated by preset and honors slot overrides', () => 
       compatibility: { usage_passthrough_presets: { zero: true, official_full: false } },
     }),
     [],
+  )
+  // In-memory routing helper defaults to false for all presets and honors per-preset booleans.
+  for (const preset of ['official', 'official_full', 'custom', 'zero']) {
+    assert.equal(personaUsagePassthroughFromRouting({ compatibility: { persona_preset: preset } }, preset), false)
+  }
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: true },
+        },
+      },
+      'official_full',
+    ),
+    true,
+  )
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: false },
+        },
+      },
+      'official_full',
+    ),
+    false,
   )
 })
 

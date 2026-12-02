@@ -33,6 +33,10 @@ export class SettingsRepo {
       INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `)
+    this._setIfAbsent = db.prepare(`
+      INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO NOTHING
+    `)
     this._del = db.prepare('DELETE FROM settings WHERE key = ?')
     this._all = db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key')
   }
@@ -65,6 +69,22 @@ export class SettingsRepo {
         .catch(() => {})
     }
     return value
+  }
+
+  /**
+   * Concurrency-safe first-writer-wins insert across SQLite and PostgreSQL 18.
+   * Always returns the persisted value actually stored in the DB so concurrent
+   * cold-start instances converge on the same key.
+   */
+  setIfAbsent(key, value) {
+    const res = this._setIfAbsent.run(key, JSON.stringify(value), new Date().toISOString())
+    const entry = this._readParsedEntry(key)
+    if (res?.changes > 0 && isPrimaryDb(this.db)) {
+      getCacheRuntime()
+        .entity.invalidateSettings()
+        .catch(() => {})
+    }
+    return entry.found ? entry.value : value
   }
 
   has(key) {

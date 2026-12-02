@@ -7,6 +7,7 @@
  * and stamps the shared `FailureDecision` contract via `attachFailureDecision`.
  */
 
+import { LOCAL_WORKER_VALIDATION_CODES } from './direct-client.mjs'
 import { attachFailureDecision } from '../pool/unit-decision.mjs'
 import { shouldContinue } from '../pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
@@ -127,7 +128,6 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_native_worker_unavailable',
   'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
-  'gemini_operation_busy',
 ])
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
@@ -181,6 +181,46 @@ export function isLocalBridgeDisconnectFailure(
     return true
   }
   return false
+}
+
+const LOCAL_GEMINI_ERROR_CODES = new Set([
+  'gemini_unsupported_turn',
+  'gemini_subscription_sync_pending',
+  'gemini_operation_busy',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_host_protocol_error',
+  'gemini_host_unavailable',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+  'gemini_native_config_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_session_conflict',
+  'conversation_not_found',
+])
+
+/**
+ * True when a Gemini failure originates from local gateway/worker validation,
+ * licensing, proxy/host transport, or bridge teardown rather than a real Google
+ * upstream rejection. Never trusts arbitrary wire JSON `localError` fields.
+ */
+export function isLocalGeminiFailure(
+  failure,
+  failureCode = failure?.code,
+  attemptUpstreamStatus = failure?.upstreamStatus,
+) {
+  if (!failure || typeof failure !== 'object') return false
+  if (failure.localError === true) return true
+  const code = String(failureCode || '')
+  const workerCode = String(failure.workerCode || '')
+  return (
+    code.startsWith('license_') ||
+    LOCAL_GEMINI_ERROR_CODES.has(code) ||
+    LOCAL_WORKER_VALIDATION_CODES.has(workerCode) ||
+    failure.proxyEdgeForbidden === true ||
+    isLocalBridgeDisconnectFailure(failure, code, attemptUpstreamStatus)
+  )
 }
 
 export function isAccountWideGeminiQuota(failure) {
@@ -307,7 +347,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       retrySameAccount: failure?.retryable !== false,
       failoverable: false,
       circuit: false,
-      schedulerErrorClass: 'server5xx',
+      schedulerErrorClass: 'request_protocol',
     }
   }
 
@@ -618,6 +658,7 @@ export function shouldTripGeminiCircuit(
 export function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
   if (!policy || !shouldContinue(policy)) return false
   if (policy.scope === 'request') return false
+  if (policy.retrySameAccount === false) return false
   if (policy.retrySameAccount === true) return true
   if (TRANSIENT_SAME_ACCOUNT_CODES.has(failureCode)) return true
   return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599

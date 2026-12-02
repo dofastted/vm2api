@@ -86,6 +86,10 @@ export function createRoutingRuntime(ctx) {
   }
   const getHealth = () => (typeof ctx.getHealthMonitor === 'function' ? ctx.getHealthMonitor() : ctx.healthMonitor)
   const getUsage = () => ctx.usageProbeMonitor
+  const getGeminiUsageProbe = () =>
+    typeof ctx.getGeminiUsageProbeMonitor === 'function'
+      ? ctx.getGeminiUsageProbeMonitor()
+      : ctx.geminiUsageProbeMonitor
   const getWarmup = () => ctx.warmupMonitor
   const getCragZombieGuard = () => ctx.cragZombieGuard
   const getNotify = () => ctx.notifyMonitor
@@ -814,6 +818,11 @@ export function createRoutingRuntime(ctx) {
     const kernelReload = await reloadNeeded
     let geminiSync = null
     if (body.gemini) {
+      try {
+        getGeminiUsageProbe()?.reconfigure?.()
+      } catch (err) {
+        console.warn('[gemini-usage-probe] reconfigure failed', err?.message || err)
+      }
       const hostCaller = ctx.callGeminiHost || callGeminiHost
       try {
         const res = await hostCaller('apply-policy', { policy: routingConfig.gemini })
@@ -970,7 +979,7 @@ export function createRoutingRuntime(ctx) {
     return String(tier || '').toLowerCase()
   }
 
-  function initPoolRuntime() {
+  function initPoolRuntime({ startMaintenance = true } = {}) {
     getPool()?.stopMaintenance()
     const routingConfig = getRouting()
     const runtimeRepo = new AccountRuntimeRepo()
@@ -995,7 +1004,7 @@ export function createRoutingRuntime(ctx) {
       config: poolSchedulerConfig(),
     })
     setPool(poolScheduler)
-    poolScheduler.startMaintenance()
+    if (startMaintenance) poolScheduler.startMaintenance()
     ctx.accountQuota.onQuotaCooldownCleared = () => {
       try {
         poolScheduler.notifyCapacity()

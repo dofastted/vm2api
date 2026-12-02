@@ -231,6 +231,25 @@ def _sanitize_error_detail(value, limit=300):
     return cleaned[:limit]
 
 
+_MAX_SAFE_INT = 2**53 - 1
+
+
+def _is_safe_int(value):
+    return type(value) is int and -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT
+
+
+def _prompt_part_bounds(payload):
+    if not isinstance(payload, dict):
+        return None, None
+    nested = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    for src in (payload, nested):
+        limit = src.get("limit")
+        actual = src.get("actual")
+        if _is_safe_int(limit) and _is_safe_int(actual):
+            return limit, actual
+    return None, None
+
+
 class NativeFailure(Exception):
     def __init__(
         self,
@@ -246,6 +265,8 @@ class NativeFailure(Exception):
         failoverable=None,
         upstream_status=None,
         validation_url=None,
+        limit=None,
+        actual=None,
     ):
         super().__init__(message or code)
         self.code = code
@@ -259,6 +280,12 @@ class NativeFailure(Exception):
         self.failoverable = failoverable if isinstance(failoverable, bool) else None
         self.upstream_status = upstream_status
         self.validation_url = _safe_google_action_url(validation_url)
+        if _is_safe_int(limit) and _is_safe_int(actual):
+            self.limit = limit
+            self.actual = actual
+        else:
+            self.limit = None
+            self.actual = None
 
 
 def _object(pairs):
@@ -1012,6 +1039,8 @@ def _map_worker_error(http_status, payload):
         force_retryable=None,
         force_failoverable=None,
         override_upstream_status=None,
+        limit=None,
+        actual=None,
     ):
         eff_upstream = (
             override_upstream_status
@@ -1052,6 +1081,8 @@ def _map_worker_error(http_status, payload):
             failoverable=eff_failoverable,
             upstream_status=eff_upstream,
             validation_url=extracted.get("validation_url"),
+            limit=limit,
+            actual=actual,
         )
 
     if isinstance(code, str) and code in LICENSE_ERROR_CODES:
@@ -1085,12 +1116,15 @@ def _map_worker_error(http_status, payload):
             default_failoverable=False,
         )
     if code in _WORKER_INVALID_REQUEST_CODES:
+        limit, actual = _prompt_part_bounds(payload) if code == "prompt_part_too_long" else (None, None)
         return _make_err(
             "gemini_invalid_request",
             400,
             message,
             default_retryable=False,
             default_failoverable=False,
+            limit=limit,
+            actual=actual,
         )
     if code == "partial_output_nonretryable":
         return _make_err(

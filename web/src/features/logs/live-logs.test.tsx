@@ -933,4 +933,68 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       arg.predicate({ queryKey: ['panel', 'usage-logs', 'overview', 'UTC'] })
     ).toBe(true)
   })
+
+  it('renders 0 instead of dash for completed Codex/Gemini rows with null cacheCreationInputTokens, while keeping reported values and in-flight dash', () => {
+    const codexRow = makeLogRow({
+      id: 'log_codex_null_cw',
+      requestId: 'req_codex_null_cw',
+      model: 'gpt-5.4',
+      endpoint: '/v1/responses',
+      protocol: 'openai.responses',
+      inputTokens: 823,
+      outputTokens: 58,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 240128,
+    })
+    const geminiWriteRow = makeLogRow({
+      id: 'log_gem_cw',
+      requestId: 'req_gem_cw',
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      inputTokens: 300,
+      outputTokens: 60,
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 700,
+    })
+    const inFlightRow = makeLogRow({
+      id: '0',
+      requestId: 'req_inflight_cw',
+      statusCode: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 0,
+      in_flight: true,
+      _live: { phase: 'streaming', started_at: Date.now() - 1000 },
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [codexRow, geminiWriteRow, inFlightRow],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    expect(html).toContain('<span class="ml-auto">0</span>')
+    expect(html).toContain('<span class="ml-auto">1.5K</span>')
+    expect(html).not.toContain('<span class="ml-auto">-</span>')
+  })
 })

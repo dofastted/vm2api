@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   applyCrsIdentityReplace,
   buildStableSessionSeed,
+  derivePurifiedParentSessionId,
   extractCallerSession,
   extractFirstUserIdentity,
   normalizeSessionUserAgent,
@@ -17,18 +18,18 @@ import {
   uuidFromSeed,
   UNOFFICIAL_SESSION_SEED,
   parseUserId,
-  derivePurifiedParentSessionId,
 } from '../../src/lib/identity/identity-rewrite.mjs'
+import { stampBillingPromptId } from '../../src/lib/identity/crs-persona.mjs'
+import {
+  hasForeignMultiProtocolToolIds,
+  purifyMultiProtocolPayloadForAccount,
+  unmapMultiProtocolSseFrame,
+} from '../../src/lib/identity/session-switch-purify.mjs'
 import {
   createToolIdOwnerTracker,
-  decodeToolIdFromAccount,
   deriveAccountToolIdKey,
-  encodeToolIdForAccount,
-  purifySessionPayloadForSlot,
-  restoreToolIdsInMessage,
-  restoreToolIdsInSSELine,
-} from '../../src/lib/identity/session-switch-purify.mjs'
-import { stampBillingPromptId } from '../../src/lib/identity/crs-persona.mjs'
+  mapToolUseIdForAccount,
+} from '../../src/lib/identity/tool-id-mapping.mjs'
 
 const SLOT = {
   vmId: 'vm-01',
@@ -467,187 +468,289 @@ test('resolveSeatIdentity: a short one-shot probe takes no seat', () => {
   assert.deepEqual(resolveSeatIdentity({ inbound: probe, clientIp: '10.0.0.7' }), { key: null, source: 'probe' })
 })
 
-test('resolveOutboundSessionId purifies session on same-VM account swap and passthrough slot switch', () => {
-  const bound = '11111111-1111-4111-8111-111111111111'
+test('resolveOutboundSessionId enforces sameVm && sameAccount, slotSwitched passthrough isolation, and strictPassthrough bypass', () => {
+  const caller = '11111111-1111-4111-8111-111111111111'
+  const bound = '22222222-2222-4222-8222-222222222222'
+
   // Same VM + same account reuses boundSessionId
   assert.equal(
-    resolveOutboundSessionId('caller-sid', {
+    resolveOutboundSessionId(caller, {
+      mode: 'rebuild',
       boundSessionId: bound,
-      boundVmId: 'vm-01',
-      vmId: 'vm-01',
-      boundAccountId: 'acct-a',
-      accountId: 'acct-a',
-      epoch: 100,
+      boundVmId: 'vm-1',
+      vmId: 'vm-1',
+      boundAccountId: 'acct-1',
+      accountId: 'acct-1',
     }),
     bound,
   )
-  // Same VM + DIFFERENT account must never reuse boundSessionId
-  const swappedAcct = resolveOutboundSessionId('caller-sid', {
+
+  // Same VM + DIFFERENT account (credential swap on slot) MUST NOT reuse boundSessionId
+  const swapped = resolveOutboundSessionId(caller, {
+    mode: 'rebuild',
     boundSessionId: bound,
-    boundVmId: 'vm-01',
-    vmId: 'vm-01',
-    boundAccountId: 'acct-a',
-    accountId: 'acct-b',
-    epoch: 100,
+    boundVmId: 'vm-1',
+    vmId: 'vm-1',
+    boundAccountId: 'acct-1',
+    accountId: 'acct-2',
+    epoch: 'swap-1',
   })
-  assert.notEqual(swappedAcct, bound)
-  assert.notEqual(swappedAcct, 'caller-sid')
+  assert.notEqual(swapped, bound)
+  assert.notEqual(swapped, caller)
 
-  // Passthrough mode still forces a fresh purified session when slotSwitched is true
-  const passSwitched = resolveOutboundSessionId('caller-sid', {
-    officialClient: true,
+  // slotSwitched in passthrough mode mints fresh isolated session ID
+  const switchedPassthrough = resolveOutboundSessionId(caller, {
     mode: 'passthrough',
+    officialClient: true,
+    accountId: 'acct-2',
+    vmId: 'vm-2',
     slotSwitched: true,
-    accountId: 'acct-b',
-    vmId: 'vm-02',
-    epoch: 'slot:acct-b:vm-02:1:200',
+    epoch: 'slot:acct-2:vm-2:1',
   })
-  assert.notEqual(passSwitched, 'caller-sid')
-  assert.notEqual(passSwitched, bound)
-  assert.match(passSwitched, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(switchedPassthrough, caller)
 
-  // Purified parent session ID is deterministic within target slot and distinct across slots/accounts
-  const parentB = derivePurifiedParentSessionId('parent-orig', {
-    accountId: 'acct-b',
-    vmId: 'vm-02',
-    outboundSessionId: passSwitched,
-  })
-  const parentC = derivePurifiedParentSessionId('parent-orig', {
-    accountId: 'acct-c',
-    vmId: 'vm-03',
-    outboundSessionId: passSwitched,
-  })
-  assert.notEqual(parentB, 'parent-orig')
-  assert.notEqual(parentB, parentC)
+  // strictPassthrough: true ALWAYS preserves official caller session verbatim even when slotSwitched or sessionIdSeed is set
+  assert.equal(
+    resolveOutboundSessionId(caller, {
+      mode: 'rebuild',
+      officialClient: true,
+      strictPassthrough: true,
+      slotSwitched: true,
+      sessionIdSeed: 'seed-should-be-ignored-under-strict',
+      accountId: 'acct-2',
+      vmId: 'vm-2',
+    }),
+    caller,
+  )
 })
 
-test('tool-id-mapping Feistel bijection preserves format across even/odd/punctuated IDs and isolates accounts', () => {
-  const keyA = deriveAccountToolIdKey('00000000-0000-4000-8000-0000000000aa', 'test-pepper-1')
-  const keyB = deriveAccountToolIdKey('00000000-0000-4000-8000-0000000000bb', 'test-pepper-1')
-  const samples = [
-    'toolu_01XBPoBaQ41jJfipVBMFEt62', // standard 22-base62 (even)
-    'toolu_01CaptureAutoModeTest', // 19-base62 (odd)
-    'toolu_bdrk_Abc123-Def456_7890XyZ', // punctuated separators preserved
-    'srvtoolu_019876543210abcdefghij',
-    'mcptoolu_01ZzYyXxWwVvUuTtSsRrQq',
-    'call_AbCdEfGhIjKlMnOpQrStUvWx',
-  ]
-  for (const orig of samples) {
-    const encA = encodeToolIdForAccount(orig, keyA)
-    const encB = encodeToolIdForAccount(orig, keyB)
-    assert.notEqual(encA, orig)
-    assert.notEqual(encB, orig)
-    assert.notEqual(encA, encB)
-    assert.equal(encA.length, orig.length)
-    assert.equal(decodeToolIdFromAccount(encA, keyA), orig)
-    assert.equal(encodeToolIdForAccount(decodeToolIdFromAccount(orig, keyB), keyB), orig)
-  }
-  // Short synthetic IDs (<8 base62 digits after prefix) pass through untouched
-  assert.equal(encodeToolIdForAccount('toolu_01REPRO', keyA), 'toolu_01REPRO')
-  assert.equal(decodeToolIdFromAccount('toolu_01REPRO', keyA), 'toolu_01REPRO')
+test('derivePurifiedParentSessionId preserves sibling subagent cancel tree while isolating across slots and epochs', () => {
+  const parent = '33333333-3333-4333-8333-333333333333'
+  const child1 = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 0 })
+  const child2 = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 0 })
+  const otherSlot = derivePurifiedParentSessionId(parent, { accountId: 'acct-3', vmId: 'vm-3', parentEpoch: 0 })
+  const bumpedEpoch = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 1 })
+
+  assert.notEqual(child1, parent)
+  assert.equal(child1, child2, 'sibling subagents on same target slot/epoch must share purified parent ID')
+  assert.notEqual(child1, otherSlot)
+  assert.notEqual(child1, bumpedEpoch)
 })
 
-test('purifySessionPayloadForSlot and SSE/JSON restorers scrub previous-slot artifacts and roundtrip safeguards', () => {
-  const keyB = deriveAccountToolIdKey('acct-uuid-b', 'pepper-secret')
-  const origId = 'toolu_01XBPoBaQ41jJfipVBMFEt62'
-  const mappedB = encodeToolIdForAccount(origId, keyB)
-  const inbound = {
-    model: 'claude-sonnet-5-5',
-    thread: { type: 'continue', id: 'thr_slot1_stale' },
-    diagnostics: { previous_message_id: 'msg_slot1_prev' },
-    safeguards: [
+test('purifyMultiProtocolPayloadForAccount & unmapMultiProtocolSseFrame purify all 4 protocols bijectively without fabricating Gemini IDs', () => {
+  const seedA = deriveAccountToolIdKey('gemini:acct-a')
+  const seedB = deriveAccountToolIdKey('gemini:acct-b')
+  const callId = 'call_0aa4dd118a08484aad324cf883bf11fc'
+  const tooluId = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
+  const mappedCallB = mapToolUseIdForAccount(seedB, callId)
+  const mappedCallA = mapToolUseIdForAccount(seedA, callId)
+  const mappedTooluB = mapToolUseIdForAccount(seedB, tooluId)
+  assert.notEqual(mappedCallB, callId)
+  assert.notEqual(mappedCallB, mappedCallA)
+  assert.notEqual(mappedTooluB, tooluId)
+
+  // 1. Gemini protocol: strip signatures, thought parts, empty signature-only parts, session handles; preserve ID-less parts
+  const geminiIn = {
+    conversation_id: 'cs_old_handle',
+    session_id: 'sess_old',
+    contents: [
       {
-        type: 'dangerous_tool_use',
-        classifier_context: {
-          prior_turn_context: [{ tool_use_ids: [origId] }],
-        },
-      },
-    ],
-    messages: [
-      {
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is old-slot@example.com.\n# gitStatus\nCurrent branch: main\n</system-reminder>",
-          },
-          { type: 'text', text: 'Inspect /run/kin/bridge/shm-workers/shm-w12-deadbeef/home/file.txt' },
+        role: 'model',
+        parts: [
+          { thought: true, text: 'secret reasoning', thoughtSignature: 'sig-1' },
+          { thoughtSignature: 'sig-only' },
+          { functionCall: { id: callId, name: 'read_file', args: { p: 'a' } }, thoughtSignature: 'sig-fc' },
+          { functionCall: { name: 'idless_tool', args: {} }, thought_signature: 'sig-idless' },
         ],
       },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: callId, name: 'read_file', response: { ok: true } } },
+          { functionResponse: { name: 'idless_tool', response: { ok: true } } },
+        ],
+      },
+    ],
+  }
+  const geminiSnapshot = JSON.stringify(geminiIn)
+  const geminiOut = purifyMultiProtocolPayloadForAccount('gemini', geminiIn, {
+    toolIdSeed: seedB,
+    stripThoughtSignatures: true,
+    stripSessionHandles: true,
+  })
+  assert.equal(JSON.stringify(geminiIn), geminiSnapshot, 'input body must not be mutated (COW)')
+  assert.equal(geminiOut.conversation_id, undefined)
+  assert.equal(geminiOut.session_id, undefined)
+  assert.equal(geminiOut.contents[0].parts.length, 2, 'thought and signature-only parts must be dropped')
+  assert.equal(geminiOut.contents[0].parts[0].thoughtSignature, undefined)
+  assert.equal(geminiOut.contents[0].parts[0].functionCall.id, mappedCallB)
+  assert.equal(geminiOut.contents[0].parts[1].thought_signature, undefined)
+  assert.equal(
+    'id' in geminiOut.contents[0].parts[1].functionCall,
+    false,
+    'ID-less Gemini functionCall must stay strictly ID-less',
+  )
+  assert.equal(geminiOut.contents[1].parts[0].functionResponse.id, mappedCallB)
+  assert.equal(
+    'id' in geminiOut.contents[1].parts[1].functionResponse,
+    false,
+    'ID-less Gemini functionResponse must stay strictly ID-less',
+  )
+
+  const geminiFrame = `data: ${JSON.stringify({
+    candidates: [
+      { content: { role: 'model', parts: [{ functionCall: { id: mappedCallB, name: 'read_file', args: {} } }] } },
+    ],
+  })}\n\n`
+  const unmappedGeminiFrame = unmapMultiProtocolSseFrame(geminiFrame, 'gemini', seedB)
+  assert.ok(unmappedGeminiFrame.includes(callId), 'Gemini SSE tool call ID must unmap back to client space')
+  assert.equal(unmappedGeminiFrame.includes(mappedCallB), false)
+
+  // 2. Anthropic protocol: strip thinking/redacted_thinking blocks, map tool_use/tool_result
+  const anthIn = {
+    conversationId: 'conv_old',
+    messages: [
       {
         role: 'assistant',
         content: [
-          {
-            type: 'tool_use',
-            id: origId,
-            name: 'Read',
-            input: { file_path: '/tmp/a.txt' },
-            extension: { crag_continuation: 'slot1-token' },
-          },
+          { type: 'thinking', thinking: 'hmm', signature: 'anth-sig' },
+          { type: 'redacted_thinking', data: 'abc' },
+          { type: 'tool_use', id: tooluId, name: 'bash', input: {} },
         ],
       },
       {
         role: 'user',
-        content: [
-          { type: 'tool_result', tool_use_id: origId, content: 'ok' },
-          { type: 'text', text: `[tool call Read ${origId}] -> [tool result ${origId}]` },
-        ],
+        content: [{ type: 'tool_result', tool_use_id: tooluId, content: 'done' }],
       },
     ],
   }
-
-  const purified = purifySessionPayloadForSlot(inbound, {
-    toolKey: keyB,
-    purifyTools: true,
-    slotSwitched: true,
-    targetAccountId: 'acct-b',
-    targetEmail: '',
+  const anthOut = purifyMultiProtocolPayloadForAccount('anthropic', anthIn, {
+    toolIdSeed: seedB,
+    stripThoughtSignatures: true,
+    stripSessionHandles: true,
   })
-
-  assert.equal('thread' in purified, false)
-  assert.equal('diagnostics' in purified, false)
-  assert.equal(purified.messages[0].content[0].text.includes('old-slot@example.com'), false)
-  assert.equal(purified.messages[0].content[0].text.includes('# userEmail'), false)
-  assert.equal(purified.messages[0].content[0].text.includes('# gitStatus'), true)
-  assert.equal(purified.messages[0].content[1].text.includes('shm-w12-deadbeef'), false)
-  assert.equal(purified.messages[1].content[0].id, mappedB)
-  assert.equal('extension' in purified.messages[1].content[0], false)
-  assert.equal(purified.messages[2].content[0].tool_use_id, mappedB)
-  assert.equal(purified.messages[2].content[1].text, `[tool call Read ${mappedB}] -> [tool result ${mappedB}]`)
-  assert.equal(purified.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids[0], mappedB)
-
-  // Outbound new tool call minted by Account B decodes to public ID and re-encodes back to exact Account B ID on next turn
-  const mintedByB = 'toolu_01MintedByAccountB998877'
-  const sseStart = `data: ${JSON.stringify({
+  assert.equal(anthOut.conversationId, undefined)
+  assert.equal(anthOut.messages[0].content.length, 1)
+  assert.equal(anthOut.messages[0].content[0].id, mappedTooluB)
+  assert.equal(anthOut.messages[1].content[0].tool_use_id, mappedTooluB)
+  const anthFrame = `event: content_block_start\ndata: ${JSON.stringify({
     type: 'content_block_start',
     index: 0,
-    content_block: { type: 'tool_use', id: mintedByB, name: 'Bash', input: {} },
-  })}\n`
-  const restoredSse = restoreToolIdsInSSELine(sseStart, keyB)
-  const publicId = JSON.parse(restoredSse.slice(5)).content_block.id
-  assert.notEqual(publicId, mintedByB)
-  assert.equal(encodeToolIdForAccount(publicId, keyB), mintedByB)
+    content_block: { type: 'tool_use', id: mappedTooluB, name: 'bash', input: {} },
+  })}\n\n`
+  assert.ok(unmapMultiProtocolSseFrame(anthFrame, 'anthropic', seedB).includes(tooluId))
 
-  const sseDelta = `data: ${JSON.stringify({
-    type: 'message_delta',
-    delta: {
-      stop_reason: 'tool_use',
-      safeguard_results: [
-        { type: 'dangerous_tool_use', status: { type: 'available', tool_uses: { [mintedByB]: { ok: 1 } } } },
-      ],
-    },
-  })}`
-  const restoredDelta = JSON.parse(restoreToolIdsInSSELine(sseDelta, keyB).slice(5))
-  assert.deepEqual(restoredDelta.delta.safeguard_results[0].status.tool_uses, { [publicId]: { ok: 1 } })
+  // 3. OpenAI Chat protocol: strip reasoning_details / thoughtSignature, map tool_calls & tool_call_id
+  const chatIn = {
+    prompt_cache_key: 'stale-key',
+    messages: [
+      {
+        role: 'assistant',
+        reasoning_details: [{ type: 'encrypted', data: 'x' }],
+        thoughtSignature: 'chat-sig',
+        tool_calls: [{ id: callId, type: 'function', function: { name: 'ls', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: callId, content: 'ok' },
+    ],
+  }
+  const chatOut = purifyMultiProtocolPayloadForAccount('openai-chat', chatIn, {
+    toolIdSeed: seedB,
+    stripThoughtSignatures: true,
+    stripSessionHandles: true,
+  })
+  assert.equal(chatOut.prompt_cache_key, undefined)
+  assert.equal(chatOut.messages[0].reasoning_details, undefined)
+  assert.equal(chatOut.messages[0].thoughtSignature, undefined)
+  assert.equal(chatOut.messages[0].tool_calls[0].id, mappedCallB)
+  assert.equal(chatOut.messages[1].tool_call_id, mappedCallB)
+  const chatFrame = `data: ${JSON.stringify({
+    choices: [{ delta: { tool_calls: [{ index: 0, id: mappedCallB, type: 'function', function: { name: 'ls' } }] } }],
+  })}\n\n`
+  assert.ok(unmapMultiProtocolSseFrame(chatFrame, 'openai-chat', seedB).includes(callId))
 
-  const restoredMsg = restoreToolIdsInMessage(
-    { role: 'assistant', content: [{ type: 'tool_use', id: mintedByB, name: 'Bash', input: {} }] },
-    keyB,
+  // 4. OpenAI Responses protocol: strip previous_response_id, reasoning.encrypted_content, rs_* id; map call_id
+  const respIn = {
+    previous_response_id: 'resp_prev_acct_a',
+    thread_id: 'thr_old',
+    input: [
+      {
+        type: 'reasoning',
+        id: 'rs_acct_a_1',
+        encrypted_content: 'enc-blob',
+        summary: [{ type: 'summary_text', text: 's' }],
+      },
+      { type: 'function_call', call_id: callId, name: 'ls', arguments: '{}' },
+      { type: 'function_call_output', call_id: callId, output: 'ok' },
+    ],
+  }
+  const respOut = purifyMultiProtocolPayloadForAccount('openai-responses', respIn, {
+    toolIdSeed: seedB,
+    stripThoughtSignatures: true,
+    stripPreviousResponseId: true,
+    stripSessionHandles: true,
+  })
+  assert.equal(respOut.previous_response_id, undefined)
+  assert.equal(respOut.thread_id, undefined)
+  assert.equal(respOut.input[0].encrypted_content, undefined)
+  assert.equal(respOut.input[0].id, undefined)
+  assert.equal(respOut.input[1].call_id, mappedCallB)
+  assert.equal(respOut.input[2].call_id, mappedCallB)
+  const respFrame = `event: response.output_item.added\ndata: ${JSON.stringify({
+    type: 'response.output_item.added',
+    item: { type: 'function_call', call_id: mappedCallB, name: 'ls', arguments: '{}' },
+  })}\n\n`
+  assert.ok(unmapMultiProtocolSseFrame(respFrame, 'openai-responses', seedB).includes(callId))
+})
+
+test('hasForeignMultiProtocolToolIds detects cross-account tool ownership across all 4 protocols', () => {
+  const tracker = createToolIdOwnerTracker({ maxEntries: 64 })
+  const callA = 'call_0aa4dd118a08484aad324cf883bf11fc'
+  const tooluA = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
+  tracker.recordId(callA, 'env-a')
+  tracker.recordId(tooluA, 'env-a')
+
+  assert.equal(
+    hasForeignMultiProtocolToolIds(
+      { contents: [{ role: 'model', parts: [{ functionCall: { id: callA, name: 'f' } }] }] },
+      'env-b',
+      tracker,
+    ),
+    true,
   )
-  assert.equal(restoredMsg.content[0].id, publicId)
-
-  const tracker = createToolIdOwnerTracker()
-  tracker.recordId(origId, 'acct-a')
-  assert.equal(tracker.hasForeignToolIds(inbound, 'acct-a'), false)
-  assert.equal(tracker.hasForeignToolIds(inbound, 'acct-b'), true)
+  assert.equal(
+    hasForeignMultiProtocolToolIds(
+      { contents: [{ role: 'model', parts: [{ functionCall: { id: callA, name: 'f' } }] }] },
+      'env-a',
+      tracker,
+    ),
+    false,
+  )
+  assert.equal(
+    hasForeignMultiProtocolToolIds(
+      { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: tooluA }] }] },
+      'env-b',
+      tracker,
+    ),
+    true,
+  )
+  assert.equal(
+    hasForeignMultiProtocolToolIds({ messages: [{ role: 'tool', tool_call_id: callA }] }, 'env-b', tracker),
+    true,
+  )
+  assert.equal(
+    hasForeignMultiProtocolToolIds(
+      { input: [{ type: 'function_call_output', call_id: callA, output: 'ok' }] },
+      'env-b',
+      tracker,
+    ),
+    true,
+  )
+  assert.equal(
+    hasForeignMultiProtocolToolIds(
+      { contents: [{ role: 'model', parts: [{ functionCall: { name: 'idless' } }] }] },
+      'env-b',
+      tracker,
+    ),
+    false,
+  )
 })

@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
   BarChart3,
   CalendarClock,
   Download,
+  Gauge,
   Globe,
   LifeBuoy,
   Link2,
@@ -20,6 +21,7 @@ import {
   Undo2,
   UserRoundPlus,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { canRefreshCredential, credTypeOf } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -31,6 +33,12 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { meQueryOptions } from '@/features/auth/queries'
+import {
+  GEMINI_INVENTORY_KEY,
+  probeGeminiEnvironmentUsage,
+  syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
+} from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { useVmActions } from '@/features/vm/vm-actions-context'
@@ -57,9 +65,23 @@ export function VmActionMenu({
   vm: Vm
   className?: string
 }) {
+  const qc = useQueryClient()
   const actions = useVmActions()
   const me = useQuery(meQueryOptions())
   const [packOpen, setPackOpen] = useState(false)
+  const usageProbe = useMutation({
+    mutationFn: (target: Vm) => probeGeminiEnvironmentUsage(target.id),
+    onSuccess: async (payload, target) => {
+      const updated = unwrapGeminiEnvironment(payload)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+      toast.success(`已通过 agy /usage 更新额度 ${target.name || target.id}`)
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
   const restrictedHint =
@@ -72,6 +94,10 @@ export function VmActionMenu({
   const perms = useVmPerms()
   if (vm.gemini) {
     const env = vm.gemini
+    const canUsage =
+      env.auth_method === 'oauth' &&
+      env.auth_state === 'authorized' &&
+      env.proxy_ready !== false
     const canRefresh =
       (env.auth_state === 'authorized' ||
         env.auth_state === 'reauth_required') &&
@@ -116,6 +142,13 @@ export function VmActionMenu({
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuSeparator />
+          <DropdownMenuItem
+            disabled={!canUsage || usageProbe.isPending}
+            onSelect={() => usageProbe.mutate(vm)}
+          >
+            <Gauge />
+            探测额度 (agy /usage)
+          </DropdownMenuItem>
           <DropdownMenuItem
             disabled={!canRefresh || actions.refreshingId === vm.id}
             onSelect={() => actions.refreshToken(vm)}

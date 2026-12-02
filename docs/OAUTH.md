@@ -34,13 +34,13 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 | 已有 OAuth → Setup Token | `POST /api/panel/vms/:id/oauth/to-setup-token` | 读 worker 活票，仅切换运行模式；保留 access、refresh、真实过期时间和全部实际 scope。不会凭空增加权限，也不会删 scope。官方一年期 token（`official-setup-token`）不能转。 |
 | 官方 `claude setup-token` | 槽内 PTY / 粘贴一年期 oat | 只有 `user:inference`、无 refresh。落盘 `credential_mode=official-setup-token`，与面板转换的完整 Setup Token 区分。 |
 | Claude Code OAuth（默认） | 账号面板 → OAuth → Claude Code 授权 | 打开专用终端，VM 内原生 `claude auth login` 生成链接并处理回调；面板保存并同步结果。登录本身不再设 wall-clock 上限（用户节奏），凭证落盘由 180 秒 commit deadline 兜底（`KIN_LOGIN_COMMIT_DEADLINE_MS`）。 |
-| 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 都用完整 OAuth scope（身份信息需要 `user:profile`），换票都不请求 `expires_in`，拿到的是上游短效票。要求绑定可用出口。 |
+| 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | Setup Token 面板默认入口（Cookie 保留备选）。CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 都申请完整 5 项 OAuth scope（身份与权限开通链需要 `user:profile`），换票都不请求 `expires_in`，经 `platform.claude.com/v1/oauth/token` 拿到短效活票并跑完同一套 6 跳开通序列，Setup Token 落盘为 `mode=setup-token`（`oauth_registration=console`，不跑官方初装）。要求绑定可用出口。 |
 
 正式凭证的 access/refresh 写入 `credentials.json`（不含 email，同步时也排除 email）；导入时文档顶层和 `claudeAiOauth` 都写 `kinGeneration`，文件仍是 `0444`。`vm.json` / DB 只留 `has_access` / `has_refresh` / email / expiry / generation。
 
 远端与 KVM Claude 槽均以**控制面面板的 `credentials.json` 为唯一真值源**。每次导入、控制面刷新、认证方式变更以及槽位启动/重载，均通过 `slotHost(vm).syncCredentials` / `reconcileSlotCredentials` 单向推送只读副本（远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`），并维护 `.credentials.json -> credentials.json` 同目录相对软链接；**绝不回拉槽位文件覆盖面板，也不采纳槽内原生 CLI 写出的独立 `.credentials.json`**。对已运行的槽，启用的 `credential_refresh` 巡检也会检查链接（默认每 300 秒），不等令牌到期，不读取令牌内容、不额外换票、不重启槽。巡检快照的 `link_failures` 单列未修复的槽，与换票结果分开。
 
-CAI 粘贴码换票规则：`code#state` 只将 `#` 后的上游返回值作为 token 请求的 `state`；只有 code 时不发送 `state`。Claude Code 由原生客户端保存 PKCE，面板将完整授权码交给原进程处理。Setup Token 和 Cookie 流程不变。
+粘贴码换票规则：`POST /api/panel/vms/:id/oauth/exchange-code` 支持粘贴 `code#state` 或完整 `https://platform.claude.com/oauth/code/callback?code=...&state=...` 回调链接（误粘 `/oauth/authorize` 授权链接本身会报 400）。CAI 只将上游返回的 `state` 作为 token 请求的 `state`（只有 code 时不发送 `state`）；Setup Token 校验回调 `state` 与会话一致并携带会话 `state` 换票。Claude Code 由原生客户端保存 PKCE，面板将完整授权码交给原进程处理。
 
 ### 换票传输
 
