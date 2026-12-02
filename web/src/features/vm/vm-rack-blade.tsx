@@ -667,7 +667,7 @@ export const VmBlade = memo(function VmBlade({
             onToggleSelect ? 'col-span-1' : 'col-span-2'
           )}
         >
-          <VmAccountIdentity vm={vm} />
+          <VmAccountIdentity vm={vm} now={now} />
         </div>
         {onToggleSelect ? (
           <span

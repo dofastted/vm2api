@@ -223,7 +223,6 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
       subscription_expires_at: raw.subscription_expires_at,
-      subscription_expires_account: raw.subscription_expires_account,
     }
   }
 

@@ -83,11 +83,13 @@ describe('resolveSubscriptionExpiry', () => {
   })
 
   it('marks stale OAuth id_token cycle as 待刷新 when live OpenAI plan_type is still paid', () => {
+    const staleIso = new Date(2026, 10, 26, 12, 0, 0, 0).toISOString()
     const vm: Vm = {
       id: 'gpt-01',
       platform: 'openai',
+      has_token: true,
       plan_type: 'promax',
-      chatgpt_subscription_active_until: '2026-11-26T15:58:54+00:00',
+      chatgpt_subscription_active_until: staleIso,
     }
     const stale = resolveSubscriptionExpiry(vm, NOW)
     expect(stale).not.toBeNull()
@@ -95,10 +97,39 @@ describe('resolveSubscriptionExpiry', () => {
     expect(stale?.tone).toBe('caution')
     expect(stale?.badgeText).toBe('11-26 · 待刷新')
 
-    // Downgraded to free, credential error, or manual expiry remains hard expired.
+    // Additional paid OpenAI plans (go/prolite/business/enterprise/edu variants) remain live.
+    for (const planType of [
+      'go',
+      'prolite',
+      'self_serve_business_prolite',
+      'enterprise_cbp_usage_based',
+      'edu_plus',
+    ]) {
+      const res = resolveSubscriptionExpiry({ ...vm, plan_type: planType }, NOW)
+      expect(res?.staleOauthCycle).toBe(true)
+      expect(res?.tone).toBe('caution')
+      expect(res?.badgeText).toBe('11-26 · 待刷新')
+    }
+
+    // Downgraded to free tiers, missing token, dead cred, or manual expiry remains hard expired.
+    for (const planType of ['free', 'free_workspace', 'guest']) {
+      expect(
+        resolveSubscriptionExpiry({ ...vm, plan_type: planType }, NOW)
+          ?.badgeText
+      ).toBe('11-26 · 已到期')
+    }
     expect(
-      resolveSubscriptionExpiry({ ...vm, plan_type: 'free' }, NOW)?.badgeText
+      resolveSubscriptionExpiry({ ...vm, has_token: false }, NOW)?.badgeText
     ).toBe('11-26 · 已到期')
+    expect(
+      resolveSubscriptionExpiry(
+        {
+          ...vm,
+          availability: { key: 'bad', text: '无效凭证', usable: false },
+        },
+        NOW
+      )?.tone
+    ).toBe('bad')
     expect(
       resolveSubscriptionExpiry({ ...vm, refresh_error: 'oauth_revoked' }, NOW)
         ?.tone

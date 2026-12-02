@@ -5410,7 +5410,7 @@ export function createPanelHandler(ctx) {
               ok: false,
               error: {
                 message:
-                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, machine.memory or timezone_follow_proxy required',
+                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
               },
             })
           }
@@ -6448,6 +6448,8 @@ export function createPanelHandler(ctx) {
               record.codex = {}
               record.claude = {}
               delete record.machine_profile
+              delete record.subscription_expires_at
+              delete record.subscription_expires_account
               record.slot_epoch = (Number(record.slot_epoch) || 0) + 1
               record.worker_credential = null
               record.refresh_status = null

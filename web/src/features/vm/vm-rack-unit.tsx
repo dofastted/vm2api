@@ -134,7 +134,7 @@ export const VmUnit = memo(function VmUnit({
       <div
         className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
       >
-        <VmAccountIdentity vm={vm} />
+        <VmAccountIdentity vm={vm} now={now} />
       </div>
       {onToggleSelect ? (
         <span

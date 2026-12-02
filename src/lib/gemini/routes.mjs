@@ -2148,7 +2148,10 @@ export function createGeminiPanelHandler({
       inflight: Object.hasOwn(opts, 'inflight') ? opts.inflight : liveInflightOf(value?.id),
       completionEvidence: geminiScheduler?.completionEvidence,
       nowMs: now(),
-      slotPref: slotPrefs.resolved(value?.id),
+      slotPref: {
+        ...slotPrefs.resolved(value?.id),
+        subscription_expires_account: slotPrefs.get(value?.id).subscription_expires_account,
+      },
       globalConfig: slotPrefs.getConfig(),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
@@ -2968,6 +2971,7 @@ export function createGeminiPanelHandler({
           schedule_level: prevPref?.schedule_level ?? null,
           display_name: prevPref?.display_name ?? null,
           telemetry_enabled: importTelemetryOverride,
+          subscription_expires_at: null,
         }
         if (created.id !== id) {
           let releaseAttempted = false

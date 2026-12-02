@@ -775,13 +775,14 @@ function GeminiBasicPrefs({
 function EnvironmentData({
   environment,
   proxy,
+  now,
 }: {
   environment: GeminiEnvironment
   proxy?: GeminiProxy | null
+  now?: number
 }) {
   const account = environment.account
   const perms = useVmPerms()
-  const now = useNow(60_000)
   const [subDialogOpen, setSubDialogOpen] = useState(false)
   const envVm = geminiSlot(environment)
   const subExpiry = resolveSubscriptionExpiry(envVm, now)
@@ -1381,6 +1382,7 @@ export function GeminiEnvironments({
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
   const busy = useGeminiBusy()
+  const now = useNow(60_000)
   const [name, setName] = useState('')
   const [proxyId, setProxyId] = useState('')
   const [telemetryEnabled, setTelemetryEnabled] =
@@ -1726,7 +1728,7 @@ export function GeminiEnvironments({
         busy={busy}
         globalTelemetryEnabled={globalTelemetryEnabled}
       />
-      <EnvironmentData environment={environment} proxy={boundProxy} />
+      <EnvironmentData environment={environment} proxy={boundProxy} now={now} />
       <div className='flex flex-wrap gap-2'>
         {environment.auth_method !== 'api_key' ? (
           <Button

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -47,11 +47,18 @@ export function SubscriptionExpiryDialog({
 }) {
   const qc = useQueryClient()
   const [dateValue, setDateValue] = useState('')
+  const initializedVmIdRef = useRef<string | null>(null)
+  const vmId = vm?.id ?? null
 
   useEffect(() => {
-    if (!open || !vm) return
+    if (!open || !vm || !vmId) {
+      initializedVmIdRef.current = null
+      return
+    }
+    if (initializedVmIdRef.current === vmId) return
+    initializedVmIdRef.current = vmId
     setDateValue(subscriptionDateInputValue(vm))
-  }, [open, vm])
+  }, [open, vm, vmId])
 
   const { mutate: saveExpiry, isPending } = useMutation({
     mutationFn: async (nextValue: string | null) => {
@@ -127,6 +134,8 @@ export function SubscriptionExpiryDialog({
             <Input
               id='vm-subscription-expiry-date'
               type='date'
+              min='2000-01-01'
+              max='2100-12-31'
               value={dateValue}
               onChange={(e) => setDateValue(e.target.value)}
               disabled={isPending}

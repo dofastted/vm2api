@@ -571,6 +571,8 @@ export function createGeminiMockPanelHandler({
         return fail(400, 'gemini_invalid_environment', '不支持的认证方式')
       }
       const next = { ...existing, auth_method: method }
+      delete next.subscription_expires_at
+      delete next.subscription_expires_account
       if (method === 'api_key') {
         const apiKey = typeof body.api_key === 'string' ? body.api_key.trim() : ''
         if (!API_KEY_RE.test(apiKey)) {

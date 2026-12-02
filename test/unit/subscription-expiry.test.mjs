@@ -120,6 +120,40 @@ test('PATCH /api/panel/vms/:id sets, clears, and account-guards manual subscript
     assert.equal(response.body.data.vm.subscription_expires_source, null)
   }
 
+  // 1b. Setting manual expiry on a vacant slot (no account_uuid/email), then clearing credentials
+  // removes subscription_expires_at/account so importing another account cannot inherit the old date.
+  seedVm(root, 'cc-vacant', {
+    platform: 'anthropic',
+    family: 'claude',
+  })
+  {
+    const { handlePanel, response } = panelHandler(root, { subscription_expires_at: '2026-12-30' })
+    await handlePanel({ method: 'PATCH' }, {}, new URL('http://localhost/api/panel/vms/cc-vacant'))
+    assert.equal(response.status, 200)
+    assert.equal(response.body.data.vm.subscription_expires_at, '2026-12-30')
+  }
+  {
+    const prevMock = process.env.KIN_CRS_MOCK
+    process.env.KIN_CRS_MOCK = '1'
+    t.after(() => {
+      if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+      else process.env.KIN_CRS_MOCK = prevMock
+    })
+    const { handlePanel, response } = panelHandler(root, {})
+    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/cc-vacant/credential/clear'))
+    assert.equal(response.status, 200)
+  }
+  {
+    const rawVacant = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'cc-vacant.json'), 'utf8'))
+    assert.equal(rawVacant.subscription_expires_at, undefined)
+    assert.equal(rawVacant.subscription_expires_account, undefined)
+    rawVacant.claude = { account_uuid: 'new-acc', email: 'new@example.com', has_access: true }
+    fs.writeFileSync(path.join(root, 'vms', 'cc-vacant.json'), JSON.stringify(rawVacant))
+    const reimported = summarizeVm(rawVacant, root)
+    assert.equal(reimported.subscription_expires_at, null)
+    assert.equal(reimported.subscription_expires_source, null)
+  }
+
   // 2. Codex slot: OAuth fallback -> manual override -> clear back to OAuth -> account replacement drops manual
   const oauthUntil = '2026-12-08T16:09:47.000Z'
   seedVm(root, 'cx-01', {
@@ -271,6 +305,13 @@ test('Gemini slotPrefs and PATCH /environments/:id persist and account-guard sub
   assert.equal(okSet.statusCode, 200)
   assert.equal(okSet.body.data.subscription_expires_at, '2026-12-25')
   assert.equal(okSet.body.data.subscription_expires_source, 'manual')
+
+  // /schedulable returns resolved prefs without leaking internal subscription_expires_account guard field.
+  const schedRes = await call('POST', '/api/panel/gemini/environments/gem-01/schedulable', {
+    schedulable: false,
+  })
+  assert.equal(schedRes.statusCode, 200)
+  assert.equal(Object.hasOwn(schedRes.body.data, 'subscription_expires_account'), false)
 
   // Account replacement on Gemini environment hides stale manual date from the previous email.
   envState.account.email = 'g2@example.com'

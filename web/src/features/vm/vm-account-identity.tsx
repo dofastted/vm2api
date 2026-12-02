@@ -13,7 +13,6 @@ import {
   slotRawEmail,
 } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
-import { useNow } from '@/hooks/use-now'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
@@ -35,8 +34,7 @@ export function PlatformMark({ vm }: { vm: Vm }) {
   )
 }
 
-export function VmAccountIdentity({ vm }: { vm: Vm }) {
-  const now = useNow(60_000)
+export function VmAccountIdentity({ vm, now }: { vm: Vm; now?: number }) {
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
   const crag =

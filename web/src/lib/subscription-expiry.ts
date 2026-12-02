@@ -1,6 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { isCodexVm } from '@/lib/vm-kind'
+import { openaiPlanLabel, vmCredDead } from '@/lib/vm-status'
 
 export type SubscriptionExpirySource = 'manual' | 'oauth'
 export type SubscriptionExpiryTone = 'muted' | 'caution' | 'warn' | 'bad'
@@ -23,14 +24,7 @@ const DAY_MS = 86_400_000
 const WARN_DAYS = 7
 const NEAR_DAYS = 3
 const CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
-const LIVE_PAID_OPENAI_PLANS = new Set([
-  'plus',
-  'pro',
-  'promax',
-  'team',
-  'enterprise',
-  'edu',
-])
+const FREE_OPENAI_PLANS = new Set(['free', 'free_workspace', 'guest'])
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0')
@@ -113,11 +107,19 @@ function rawSubscriptionExpiryOf(
 }
 
 function hasLivePaidOpenaiPlan(vm: Vm): boolean {
-  if (!isCodexVm(vm) || vm.gemini || vm.refresh_error) return false
+  if (
+    !isCodexVm(vm) ||
+    vm.gemini ||
+    vm.has_token === false ||
+    Boolean(vm.refresh_error) ||
+    vmCredDead(vm)
+  ) {
+    return false
+  }
   const plan = String(vm.plan_type || '')
     .trim()
     .toLowerCase()
-  return LIVE_PAID_OPENAI_PLANS.has(plan)
+  return Boolean(plan) && !FREE_OPENAI_PLANS.has(plan)
 }
 
 /**
@@ -142,7 +144,7 @@ export function resolveSubscriptionExpiry(
 
   if (ms <= now) {
     if (entry.source === 'oauth' && hasLivePaidOpenaiPlan(vm)) {
-      const livePlan = String(vm.plan_type || '').trim()
+      const livePlan = openaiPlanLabel(vm.plan_type)
       return {
         ms,
         raw: entry.raw,
