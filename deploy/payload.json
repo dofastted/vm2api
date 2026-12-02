@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-ndjson-u2028-oauth-setup-link-v1",
+  "release": "payload-2026.12.02-cli-node-prompt-spec-ndjson-v1",
   "crag_release": "payload-2026.12.02-crag-5.0.3",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -68,8 +68,8 @@
     {
       "path": "bin/kin-kernel",
       "asset": "kin-kernel",
-      "size": 13240920,
-      "sha256": "4691320fd37a3e73182b3174ad9d31a8b9b2bd127f500389d7edb48abd1fa63d"
+      "size": 13283576,
+      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
     },
     {
       "path": "bin/kin-codex-kernel",
@@ -110,14 +110,14 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27946184,
-      "sha256": "61624636151bc15922f8012415344ed113afccbcfcc7e0ffe7e8315f076ce8c9"
+      "size": 27948156,
+      "sha256": "0e39aa1d4b3172f9251bb44948934fc5b6fb6fc8d9ffc5ecc0dbc0e07e81730c"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
       "asset": "kin-kernel",
-      "size": 13240920,
-      "sha256": "4691320fd37a3e73182b3174ad9d31a8b9b2bd127f500389d7edb48abd1fa63d"
+      "size": 13283576,
+      "sha256": "7acccf26bbacaa9505560299079b8e2952739e3bd1c2272ebe822a0e429bc06a"
     },
     {
       "path": "share/wrap-cli/glibc239/ld-linux-x86-64.so.2",

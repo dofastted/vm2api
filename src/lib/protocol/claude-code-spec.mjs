@@ -15,6 +15,11 @@ import embeddedDefaultSpec from '../../config/claude-code-spec.json' with { type
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
+function isBundledVirtualPath(filePath) {
+  const normalized = String(filePath || '').replaceAll('\\', '/')
+  return normalized.startsWith('/$bunfs/') || normalized.includes('/$bunfs/')
+}
+
 export const DEFAULT_CLAUDE_CODE_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'claude-code-spec.json')
 export const EMBEDDED_CLAUDE_CODE_SPEC_PATH = 'embedded:claude-code-spec.json'
 
@@ -36,20 +41,30 @@ function validateLoadedSpec(spec, sourceLabel) {
   return spec
 }
 
-export function loadClaudeCodeSpecFromFile(filePath = null, { defaultSpecPath = DEFAULT_CLAUDE_CODE_SPEC_PATH } = {}) {
+function loadEmbeddedDefaultSpec() {
+  const spec = validateLoadedSpec(embeddedDefaultSpec, EMBEDDED_CLAUDE_CODE_SPEC_PATH)
+  const sha256 = crypto
+    .createHash('sha256')
+    .update(`${JSON.stringify(spec, null, 2)}\n`, 'utf8')
+    .digest('hex')
+  return { spec, sha256, filePath: EMBEDDED_CLAUDE_CODE_SPEC_PATH }
+}
+
+export function loadClaudeCodeSpecFromFile(
+  filePath = null,
+  { defaultSpecPath = DEFAULT_CLAUDE_CODE_SPEC_PATH, modulePath = __filename } = {},
+) {
   const explicitPath = filePath || process.env.KIN_CLAUDE_CODE_SPEC_PATH
+  if (!explicitPath && isBundledVirtualPath(modulePath)) {
+    return loadEmbeddedDefaultSpec()
+  }
   const resolved = path.resolve(explicitPath || defaultSpecPath)
   let raw
   try {
     raw = fs.readFileSync(resolved, 'utf8')
   } catch (err) {
     if (!explicitPath && err?.code === 'ENOENT') {
-      const spec = validateLoadedSpec(embeddedDefaultSpec, EMBEDDED_CLAUDE_CODE_SPEC_PATH)
-      const sha256 = crypto
-        .createHash('sha256')
-        .update(`${JSON.stringify(spec, null, 2)}\n`, 'utf8')
-        .digest('hex')
-      return { spec, sha256, filePath: EMBEDDED_CLAUDE_CODE_SPEC_PATH }
+      return loadEmbeddedDefaultSpec()
     }
     throw err
   }

@@ -264,9 +264,21 @@ test('2.1.321 SSOT spec validates, pairs conditional features atomically with be
     process.env.KIN_CLAUDE_CODE_SPEC_PATH = missingExplicit
     assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault }), { code: 'ENOENT' })
 
-    // Non-ENOENT errors on the default path (e.g. EISDIR) MUST NOT silently fall back.
+    // Non-ENOENT errors on the default path (e.g. EISDIR) MUST NOT silently fall back on real disk.
     delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
     assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: tmpDir }), { code: 'EISDIR' })
+
+    // Bun single-file virtual paths (/$bunfs/root/cli.js) MUST use the embedded spec directly
+    // without touching host/container /config (immune to shadowing or EACCES/EISDIR on /config).
+    const bunfsLoaded = loadClaudeCodeSpecFromFile(null, {
+      defaultSpecPath: altSpecPath,
+      modulePath: '/$bunfs/root/cli.js',
+    })
+    assert.equal(bunfsLoaded.filePath, 'embedded:claude-code-spec.json')
+    assert.equal(bunfsLoaded.spec.claude_version, CLAUDE_CODE_SPEC_VERSION)
+    // Explicit override still works under /$bunfs/
+    const bunfsExplicit = loadClaudeCodeSpecFromFile(altSpecPath, { modulePath: '/$bunfs/root/cli.js' })
+    assert.equal(bunfsExplicit.spec.claude_version, '2.1.999')
   } finally {
     if (prevSpecEnv === undefined) delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
     else process.env.KIN_CLAUDE_CODE_SPEC_PATH = prevSpecEnv
