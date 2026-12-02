@@ -353,3 +353,88 @@ test('panel POST starts a job, GET observes it, and another lifecycle mutation i
   }
   assert.equal(slotMigrationJob(f.root, f.args.id).status, 'done')
 })
+
+function localKvmFixture(t, overrides = {}) {
+  const boots = []
+  const f = fixture(t, {
+    powerOn: async ({ runtimeOptions }) => {
+      const current = getVm(f.root, 'vm-move')
+      boots.push({ runtime: structuredClone(current.runtime), memory: current.machine.memory, runtimeOptions })
+      patchVmRecord(f.root, 'vm-move', { status: 'running' })
+      return { ok: true }
+    },
+    ...overrides,
+  })
+  // Panel-created KVM slots only carry the hypervisor kind in runtime.type.
+  const record = { ...vm(), node_id: null, runtime: { type: 'kvm', pid: 12, container: 'kin-vm-move' } }
+  delete record.runtime_type
+  fs.writeFileSync(path.join(f.root, 'vms', 'vm-move.json'), JSON.stringify(record))
+  f.plan.sameNode = true
+  f.plan.sourceInfo = { Image: `sha256:${'a'.repeat(64)}` }
+  f.args.body = { target_node_id: 'local', memory: '4g' }
+  f.args.bindSubscription = true
+  return { ...f, boots }
+}
+
+test('local KVM resize keeps runtime.type so the replacement boots as KVM, and may re-take its CRAG seat', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, { verifyLocal: async () => {} })
+  await startSlotMigration(args).done
+  assert.equal(slotMigrationJob(root, args.id).status, 'done')
+  assert.equal(boots.length, 1)
+  assert.deepEqual(boots[0].runtime, { type: 'kvm' })
+  assert.equal(boots[0].memory, '4g')
+  assert.equal(boots[0].runtimeOptions.bindSubscription, true)
+  assert.equal(boots[0].runtimeOptions.pinnedImageId, `sha256:${'a'.repeat(64)}`)
+  assert.equal(getVm(root, args.id).runtime.type, 'kvm')
+  assert.equal(getVm(root, args.id).machine.memory, '4g')
+})
+
+test('local KVM resize rollback restores the original runtime and rebinds on restart', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, {
+    verifyLocal: async () => {
+      throw new Error('image mismatch')
+    },
+  })
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.phase, 'rolled_back')
+  assert.equal(boots.length, 2)
+  assert.equal(boots[1].memory, '2g')
+  assert.equal(boots[1].runtime.type, 'kvm')
+  assert.ok(boots.every((boot) => boot.runtimeOptions.bindSubscription === true))
+  assert.equal(getVm(root, args.id).runtime.type, 'kvm')
+})
+
+test('migration without an administrator seat grant never asks the boot to rebind', async (t) => {
+  const { root, args, boots } = localKvmFixture(t, { verifyLocal: async () => {} })
+  delete args.bindSubscription
+  await startSlotMigration(args).done
+  assert.equal(slotMigrationJob(root, args.id).status, 'done')
+  assert.equal(boots[0].runtimeOptions.bindSubscription, false)
+})
+
+test('a failed rollback boot reports the underlying admission cause instead of a generic message', async (t) => {
+  let calls = 0
+  const { root, args } = localKvmFixture(t, {
+    verifyLocal: async () => {
+      throw new Error('image mismatch')
+    },
+    powerOn: async () => {
+      calls++
+      if (calls === 1) {
+        patchVmRecord(root, 'vm-move', { status: 'running' })
+        return { ok: true }
+      }
+      return {
+        ok: false,
+        code: 'license_crag_host_usage_unverified',
+        boot: { cause: { code: 'slot_limit_reached', message: 'slot_limit_reached' } },
+      }
+    },
+  })
+  await startSlotMigration(args).done
+  const job = slotMigrationJob(root, args.id)
+  assert.equal(job.status, 'needs_attention')
+  assert.equal(job.phase, 'rollback_failed')
+  assert.match(job.error, /license_crag_host_usage_unverified <- slot_limit_reached/)
+})

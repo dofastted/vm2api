@@ -3819,3 +3819,53 @@ test('status/refresh entitlement updates push to running local KVM and remote cl
     [[remoteVm.id, true]],
   )
 })
+
+test('runtime admission logs and returns the real cause behind a usage-unverified denial', async (t) => {
+  let roster = []
+  let revision = 0
+  const { root, connect } = standaloneHost(t, async (url, { body }) => {
+    const action = url.split('/').at(-1)
+    const { host_id, machine_code } = JSON.parse(body)
+    let result = {}
+    if (action === 'bind') {
+      const { code } = issueSlotPermit(root, machine_code, host_id, { seat: 1 })
+      roster = [{ seat: 1, permit_sha256: crypto.createHash('sha256').update(code).digest('hex') }]
+      result = { seat: 1, slot_permit: code }
+    }
+    const { claims } = issueHostEntitlement(root, host_id, { revision: ++revision, slot_limit: 2 })
+    return Response.json({
+      ok: true,
+      data: {
+        entitlement: signSubscriptionBytes(root, 'CRAGH2', JSON.stringify({ ...claims, version: 2, roster })),
+        revision,
+        expires_at: claims.expires_at,
+        slot_limit: 2,
+        used_slots: roster.length,
+        available_slots: 2 - roster.length,
+        ...result,
+      },
+    })
+  })
+  seedEncryptedPackage(root)
+  const vm = { id: 'vm-77', dataplane: 'crag', crag_kernel_version: 'v2', status: 'stopped' }
+  fs.mkdirSync(path.join(root, 'vms', vm.id), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', vm.id, 'machine-id'), crypto.randomBytes(16).toString('hex'))
+  const service = connect({
+    listTargets: () => [vm],
+    assertReady: () => true,
+    runtimeInventory: {
+      snapshot: async () => {
+        throw Object.assign(new Error('docker socket unreachable'), { code: 'inventory_unreachable' })
+      },
+    },
+  })
+  await service.redeem(voucher())
+  const warnings = []
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.join(' ')))
+  const denied = await service.withRuntimeAdmission(vm, { bindSubscription: true }, () =>
+    assert.fail('an unverified start must not run'),
+  )
+  assert.equal(denied.code, 'license_crag_host_usage_unverified')
+  assert.deepEqual(denied.cause, { code: 'inventory_unreachable', message: 'docker socket unreachable' })
+  assert.ok(warnings.some((line) => line.includes('vm-77') && line.includes('inventory_unreachable')))
+})
