@@ -100,6 +100,7 @@ import {
 import {
   classify503Subcategory,
   extractErrorLogFields,
+  isClientCancelledResult,
   resolveLoggedErrorCode,
   rewriteClient503To429,
 } from '../core/errors.mjs'
@@ -1625,14 +1626,18 @@ export async function handleCodexProtocol({
       const failureReport = buildCodexFailureReport(result)
       if (res.headersSent || hopEmitted) {
         if (!gone.signal.aborted) recordFinal400?.(result)
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
+        if (gone.signal.aborted || isClientCancelledResult(result)) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+        } else {
+          await releaseActiveLeaseNow({
+            outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+            http_status: failureReport.http_status || undefined,
+            error_class: failureReport.error_class,
+            error_signature: failureReport.error_signature,
+            error_message: failureReport.error_message,
+            retry_after_sec: failureReport.retry_after_sec,
+          })
+        }
         stats.errors++
         logBag.error_code = result?.body?.error?.code || 'codex_upstream'
         logBag.upstream_status = result?.status || 0

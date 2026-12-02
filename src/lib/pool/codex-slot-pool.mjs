@@ -222,7 +222,8 @@ export function classifyCodexFailure(
       action: 'stop',
       reason: 'downstream_committed',
       cooldownUntil: null,
-      errorClass: 'upstream',
+      // No more failover after downstream commit. Keep the lease report valid for Rust ErrorClass.
+      errorClass: 'unknown',
     })
   }
 
