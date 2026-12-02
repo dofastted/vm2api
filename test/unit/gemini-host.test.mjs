@@ -23,6 +23,7 @@ import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib
 import { AGY_SHA256, installGeminiPayload, readSignedGeminiManifest } from '../../src/lib/gemini/payload.mjs'
 import {
   createGeminiPanelHandler,
+  createGeminiPanelUsageProbeMonitor,
   callGeminiHost,
   createGeminiPublicHandler,
   geminiKeyAllowsPath,
@@ -2935,4 +2936,39 @@ test('routing-runtime hot-reconfigures geminiUsageProbeMonitor on persistRouting
   assert.equal(monitor.getStatus().polling, false)
   assert.equal(timers.at(-1).cleared, true)
   monitor.stop()
+})
+
+test('#2567: the panel /usage probe monitor resolves the env owner through getOwner and reaches the host', async () => {
+  const calls = []
+  const ownerLookups = []
+  const env = { id: 'gem-probe-1', proxy_id: 'px-probe', auth_method: 'oauth', auth_state: 'authorized' }
+  const monitor = createGeminiPanelUsageProbeMonitor({
+    callHost: async (op, payload) => {
+      calls.push({ op, payload })
+      if (op === 'usage-probe') return { ok: true, id: payload.id, source: 'agy-usage', environment: env }
+      if (op === 'get') return env
+      if (op === 'list') return { environments: [env] }
+      return {}
+    },
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-probe', enabled: true, status: 'ok', owner_user_id: 'u-1' }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5h://u:p@192.0.2.21:1080' }),
+    }),
+    // Same shape as server.mjs `geminiOwnersProxy`: only getOwner/setOwner/remove/ownerMap/listEnvIdsByOwner.
+    geminiOwnersRepo: {
+      getOwner: (id) => {
+        ownerLookups.push(id)
+        return 'u-1'
+      },
+    },
+    getRoutingConfig: () => ({ gemini: {} }),
+    logger: { warn() {}, info() {} },
+  })
+  const result = await monitor.probeAccount(env.id)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(ownerLookups, [env.id])
+  const probe = calls.find((c) => c.op === 'usage-probe')
+  assert.ok(probe, 'the host must receive the usage-probe call')
+  assert.equal(probe.payload.id, env.id)
+  assert.equal(probe.payload.proxy_url, 'socks5h://u:p@192.0.2.21:1080')
 })
