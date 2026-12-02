@@ -19,6 +19,7 @@ import {
   callGeminiHostOp,
   createGeminiHostClient,
   hostConnectRetryDelaysMs,
+  withHostConnectRetry,
 } from '../../src/lib/gemini/host-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
@@ -3048,12 +3049,17 @@ test('Gemini host connect retry schedule defaults to the restart window and is o
   const previous = process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS
   process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS = 'none'
   try {
-    const started = Date.now()
+    let attempts = 0
+    const missingSocket = () => {
+      attempts += 1
+      throw Object.assign(new Error('connect ENOENT'), { code: 'ENOENT' })
+    }
+    await assert.rejects(withHostConnectRetry(missingSocket), { code: 'ENOENT' })
+    assert.equal(attempts, 1)
     await assert.rejects(
       callGeminiHostOp('usage-probe', { id: 'gem-1' }, { socketPath: path.join(directory, 'missing.sock') }),
       { code: 'gemini_host_unavailable' },
     )
-    assert.ok(Date.now() - started < DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS[0], 'no retry delay was taken')
   } finally {
     if (previous === undefined) delete process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS
     else process.env.KIN_GEMINI_HOST_CONNECT_RETRY_MS = previous
