@@ -144,13 +144,29 @@ test('the structure report has sizes and kinds but never any content', () => {
   assert.equal(JSON.stringify(d).includes(SECRET), false, 'no message text, tool input or path may leak')
 })
 
-test('control characters and lone surrogates are reported as flags only', () => {
+test('control characters, lone surrogates, and Unicode line separators are reported as flags only', () => {
   const nul = describeRequest(body(user('a\u0000b')))
   assert.equal(nul.flags.control_chars, true)
   const lone = describeRequest(body(user(`a${String.fromCharCode(0xd800)}b`)))
   assert.equal(lone.flags.lone_surrogates, true)
+  const ls = describeRequest(body(user('a\u2028b')))
+  assert.equal(ls.flags.line_separators, true)
+  assert.equal(ls.flags.control_chars, undefined)
+  assert.equal(ls.flags.lone_surrogates, undefined)
+  const ps = describeRequest(body(user('ok'), toolResult([{ type: 'text', text: 'x\u2029y' }])))
+  assert.equal(ps.flags.line_separators, true)
   const clean = describeRequest(body(user('plain\ttext\nok')))
+  assert.equal(Boolean(clean.flags.line_separators), false)
   assert.deepEqual(clean.flags, {})
+})
+
+test('issue #2380: silent-timeout log records line_separators flag without leaking content', () => {
+  const { g, logger } = guard()
+  g.recordSilentTimeout('sess:u2028', body(user(`${SECRET}\u2028tail`)), { vm_id: 'vm-09' })
+  assert.equal(logger.lines.length, 1)
+  assert.equal(logger.lines[0].includes(SECRET), false)
+  const parsed = JSON.parse(logger.lines[0].replace('[poison-request] ', ''))
+  assert.equal(parsed.request.flags.line_separators, true)
 })
 
 test('each failure logs one structured line without content', () => {

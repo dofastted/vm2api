@@ -776,12 +776,6 @@ if (routingConfig?.logging) {
     mutedErrorClasses: routingConfig.logging.muted_error_classes,
   })
 }
-runAtActivation('request-log-cleanup', () => {
-  try {
-    requestLog.cleanup()
-  } catch {}
-  requestLog.startCleanupScheduler()
-})
 
 // Set once the cluster manager exists; node local rows probe through it.
 let localEgressCluster = null
@@ -837,7 +831,7 @@ try {
   console.warn('[bootstrap] local egress seed failed', e?.message || e)
 }
 
-initPoolRuntime()
+initPoolRuntime({ startMaintenance: false })
 try {
   applyRoutingTierConcurrency(routingConfig.tiers, { preserveExisting: true })
 } catch (e) {
@@ -3035,6 +3029,13 @@ server.listen(cfg.port, cfg.host, () => {
       startDashboardAggregator(getPgPool())
       onLeaderStop(() => stopDashboardAggregator())
     }
+    try {
+      Promise.resolve(requestLog.cleanup()).catch(() => {})
+    } catch {}
+    requestLog.startCleanupScheduler()
+    onLeaderStop(() => requestLog.stopCleanupScheduler())
+    poolScheduler?.startMaintenance?.()
+    onLeaderStop(() => poolScheduler?.stopMaintenance?.())
     {
       stopRiskGcTimer()
       riskGcTimer = setInterval(() => {
