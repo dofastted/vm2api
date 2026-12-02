@@ -1893,7 +1893,11 @@ test('CRAGGemini suspended MCP tool continuation remints conversation_id and cle
   assert.equal(calls[2].convId, 'conv_mcp_orig_7', '429 restart_resume retry stays on env-a with same conv id')
   assert.equal(calls[3].id, 'env-b')
   const envBConvId = calls[3].convId
-  assert.match(envBConvId, /^cs_[a-f0-9]{24}$/, 'failover account gets a fresh cs_<24hex>, never a suffix of the suspended conv id')
+  assert.match(
+    envBConvId,
+    /^cs_[a-f0-9]{24}$/,
+    'failover account gets a fresh cs_<24hex>, never a suffix of the suspended conv id',
+  )
   assert.notEqual(envBConvId, 'conv_mcp_orig_7', 'failover account must never inherit suspended account conv id')
   assert.notEqual(envBConvId, calls[0].convId)
   assert.equal(calls[3].body.contents.length, 3, 'failover account must receive full tool history')
