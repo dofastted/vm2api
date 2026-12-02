@@ -734,7 +734,7 @@ test('Req 4: Periodic account status checker updates unschedulable errors, reple
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'refresh') {
-        refreshedIds.push(payload.id)
+        if (payload.periodic === true) refreshedIds.push(payload.id)
         if (payload.id === 'env-reauth') {
           return {
             ...envs[0],
