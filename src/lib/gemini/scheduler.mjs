@@ -3539,6 +3539,7 @@ export function createGeminiScheduler({
   // Account-scoped outbound `conversation_id` memory for CRAGGemini tool continuations,
   // Responses `previous_response_id` stickiness, and same-account turn continuity.
   const toolContinuationBindings = new Map()
+  const toolContinuationByConvId = new Map()
   const outboundConversationMemory = new Map()
   const responseIdBindings = new Map()
   const geminiToolIdOwners = createToolIdOwnerTracker({ maxEntries: 8192 })
@@ -3657,10 +3658,28 @@ export function createGeminiScheduler({
     return null
   }
 
-  function clearToolContinuation(callIds) {
-    if (!Array.isArray(callIds)) return
-    for (const cid of callIds) {
-      if (typeof cid === 'string' && cid) toolContinuationBindings.delete(cid)
+  function resolveToolContinuationByConvId(conversationId, ts) {
+    if (typeof conversationId !== 'string' || !CONV_ID.test(conversationId)) return null
+    const entry = toolContinuationByConvId.get(conversationId)
+    if (!entry) return null
+    if (entry.expiresAt <= ts) {
+      toolContinuationByConvId.delete(conversationId)
+      return null
+    }
+    entry.expiresAt = ts + TOOL_CONTINUATION_TTL_MS
+    toolContinuationByConvId.delete(conversationId)
+    toolContinuationByConvId.set(conversationId, entry)
+    return entry
+  }
+
+  function clearToolContinuation(callIds, conversationId = null) {
+    if (Array.isArray(callIds)) {
+      for (const cid of callIds) {
+        if (typeof cid === 'string' && cid) toolContinuationBindings.delete(cid)
+      }
+    }
+    if (typeof conversationId === 'string' && CONV_ID.test(conversationId)) {
+      toolContinuationByConvId.delete(conversationId)
     }
   }
 
@@ -3672,6 +3691,7 @@ export function createGeminiScheduler({
     stickyKey = null,
     parentRequestId = null,
     sessionId = null,
+    previousConversationId = null,
   ) {
     if (Array.isArray(consumedCallIds)) {
       for (const cid of consumedCallIds) {
@@ -3686,6 +3706,12 @@ export function createGeminiScheduler({
       !Array.isArray(collected?.toolCalls) ||
       !collected.toolCalls.length
     ) {
+      if (typeof meta?.conversationId === 'string' && CONV_ID.test(meta.conversationId)) {
+        toolContinuationByConvId.delete(meta.conversationId)
+      }
+      if (typeof previousConversationId === 'string' && CONV_ID.test(previousConversationId)) {
+        toolContinuationByConvId.delete(previousConversationId)
+      }
       return
     }
     const keysToInsert = []
@@ -3695,6 +3721,25 @@ export function createGeminiScheduler({
         keysToInsert.push(tc.signedId)
       }
     }
+    const entry = {
+      accountId,
+      conversationId: meta.conversationId,
+      stickyKey,
+      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null,
+      parentRequestId: parentRequestId || null,
+      expiresAt: ts + TOOL_CONTINUATION_TTL_MS,
+    }
+    toolContinuationByConvId.delete(meta.conversationId)
+    if (toolContinuationByConvId.size >= TOOL_CONTINUATION_MAX) {
+      for (const [k, v] of toolContinuationByConvId.entries()) {
+        if (v.expiresAt <= ts) toolContinuationByConvId.delete(k)
+      }
+      while (toolContinuationByConvId.size >= TOOL_CONTINUATION_MAX) {
+        const oldestKey = toolContinuationByConvId.keys().next().value
+        toolContinuationByConvId.delete(oldestKey)
+      }
+    }
+    toolContinuationByConvId.set(meta.conversationId, entry)
     if (!keysToInsert.length) return
     for (const cid of keysToInsert) toolContinuationBindings.delete(cid)
     if (toolContinuationBindings.size + keysToInsert.length > TOOL_CONTINUATION_MAX) {
@@ -3708,14 +3753,6 @@ export function createGeminiScheduler({
         const oldestKey = toolContinuationBindings.keys().next().value
         toolContinuationBindings.delete(oldestKey)
       }
-    }
-    const entry = {
-      accountId,
-      conversationId: meta.conversationId,
-      stickyKey,
-      sessionId: typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null,
-      parentRequestId: parentRequestId || null,
-      expiresAt: ts + TOOL_CONTINUATION_TTL_MS,
     }
     for (const cid of keysToInsert) {
       toolContinuationBindings.set(cid, entry)
@@ -4532,9 +4569,19 @@ export function createGeminiScheduler({
         await ensureEnvironmentsSynced(rt, dispatchAccounts)
 
         const policy = currentPolicy()
-        const continuationBinding = resolveToolContinuation(continuationCallIds, ts)
-        const effectiveStickyKey = stickyKey || continuationBinding?.stickyKey || null
+        const directContinuationBinding = resolveToolContinuation(continuationCallIds, ts)
+        const effectiveStickyKey = stickyKey || directContinuationBinding?.stickyKey || null
         const prevConvMem = getConversationMemory(effectiveStickyKey, ts)
+        const convContinuationBinding =
+          !directContinuationBinding && continuationCallIds.length > 0 && prevConvMem?.outboundConversationId
+            ? resolveToolContinuationByConvId(prevConvMem.outboundConversationId, ts)
+            : null
+        const continuationBinding =
+          directContinuationBinding ||
+          (convContinuationBinding &&
+          (!prevConvMem?.accountId || convContinuationBinding.accountId === prevConvMem.accountId)
+            ? convContinuationBinding
+            : null)
         const attemptUsedConversationIds = new Set(prevConvMem?.usedConversationIds || [])
         if (prevConvMem?.outboundConversationId) attemptUsedConversationIds.add(prevConvMem.outboundConversationId)
         if (continuationBinding?.conversationId) attemptUsedConversationIds.add(continuationBinding.conversationId)
@@ -5625,12 +5672,17 @@ export function createGeminiScheduler({
               cacheReadTokens +
               cacheWriteTokens +
               Number(usageObj.reasoning_tokens || 0)
+            const effectiveContinuationBinding =
+              continuationBinding ||
+              (continuationCallIds.length > 0 && reportedConvId
+                ? resolveToolContinuationByConvId(reportedConvId, finishedAt)
+                : null)
             const explicitLocalToolDrain =
               collected.providerResult?.local_tool_drain === true || collected.meta?.localToolDrain === true
             const isLocalToolDrain =
               target === 'antigravity' &&
-              Boolean(continuationBinding) &&
-              continuationBinding.accountId === id &&
+              Boolean(effectiveContinuationBinding) &&
+              effectiveContinuationBinding.accountId === id &&
               collected.meta?.awaitingToolResults === true &&
               Array.isArray(collected.toolCalls) &&
               collected.toolCalls.length > 0 &&
@@ -5639,7 +5691,7 @@ export function createGeminiScheduler({
               // `modelVersion` frame), never by a formatted-exit `model` echo; a native frame proves the model ran.
               (explicitLocalToolDrain || !collected.providerModelVersion)
             const effectiveParentRequestId = isLocalToolDrain
-              ? continuationBinding.parentRequestId || null
+              ? effectiveContinuationBinding.parentRequestId || null
               : requestId || null
 
             if (Array.isArray(collected?.toolCalls)) {
@@ -5685,6 +5737,7 @@ export function createGeminiScheduler({
               effectiveStickyKey,
               effectiveParentRequestId,
               resolvedSessionId,
+              reportedConvId || outboundConversationId,
             )
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
@@ -5978,7 +6031,7 @@ export function createGeminiScheduler({
               invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
                 pendingReset: true,
               })
-              clearToolContinuation(continuationCallIds)
+              clearToolContinuation(continuationCallIds, attemptConversationId)
             }
             if (
               effectivePreviousResponseId &&
