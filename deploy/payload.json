@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-oauth-auth-setup-link-v1",
+  "release": "payload-2026.12.02-ndjson-u2028-oauth-setup-link-v1",
   "crag_release": "payload-2026.12.02-crag-5.0.3",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -40,19 +40,19 @@
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
   "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.12.02-gemini-0.6.4",
+    "tag": "payload-2026.12.02-gemini-0.6.5",
     "assets": {
       "craggemini": {
-        "size": 1047016,
-        "sha256": "a256266e1052153440efdd9edb8bbd6109d30af99b6193140787711ebd167a10"
+        "size": 1046952,
+        "sha256": "b0b97ea6e6c8e037df115944abb3728f2d34eade715db7f42d0858ae37acbbe6"
       },
       "craggemini.payload.enc": {
-        "size": 6354748,
-        "sha256": "1535471e89973b6c572cc1f9209beed15464bfad776282cfa3fec21a1e4b9c4a"
+        "size": 6370236,
+        "sha256": "77b4c65bdca1cdb692469dd589cc02bdae9cb78caea39a106dd29e9ccafa6f6f"
       },
       "libagy_bridge.so": {
         "size": 685088,
-        "sha256": "2969d551cc27a83aea56748b0fe9696eacaa35974ea9f2ba2ea83542dc0e1542"
+        "sha256": "02573663dce39c1261b2d12dd2159eee0fb531cbbbc2ea6585b072c1a0db1d3d"
       },
       "crag-license-public.pem": {
         "size": 113,
@@ -60,7 +60,7 @@
       },
       "manifest.json": {
         "size": 3149,
-        "sha256": "7b57f6dcba4a3aae5fd75025c44d2190b8405da2d7117c1d0d08bf6029f7b160"
+        "sha256": "111cbb1d33d3a5855fe0b044538b3befeb9f82150680aef22548666ea0ebcee4"
       }
     }
   },
@@ -68,8 +68,8 @@
     {
       "path": "bin/kin-kernel",
       "asset": "kin-kernel",
-      "size": 13333064,
-      "sha256": "9b944aaaf2e155ab082b7df182207d9caec522f262969527feca0032610fcbc9"
+      "size": 13240920,
+      "sha256": "4691320fd37a3e73182b3174ad9d31a8b9b2bd127f500389d7edb48abd1fa63d"
     },
     {
       "path": "bin/kin-codex-kernel",
@@ -110,14 +110,14 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27939360,
-      "sha256": "f8391ab0e4963a21b72e649d80ce2f07b77bde08a7a9490c3cd6fa2fd3d71d84"
+      "size": 27946184,
+      "sha256": "61624636151bc15922f8012415344ed113afccbcfcc7e0ffe7e8315f076ce8c9"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
       "asset": "kin-kernel",
-      "size": 13333064,
-      "sha256": "9b944aaaf2e155ab082b7df182207d9caec522f262969527feca0032610fcbc9"
+      "size": 13240920,
+      "sha256": "4691320fd37a3e73182b3174ad9d31a8b9b2bd127f500389d7edb48abd1fa63d"
     },
     {
       "path": "share/wrap-cli/glibc239/ld-linux-x86-64.so.2",

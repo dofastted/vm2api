@@ -10,11 +10,13 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import embeddedDefaultSpec from '../../config/claude-code-spec.json' with { type: 'json' }
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 export const DEFAULT_CLAUDE_CODE_SPEC_PATH = path.resolve(__dirname, '..', '..', 'config', 'claude-code-spec.json')
+export const EMBEDDED_CLAUDE_CODE_SPEC_PATH = 'embedded:claude-code-spec.json'
 
 const SAFE_FIELD_RE = /^[A-Za-z0-9_.-]{1,64}$/
 const MAX_STRIPPED_HEADER_LEN = 256
@@ -27,13 +29,31 @@ function freezeMap(entries = []) {
   return Object.freeze(new Map(entries))
 }
 
-export function loadClaudeCodeSpecFromFile(filePath = null) {
-  const resolved = path.resolve(filePath || process.env.KIN_CLAUDE_CODE_SPEC_PATH || DEFAULT_CLAUDE_CODE_SPEC_PATH)
-  const raw = fs.readFileSync(resolved, 'utf8')
-  const spec = JSON.parse(raw)
+function validateLoadedSpec(spec, sourceLabel) {
   if (!spec || typeof spec !== 'object' || typeof spec.claude_version !== 'string') {
-    throw new Error(`Invalid Claude Code protocol spec at ${resolved}`)
+    throw new Error(`Invalid Claude Code protocol spec at ${sourceLabel}`)
   }
+  return spec
+}
+
+export function loadClaudeCodeSpecFromFile(filePath = null, { defaultSpecPath = DEFAULT_CLAUDE_CODE_SPEC_PATH } = {}) {
+  const explicitPath = filePath || process.env.KIN_CLAUDE_CODE_SPEC_PATH
+  const resolved = path.resolve(explicitPath || defaultSpecPath)
+  let raw
+  try {
+    raw = fs.readFileSync(resolved, 'utf8')
+  } catch (err) {
+    if (!explicitPath && err?.code === 'ENOENT') {
+      const spec = validateLoadedSpec(embeddedDefaultSpec, EMBEDDED_CLAUDE_CODE_SPEC_PATH)
+      const sha256 = crypto
+        .createHash('sha256')
+        .update(`${JSON.stringify(spec, null, 2)}\n`, 'utf8')
+        .digest('hex')
+      return { spec, sha256, filePath: EMBEDDED_CLAUDE_CODE_SPEC_PATH }
+    }
+    throw err
+  }
+  const spec = validateLoadedSpec(JSON.parse(raw), resolved)
   const sha256 = crypto.createHash('sha256').update(raw, 'utf8').digest('hex')
   return { spec, sha256, filePath: resolved }
 }
