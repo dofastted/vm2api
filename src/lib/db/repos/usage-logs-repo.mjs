@@ -13,6 +13,13 @@ import { readAll, usagePoolEnabled } from '../sqlite-pool.mjs'
 import { sanitizePgParams, translateSqliteToPg } from '../pg/sql-compat.mjs'
 import { resetWatermarkBefore, runDashboardAggregation } from '../pg/dashboard-aggregator.mjs'
 import { USAGE_LOG_COLUMNS, usageLogToRow } from '../pg/pg-log-writer.mjs'
+import {
+  archiveReferencedRefusalEvidence,
+  evidenceSummaryBelongsToOwner,
+  getRefusalEvidenceDebug,
+  getRefusalEvidenceSummary,
+  pruneOrphanedRefusalEvidence,
+} from './refusal-evidence-logs-repo.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
 import { collectErrors, enrichLogRow, excludeErrorClassSql, ingressAuthSql } from '../../admin/error-class.mjs'
 import {
@@ -343,13 +350,17 @@ export class UsageLogsRepo {
     const row = this.db
       .prepare(`SELECT 1 AS ok FROM usage_logs WHERE request_id = ? AND ${own.sql} LIMIT 1`)
       .get(requestId, ...own.params)
-    return !!row
+    if (row) return true
+    const evidence = getRefusalEvidenceSummary(this.db, requestId)
+    return evidence ? evidenceSummaryBelongsToOwner(this.db, evidence, ownerUserId) : false
   }
 
   getByRequestId(requestId) {
     if (!requestId) return null
     const row = this._getByRequestId.get(requestId)
-    return row ? enrichLogRow(fromRow(row)) : null
+    if (row) return enrichLogRow(fromRow(row))
+    const evidence = getRefusalEvidenceSummary(this.db, requestId)
+    return evidence ? enrichLogRow(fromRow(evidence)) : null
   }
 
   insertSummary(rec) {
@@ -434,12 +445,15 @@ export class UsageLogsRepo {
 
   getDebug(requestId) {
     const row = this._getDebug.get(requestId)
-    if (!row) return null
-    try {
-      return enrichLogRow(JSON.parse(row.record_json))
-    } catch {
-      return null
+    if (row) {
+      try {
+        return enrichLogRow(JSON.parse(row.record_json))
+      } catch {
+        return null
+      }
     }
+    const evidence = getRefusalEvidenceDebug(this.db, requestId)
+    return evidence ? enrichLogRow(evidence) : null
   }
 
   listDebug({ limit = 20, owner_user_id = null } = {}) {
@@ -2416,12 +2430,14 @@ export class UsageLogsRepo {
    */
   cleanup(opts = {}) {
     const cfg = this._cleanupOpts(opts)
+    const refusal_evidence_archived = archiveReferencedRefusalEvidence(this.db)
     const usage_logs = this._pruneUsage(cfg.usageCutoff)
     if (usage_logs > 0) this.invalidateBillingCache()
     const debug_by_age = this._deleteOldDebug.run(cfg.debugCutoff).changes
     const debug_by_size = this.trimDebugToMaxBytes(cfg.maxBytes)
+    const refusal_evidence_pruned = pruneOrphanedRefusalEvidence(this.db)
     if (this.db?.engine !== 'postgres') {
-      if (usage_logs + debug_by_age + debug_by_size > 0) {
+      if (usage_logs + debug_by_age + debug_by_size + refusal_evidence_pruned > 0) {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
         } catch {}
@@ -2435,6 +2451,8 @@ export class UsageLogsRepo {
       request_log_debug: debug_by_age + debug_by_size,
       debug_by_age,
       debug_by_size,
+      refusal_evidence_archived,
+      refusal_evidence_pruned,
     }
   }
 
