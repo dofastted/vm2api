@@ -747,25 +747,43 @@ export class PgLogWriter {
       usageItem.duration_ms = (Number(usageItem.duration_ms) || 0) + deltaMs
     }
 
-    if (hasContinuation && debugIdx !== -1) {
-      const dbgItem = this._debugQueue[debugIdx]
-      if (dbgItem?.record_json) {
-        try {
-          const rec = JSON.parse(dbgItem.record_json)
-          if (rec && typeof rec === 'object' && !rec._truncated) {
-            if (deltaMs > 0) rec.duration_ms = (Number(rec.duration_ms) || 0) + deltaMs
-            const hopMeta = rec.hop_meta && typeof rec.hop_meta === 'object' ? rec.hop_meta : {}
-            const list = Array.isArray(hopMeta.tool_continuations) ? [...hopMeta.tool_continuations] : []
-            if (list.length < 64) list.push(continuation)
-            rec.hop_meta = { ...hopMeta, tool_continuations: list }
-            this._debugQueue[debugIdx] = normalizeDebugRecord(
-              targetId,
-              rec.ts || dbgItem.ts || new Date().toISOString(),
-              rec,
-              this.maxDebugBytes,
-            )
-          }
-        } catch {}
+    if (hasContinuation) {
+      if (debugIdx !== -1) {
+        const dbgItem = this._debugQueue[debugIdx]
+        if (dbgItem?.record_json) {
+          try {
+            const rec = JSON.parse(dbgItem.record_json)
+            if (rec && typeof rec === 'object' && !rec._truncated) {
+              if (deltaMs > 0) rec.duration_ms = (Number(rec.duration_ms) || 0) + deltaMs
+              const hopMeta = rec.hop_meta && typeof rec.hop_meta === 'object' ? rec.hop_meta : {}
+              const list = Array.isArray(hopMeta.tool_continuations) ? [...hopMeta.tool_continuations] : []
+              if (list.length < 64) list.push(continuation)
+              rec.hop_meta = { ...hopMeta, tool_continuations: list }
+              this._debugQueue[debugIdx] = normalizeDebugRecord(
+                targetId,
+                rec.ts || dbgItem.ts || new Date().toISOString(),
+                rec,
+                this.maxDebugBytes,
+              )
+            }
+          } catch {}
+        }
+      } else {
+        const ts = usageItem.created_at || usageItem.ts || continuation.ts || new Date().toISOString()
+        this._enqueueItem(
+          'request_log_debug',
+          normalizeDebugRecord(
+            targetId,
+            ts,
+            {
+              request_id: targetId,
+              ts,
+              duration_ms: Number(usageItem.duration_ms) || deltaMs,
+              hop_meta: { tool_continuations: [continuation] },
+            },
+            this.maxDebugBytes,
+          ),
+        )
       }
     }
     return true

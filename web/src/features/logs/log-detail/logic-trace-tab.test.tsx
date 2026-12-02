@@ -145,4 +145,39 @@ describe('LogicTraceTab correlation and error diagnostics (#1845)', () => {
     expect(html).toContain('尝试: g-01')
     expect(html).toContain('重试 #2 · g-02')
   })
+
+  it('renders merged zero-token tool continuations when attached to the parent row', () => {
+    const withTools: UsageLogRow = {
+      ...row,
+      statusCode: 200,
+      finalState: 'verified',
+      errorClass: null,
+      errorCode: null,
+      errorMessage: null,
+      toolContinuations: [
+        {
+          requestId: 'req_drain_1',
+          ts: '2026-12-02T10:00:01.000Z',
+          durationMs: 42,
+          conversationId: 'cs_0123456789abcdef01234567',
+          tools: ['Read', 'Grep'],
+        },
+        {
+          requestId: 'req_drain_2',
+          ts: '2026-12-02T10:00:02.000Z',
+          durationMs: 58,
+          conversationId: 'cs_0123456789abcdef01234567',
+          tools: ['Write'],
+        },
+      ],
+    }
+    const html = renderToStaticMarkup(<LogicTraceTab row={withTools} />)
+    expect(html).toContain('已合并工具续接')
+    expect(html).toContain('×2')
+    expect(html).toContain('Read')
+    expect(html).toContain('Grep')
+    expect(html).toContain('Write')
+    expect(html).toContain('req_drain_1')
+    expect(html).toContain('req_drain_2')
+  })
 })

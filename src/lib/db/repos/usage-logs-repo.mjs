@@ -388,8 +388,9 @@ export class UsageLogsRepo {
 
   /**
    * Fold a zero-token local tool-continuation drain turn into its parent
-   * token-bearing request row (adding wall time and, in debug mode, appending
-   * a compact continuation record onto `hop_meta.tool_continuations`).
+   * token-bearing request row (adding wall time and appending a compact
+   * continuation record onto `hop_meta.tool_continuations` in both normal
+   * and debug modes so the UI can surface merged tool calls under the parent).
    */
   mergeToolContinuation(parentRequestId, { durationMs = 0, continuation = null } = {}) {
     if (!parentRequestId) return false
@@ -413,6 +414,19 @@ export class UsageLogsRepo {
             updated = true
           }
         } catch {}
+      } else {
+        const parentRow = this._getByRequestId.get(parentRequestId)
+        if (parentRow) {
+          const ts = parentRow.created_at || continuation.ts || new Date().toISOString()
+          const rec = {
+            request_id: parentRequestId,
+            ts,
+            duration_ms: Number(parentRow.duration_ms) || deltaMs,
+            hop_meta: { tool_continuations: [continuation] },
+          }
+          this._insertDebug.run(parentRequestId, ts, JSON.stringify(rec))
+          updated = true
+        }
       }
     }
     return updated

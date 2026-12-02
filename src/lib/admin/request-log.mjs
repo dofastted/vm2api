@@ -1248,17 +1248,12 @@ export class RequestLogStore {
       this._finishLive(ctx.request_id, null)
       const parentId = String(extra.merge_into_request_id).trim()
       if (parentId) {
-        const continuation =
-          ctx.mode === 'debug'
-            ? {
-                request_id: ctx.request_id,
-                ts: new Date().toISOString(),
-                duration_ms,
-                ...(extra.tool_continuation && typeof extra.tool_continuation === 'object'
-                  ? extra.tool_continuation
-                  : {}),
-              }
-            : null
+        const continuation = {
+          request_id: ctx.request_id,
+          ts: new Date().toISOString(),
+          duration_ms,
+          ...(extra.tool_continuation && typeof extra.tool_continuation === 'object' ? extra.tool_continuation : {}),
+        }
         const persistMerge = () => {
           try {
             withSavepoint(this.repo.db, 'reqlog_merge', () => {

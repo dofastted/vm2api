@@ -11,6 +11,7 @@ import {
   Link2,
   RefreshCw,
   Server,
+  Wrench,
   XCircle,
 } from 'lucide-react'
 import { formatDuration } from '@/lib/usage-format'
@@ -256,6 +257,85 @@ function TechnicalTimeline({ row }: { row: UsageLogRow }) {
   )
 }
 
+function ToolContinuationsSection({ row }: { row: UsageLogRow }) {
+  const list = row.toolContinuations ?? []
+  if (!list.length) return null
+  const totalDurationMs = list.reduce(
+    (sum, item) =>
+      sum +
+      (item.durationMs != null && item.durationMs > 0 ? item.durationMs : 0),
+    0
+  )
+  return (
+    <div
+      className='space-y-3 rounded-lg border border-cyan-200/80 bg-cyan-50/40 p-4 dark:border-cyan-900/60 dark:bg-cyan-950/15'
+      data-slot='tool-continuations-section'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <h4 className='flex items-center gap-2 text-sm font-semibold'>
+          <Wrench className='h-4 w-4 text-cyan-700 dark:text-cyan-400' />
+          <span>已合并工具续接</span>
+          <Badge
+            variant='outline'
+            className='border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/40 dark:text-cyan-300'
+          >
+            ×{list.length}
+          </Badge>
+        </h4>
+        {totalDurationMs > 0 ? (
+          <span className='font-mono text-xs text-muted-foreground'>
+            累计续接耗时 {formatDuration(totalDurationMs)}
+          </span>
+        ) : null}
+      </div>
+      <p className='text-xs text-muted-foreground'>
+        同一模型响应派发的零 Token
+        工具调用已自动归并到本次会话请求中，避免列表产生 0 Token 噪点。
+      </p>
+      <div className='space-y-2'>
+        {list.map((item, idx) => (
+          <div
+            key={`${item.requestId ?? idx}-${idx}`}
+            className='flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/80 px-3 py-2 text-xs'
+          >
+            <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+              <span className='font-mono text-muted-foreground'>
+                #{idx + 1}
+              </span>
+              {item.tools.length > 0 ? (
+                item.tools.map((name, tIdx) => (
+                  <Badge
+                    key={`${name}-${tIdx}`}
+                    variant='secondary'
+                    className='font-mono text-[11px]'
+                  >
+                    {name}
+                  </Badge>
+                ))
+              ) : (
+                <Badge variant='secondary' className='font-mono text-[11px]'>
+                  tool_use
+                </Badge>
+              )}
+              {item.requestId ? (
+                <span className='truncate font-mono text-[11px] text-muted-foreground'>
+                  {item.requestId}
+                </span>
+              ) : null}
+            </div>
+            <div className='flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground'>
+              {item.durationMs != null ? (
+                <span>{formatDuration(item.durationMs)}</span>
+              ) : null}
+              {item.ts ? <span>{item.ts}</span> : null}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /** 「决策链」：每次上游尝试一张 StepCard（hub LogicTraceTab 的串行分支）。 */
 export function LogicTraceTab({
   row,
@@ -351,8 +431,11 @@ export function LogicTraceTab({
               </pre>
             </div>
           ) : null}
+          <ToolContinuationsSection row={row} />
           <TechnicalTimeline row={row} />
         </>
+      ) : (row.toolContinuations?.length ?? 0) > 0 ? (
+        <ToolContinuationsSection row={row} />
       ) : row.blockedBy ? null : (
         <div className='py-8 text-center text-muted-foreground'>
           <GitBranch className='mx-auto mb-2 h-8 w-8 opacity-50' />
