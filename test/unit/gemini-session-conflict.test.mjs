@@ -1046,3 +1046,87 @@ test('cross-account tool ownership triggers purification even after outboundConv
   assert.equal(seen[1].body.contents[1].parts[0].functionCall.id, mappedCallB)
   assert.equal(seen[1].body.contents[2].parts[0].functionResponse.id, mappedCallB)
 })
+
+test('post-commit partial_output_nonretryable stops without retry/failover/permanent_ban and invalidates damaged session binding', async () => {
+  const releasedLeases = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, payload) {
+      releasedLeases.push(payload)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+  const seenConvs = []
+  let callNo = 0
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-oauth-2' }], async (_op, payload) => {
+      seenConvs.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      callNo += 1
+      if (callNo === 1) {
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(
+            `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'partial visible chunk' }] } }] })}\n\n`,
+          )
+          stream.push(
+            `event: error\ndata: ${JSON.stringify({
+              code: 'partial_output_nonretryable',
+              error: 'native stream idle timed out',
+              retryable: false,
+              failoverable: false,
+            })}\n\n`,
+          )
+          stream.push(null)
+        })
+        return stream
+      }
+      return sseOk('fresh-after-partial-idle')
+    }),
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+  })
+  const apiKey = { id: 'key-post-commit-partial', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const sticky = 'key:post-commit-partial:sticky'
+  let emittedChunks = 0
+
+  await assert.rejects(
+    () =>
+      scheduler.stream({
+        model: 'gemini-4-neon',
+        geminiBody: body,
+        stickyKey: sticky,
+        apiKeyRecord: apiKey,
+        onEvent: (ev) => {
+          if (ev?.kind === 'text') {
+            emittedChunks += 1
+            return true
+          }
+          return emittedChunks > 0
+        },
+      }),
+    (err) =>
+      err?.status === 502 &&
+      err?.code === 'gemini_inference_invalid_output' &&
+      err?.workerCode === 'partial_output_nonretryable' &&
+      err?.attemptCount === 1,
+  )
+  assert.equal(emittedChunks, 1, 'downstream must have committed before partial_output_nonretryable')
+  assert.equal(seenConvs.length, 1, 'post-commit partial_output_nonretryable must not retry or failover')
+  assert.equal(releasedLeases.length, 1)
+  assert.equal(releasedLeases[0].error_class, 'request_protocol')
+
+  // Next caller request rotates onto a clean conversation_id instead of reusing the damaged binding.
+  const recovered = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: body,
+    stickyKey: sticky,
+    apiKeyRecord: apiKey,
+  })
+  assert.equal(recovered.text, 'fresh-after-partial-idle')
+  assert.equal(seenConvs.length, 2)
+  assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
+})

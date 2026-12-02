@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { evaluateGeminiQuota, quotaRetryAfter, summarizeGeminiQuota } from '../../src/lib/gemini/quota-admission.mjs'
+import {
+  evaluateGeminiQuota,
+  projectGeminiQuotaAccount,
+  quotaRetryAfter,
+  summarizeGeminiQuota,
+} from '../../src/lib/gemini/quota-admission.mjs'
 import { indexAccountModelCatalog, resolveUpstreamModel } from '../../src/lib/gemini/model-catalog.mjs'
 
 const now = Date.parse('2026-11-28T08:00:00Z')
@@ -165,4 +170,100 @@ test('summarizeGeminiQuota deduplicates tiered variants by canonical base model'
   assert.equal(collapsedSummary.model_count, 3)
   assert.equal(collapsedSummary.state, 'partial')
   assert.deepEqual(collapsedSummary.exhausted_models, ['gemini-4-argon'])
+})
+
+test('summarizeGeminiQuota does not veto fresh available models when another model lacks quotaInfo', () => {
+  const reset = new Date(now + 120_000).toISOString()
+  const partialUnknownAccount = {
+    state: 'ok',
+    checked_at: new Date(now).toISOString(),
+    models: ['gemini-3-flash', 'gemini-4-neon', 'claude-sonnet-4-6'],
+    quotas: [
+      { model: 'gemini-3-flash', remaining_fraction: 0.85, reset_at: reset },
+      { model: 'gemini-4-neon', remaining_fraction: 0.5, reset_at: reset },
+      // claude-sonnet-4-6 intentionally omits quotaInfo
+    ],
+  }
+  const summary = summarizeGeminiQuota(partialUnknownAccount, partialUnknownAccount.models, now)
+  assert.equal(summary.snapshot_state, 'fresh')
+  assert.equal(summary.state, 'available')
+  assert.equal(summary.available_count, 2)
+  assert.deepEqual(summary.exhausted_models, [])
+  assert.deepEqual(summary.unknown_models, ['ag-claude-sonnet-4-6'])
+})
+
+test('summarizeGeminiQuota classifies agy_usage quota_groups accurately with empty quotas and supports staleAfterMs', () => {
+  const fiveHourReset = new Date(now + 1_800_000).toISOString()
+  const weeklyReset = new Date(now + 6 * 86_400_000).toISOString()
+  const agyAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now - 90_000).toISOString(),
+    checked_at: new Date(now - 90_000).toISOString(),
+    data_at: new Date(now - 90_000).toISOString(),
+    quotas: [],
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 0.85, reset_at: fiveHourReset },
+          { id: 'gemini-weekly', period: 'weekly', remaining_fraction: 0.97, reset_at: weeklyReset },
+        ],
+      },
+    ],
+  }
+
+  // With models & empty per-model quotas -> available + window readouts
+  const withModels = summarizeGeminiQuota(agyAccount, ['gemini-4-hydrogen', 'gemini-3-flash'], now)
+  assert.equal(withModels.snapshot_state, 'fresh')
+  assert.equal(withModels.state, 'available')
+  assert.equal(withModels.available_count, 2)
+  assert.deepEqual(withModels.windows, {
+    five_hour: { remaining_fraction: 0.85, reset_at: fiveHourReset },
+    weekly: { remaining_fraction: 0.97, reset_at: weeklyReset },
+  })
+
+  // With empty enabledModels -> still derives available from agy_usage quota_groups instead of unknown
+  const noModels = summarizeGeminiQuota(agyAccount, [], now)
+  assert.equal(noModels.snapshot_state, 'fresh')
+  assert.equal(noModels.state, 'available')
+  assert.equal(noModels.windows?.five_hour?.remaining_fraction, 0.85)
+
+  // Exhausted window in agy_usage -> exhausted + earliest reset_at
+  const exhaustedAgy = {
+    ...agyAccount,
+    quota_groups: [
+      {
+        name: 'Gemini Models',
+        windows: [
+          { id: 'gemini-5h', period: '5h', remaining_fraction: 0, reset_at: fiveHourReset },
+          { id: 'gemini-weekly', period: 'weekly', remaining_fraction: 0, reset_at: weeklyReset },
+        ],
+      },
+    ],
+  }
+  assert.equal(summarizeGeminiQuota(exhaustedAgy, ['gemini-4-hydrogen'], now).state, 'exhausted')
+  const exhaustedNoModels = summarizeGeminiQuota(exhaustedAgy, [], now)
+  assert.equal(exhaustedNoModels.state, 'exhausted')
+  assert.equal(exhaustedNoModels.reset_at, fiveHourReset)
+
+  // Custom staleAfterMs honors shorter polling intervals (90s old > 60s threshold -> stale)
+  const customStale = summarizeGeminiQuota(agyAccount, ['gemini-4-hydrogen'], now, { staleAfterMs: 60_000 })
+  assert.equal(customStale.snapshot_state, 'stale')
+  assert.equal(customStale.state, 'unknown')
+
+  // Flat parse_usage_json buckets also work in evaluateGeminiQuota & projectGeminiQuotaAccount
+  const flatAccount = {
+    state: 'ok',
+    usage_source: 'agy_usage',
+    usage_probed_at: new Date(now).toISOString(),
+    quota_groups: [
+      { id: 'gemini-5h', window: '5h', remaining_fraction: 0, reset_at: fiveHourReset },
+      { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.9, reset_at: weeklyReset },
+    ],
+  }
+  assert.equal(evaluateGeminiQuota(flatAccount, gemini, now).exhausted, true)
+  const projected = projectGeminiQuotaAccount(flatAccount)
+  assert.equal(projected.quota_groups[0].windows[0].period, '5h')
+  assert.equal(summarizeGeminiQuota(flatAccount, ['gemini-4-hydrogen'], now).state, 'exhausted')
 })

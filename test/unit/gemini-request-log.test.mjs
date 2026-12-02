@@ -8,6 +8,10 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { isErrorRow, isIgnoredClientCancel } from '../../src/lib/admin/error-class.mjs'
 import { RequestLogStore, summarizeBody } from '../../src/lib/admin/request-log.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
+import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
@@ -2264,4 +2268,351 @@ test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries
   const row = store.queryNormal({ limit: 5 }).items[0]
   assert.equal(row.cache_creation_tokens, 75)
   assert.equal(row.cache_read_tokens, 300)
+})
+
+test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支持" on real upstream 400/413/422/404/acp_builtin_tool_denied only', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-unsupported-'))
+  const db = createDatabase({ dataDir: dir })
+  const store = tmpLogStore('debug')
+  t.after(() => {
+    db.close()
+    store.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const devices = new RefusalDeviceBlocksRepo(db)
+  const sessions = new RefusalSessionBlocksRepo(db)
+  const guards = new RefusalGuardsRepo(db)
+  const settingsMap = new Map([
+    ['refusal_guard_enabled', true],
+    ['refusal_device_block_enabled', true],
+    ['refusal_session_block_enabled', true],
+    ['jev_intercept', { enabled: false, hard_regex_enabled: false }],
+  ])
+  const settings = { get: (k, fb) => (settingsMap.has(k) ? settingsMap.get(k) : fb) }
+
+  let streamCalls = 0
+  let nextAction = null
+  const scheduler = {
+    catalog: async () => ({ models: [{ id: 'gemini-4-neon' }] }),
+    stream: async ({ onEvent }) => {
+      streamCalls += 1
+      return await nextAction({ onEvent })
+    },
+  }
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body, headers = {}) => {
+      res.writeHead(status, { 'content-type': 'application/json', ...headers })
+      res.end(JSON.stringify(body))
+    },
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+    settings,
+    refusalGuards: guards,
+    refusalDevices: devices,
+    refusalSessions: sessions,
+  })
+
+  const sendAnthropic = async (sessionId, text = 'hello') => {
+    const req = makeReq({
+      url: '/v1/messages',
+      headers: sessionId ? { 'x-claude-code-session-id': sessionId } : {},
+      body: { model: 'gemini-4-neon', max_tokens: 64, messages: [{ role: 'user', content: text }] },
+    })
+    const res = makeRes()
+    await handler(req, res)
+    return res
+  }
+
+  const sendProtocol = async (proto, sessionId, text = 'hello') => {
+    const headers = sessionId ? { 'x-session-id': sessionId } : {}
+    if (proto === 'openai-chat') {
+      const req = makeReq({
+        url: '/v1/chat/completions',
+        headers,
+        body: { model: 'gemini-4-neon', stream: false, messages: [{ role: 'user', content: text }] },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    if (proto === 'openai-responses') {
+      const req = makeReq({
+        url: '/v1/responses',
+        headers,
+        body: { model: 'gemini-4-neon', stream: false, input: text },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    if (proto === 'gemini') {
+      const req = makeReq({
+        url: '/v1beta/models/gemini-4-neon:generateContent',
+        headers,
+        body: { contents: [{ role: 'user', parts: [{ text }] }] },
+      })
+      const res = makeRes()
+      await handler(req, res)
+      return res
+    }
+    throw new Error(`unknown protocol ${proto}`)
+  }
+
+  // Positive cases: real upstream 400, 413, 422, 404 model_unavailable, acp_builtin_tool_denied.
+  for (const [label, sid, makeErr] of [
+    [
+      'real_400',
+      '11111111-1111-4111-8111-111111111400',
+      () =>
+        Object.assign(new Error('Invalid argument: tools[0] schema invalid'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_413',
+      '11111111-1111-4111-8111-111111111413',
+      () =>
+        Object.assign(new Error('Payload too large'), {
+          status: 413,
+          upstreamStatus: 413,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_422',
+      '11111111-1111-4111-8111-111111111422',
+      () =>
+        Object.assign(new Error('Unprocessable entity'), {
+          status: 400,
+          upstreamStatus: 422,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'real_404_model',
+      '11111111-1111-4111-8111-111111111404',
+      () =>
+        Object.assign(new Error('Requested entity was not found'), {
+          status: 404,
+          upstreamStatus: 404,
+          code: 'gemini_model_unavailable',
+        }),
+    ],
+    [
+      'acp_builtin_tool_denied',
+      '11111111-1111-4111-8111-111111111502',
+      () =>
+        Object.assign(new Error('ACP built-in tool denied'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_invalid_output',
+          workerCode: 'acp_builtin_tool_denied',
+        }),
+    ],
+  ]) {
+    const beforeCalls = streamCalls
+    nextAction = async () => {
+      throw makeErr()
+    }
+    const r1 = await sendAnthropic(sid, `trigger ${label}`)
+    assert.equal(streamCalls, beforeCalls + 1, label)
+    assert.equal(r1.statusCode, 400, label)
+    assert.equal(r1.headers['x-should-retry'], 'false', label)
+    const b1 = r1.jsonBody()
+    assert.equal(b1.error.type, 'policy_blocked', label)
+    assert.equal(b1.error.code, 'refusal_guard', label)
+    assert.match(b1.error.message, /^上游不支持.*已临时封禁至/, label)
+    assert.equal(b1.error.details.retryable, false, label)
+    assert.equal(b1.error.details.blocked_by, 'session', label)
+
+    // Subsequent call on the same session is blocked pre-dispatch without hitting scheduler.stream,
+    // returning byte-identical copy to the triggering request.
+    const r2 = await sendAnthropic(sid, `follow up ${label}`)
+    assert.equal(streamCalls, beforeCalls + 1, `${label} follow-up must not reach scheduler`)
+    assert.equal(r2.statusCode, 400, label)
+    assert.equal(r2.headers['x-should-retry'], 'false', label)
+    const b2 = r2.jsonBody()
+    assert.equal(b2.error.type, 'policy_blocked', label)
+    assert.equal(b2.error.code, 'refusal_guard', label)
+    assert.equal(b2.error.message, b1.error.message, label)
+  }
+
+  // Multi-protocol coverage: OpenAI Chat (/v1/chat/completions), OpenAI Responses (/v1/responses),
+  // and Gemini Native (/v1beta/models/...:generateContent) on both triggering request and follow-up pre-dispatch block.
+  for (const [proto, sid] of [
+    ['openai-chat', '44444444-4444-4444-8444-444444444001'],
+    ['openai-responses', '44444444-4444-4444-8444-444444444002'],
+    ['gemini', '44444444-4444-4444-8444-444444444003'],
+  ]) {
+    const beforeCalls = streamCalls
+    nextAction = async () => {
+      throw Object.assign(new Error('Unsupported schema feature'), {
+        status: 400,
+        upstreamStatus: 400,
+        code: 'gemini_invalid_request',
+      })
+    }
+    const r1 = await sendProtocol(proto, sid, `trigger ${proto}`)
+    const r2 = await sendProtocol(proto, sid, `followup ${proto}`)
+    assert.equal(streamCalls, beforeCalls + 1, `${proto} follow-up must be intercepted pre-dispatch`)
+    const triggerMsg = r1.jsonBody().error.message
+    assert.match(triggerMsg, /^上游不支持.*已临时封禁至/, `${proto}:trigger`)
+    for (const [stage, res] of [
+      ['trigger', r1],
+      ['pre-dispatch', r2],
+    ]) {
+      const tag = `${proto}:${stage}`
+      assert.equal(res.statusCode, 400, tag)
+      assert.equal(res.headers['x-should-retry'], 'false', tag)
+      const body = res.jsonBody()
+      assert.equal(body.error.message, triggerMsg, tag)
+      if (proto === 'gemini') {
+        assert.equal(body.error.code, 400, tag)
+        assert.equal(body.error.status, 'INVALID_ARGUMENT', tag)
+        assert.equal(body.error.details?.[0]?.reason, 'refusal_guard', tag)
+        assert.equal(body.error.details?.[0]?.metadata?.retryable, 'false', tag)
+      } else {
+        assert.equal(body.error.type, 'policy_blocked', tag)
+        assert.equal(body.error.code, 'refusal_guard', tag)
+        assert.equal(body.error.details?.retryable, false, tag)
+      }
+    }
+  }
+
+  // Risk page copy preset alignment: enabling commercial_400_notice_enabled with a preset switches
+  // both the triggering response and the follow-up pre-dispatch block to that exact preset copy.
+  settingsMap.set('risk_audit_policy', {
+    commercial_400_notice_enabled: true,
+    commercial_400_preset: 'bilingual',
+  })
+  const presetSid = '44444444-4444-4444-8444-444444444099'
+  const beforePresetCalls = streamCalls
+  nextAction = async () => {
+    throw Object.assign(new Error('ACP built-in tool denied'), {
+      status: 502,
+      upstreamStatus: 502,
+      code: 'gemini_inference_invalid_output',
+      workerCode: 'acp_builtin_tool_denied',
+    })
+  }
+  const rPreset1 = await sendProtocol('openai-chat', presetSid, 'trigger bilingual preset')
+  const rPreset2 = await sendProtocol('openai-chat', presetSid, 'followup bilingual preset')
+  assert.equal(streamCalls, beforePresetCalls + 1)
+  assert.equal(rPreset1.statusCode, 400)
+  assert.equal(rPreset2.statusCode, 400)
+  assert.equal(rPreset1.headers['x-should-retry'], 'false')
+  assert.equal(rPreset2.headers['x-should-retry'], 'false')
+  const presetMsg1 = rPreset1.jsonBody().error.message
+  const presetMsg2 = rPreset2.jsonBody().error.message
+  assert.match(presetMsg1, /上游不支持（上游拒绝内置工具调用）/)
+  assert.match(presetMsg1, /Upstream does not support this request; this session is temporarily blocked until /)
+  assert.equal(presetMsg2, presetMsg1)
+  settingsMap.delete('risk_audit_policy')
+
+  // No-session request: does not write ban, still returns HTTP 400 + x-should-retry: false + default gentle copy without expiry.
+  const banCountBefore = devices.count()
+  nextAction = async () => {
+    throw Object.assign(new Error('Unsupported field'), {
+      status: 400,
+      upstreamStatus: 400,
+      code: 'gemini_invalid_request',
+    })
+  }
+  const rNoSess = await sendAnthropic('', 'no session 400')
+  assert.equal(rNoSess.statusCode, 400)
+  assert.equal(rNoSess.headers['x-should-retry'], 'false')
+  assert.match(rNoSess.jsonBody().error.message, /^上游不支持/)
+  assert.doesNotMatch(rNoSess.jsonBody().error.message, /已临时封禁至/)
+  assert.equal(devices.count(), banCountBefore)
+
+  // Negative cases: localError 400, account disabled 403, OAuth 401, 429 quota, 502, 504 idle_timeout.
+  for (const [label, sid, makeErr] of [
+    [
+      'local_400',
+      '22222222-2222-4222-8222-222222222400',
+      () =>
+        Object.assign(new Error('Local schema error'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+          localError: true,
+        }),
+    ],
+    [
+      'account_disabled_403',
+      '22222222-2222-4222-8222-222222222403',
+      () =>
+        Object.assign(new Error('Account suspended'), {
+          status: 403,
+          upstreamStatus: 403,
+          code: 'gemini_account_suspended',
+        }),
+    ],
+    [
+      'oauth_401',
+      '22222222-2222-4222-8222-222222222401',
+      () =>
+        Object.assign(new Error('OAuth expired'), { status: 401, upstreamStatus: 401, code: 'gemini_oauth_required' }),
+    ],
+    [
+      'quota_429',
+      '22222222-2222-4222-8222-222222222429',
+      () =>
+        Object.assign(new Error('RESOURCE_EXHAUSTED'), {
+          status: 429,
+          upstreamStatus: 429,
+          code: 'gemini_quota_exhausted',
+        }),
+    ],
+    [
+      'upstream_502',
+      '22222222-2222-4222-8222-222222222502',
+      () =>
+        Object.assign(new Error('Upstream 502'), { status: 502, upstreamStatus: 502, code: 'gemini_inference_failed' }),
+    ],
+    [
+      'idle_timeout_504',
+      '22222222-2222-4222-8222-222222222504',
+      () =>
+        Object.assign(new Error('native stream idle timed out'), {
+          status: 504,
+          upstreamStatus: 504,
+          code: 'gemini_inference_timeout',
+          workerCode: 'idle_timeout',
+        }),
+    ],
+  ]) {
+    nextAction = async () => {
+      throw makeErr()
+    }
+    const r = await sendAnthropic(sid, `negative ${label}`)
+    assert.doesNotMatch(r.jsonBody().error?.message || '', /上游不支持/, `${label} must not rewrite message`)
+    assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
+  }
+
+  // Committed stream error must NOT ban session or rewrite to "上游不支持".
+  const committedSid = '33333333-3333-4333-8333-333333333400'
+  nextAction = async ({ onEvent }) => {
+    onEvent?.({ kind: 'text', text: 'partial answer' })
+    throw Object.assign(new Error('Late upstream 400'), {
+      status: 400,
+      upstreamStatus: 400,
+      code: 'gemini_invalid_request',
+    })
+  }
+  const committedReq = makeReq({
+    url: '/v1/messages',
+    headers: { 'x-claude-code-session-id': committedSid },
+    body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'stream' }] },
+  })
+  const committedRes = makeRes()
+  await handler(committedReq, committedRes)
+  assert.equal(committedRes.statusCode, 200)
+  assert.doesNotMatch(committedRes.bodyText(), /上游不支持/)
+  assert.equal(devices.findBan({ principal: 'user:9', sessionId: committedSid }), null)
 })

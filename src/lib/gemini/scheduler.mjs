@@ -87,6 +87,7 @@ import {
   buildGeminiFailureReport,
   classifyGeminiFailure,
   isLocalBridgeDisconnectFailure,
+  isLocalGeminiFailure,
   isLocalToolContractFailure,
   isTransientSameAccountRetryable,
   resolveGeminiErrorScope,
@@ -526,6 +527,21 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
   }
   if (mapped.bridgeDisconnected || (errBody?.code === 'bridge_disconnected' && errBody?.upstream_status == null)) {
     err.bridgeDisconnected = true
+  }
+  if (
+    mapped.localError === true ||
+    isLocalGeminiFailure(
+      {
+        code: errCode,
+        workerCode: mapped.workerCode,
+        bridgeDisconnected: err.bridgeDisconnected,
+        proxyEdgeForbidden: err.proxyEdgeForbidden,
+      },
+      errCode,
+      effectiveErrStatus,
+    )
+  ) {
+    err.localError = true
   }
   if (Number.isInteger(effectiveErrStatus)) err.upstreamStatus = effectiveErrStatus
   if (quotaMeta.upstreamReason || mapped.upstreamReason || extracted.upstreamReason) {
@@ -4372,18 +4388,22 @@ export function createGeminiScheduler({
             Boolean(resolveAccountCandidate(account)),
           )
           if (unlicensedMatch) {
-            throw fail(
+            const err = fail(
               unlicensedMatch.denial.status || 403,
               unlicensedMatch.denial.code || 'license_required',
               unlicensedMatch.denial.message,
             )
+            err.localError = true
+            throw err
           }
           if (!catalog.accounts.length) {
             const overloaded = fail(429, 'gemini_pool_overloaded', '号池负载过高，请稍后再试')
             overloaded.retryAfter = 5
             throw overloaded
           }
-          throw fail(404, 'gemini_model_unavailable')
+          const missing = fail(404, 'gemini_model_unavailable')
+          missing.localError = true
+          throw missing
         }
         const canTransformForNative = Boolean(streamHost && targetBodyFor)
         const capableAccounts = matchedAccounts.filter(({ account }) =>
@@ -4394,11 +4414,13 @@ export function createGeminiScheduler({
           ),
         )
         if (!capableAccounts.length) {
-          throw fail(
+          const err = fail(
             400,
             'gemini_unsupported_turn',
             'No authorized Gemini environment for this model supports the requested capabilities.',
           )
+          err.localError = true
+          throw err
         }
 
         const ts = now()
@@ -4504,6 +4526,7 @@ export function createGeminiScheduler({
           err.retryable = false
           err.failoverable = false
           err.tripCircuit = false
+          err.localError = true
           throw attachAttemptMeta(err)
         }
         let antigravityAdmissionChecked = false
@@ -4529,6 +4552,7 @@ export function createGeminiScheduler({
             admErr.retryable = false
             admErr.failoverable = false
             admErr.tripCircuit = false
+            admErr.localError = true
             throw attachAttemptMeta(admErr)
           }
         }
@@ -4767,7 +4791,9 @@ export function createGeminiScheduler({
               !geminiEnvMatchesOwnerScope(envOwner, ownerScope) ||
               (Array.isArray(effectiveAllowedEnvIds) && !effectiveAllowedEnvIds.includes(id))
             ) {
-              throw fail(403, 'gemini_model_unavailable')
+              const scopeErr = fail(403, 'gemini_model_unavailable')
+              scopeErr.localError = true
+              throw scopeErr
             }
             let proxyId = account.proxy_id
             let authMethod = account.auth_method === 'api_key' ? 'api_key' : 'oauth'
@@ -4777,7 +4803,11 @@ export function createGeminiScheduler({
               if (listed?.auth_method === 'api_key') authMethod = 'api_key'
               else if (listed?.auth_method === 'oauth') authMethod = 'oauth'
             }
-            if (typeof proxyId !== 'string' || !ID.test(proxyId)) throw fail(502, 'gemini_host_protocol_error')
+            if (typeof proxyId !== 'string' || !ID.test(proxyId)) {
+              const protoErr = fail(502, 'gemini_host_protocol_error')
+              protoErr.localError = true
+              throw protoErr
+            }
             const proxyUrl = resolveProxy ? resolveProxy(proxyId, envOwner) : undefined
             const egressOptions = resolveProxyEgressOptions ? resolveProxyEgressOptions(proxyId, envOwner) : null
             const boundRequestIp =
@@ -4827,6 +4857,7 @@ export function createGeminiScheduler({
                   admErr.retryable = false
                   admErr.failoverable = false
                   admErr.tripCircuit = false
+                  admErr.localError = true
                   throw admErr
                 }
               }
@@ -4837,6 +4868,7 @@ export function createGeminiScheduler({
                   notFoundErr.retryable = false
                   notFoundErr.failoverable = false
                   notFoundErr.tripCircuit = false
+                  notFoundErr.localError = true
                   notFoundErr.localAccountSwitchGuard = Boolean(expectedAcc && expectedAcc !== id)
                   throw notFoundErr
                 }
@@ -5002,6 +5034,7 @@ export function createGeminiScheduler({
                 admErr.retryable = false
                 admErr.failoverable = false
                 admErr.tripCircuit = false
+                admErr.localError = true
                 throw admErr
               }
             }
@@ -5304,11 +5337,13 @@ export function createGeminiScheduler({
               if (plainText == null) {
                 const offending = unsupportedFields.join(', ')
                 const detail = offending ? `; unsupported in this request: ${offending}` : ''
-                throw fail(
+                const unsupErr = fail(
                   400,
                   'gemini_unsupported_turn',
                   `This Gemini host transport only supports plain-text turns${detail}.`,
                 )
+                unsupErr.localError = true
+                throw unsupErr
               }
               const started = await callHost('test-chat', {
                 id,
@@ -5803,8 +5838,9 @@ export function createGeminiScheduler({
             }
 
             if (
-              !emittedOutput &&
-              (failureCode === 'gemini_session_conflict' || failure?.workerCode === 'partial_output_nonretryable')
+              failure?.workerCode === 'partial_output_nonretryable' ||
+              (!emittedOutput && failureCode === 'gemini_session_conflict') ||
+              (emittedOutput && failureCode === 'gemini_inference_timeout')
             ) {
               invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
                 pendingReset: true,
@@ -5896,10 +5932,23 @@ export function createGeminiScheduler({
               accountSwitches < maxAccountSwitches &&
               excludedNodeKeys.size + 1 < dispatchAccounts.length
 
+            // Align pre-commit stream timeout recovery with Anthropic `provider_timeout`:
+            // CRAGGemini marks `idle_timeout` / `first_byte_timeout` / `turn_timeout` with
+            // `retryable: false`, but before downstream output commits (`!emittedOutput`)
+            // a single-account pool or exhausted switch fallback may still take a bounded
+            // same-account short retry with a fresh recovery session.
+            const isPreCommitStreamTimeout =
+              !emittedOutput &&
+              failureCode === 'gemini_inference_timeout' &&
+              (failure?.workerCode === 'idle_timeout' ||
+                failure?.workerCode === 'first_byte_timeout' ||
+                failure?.workerCode === 'turn_timeout' ||
+                classifiedPolicy.reason === 'provider_timeout')
+
             const canSameAccountTransient =
               !adminPinNodeKey &&
               continueAllowed &&
-              failure?.retryable !== false &&
+              (failure?.retryable !== false || isPreCommitStreamTimeout) &&
               !isLocalToolFailure &&
               !isLocalBridgeDisconnect &&
               maxAccountSwitches > 0 &&
@@ -6103,7 +6152,7 @@ export function createGeminiScheduler({
             // Single-account pool or all peers already tried: bounded same-account short retry
             // keeping the held Rust lease & SessionGate intact.
             budget.noteSameUnit(accountKey)
-            if (failureCode === 'gemini_inference_invalid_output') {
+            if (failureCode === 'gemini_inference_invalid_output' || failureCode === 'gemini_inference_timeout') {
               invalidateConversationBinding(effectiveStickyKey, attemptConversationId, failedAt, {
                 pendingReset: true,
               })
