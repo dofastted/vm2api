@@ -19,7 +19,12 @@ import {
   resolveDefaultAnthropicRuntime,
 } from '../../src/lib/afo/backend-mode.mjs'
 import { GeminiMockStore } from '../../src/lib/afo/gemini-mock.mjs'
-import { AfoKeyMetaStore, resolveAfoBuyerResourceScope } from '../../src/lib/afo/key-meta.mjs'
+import {
+  AfoKeyMetaStore,
+  assertAfoBuyerKeyResourcePins,
+  resolveAfoBuyerResourceScope,
+} from '../../src/lib/afo/key-meta.mjs'
+import { ownerMatchesScope, PLATFORM_SCOPE } from '../../src/lib/admin/resource-owner.mjs'
 import { parseSupplierTagInput, SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
@@ -883,7 +888,7 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: { name: 'bad-standalone-buyer', afo_key_role: 'buyer', afo_user_id: 'buyer-1', group_type: 'all' },
       })
-      const res = { statusCode: 200, headers: {}, setHeader() {}, body: null }
+      const res = { statusCode: 200, headers: {}, setHeader() { }, body: null }
       await standaloneInt(req, res, new URL('http://127.0.0.1/api/integration/v1/api-keys'))
       assert.equal(res.statusCode, 403)
       assert.equal(res.body.error.code, 'afo_mode_required')
@@ -1026,7 +1031,7 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
         write(chunk) {
           sseChunks += String(chunk)
         },
-        end() {},
+        end() { },
       }
       await handleGeminiPublic(req, res)
       return { status: res.statusCode, headers: res.headers, body: res.body, sse: sseChunks }
@@ -1212,7 +1217,7 @@ test('AFO buyer keys, fail-closed multi-supplier scope, Gemini Mock public infer
   } finally {
     try {
       closeDatabase()
-    } catch {}
+    } catch { }
     fs.rmSync(project, { recursive: true, force: true })
   }
 })
@@ -1326,7 +1331,7 @@ test('AFO integration overview light=1 skips heavy usage_logs scans and projects
   try {
     const callInt = async (urlPath) => {
       const req = makeReq({ method: 'GET', urlPath, headers: { authorization: `Bearer ${token}` } })
-      const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+      const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() { } }
       await handleIntegration(req, res, new URL(`http://127.0.0.1${urlPath}`))
       return { status: res.statusCode, body: res.body }
     }
@@ -1450,7 +1455,7 @@ unixTest(
       if (!usingRealApiKernel) {
         try {
           kernelProc.kill('SIGTERM')
-        } catch {}
+        } catch { }
         kernelProc = null
       }
     }
@@ -1570,7 +1575,7 @@ unixTest(
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
           body,
         })
-        const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+        const res = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() { } }
         await handleIntegration(req, res, new URL(`http://127.0.0.1${urlPath}`))
         return { status: res.statusCode, body: res.body }
       }
@@ -1666,7 +1671,7 @@ unixTest(
         },
       })
       directPanelReq.apiKeyKind = 'master'
-      const directPanelRes = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() {} }
+      const directPanelRes = { statusCode: 200, headers: {}, headersSent: false, body: null, setHeader() { } }
       await handlePanel(directPanelReq, directPanelRes, new URL('http://127.0.0.1/api/panel/api-keys'))
       assert.equal(directPanelRes.statusCode, 201, JSON.stringify(directPanelRes.body))
       assert.equal(directPanelRes.body.item.category, 'api')
@@ -1773,7 +1778,7 @@ unixTest(
           res.emit('finish')
           return true
         },
-        writeSSEHeaders: () => {},
+        writeSSEHeaders: () => { },
       })
 
       const callAnthropic = async (keyRec, promptText) => {
@@ -1800,7 +1805,7 @@ unixTest(
           res.headers[k.toLowerCase()] = v
         }
         res.getHeader = (k) => res.headers[k.toLowerCase()]
-        res.write = () => {}
+        res.write = () => { }
         res.end = () => {
           res.headersSent = true
           res.writableEnded = true
@@ -1859,11 +1864,11 @@ unixTest(
     } finally {
       try {
         closeDatabase()
-      } catch {}
+      } catch { }
       if (kernelProc) {
         try {
           kernelProc.kill('SIGTERM')
-        } catch {}
+        } catch { }
         await new Promise((resolve) => {
           const t = setTimeout(resolve, 1500)
           kernelProc.once('exit', () => {
@@ -1880,3 +1885,58 @@ unixTest(
     }
   },
 )
+
+test('tag-only AFO platform VM onboarding includes external_source=afo while keeping owner_user_id=null for PLATFORM_SCOPE', () => {
+  const settings = memorySettings()
+  const backendModeStore = new AfoBackendModeStore({ settings, env: { VM2API_BACKEND_MODE: 'afo' } })
+  const supplierTagStore = new SupplierTagStore({ settings })
+
+  const vms = [
+    { id: 'cf-afo-tagged', owner_user_id: null, provider: 'anthropic' },
+    { id: 'cf-manual-tagged', owner_user_id: null, provider: 'anthropic' },
+    { id: 'cf-untagged', owner_user_id: null, provider: 'anthropic' },
+    { id: 'other-inst-vm', owner_user_id: 'other-user-99', provider: 'anthropic' },
+  ]
+  supplierTagStore.set('vm', 'cf-afo-tagged', {
+    supplier_id: 'sup-a',
+    supplier_name: 'Supplier A',
+    external_source: 'afo',
+  })
+  supplierTagStore.set('vm', 'cf-manual-tagged', {
+    supplier_id: 'sup-a',
+    supplier_name: 'Supplier A',
+    external_source: 'manual',
+  })
+
+  const scope = resolveAfoBuyerResourceScope({
+    keyRecord: { id: 'key_buyer_1', category: 'all', group_type: 'anthropic' },
+    keyMeta: { role: 'buyer', afo_user_id: 'buyer-1', exclude_from_consumption: false },
+    backendModeStore,
+    supplierTagStore,
+    vms,
+  })
+  assert.deepEqual(scope.allowedVms, ['cf-afo-tagged'])
+  assert.deepEqual(scope.allowedNodeKeys, ['claude_vm:cf-afo-tagged'])
+  assert.deepEqual(scope.vmOwnerScope, { type: 'any' })
+  assert.equal(ownerMatchesScope(null, PLATFORM_SCOPE), true)
+
+  for (const badId of ['cf-untagged', 'cf-manual-tagged', 'other-inst-vm']) {
+    assert.throws(
+      () =>
+        assertAfoBuyerKeyResourcePins({
+          vms,
+          supplierTagStore,
+          policy: { allowed_vms: [badId] },
+        }),
+      (err) => err?.status === 403 && err?.code === 'scope_owner_mismatch',
+    )
+  }
+
+  assert.doesNotThrow(() =>
+    assertAfoBuyerKeyResourcePins({
+      vms,
+      supplierTagStore,
+      policy: { allowed_vms: ['cf-afo-tagged'] },
+    }),
+  )
+})

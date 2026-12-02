@@ -8,9 +8,9 @@
  *     counts toward billable payout or consumption.
  *   - `buyer`: real end-user buyer keys stored fail-closed as `permission_tier: 'tenant'`
  *     with `owner_id: 'afo-buyer:<uid>'`. When `backend_mode === 'afo'`, buyer keys
- *     dynamically route ONLY across AFO supplier-tagged resources (`external_source === 'afo'`
- *     and non-null `owner_user_id` for VMs), mathematically excluding platform VMs
- *     and any untagged third-party/other-instance tenant VMs.
+ *     dynamically route ONLY across AFO supplier-tagged resources (`external_source === 'afo'`),
+ *     allowing shared platform VMs that were explicitly tagged for AFO while mathematically
+ *     excluding untagged platform VMs, non-AFO tagged VMs, and untagged other-instance tenant VMs.
  */
 
 import { getDb, isDbOpen } from '../db/database.mjs'
@@ -357,7 +357,6 @@ export class AfoKeyMetaStore {
 
 function isAfoTaggedVm(vm, vmTags) {
   if (!vm?.id) return false
-  if (!normalizeOwnerId(vm.owner_user_id)) return false
   const tag = vmTags.get(vm.id)
   return Boolean(tag && tag.external_source === 'afo')
 }
@@ -387,7 +386,7 @@ function endpointMatchesGroupType(ep, groupType) {
 
 /**
  * Validate explicit resource pins on an AFO buyer key at write time.
- * Forbids pinning platform VMs (owner_user_id == null), pools, or non-AFO resources.
+ * Forbids pinning untagged platform VMs, pools, or non-AFO resources.
  */
 export function assertAfoBuyerKeyResourcePins({
   vms = [],
@@ -523,11 +522,11 @@ export function resolveAfoBuyerResourceScope({
     category === 'api' || groupType === 'gemini'
       ? []
       : (vms || []).filter((vm) => {
-          if (!isAfoTaggedVm(vm, vmTags)) return false
-          if (groupType !== 'all' && vmGroupType(vm) !== groupType) return false
-          if (pinnedVms.length > 0 && !pinnedVms.includes(vm.id)) return false
-          return true
-        })
+        if (!isAfoTaggedVm(vm, vmTags)) return false
+        if (groupType !== 'all' && vmGroupType(vm) !== groupType) return false
+        if (pinnedVms.length > 0 && !pinnedVms.includes(vm.id)) return false
+        return true
+      })
 
   const allowedVms = eligibleVms.map((vm) => vm.id)
   const allowedNodeKeys =
@@ -560,11 +559,11 @@ export function resolveAfoBuyerResourceScope({
     category === 'oauth'
       ? []
       : (apiEndpoints || []).filter((ep) => {
-          if (!isAfoTaggedEndpoint(ep, endpointTags)) return false
-          if (!endpointMatchesGroupType(ep, groupType)) return false
-          if (pinnedEndpoints.length > 0 && !pinnedEndpoints.includes(ep.id)) return false
-          return true
-        })
+        if (!isAfoTaggedEndpoint(ep, endpointTags)) return false
+        if (!endpointMatchesGroupType(ep, groupType)) return false
+        if (pinnedEndpoints.length > 0 && !pinnedEndpoints.includes(ep.id)) return false
+        return true
+      })
   const allowedEndpoints = eligibleEndpoints.map((ep) => ep.id)
 
   return {
