@@ -617,6 +617,42 @@ test('upstream_sent=unknown halts both same-account retry and cross-slot failove
   assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
 })
 
+for (const [scenario, status, errorCode, abort] of [
+  ['client disconnect', 499, 'upstream_closed', true],
+  ['kernel-reported client cancellation', 499, 'client_cancelled', false],
+  ['upstream failure', 502, 'upstream_stream_error', false],
+]) {
+  test(`Codex committed stream releases its lease: ${scenario}`, async (t) => {
+    const fx = fixture(t, {
+      body: { stream: true },
+      hop: async ({ onEvent }) => {
+        await onEvent(
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        )
+        if (abort) fx.args.req.emit('aborted')
+        return { ok: false, committed: true, status, body: { error: { code: errorCode } } }
+      },
+    })
+    fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+    const release = t.mock.method(fx.args.schedulerRuntime, 'releaseLease')
+    const switchNode = t.mock.method(fx.args.schedulerRuntime, 'switchNode')
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.args.logBag.attempt_count, 1)
+    assert.equal(switchNode.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    const [lease, payload] = release.mock.calls[0].arguments
+    assert.equal(lease, 'codex-lease-1')
+    if (status === 499) {
+      assert.deepEqual(payload, { outcome: 'aborted' })
+    } else {
+      assert.equal(payload.outcome, 'error')
+      assert.equal(payload.http_status, 502)
+      assert.equal(payload.error_class, 'unknown')
+      assert.equal(payload.error_signature, errorCode)
+    }
+  })
+}
+
 test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
   let captured = null
   const readyPayloads = []
