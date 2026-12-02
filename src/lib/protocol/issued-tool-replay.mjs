@@ -405,7 +405,10 @@ export function createIssuedToolReplay({
       }
     })
   }
-  const api = { remember, restore, clearScopes, clearByFilter, stats }
+  function clear({ sessionId = null, all = false } = {}) {
+    return clearByFilter({ sessionId, allowAll: all })
+  }
+  const api = { remember, restore, clear, clearScopes, clearByFilter, stats }
   if (typeof WeakRef === 'function') {
     activeReplayBooks.add(new WeakRef(api))
   }

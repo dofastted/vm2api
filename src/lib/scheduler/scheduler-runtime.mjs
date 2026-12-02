@@ -24,7 +24,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
-import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import {
   keyAllowsEndpoint,
   keyAllowsGeminiEnv,
@@ -117,6 +116,89 @@ export const VIRTUAL_POOL_IDS = Object.freeze({
   api: '__virtual_api__',
   all: '__virtual_all__',
 })
+
+const RESET_WATERMARKS_SETTING_KEY = 'scheduler_sticky_reset_watermarks'
+const RESET_WATERMARKS_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const RESET_WATERMARKS_MAX_ENTRIES = 4096
+
+function normalizeWatermarkList(raw, now = Date.now()) {
+  const list = Array.isArray(raw) ? raw : []
+  const out = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const scope_key = String(item.scope_key || '').trim()
+    const reset_generation = Number(item.reset_generation) || 0
+    const updated_at_ms = Number(item.updated_at_ms) || now
+    if (!scope_key || reset_generation <= 0) continue
+    if (now - updated_at_ms > RESET_WATERMARKS_TTL_MS) continue
+    out.push({ scope_key, reset_generation, updated_at_ms })
+  }
+  return out
+}
+
+function mergeResetWatermarks(existing, incoming, now = Date.now()) {
+  const byKey = new Map()
+  for (const item of [...normalizeWatermarkList(existing, now), ...normalizeWatermarkList(incoming, now)]) {
+    const prev = byKey.get(item.scope_key)
+    if (!prev) {
+      byKey.set(item.scope_key, item)
+    } else {
+      byKey.set(item.scope_key, {
+        scope_key: item.scope_key,
+        reset_generation: Math.max(prev.reset_generation, item.reset_generation),
+        updated_at_ms: Math.max(prev.updated_at_ms, item.updated_at_ms),
+      })
+    }
+  }
+  const merged = [...byKey.values()]
+  merged.sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+  return merged.slice(0, RESET_WATERMARKS_MAX_ENTRIES)
+}
+
+function loadResetWatermarksSqlite(db, now = Date.now()) {
+  if (!db) return []
+  try {
+    const raw = new SettingsRepo(db).get(RESET_WATERMARKS_SETTING_KEY, [])
+    return mergeResetWatermarks([], raw, now)
+  } catch {
+    return []
+  }
+}
+
+function saveResetWatermarksSqlite(db, incoming, now = Date.now()) {
+  if (!db || !Array.isArray(incoming) || incoming.length === 0) return []
+  const repo = new SettingsRepo(db)
+  const existing = repo.get(RESET_WATERMARKS_SETTING_KEY, [])
+  const merged = mergeResetWatermarks(existing, incoming, now)
+  repo.set(RESET_WATERMARKS_SETTING_KEY, merged)
+  return merged
+}
+
+async function loadResetWatermarksPgAsync(executor, now = Date.now()) {
+  if (!executor || typeof executor.query !== 'function') return []
+  try {
+    const res = await executor.query('SELECT value FROM settings WHERE key = $1', [RESET_WATERMARKS_SETTING_KEY])
+    const raw = res?.rows?.[0]?.value
+    if (raw == null) return []
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return mergeResetWatermarks([], parsed, now)
+  } catch {
+    return []
+  }
+}
+
+async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) {
+  if (!executor || typeof executor.query !== 'function' || !Array.isArray(incoming) || incoming.length === 0) return []
+  const existing = await loadResetWatermarksPgAsync(executor, now)
+  const merged = mergeResetWatermarks(existing, incoming, now)
+  await executor.query(
+    `INSERT INTO settings (key, value, updated_at)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+    [RESET_WATERMARKS_SETTING_KEY, JSON.stringify(merged), new Date(now).toISOString()],
+  )
+  return merged
+}
 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
@@ -899,7 +981,14 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
   const rawStickyDeletes = Array.isArray(batch?.sticky_deletes) ? batch.sticky_deletes : []
   const rawPenaltyUpserts = Array.isArray(batch?.penalty_upserts) ? batch.penalty_upserts : []
   const rawPenaltyDeletes = Array.isArray(batch?.penalty_deletes) ? batch.penalty_deletes : []
-  if (!rawStickyUpserts.length && !rawStickyDeletes.length && !rawPenaltyUpserts.length && !rawPenaltyDeletes.length) {
+  const rawResetWatermarks = Array.isArray(batch?.sticky_reset_watermarks) ? batch.sticky_reset_watermarks : []
+  if (
+    !rawStickyUpserts.length &&
+    !rawStickyDeletes.length &&
+    !rawPenaltyUpserts.length &&
+    !rawPenaltyDeletes.length &&
+    !rawResetWatermarks.length
+  ) {
     return
   }
 
@@ -1059,6 +1148,10 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
         ],
       )
     }
+
+    if (rawResetWatermarks.length) {
+      await saveResetWatermarksPgAsync(executor, rawResetWatermarks)
+    }
   }
 
   if (typeof pgPool.connect === 'function') {
@@ -1172,6 +1265,8 @@ export class SchedulerRuntime {
   #unsubLocalClearer = null
   #dailySessionLeases = new Map()
   #dailySessionHeartbeatTimer = null
+  #stickyCleanupHooks = new Set()
+  #resetSlotKernel = null
 
   constructor(options = {}) {
     this.#cfg = options.cfg || {}
@@ -1213,6 +1308,10 @@ export class SchedulerRuntime {
     this.#geminiCragSubscription = options.geminiCragSubscription || null
     this.#proxyPool = options.proxyPool || null
     this.#hostMemoryPressure = options.hostMemoryPressure || null
+    this.#resetSlotKernel = typeof options.resetSlotKernel === 'function' ? options.resetSlotKernel : null
+    if (typeof options.onStickyDeleted === 'function') {
+      this.#stickyCleanupHooks.add(options.onStickyDeleted)
+    }
     this.#externalLoadProvider =
       typeof options.getExternalInFlight === 'function'
         ? options.getExternalInFlight
@@ -1419,9 +1518,13 @@ export class SchedulerRuntime {
   }
 
   #pruneStickyCache(filter = {}) {
+    const removedSessionIds = []
     if (filter.allowAll || filter.all) {
+      for (const b of this.#liveStickyBindings.values()) {
+        if (b?.scope_kind === 'session' && b?.identity_id) removedSessionIds.push(b.identity_id)
+      }
       this.#liveStickyBindings.clear()
-      return
+      return removedSessionIds
     }
     const nodeKey =
       filter.node_key || (filter.node_type && filter.node_id ? formatNodeKey(filter.node_type, filter.node_id) : null)
@@ -1441,8 +1544,10 @@ export class SchedulerRuntime {
       }
       if (filter.session_id && !(b.scope_kind === 'session' && b.identity_id === String(filter.session_id))) continue
       if (nodeKey && (b.node_key || formatNodeKey(b.node_type, b.node_id)) !== String(nodeKey)) continue
+      if (b?.scope_kind === 'session' && b?.identity_id) removedSessionIds.push(b.identity_id)
       this.#liveStickyBindings.delete(k)
     }
+    return removedSessionIds
   }
 
   get client() {
@@ -1475,6 +1580,18 @@ export class SchedulerRuntime {
 
   setExternalLoadProvider(fn) {
     this.#externalLoadProvider = typeof fn === 'function' ? fn : null
+  }
+
+  registerStickyCleanupHook(fn) {
+    if (typeof fn !== 'function') return () => {}
+    this.#stickyCleanupHooks.add(fn)
+    return () => {
+      this.#stickyCleanupHooks.delete(fn)
+    }
+  }
+
+  setResetSlotKernelHandler(fn) {
+    this.#resetSlotKernel = typeof fn === 'function' ? fn : null
   }
 
   #resolveDb() {
@@ -2879,12 +2996,13 @@ export class SchedulerRuntime {
     let dbPools = null
     let active_sticky_bindings = []
     let active_penalties = []
+    let sticky_reset_watermarks = []
     let schedSnap = null
     let riskAuditPolicy = undefined
 
     if (pgPool && typeof pgPool.query === 'function') {
       try {
-        const [pools, stickies, penalties, snap, riskPolicy] = await Promise.all([
+        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks] = await Promise.all([
           listSchedulerPoolsPgAsync(pgPool).catch(() => null),
           listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
           listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
@@ -2892,10 +3010,12 @@ export class SchedulerRuntime {
           this.#loadRiskAuditPolicyPgAsync(pgPool),
           this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
           this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
+          loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
         ])
         dbPools = pools
         schedSnap = snap
         riskAuditPolicy = riskPolicy
+        sticky_reset_watermarks = mergeResetWatermarks([], resetWatermarks, now)
         active_sticky_bindings = stickies.map((row) => ({
           scope_kind: row.scope_kind,
           pool_id: row.pool_id,
@@ -2957,6 +3077,7 @@ export class SchedulerRuntime {
           permanent: Number(row.cooldown_until_ms) >= PERMANENT_PENALTY_THRESHOLD_MS,
           updated_at_ms: Date.parse(row.updated_at || '') || now,
         }))
+        sticky_reset_watermarks = loadResetWatermarksSqlite(db, now)
       } catch (err) {
         this.#onError?.(err, { phase: 'bootstrap_load_db' })
       }
@@ -2980,6 +3101,7 @@ export class SchedulerRuntime {
       config_snapshot,
       active_sticky_bindings,
       active_penalties,
+      sticky_reset_watermarks,
       initial_telemetry,
     }
   }
@@ -3049,6 +3171,9 @@ export class SchedulerRuntime {
           node_id: parsed.node_id,
           model_scope: d.model_scope || '*',
         })
+      }
+      if (Array.isArray(batch?.sticky_reset_watermarks) && batch.sticky_reset_watermarks.length > 0) {
+        saveResetWatermarksSqlite(db, batch.sticky_reset_watermarks)
       }
     })
   }
@@ -4434,7 +4559,9 @@ export class SchedulerRuntime {
   }
 
   async deleteSticky(filter = {}, opts = {}) {
-    const rustFilter = {}
+    const recordReset = opts.recordReset !== false && filter?.record_reset !== false && filter?.recordReset !== false
+    const clearReplay = opts.clearReplay !== false
+    const rustFilter = { record_reset: recordReset }
     if (filter.pool_id) rustFilter.pool_id = String(filter.pool_id)
     if (filter.scope_kind) rustFilter.scope_kind = String(filter.scope_kind)
     if (filter.model_family) rustFilter.model_family = String(filter.model_family)
@@ -4445,11 +4572,14 @@ export class SchedulerRuntime {
     if (nodeKey) rustFilter.node_key = String(nodeKey)
 
     let rustDeleted = 0
+    const resetWatermarks = []
     if (filter.identity_id && !filter.scope_kind) {
       const id = String(filter.identity_id)
       const r1 = await this.#client.deleteSticky({ ...rustFilter, scope_kind: 'machine', machine_id: id }, opts)
       const r2 = await this.#client.deleteSticky({ ...rustFilter, scope_kind: 'session', session_id: id }, opts)
       rustDeleted = (Number(r1?.deleted) || 0) + (Number(r2?.deleted) || 0)
+      if (Array.isArray(r1?.reset_watermarks)) resetWatermarks.push(...r1.reset_watermarks)
+      if (Array.isArray(r2?.reset_watermarks)) resetWatermarks.push(...r2.reset_watermarks)
     } else {
       if (filter.identity_id) {
         if (filter.scope_kind === 'machine') rustFilter.machine_id = String(filter.identity_id)
@@ -4457,6 +4587,7 @@ export class SchedulerRuntime {
       }
       const rustRes = await this.#client.deleteSticky(rustFilter, opts)
       rustDeleted = Number(rustRes?.deleted) || 0
+      if (Array.isArray(rustRes?.reset_watermarks)) resetWatermarks.push(...rustRes.reset_watermarks)
     }
     this.invalidateLiveSnapshot()
 
@@ -4479,6 +4610,9 @@ export class SchedulerRuntime {
       if (pgPool && typeof pgPool.query === 'function') {
         try {
           dbDeleted = await deleteStickyBindingsPgAsync(pgPool, deleteParams)
+          if (recordReset && resetWatermarks.length) {
+            await saveResetWatermarksPgAsync(pgPool, resetWatermarks)
+          }
         } catch (err) {
           this.#onError?.(err, { phase: 'delete_sticky_db' })
         }
@@ -4486,18 +4620,41 @@ export class SchedulerRuntime {
         try {
           const repo = new SchedulerPoolsRepo(db)
           dbDeleted = repo.deleteStickyBindings(deleteParams)
+          if (recordReset && resetWatermarks.length) {
+            saveResetWatermarksSqlite(db, resetWatermarks)
+          }
         } catch (err) {
           this.#onError?.(err, { phase: 'delete_sticky_db' })
         }
       }
     }
 
-    this.#pruneStickyCache(filter)
-    outboundSlotPurifyLedger.purgeByFilter(filter)
+    const removedSessionIds = this.#pruneStickyCache(filter)
+    const deleted = Math.max(rustDeleted, dbDeleted)
+
+    if (
+      clearReplay &&
+      this.#stickyCleanupHooks.size > 0 &&
+      (deleted > 0 || filter.session_id || filter.allowAll || filter.all)
+    ) {
+      for (const hook of this.#stickyCleanupHooks) {
+        try {
+          hook({ filter, nodeKey, deleted, rustDeleted, dbDeleted, sessionIds: removedSessionIds, recordReset })
+        } catch {}
+      }
+    }
+
+    if (opts.resetSlotKernel && typeof this.#resetSlotKernel === 'function') {
+      try {
+        await this.#resetSlotKernel({ filter, nodeKey, deleted, sessionIds: removedSessionIds, recordReset })
+      } catch (err) {
+        this.#onError?.(err, { phase: 'delete_sticky_slot_reset' })
+      }
+    }
 
     return {
       ok: true,
-      deleted: Math.max(rustDeleted, dbDeleted),
+      deleted,
       rust_deleted: rustDeleted,
       db_deleted: dbDeleted,
     }

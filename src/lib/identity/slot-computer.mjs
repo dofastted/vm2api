@@ -630,7 +630,9 @@ export async function pushLiveSlotTimezoneSync(projectRoot, vm, syncResult = nul
     return { ok: false, skipped: true, reason: 'agent_unavailable' }
   }
   const etcDir = slotComputerSystemEtcDir(projectRoot, vm.id)
-  const timezone = validTimezone(syncResult?.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone)
+  const timezone = validTimezone(
+    syncResult?.timezone ?? vm?.timezone ?? vm?.fingerprint?.timezone ?? vm?.machine_profile?.timezone,
+  )
   const params = {}
   if (timezone) params.timezone = timezone
 

@@ -416,6 +416,7 @@ export class PoolScheduler extends EventEmitter {
         ? Math.max(0, Number(config.heartbeat_quiet_window_ms) || 0)
         : DEFAULT_HEARTBEAT_QUIET_WINDOW_MS
     this.maintenanceTimer = null
+    this.maintenanceKickoff = null
     this.maintenanceFlight = null
     this.maintenanceStopped = false
     this.lastUsed = new Map()
@@ -524,6 +525,12 @@ export class PoolScheduler extends EventEmitter {
       leaseTtlMs = null,
       stoodIn = false,
       preserveMachineHome = false,
+      priorNodeKey = null,
+      priorGeneration = 0,
+      keepSessionPin = false,
+      parentNodeKey = null,
+      resetGeneration = 0,
+      stickyGeneration = 0,
       sessionGateWaitMs = 0,
       explain = null,
       quotaRequest = null,
@@ -561,6 +568,12 @@ export class PoolScheduler extends EventEmitter {
       promptPolicy,
       stoodIn: stoodIn === true,
       preserveMachineHome: preserveMachineHome === true,
+      priorNodeKey: priorNodeKey || null,
+      priorGeneration: Number(priorGeneration) || 0,
+      keepSessionPin: keepSessionPin === true,
+      parentNodeKey: parentNodeKey || null,
+      resetGeneration: Number(resetGeneration) || 0,
+      stickyGeneration: Number(stickyGeneration) || 0,
       explain,
       selectionReason: explain?.affinity?.why || 'rust-scheduler',
       waitMs: Number(sessionGateWaitMs) || 0,
@@ -668,6 +681,12 @@ export class PoolScheduler extends EventEmitter {
       leaseTtlMs: acquired.lease_ttl_ms,
       stoodIn: acquired.stood_in,
       preserveMachineHome: acquired.preserve_machine_home,
+      priorNodeKey: acquired.prior_node_key || null,
+      priorGeneration: Number(acquired.prior_generation) || 0,
+      keepSessionPin: acquired.keep_session_pin === true,
+      parentNodeKey: acquired.parent_node_key || null,
+      resetGeneration: Number(acquired.reset_generation) || 0,
+      stickyGeneration: Number(acquired.sticky_generation) || 0,
       sessionGateWaitMs: acquired.session_gate_wait_ms,
       explain: acquired.explain,
       quotaRequest: args.quotaRequest,
@@ -730,6 +749,12 @@ export class PoolScheduler extends EventEmitter {
       promptPolicy: explainRes.prompt_policy,
       stoodIn: explainRes.stood_in,
       preserveMachineHome: explainRes.preserve_machine_home,
+      priorNodeKey: explainRes.prior_node_key || null,
+      priorGeneration: Number(explainRes.prior_generation) || 0,
+      keepSessionPin: explainRes.keep_session_pin === true,
+      parentNodeKey: explainRes.parent_node_key || null,
+      resetGeneration: Number(explainRes.reset_generation) || 0,
+      stickyGeneration: Number(explainRes.sticky_generation) || 0,
       explain: explainRes.explain,
     })
   }
@@ -856,7 +881,7 @@ export class PoolScheduler extends EventEmitter {
     if (this.maintenanceTimer) return
     this.maintenanceStopped = false
     const tick = () => {
-      if (this.maintenanceFlight) return
+      if (this.maintenanceStopped || this.maintenanceFlight) return
       this.maintenanceFlight = this.maintain()
         .catch((error) => {
           console.error('[pool-maintenance]', error.message)
@@ -867,10 +892,18 @@ export class PoolScheduler extends EventEmitter {
     }
     this.maintenanceTimer = setInterval(tick, Math.max(1000, this.config.worker_health_ttl_ms))
     this.maintenanceTimer.unref()
-    tick()
+    this.maintenanceKickoff = setImmediate(() => {
+      this.maintenanceKickoff = null
+      tick()
+    })
+    this.maintenanceKickoff.unref?.()
   }
 
   stopMaintenance() {
+    if (this.maintenanceKickoff) {
+      clearImmediate(this.maintenanceKickoff)
+      this.maintenanceKickoff = null
+    }
     clearInterval(this.maintenanceTimer)
     this.maintenanceTimer = null
     this.maintenanceStopped = true

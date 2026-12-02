@@ -231,3 +231,39 @@ test('no database: unchanged', () => {
   assert.equal(res.bailed, 'no_db')
   assert.equal(res.body, body)
 })
+
+test('purifyPrefill: true drops foreign trailing assistant prefill thinking while still bailing no_db when owners is null', () => {
+  const prefillBody = {
+    messages: [
+      { role: 'user', content: 'a' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'x', signature: OTHER },
+          { type: 'text', text: 't' },
+        ],
+      },
+    ],
+  }
+  const purified = dropForeignThinkingForCrag(prefillBody, 'acct-a', seeded(), {
+    mode: 'all',
+    purifyPrefill: true,
+  })
+  assert.equal(purified.bailed, null)
+  assert.equal(purified.dropped, 1)
+  assert.equal(purified.knownForeign, 1)
+  assert.deepEqual(purified.body.messages[1].content, [{ type: 'text', text: 't' }])
+
+  // Even with purifyPrefill: true, unreachable DB must still bail 'no_db' (never silently forge empty Map)
+  const noDb = dropForeignThinkingForCrag(
+    prefillBody,
+    'acct-a',
+    { ownersOf: () => null },
+    {
+      mode: 'all',
+      purifyPrefill: true,
+    },
+  )
+  assert.equal(noDb.bailed, 'no_db')
+  assert.equal(noDb.body, prefillBody)
+})

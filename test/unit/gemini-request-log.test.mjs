@@ -1767,3 +1767,235 @@ for (const [label, frames, expected] of [
     assert.equal(sent.at(-1).candidatesTokenCount, expected[1])
   })
 }
+
+// #2323: all 4 native passthrough wire protocols must merge usage monotonically so a trailing
+// all-zero frame never erases earlier positive token counts in usage_logs.
+for (const spec of [
+  {
+    protocol: 'gemini',
+    url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+    body: {
+      contents: [{ role: 'user', parts: [{ text: 'run checks' }] }],
+      tools: [{ functionDeclarations: [{ name: 'Bash' }] }],
+    },
+    positiveFrames: [
+      `data: ${JSON.stringify({
+        candidates: [
+          {
+            content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'Bash', args: { command: 'pwd' } } }] },
+            index: 0,
+          },
+        ],
+        modelVersion: 'gemini-4-neon',
+        responseId: 'r_gem_1',
+        usageMetadata: {
+          promptTokenCount: 5000,
+          cachedContentTokenCount: 1000,
+          candidatesTokenCount: 250,
+          thoughtsTokenCount: 50,
+          totalTokenCount: 5300,
+        },
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [] }, index: 0, finishReason: 'STOP' }],
+        modelVersion: 'gemini-4-neon',
+        responseId: 'r_gem_1',
+        usageMetadata: {
+          promptTokenCount: 0,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 0,
+          thoughtsTokenCount: 0,
+          totalTokenCount: 0,
+        },
+      })}\n\n`,
+    ],
+    zeroOnlyFrames: [
+      `data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, index: 0, finishReason: 'STOP' }],
+        modelVersion: 'gemini-4-neon',
+        responseId: 'r_gem_0',
+        usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+      })}\n\n`,
+    ],
+  },
+  {
+    protocol: 'openai-responses',
+    url: '/v1/responses',
+    body: { model: 'gemini-4-neon-xhigh', stream: true, input: 'run checks' },
+    positiveFrames: [
+      `event: response.created\ndata: ${JSON.stringify({
+        type: 'response.created',
+        response: { id: 'resp_pt_1', model: 'gemini-4-neon-xhigh', status: 'in_progress' },
+      })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: 'response.output_text.delta',
+        output_index: 0,
+        delta: 'done',
+      })}\n\n`,
+      `event: kin_provider_result\ndata: ${JSON.stringify({
+        model: 'gemini-4-neon',
+        usage: { input_tokens: 4000, cache_read_input_tokens: 1000, output_tokens: 300, thinking_tokens: 50 },
+      })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: 'resp_pt_1',
+          model: 'gemini-4-neon-xhigh',
+          status: 'completed',
+          output: [
+            {
+              id: 'msg_1',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'done' }],
+            },
+          ],
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            input_tokens_details: { cached_tokens: 0 },
+            output_tokens_details: { reasoning_tokens: 0 },
+          },
+        },
+      })}\n\n`,
+      'data: [DONE]\n\n',
+    ],
+  },
+  {
+    protocol: 'openai-chat',
+    url: '/v1/chat/completions',
+    body: { model: 'gemini-4-neon-xhigh', stream: true, messages: [{ role: 'user', content: 'run checks' }] },
+    positiveFrames: [
+      `data: ${JSON.stringify({
+        id: 'chatcmpl_pt_1',
+        object: 'chat.completion.chunk',
+        model: 'gemini-4-neon-xhigh',
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: 5000,
+          completion_tokens: 300,
+          total_tokens: 5300,
+          prompt_tokens_details: { cached_tokens: 1000 },
+          completion_tokens_details: { reasoning_tokens: 50 },
+        },
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        id: 'chatcmpl_pt_1',
+        object: 'chat.completion.chunk',
+        model: 'gemini-4-neon-xhigh',
+        choices: [],
+        usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0 },
+          completion_tokens_details: { reasoning_tokens: 0 },
+        },
+      })}\n\n`,
+      'data: [DONE]\n\n',
+    ],
+  },
+  {
+    protocol: 'anthropic',
+    url: '/v1/messages',
+    body: {
+      model: 'gemini-4-neon-xhigh',
+      stream: true,
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'run checks' }],
+    },
+    positiveFrames: [
+      `event: message_start\ndata: ${JSON.stringify({
+        type: 'message_start',
+        message: {
+          id: 'msg_pt_1',
+          model: 'gemini-4-neon-xhigh',
+          usage: { input_tokens: 4000, cache_read_input_tokens: 1000, output_tokens: 0 },
+        },
+      })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: 'done' },
+      })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: kin_provider_result\ndata: ${JSON.stringify({
+        model: 'gemini-4-neon',
+        usage: { output_tokens: 300 },
+      })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+      })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ],
+  },
+]) {
+  test(`passthrough trailing all-zero usage preserves earlier positive tokens (${spec.protocol}, #2323)`, async (t) => {
+    const runCase = async (frames, expected) => {
+      const store = tmpLogStore('debug')
+      t.after(() => {
+        store.db.close()
+        fs.rmSync(store.dataDir, { recursive: true, force: true })
+      })
+      const scheduler = createGeminiScheduler({
+        schedulerRuntime: createMockSchedulerRuntime(),
+        directClient: {
+          resolveTarget: async () => ({
+            protocolCapabilities: {
+              internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+              provider_result_v2: true,
+            },
+          }),
+          openDirectStream: async () => ({
+            ok: true,
+            res: delayedSseResponse(frames.map((data) => ({ delayMs: 2, data }))),
+          }),
+          cancelDirectTurn: async () => {},
+          invalidate() {},
+        },
+        callHost: async (op) => {
+          if (op === 'list')
+            return {
+              payload_state: 'installed',
+              environments: [
+                {
+                  id: 'env-pt-zero-1',
+                  proxy_id: 'px-1',
+                  auth_state: 'authorized',
+                  auth_method: 'oauth',
+                  models_discovered: true,
+                  models: ['gemini-4-neon-xhigh'],
+                  capabilities: [...FULL_GEMINI_CAPABILITIES],
+                },
+              ],
+            }
+          if (op === 'get') return { id: 'env-pt-zero-1', proxy_id: 'px-1', auth_method: 'oauth' }
+          throw new Error(`unexpected op ${op}`)
+        },
+        callHostStream: async () => {
+          throw new Error('expected direct passthrough stream')
+        },
+        resolveProxy: () => 'socks5h://192.0.2.10:1080',
+      })
+      const handler = createGeminiPublicHandler({
+        json: jsonResponder,
+        readBody: async () => ({}),
+        scheduler,
+        requestLog: store,
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+      const res = makeRes()
+      await handler(makeReq({ url: spec.url, body: spec.body }), res)
+      assert.equal(res.statusCode, 200, res.bodyText())
+      const rows = store.db.prepare('SELECT input_tokens, cache_read_tokens, output_tokens FROM usage_logs').all()
+      assert.equal(rows.length, 1)
+      assert.deepEqual([rows[0].input_tokens, rows[0].cache_read_tokens, rows[0].output_tokens], expected)
+    }
+    await runCase(spec.positiveFrames, [4000, 1000, 300])
+    if (spec.zeroOnlyFrames) await runCase(spec.zeroOnlyFrames, [0, 0, 0])
+  })
+}

@@ -32,7 +32,13 @@ function fakeProvider({ onAuthorize } = {}) {
   const seen = []
   const fetchImpl = async (url, init = {}) => {
     const u = String(url)
-    seen.push({ url: u.replace(/\?.*/, ''), ua: init.headers?.['user-agent'], headers: init.headers || {} })
+    const parsedBody = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : null
+    seen.push({
+      url: u.replace(/\?.*/, ''),
+      ua: init.headers?.['user-agent'],
+      headers: init.headers || {},
+      body: parsedBody,
+    })
     if (u.includes('/api/organizations')) return json([{ uuid: ORG, raven_type: 'team' }])
     if (u.includes('/authorize')) {
       const sent = JSON.parse(init.body)
@@ -168,29 +174,52 @@ test('an unbound slot is refused, but local egress goes direct', localOnly, asyn
   assert.equal(cred.access_token, 'fixture-access')
 })
 
-test('the paste-code seam exchanges and bootstraps through the injected fetch', localOnly, async () => {
-  const { fetchImpl, seen } = fakeProvider()
-  const token = await exchangeTokenViaCookieAuth({
-    code: 'fixture-code',
-    codeVerifier: 'fixture-verifier',
-    fetchImpl,
-    proxyUrl: '',
-  })
-  assert.equal(token.access_token, 'fixture-access')
-  assert.equal(token.email, 'seam@example.test')
-  assert.deepEqual(
-    seen.map((r) => r.url),
-    [
-      'https://platform.claude.com/v1/oauth/token',
-      'https://api.anthropic.com/api/oauth/profile',
-      'https://api.anthropic.com/api/eval/sdk-zAZezfDKGoZuXXKe',
-      'https://api.anthropic.com/api/oauth/claude_cli/roles',
-      'https://api.anthropic.com/api/organization/claude_code_first_token_date',
-      'https://api.anthropic.com/api/eval/sdk-zAZezfDKGoZuXXKe',
-      'https://api.anthropic.com/api/claude_cli/bootstrap',
-    ],
-  )
-})
+test(
+  'the paste-code seam exchanges and bootstraps through the injected fetch for both oauth and setup-token',
+  localOnly,
+  async () => {
+    for (const runtimeMode of ['oauth', 'setup-token']) {
+      const { fetchImpl, seen } = fakeProvider()
+      const token = await exchangeTokenViaCookieAuth({
+        code: 'fixture-code#fixture-state',
+        codeVerifier: 'fixture-verifier',
+        runtimeMode,
+        fetchImpl,
+        proxyUrl: '',
+      })
+      assert.equal(token.access_token, 'fixture-access')
+      assert.equal(token.email, 'seam@example.test')
+      assert.equal(token.organization_role, 'admin')
+      assert.equal(seen[0].body.state, 'fixture-state')
+      assert.equal(seen[0].body.expires_in, undefined)
+      assert.deepEqual(
+        seen.map((r) => r.url),
+        [
+          'https://platform.claude.com/v1/oauth/token',
+          'https://api.anthropic.com/api/oauth/profile',
+          'https://api.anthropic.com/api/eval/sdk-zAZezfDKGoZuXXKe',
+          'https://api.anthropic.com/api/oauth/claude_cli/roles',
+          'https://api.anthropic.com/api/organization/claude_code_first_token_date',
+          'https://api.anthropic.com/api/eval/sdk-zAZezfDKGoZuXXKe',
+          'https://api.anthropic.com/api/claude_cli/bootstrap',
+        ],
+      )
+    }
+
+    const { fetchImpl: cbFetch, seen: cbSeen } = fakeProvider()
+    const cbToken = await exchangeTokenViaCookieAuth({
+      code: 'https://platform.claude.com/oauth/code/callback?code=cb-fixture-code&state=cb-fixture-state',
+      codeVerifier: 'fixture-verifier',
+      runtimeMode: 'setup-token',
+      fetchImpl: cbFetch,
+      proxyUrl: '',
+    })
+    assert.equal(cbToken.access_token, 'fixture-access')
+    assert.equal(cbSeen[0].body.code, 'cb-fixture-code')
+    assert.equal(cbSeen[0].body.state, 'cb-fixture-state')
+    assert.equal(cbSeen[0].body.expires_in, undefined)
+  },
+)
 
 test('a refusal names its stage and never echoes the token', localOnly, async () => {
   const fetchImpl = async () => ({
@@ -207,4 +236,23 @@ test('a refusal names its stage and never echoes the token', localOnly, async ()
       return true
     },
   )
+})
+
+test('exchangeTokenViaCookieAuth rejects authorize URLs carrying ?code=true query parameters', localOnly, async () => {
+  let called = 0
+  const fetchImpl = async () => {
+    called += 1
+    return json({})
+  }
+  await assert.rejects(
+    () =>
+      exchangeTokenViaCookieAuth({
+        code: 'https://claude.com/cai/oauth/authorize?code=true&state=st-456',
+        codeVerifier: 'verifier-1',
+        state: 'st-456',
+        fetchImpl,
+      }),
+    /authorization code is required/i,
+  )
+  assert.equal(called, 0, 'must reject authorize URL before issuing any token exchange request')
 })
