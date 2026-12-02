@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.024 — 2026-12-02 · 「打开隐藏system提示词回传,同时扣除计费」开关语义对齐与回包遮罩/计费扣除（#2530）
+
+这一版只含 1 个合并（#2530，重基至最新 `origin/dev` `ee45b9444` 并经完整前后端门禁与手破验证后合入 `a6f978300`）。没有真实线上流量、`ph24` 与真实浏览器的实机验证。
+
+**这一版会改变的行为（升级前请读）**：
+- **配置开关 `usage_passthrough_presets` 文案与行为对齐为「打开隐藏system提示词回传,同时扣除计费」**：
+  - **关闭（默认 `false`）**：无动作——不遮罩回包中的系统提示词，不从对外 `usage` 或计费统计扣除系统注入 token。
+  - **开启（`true`）**：在 `api`、Pool `http` / `cli-hop` / `crag-print` 路径中，通过 `resolvePersonaHideAndMask` 计算系统注入块（含 `PromptSpec` 注入块与 `cacheHide`），在 JSON 与 SSE 响应流里通过 `maskPersonaResponseMessage` / `createPersonaResponseSseMasker` 将泄露的注入系统提示词替换为 0 注入样板（`renderZeroPersonaTemplateText`），同时通过 `hidePersonaUsage` / `hidePersonaUsageOnMessage` / `hidePersonaUsageInSseLine` 从对外 `usage` 与计费 `logBag.usage` 扣除系统注入 token（调用方 `caller_system` 保持原样不被遮罩或扣除）。
+  - `/v1/messages/count_tokens`、`handle-agent-sessions`、直连 `apiOpenAI` / `apiGemini` 与 Pool HTTP `override` 保持既有行为不变。
+- **面板设置与系统提示词预览**：`SystemPromptWorkspace` 同步开关文案为「打开隐藏system提示词回传,同时扣除计费」与惰性初始化同步，`SystemPreview` 仅在对应预设开关开启时展示「遮罩 / 约束遮罩」标记且不标灰 `caller_system`。
+
+- **隐藏系统提示词回传与计费扣除修复（#2530）**：
+  - **改了什么**：12 个文件（`src/lib/identity/crs-persona.mjs`、`crs-persona-usage.mjs`、`src/lib/pool/api-protocol.mjs`、`src/lib/protocol/handle-protocol.mjs`、`web/src/features/system/prompt-workspace.tsx`、`system-preview.tsx`，以及并入既有的 6 个前后端测试文件），+2119 / −223，零新增测试文件。
+  - **验证**：WSL2 Node v24.13.0 + 真实 `kin-scheduler`：`node --check`、Biome（7 个 `.mjs`）与 Prettier（5 个前端文件）检查通过；`npm run test:ci` 13/13 通过；7 个关联后端单测文件 267/267 通过（`zero-usage-contract` 29/29、`crs-persona-usage` 30/30、`persona-template` 55/55、`crs-clean` 27/27、`crs-persona` 82/82、`system-prompt-spec` 12/12、`crag-print-prompt` 32/32）；`pnpm -C web test:ci` 9/9（99/99）、3 个修改前端单测 43/43、`tsc -b` 与 `vite build`（4524 modules，12.62s）全部通过；完成前后端 2 处手破验证（`cragMask.hideTokens` 置 `0` 致 `zero-usage-contract` 2/29 失败；反转 `hideSystemUsage` 致 `system-preview.test.tsx` 1/16 失败）并恢复复绿；GitHub Actions `ci` / `changes` 通过。
+  - **已知边界**：未对真实线上 `ph24`、真实外部上游账号或真实浏览器做端到端实测。
+- 部署说明：控制面（Node）与前端（`web/`）变更，随镜像发布；**无数据库迁移、无 `deploy/payload.json` 变更、无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.023 — 2026-12-02 · Gemini 超时与封禁文案对齐、模型可用性显示修复与单账号 `agy -p /usage` 实时额度探测（#2528）
 
 这一版只含 1 个合并（#2528，基线 `origin/dev` `3c6053dd9`，独立验收通过后合入 `4ede9898a`）。

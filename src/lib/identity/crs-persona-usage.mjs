@@ -12,14 +12,30 @@
  */
 import {
   CRS_AGENT_EXPANSION,
+  CRS_COMPACT_IDENTITY,
   CRS_OFFICIAL_CLI_SYSTEM,
   CRS_OFFICIAL_SYSTEM,
+  CRS_OFFICIAL_AGENT_IDENTITY,
   CRS_OFFICIAL_AGENT_PROMPT,
+  CRS_OFFICIAL_AGENT_PROMPT_303,
+  CRS_REPORTING_OUTCOMES,
   CRS_SYSTEM_EXPANSION,
+  DEFAULT_AGENT_STANDING,
+  OFFICIAL_303_AGENT_IDENTITY,
+  OFFICIAL_303_ENV_INSTRUCTIONS,
+  OFFICIAL_303_HARNESS,
   callerSystemBlocksWithoutBilling,
+  extractPromptSpecInjectedBlocks,
   normalizePersonaMode,
+  personaPresetFromHopMode,
+  personaTemplateSettingsFallback,
+  personaTemplateSettingsFromRouting,
+  personaTemplateSettingsFromRoutingFile,
+  renderZeroPersonaTemplateText,
 } from './crs-persona.mjs'
 import { CRS_OFFICIAL_CONTINUATION } from './official-cc-system-2.1.241.mjs'
+import { OFFICIAL_303_GUIDANCE } from './official-profiles.mjs'
+import { agentStandingVar, isOfficialIdentityText, templatePresetFor } from './persona-template.mjs'
 
 const SYSTEM_REMINDER_RE = /<system-reminder>\n[\s\S]*?<\/system-reminder>\n?/
 
@@ -287,13 +303,14 @@ export function personaHideBreakdown(before, after) {
   }
 }
 
-function boxHideTokens({ official, uncached, overlay, tools, wipeCache }) {
+function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipeCache }) {
   const inputHide = uncached + overlay + tools
-  const total = official + overlay + tools
-  if (!total && !wipeCache) return 0
+  const total = Math.max(official + overlay + tools, inputHide + cacheHide)
+  if (!total && !cacheHide && !wipeCache) return 0
   const boxed = new Number(total)
   boxed.official = official
   boxed.uncached = uncached
+  boxed.cacheHide = cacheHide
   boxed.overlay = overlay
   boxed.tools = tools
   boxed.wipeCache = !!wipeCache
@@ -420,14 +437,15 @@ function parseHideTokens(hideTokens) {
     const tools = Math.max(0, Math.floor(num(hideTokens.tools)))
     const wipeCache = hideTokens.wipeCache != null ? !!hideTokens.wipeCache : false
     const uncached = hideTokens.uncached != null ? Math.max(0, Math.floor(num(hideTokens.uncached))) : 0
+    const cacheHide = hideTokens.cacheHide != null ? Math.max(0, Math.floor(num(hideTokens.cacheHide))) : 0
     const inputHide =
       hideTokens.inputHide != null ? Math.max(0, Math.floor(num(hideTokens.inputHide))) : uncached + overlay + tools
-    if (official || overlay || tools || wipeCache || inputHide) {
-      return { official, overlay, tools, uncached, wipeCache, inputHide }
+    if (official || overlay || tools || wipeCache || inputHide || cacheHide) {
+      return { official, overlay, tools, uncached, cacheHide, wipeCache, inputHide }
     }
   }
   const official = Math.max(0, Math.floor(num(hideTokens)))
-  return { official, overlay: 0, tools: 0, uncached: official, wipeCache: false, inputHide: official }
+  return { official, overlay: 0, tools: 0, uncached: official, cacheHide: 0, wipeCache: false, inputHide: official }
 }
 
 function wipeOfficialCache(out) {
@@ -448,11 +466,92 @@ function wipeOfficialCache(out) {
   }
 }
 
+function deductCacheTokens(out, cacheHide, cacheTtl = '1h') {
+  let rem = cacheHide
+  const readKey =
+    out.cache_read_input_tokens != null
+      ? 'cache_read_input_tokens'
+      : out.cache_read_tokens != null
+        ? 'cache_read_tokens'
+        : null
+  if (rem > 0 && readKey && num(out[readKey]) > 0) {
+    const takeRead = Math.min(num(out[readKey]), rem)
+    out[readKey] = num(out[readKey]) - takeRead
+    if (readKey === 'cache_read_input_tokens' && out.cache_read_tokens != null) {
+      out.cache_read_tokens = Math.max(0, num(out.cache_read_tokens) - takeRead)
+    }
+    if (out.prompt_tokens_details && typeof out.prompt_tokens_details === 'object') {
+      out.prompt_tokens_details = {
+        ...out.prompt_tokens_details,
+        ...(out.prompt_tokens_details.cached_tokens != null
+          ? { cached_tokens: Math.max(0, num(out.prompt_tokens_details.cached_tokens) - takeRead) }
+          : {}),
+      }
+    }
+    if (out.input_tokens_details && typeof out.input_tokens_details === 'object') {
+      out.input_tokens_details = {
+        ...out.input_tokens_details,
+        ...(out.input_tokens_details.cached_tokens != null
+          ? { cached_tokens: Math.max(0, num(out.input_tokens_details.cached_tokens) - takeRead) }
+          : {}),
+      }
+    }
+    rem -= takeRead
+  }
+
+  const createKey =
+    out.cache_creation_input_tokens != null
+      ? 'cache_creation_input_tokens'
+      : out.cache_creation_tokens != null
+        ? 'cache_creation_tokens'
+        : null
+  if (rem > 0 && createKey && num(out[createKey]) > 0) {
+    const takeCreate = Math.min(num(out[createKey]), rem)
+    out[createKey] = num(out[createKey]) - takeCreate
+    if (createKey === 'cache_creation_input_tokens' && out.cache_creation_tokens != null) {
+      out.cache_creation_tokens = Math.max(0, num(out.cache_creation_tokens) - takeCreate)
+    }
+    if (out.cache_creation && typeof out.cache_creation === 'object') {
+      let splitRem = takeCreate
+      const prefer5m = cacheTtl === '5m'
+      const keys = prefer5m
+        ? ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']
+        : ['ephemeral_1h_input_tokens', 'ephemeral_5m_input_tokens']
+      for (const k of keys) {
+        if (splitRem <= 0) break
+        if (out.cache_creation[k] != null && num(out.cache_creation[k]) > 0) {
+          const takeSplit = Math.min(num(out.cache_creation[k]), splitRem)
+          out.cache_creation[k] = num(out.cache_creation[k]) - takeSplit
+          splitRem -= takeSplit
+        }
+      }
+    }
+    if (out.prompt_tokens_details && typeof out.prompt_tokens_details === 'object') {
+      out.prompt_tokens_details = {
+        ...out.prompt_tokens_details,
+        ...(out.prompt_tokens_details.cache_creation_tokens != null
+          ? { cache_creation_tokens: Math.max(0, num(out.prompt_tokens_details.cache_creation_tokens) - takeCreate) }
+          : {}),
+      }
+    }
+    if (out.input_tokens_details && typeof out.input_tokens_details === 'object') {
+      out.input_tokens_details = {
+        ...out.input_tokens_details,
+        ...(out.input_tokens_details.cache_write_tokens != null
+          ? { cache_write_tokens: Math.max(0, num(out.input_tokens_details.cache_write_tokens) - takeCreate) }
+          : {}),
+      }
+    }
+    rem -= takeCreate
+  }
+  return rem
+}
+
 export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   if (!usage || typeof usage !== 'object') return usage
   const parsed = parseHideTokens(hideTokens)
-  const { official, overlay, tools, wipeCache, inputHide } = parsed
-  if (!official && !overlay && !tools && !wipeCache && !inputHide) return usage
+  const { official, overlay, tools, wipeCache, inputHide, cacheHide } = parsed
+  if (!official && !overlay && !tools && !wipeCache && !inputHide && !cacheHide) return usage
   const out = { ...usage }
   if (usage.cache_creation && typeof usage.cache_creation === 'object') {
     out.cache_creation = { ...usage.cache_creation }
@@ -460,8 +559,19 @@ export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   const inputKey =
     out.input_tokens != null ? 'input_tokens' : out.prompt_tokens != null ? 'prompt_tokens' : 'input_tokens'
   if (wipeCache) wipeOfficialCache(out)
-  if (inputHide > 0) {
-    const take = Math.min(num(out[inputKey]), inputHide)
+  const hasUpstreamCache =
+    num(out.cache_read_input_tokens ?? out.cache_read_tokens) > 0 ||
+    num(out.cache_creation_input_tokens ?? out.cache_creation_tokens) > 0
+  let totalInputHide = inputHide
+  if (cacheHide > 0 && !wipeCache) {
+    if (hasUpstreamCache) {
+      totalInputHide += deductCacheTokens(out, cacheHide, cacheTtl)
+    } else {
+      totalInputHide += cacheHide
+    }
+  }
+  if (totalInputHide > 0) {
+    const take = Math.min(num(out[inputKey]), totalInputHide)
     if (take > 0) {
       out[inputKey] = num(out[inputKey]) - take
       if (inputKey === 'input_tokens' && out.prompt_tokens != null) {
@@ -509,4 +619,595 @@ export function hidePersonaUsageInSseLine(line, hideTokens = 0, cacheTtl = '1h')
 export function hidePersonaUsageOnMessage(body, hideTokens = 0, cacheTtl = '1h') {
   if (!body || typeof body !== 'object' || !hideTokens || !body.usage) return body
   return { ...body, usage: hidePersonaUsage(body.usage, hideTokens, cacheTtl) }
+}
+
+const BILLING_LINE_PREFIX = 'x-anthropic-billing-header:'
+const MAX_STREAM_MASK_HOLD = 65_536
+
+const OFFICIAL_EXACT_MASK_STRINGS = Object.freeze([
+  CRS_OFFICIAL_CLI_SYSTEM,
+  CRS_OFFICIAL_SYSTEM,
+  CRS_OFFICIAL_AGENT_IDENTITY,
+  CRS_COMPACT_IDENTITY,
+  OFFICIAL_303_AGENT_IDENTITY,
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+])
+
+const OFFICIAL_MULTI_PARAGRAPH_CONSTANTS = Object.freeze([
+  OFFICIAL_303_HARNESS,
+  OFFICIAL_303_GUIDANCE,
+  OFFICIAL_303_ENV_INSTRUCTIONS,
+  CRS_OFFICIAL_AGENT_PROMPT,
+  CRS_OFFICIAL_AGENT_PROMPT_303,
+  CRS_AGENT_EXPANSION,
+  CRS_OFFICIAL_CONTINUATION,
+  CRS_REPORTING_OUTCOMES,
+])
+
+function extractCallerNonOfficialTexts(inbound) {
+  const texts = new Set()
+  for (const b of callerSystemBlocksWithoutBilling(inbound?.system, { stripOfficialIdentity: true })) {
+    const t = String(b?.text || '').trim()
+    if (t) texts.add(t)
+  }
+  for (const msg of Array.isArray(inbound?.messages) ? inbound.messages : []) {
+    if (msg?.role !== 'system' && msg?.role !== 'developer') continue
+    for (const t of extractSystemTexts(msg.content)) {
+      const trimmed = String(t || '').trim()
+      if (trimmed && !isOfficialIdentityText(trimmed)) texts.add(trimmed)
+    }
+  }
+  return texts
+}
+
+function addParagraphVariants(targetSet, raw, callerTexts, minParagraphLen = 60) {
+  const text = String(raw || '').trim()
+  if (!text || text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__' || isBlankIdentitySlot(text)) return
+  if (callerTexts?.has(text)) return
+  if (text.length >= minParagraphLen) targetSet.add(text)
+  if (text.includes('{{')) {
+    for (const seg of text.split(/\{\{[a-z0-9_]+\}\}/gi)) {
+      const s = seg.trim()
+      if (s.length >= minParagraphLen && !callerTexts?.has(s)) targetSet.add(s)
+    }
+  }
+  for (const para of text.split(/\n{2,}/)) {
+    const p = para.trim()
+    if (p.length >= minParagraphLen && !callerTexts?.has(p)) targetSet.add(p)
+  }
+}
+
+export function buildPersonaResponseMaskConfig({
+  injectedTexts = [],
+  zeroReplacement = '',
+  callerTexts = null,
+  includeBillingRegex = true,
+} = {}) {
+  const callerSet = callerTexts instanceof Set ? callerTexts : new Set(callerTexts || [])
+  const targetSet = new Set()
+  for (const item of injectedTexts) {
+    const raw = String(item || '').trim()
+    if (!raw || raw === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__' || isBlankIdentitySlot(raw)) continue
+    if (callerSet.has(raw)) continue
+    // Allow exact injected blocks >= 12 chars (e.g. custom blocks or standing lines)
+    if (raw.length >= 12) targetSet.add(raw)
+    addParagraphVariants(targetSet, raw, callerSet, 60)
+  }
+  const targets = Array.from(targetSet).sort((a, b) => b.length - a.length)
+  if (!targets.length && !includeBillingRegex) return null
+  const firstChars = new Set()
+  let maxTargetLen = 0
+  for (const t of targets) {
+    firstChars.add(t[0])
+    if (t.length > maxTargetLen) maxTargetLen = t.length
+  }
+  if (includeBillingRegex) {
+    firstChars.add('x')
+    firstChars.add('X')
+    if (maxTargetLen < 256) maxTargetLen = 256
+  }
+  return {
+    targets,
+    firstChars,
+    maxTargetLen,
+    includeBillingRegex: !!includeBillingRegex,
+    zeroReplacement: String(zeroReplacement || ''),
+  }
+}
+
+function billingPrefixMatch(slice, final) {
+  const lower = slice.toLowerCase()
+  if (BILLING_LINE_PREFIX.startsWith(lower)) {
+    return final ? null : { state: 'prefix' }
+  }
+  if (!lower.startsWith(BILLING_LINE_PREFIX)) return null
+  const nl = slice.indexOf('\n')
+  if (nl >= 0) return { state: 'match', len: nl }
+  if (final) return { state: 'match', len: slice.length }
+  return { state: 'prefix' }
+}
+
+function matchTargetAt(buf, index, maskConfig, final) {
+  const slice = buf.slice(index)
+  if (maskConfig.includeBillingRegex) {
+    const b = billingPrefixMatch(slice, final)
+    if (b) return b
+  }
+  let bestLen = 0
+  let hasPrefix = false
+  for (const t of maskConfig.targets) {
+    if (slice.length >= t.length) {
+      if (slice.startsWith(t) && t.length > bestLen) bestLen = t.length
+    } else if (!final && t.startsWith(slice)) {
+      hasPrefix = true
+    }
+  }
+  if (bestLen > 0) {
+    // If a longer target could still match once more bytes arrive, wait unless final.
+    if (!final) {
+      for (const t of maskConfig.targets) {
+        if (t.length > bestLen && t.startsWith(slice)) return { state: 'prefix' }
+      }
+    }
+    return { state: 'match', len: bestLen }
+  }
+  if (hasPrefix) return { state: 'prefix' }
+  return null
+}
+
+function scanMaskBuffer(state, maskConfig, final) {
+  let out = ''
+  let buf = state.buffer
+  let pos = 0
+
+  while (pos < buf.length) {
+    if (state.justReplaced) {
+      let wsEnd = pos
+      while (wsEnd < buf.length && /\s/.test(buf[wsEnd])) wsEnd += 1
+      if (wsEnd === buf.length) {
+        if (!final) break
+        out += buf.slice(pos)
+        pos = buf.length
+        state.justReplaced = false
+        break
+      }
+      const nextMatch = matchTargetAt(buf, wsEnd, maskConfig, final)
+      if (nextMatch?.state === 'prefix') {
+        break
+      }
+      if (nextMatch?.state === 'match') {
+        pos = wsEnd + nextMatch.len
+        continue
+      }
+      out += buf.slice(pos, wsEnd)
+      pos = wsEnd
+      state.justReplaced = false
+      continue
+    }
+
+    let foundMatch = null
+    let foundPrefixAt = -1
+    for (let i = pos; i < buf.length; i += 1) {
+      if (!maskConfig.firstChars.has(buf[i])) continue
+      const res = matchTargetAt(buf, i, maskConfig, final)
+      if (!res) continue
+      if (res.state === 'prefix') {
+        foundPrefixAt = i
+        break
+      }
+      foundMatch = { index: i, len: res.len }
+      break
+    }
+
+    if (foundMatch) {
+      out += buf.slice(pos, foundMatch.index)
+      out += maskConfig.zeroReplacement
+      pos = foundMatch.index + foundMatch.len
+      state.justReplaced = true
+      continue
+    }
+
+    if (foundPrefixAt >= 0) {
+      out += buf.slice(pos, foundPrefixAt)
+      pos = foundPrefixAt
+      break
+    }
+
+    out += buf.slice(pos)
+    pos = buf.length
+  }
+
+  buf = buf.slice(pos)
+  if (!final && buf.length > MAX_STREAM_MASK_HOLD) {
+    const excess = buf.length - MAX_STREAM_MASK_HOLD
+    out += buf.slice(0, excess)
+    buf = buf.slice(excess)
+    state.justReplaced = false
+  }
+  state.buffer = buf
+  return out
+}
+
+export function createPersonaResponseTextStreamMasker(maskConfig) {
+  if (!maskConfig) {
+    return {
+      push: (chunk) => String(chunk ?? ''),
+      flush: () => '',
+    }
+  }
+  const state = { buffer: '', justReplaced: false }
+  return {
+    push(chunk) {
+      const s = String(chunk ?? '')
+      if (!s) return ''
+      state.buffer += s
+      return scanMaskBuffer(state, maskConfig, false)
+    },
+    flush() {
+      const out = scanMaskBuffer(state, maskConfig, true)
+      state.buffer = ''
+      state.justReplaced = false
+      return out
+    },
+  }
+}
+
+export function maskPersonaResponseText(text, maskConfig) {
+  if (!maskConfig || typeof text !== 'string' || !text) return { text, changed: false }
+  const masker = createPersonaResponseTextStreamMasker(maskConfig)
+  const masked = masker.push(text) + masker.flush()
+  return { text: masked, changed: masked !== text }
+}
+
+export function maskPersonaResponseMessage(body, maskConfig) {
+  if (!body || typeof body !== 'object' || !maskConfig) return body
+  if (typeof body.content === 'string') {
+    const res = maskPersonaResponseText(body.content, maskConfig)
+    return res.changed ? { ...body, content: res.text } : body
+  }
+  if (!Array.isArray(body.content) || !body.content.length) return body
+  let changed = false
+  const nextContent = body.content.map((block) => {
+    if (!block || typeof block !== 'object') return block
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const res = maskPersonaResponseText(block.text, maskConfig)
+      if (res.changed) {
+        changed = true
+        return { ...block, text: res.text }
+      }
+    } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      const res = maskPersonaResponseText(block.thinking, maskConfig)
+      if (res.changed) {
+        changed = true
+        return { ...block, thinking: res.text }
+      }
+    }
+    return block
+  })
+  return changed ? { ...body, content: nextContent } : body
+}
+
+export function createPersonaResponseSseMasker(maskConfig) {
+  if (!maskConfig) return null
+  const blockMaskers = new Map()
+  const blockTypes = new Map()
+  let pendingEventLine = null
+  let suppressNextBlank = false
+  let sawEventLine = false
+  let lastDataPrefix = 'data:'
+
+  const getMasker = (idx) => {
+    let m = blockMaskers.get(idx)
+    if (!m) {
+      m = createPersonaResponseTextStreamMasker(maskConfig)
+      blockMaskers.set(idx, m)
+    }
+    return m
+  }
+
+  const flushBlockTail = (idx, emitEventHeader) => {
+    const m = blockMaskers.get(idx)
+    const bType = blockTypes.get(idx)
+    blockMaskers.delete(idx)
+    blockTypes.delete(idx)
+    if (!m) return []
+    const tail = m.flush()
+    if (!tail) return []
+    const delta = bType === 'thinking' ? { type: 'thinking_delta', thinking: tail } : { type: 'text_delta', text: tail }
+    const flushEvent = { type: 'content_block_delta', index: idx, delta }
+    const lines = []
+    if (emitEventHeader) lines.push('event: content_block_delta')
+    lines.push(`${lastDataPrefix} ${JSON.stringify(flushEvent)}`)
+    if (emitEventHeader) lines.push('')
+    return lines
+  }
+
+  return {
+    transformLine(line) {
+      const raw = String(line ?? '')
+      const trimmed = raw.trim()
+      if (suppressNextBlank && trimmed === '') {
+        suppressNextBlank = false
+        return []
+      }
+      suppressNextBlank = false
+
+      if (trimmed.startsWith('event:')) {
+        sawEventLine = true
+        if (pendingEventLine !== null) {
+          const prev = pendingEventLine
+          pendingEventLine = raw
+          return [prev]
+        }
+        pendingEventLine = raw
+        return []
+      }
+
+      if (!trimmed.startsWith('data:')) {
+        if (pendingEventLine !== null) {
+          const prev = pendingEventLine
+          pendingEventLine = null
+          return [prev, raw]
+        }
+        return [raw]
+      }
+
+      const evLine = pendingEventLine
+      pendingEventLine = null
+      const dataIdx = raw.indexOf('data:')
+      const dataPrefix = raw.slice(0, dataIdx + 5)
+      lastDataPrefix = dataPrefix
+      const jsonStr = raw.slice(dataIdx + 5).trim()
+      if (!jsonStr || jsonStr === '[DONE]') {
+        return evLine ? [evLine, raw] : [raw]
+      }
+
+      let payload
+      try {
+        payload = JSON.parse(jsonStr)
+      } catch {
+        return evLine ? [evLine, raw] : [raw]
+      }
+      if (!payload || typeof payload !== 'object') {
+        return evLine ? [evLine, raw] : [raw]
+      }
+
+      if (payload.type === 'content_block_start') {
+        const idx = payload.index
+        const block = payload.content_block
+        if (Number.isInteger(idx) && block && typeof block === 'object') {
+          if (block.type === 'text') {
+            blockTypes.set(idx, 'text')
+            const m = getMasker(idx)
+            if (typeof block.text === 'string' && block.text) {
+              block.text = m.push(block.text)
+            }
+          } else if (block.type === 'thinking') {
+            blockTypes.set(idx, 'thinking')
+            const m = getMasker(idx)
+            if (typeof block.thinking === 'string' && block.thinking) {
+              block.thinking = m.push(block.thinking)
+            }
+          }
+        }
+        const rewritten = `${dataPrefix} ${JSON.stringify(payload)}`
+        return evLine ? [evLine, rewritten] : [rewritten]
+      }
+
+      if (payload.type === 'content_block_delta') {
+        const idx = payload.index
+        const delta = payload.delta
+        if (Number.isInteger(idx) && delta && typeof delta === 'object') {
+          if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text !== '') {
+            blockTypes.set(idx, 'text')
+            const next = getMasker(idx).push(delta.text)
+            if (next === '') {
+              suppressNextBlank = Boolean(evLine)
+              return []
+            }
+            delta.text = next
+          } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking !== '') {
+            blockTypes.set(idx, 'thinking')
+            const next = getMasker(idx).push(delta.thinking)
+            if (next === '') {
+              suppressNextBlank = Boolean(evLine)
+              return []
+            }
+            delta.thinking = next
+          }
+        }
+        const rewritten = `${dataPrefix} ${JSON.stringify(payload)}`
+        return evLine ? [evLine, rewritten] : [rewritten]
+      }
+
+      if (payload.type === 'content_block_stop') {
+        const idx = payload.index
+        const extraLines = Number.isInteger(idx) ? flushBlockTail(idx, Boolean(evLine)) : []
+        const rewritten = `${dataPrefix} ${JSON.stringify(payload)}`
+        return [...extraLines, ...(evLine ? [evLine] : []), rewritten]
+      }
+
+      return evLine ? [evLine, raw] : [raw]
+    },
+    flush() {
+      const out = []
+      if (pendingEventLine !== null) {
+        out.push(pendingEventLine)
+        pendingEventLine = null
+      }
+      const openIndices = Array.from(blockMaskers.keys()).sort((a, b) => a - b)
+      for (const idx of openIndices) {
+        out.push(...flushBlockTail(idx, sawEventLine))
+      }
+      return out
+    },
+  }
+}
+
+/**
+ * Unified SSOT resolver for `compatibility.usage_passthrough_presets[preset]`:
+ * - When OFF (`false`, default): returns `{ enabled: false, hideTokens: 0, responseMask: null }`.
+ * - When ON (`true`): computes all injected system/overlay/tool tokens (including cached
+ *   system blocks and kernel-injected `PromptSpec` blocks for `crag-print` / `cli-hop`)
+ *   and constructs the `0注入` response mask config.
+ */
+export function resolvePersonaHideAndMask({
+  enabled = false,
+  inbound = null,
+  outbound = null,
+  promptSpec = null,
+  routing = null,
+  routingFile = null,
+  mode = null,
+  officialClient = false,
+  identity = null,
+  cliVersion,
+  sessionId = '',
+  model = '',
+  entrypoint = 'cli',
+} = {}) {
+  if (!enabled || officialClient || !outbound) {
+    return { enabled: false, hideTokens: 0, responseMask: null }
+  }
+  const baseline = callerUsageBaseline(inbound)
+  const callerTexts = extractCallerNonOfficialTexts(baseline)
+
+  let resolvedRouting = routing && typeof routing === 'object' ? routing : null
+  if (!resolvedRouting && routingFile) {
+    try {
+      resolvedRouting = personaTemplateSettingsFromRoutingFile(routingFile)
+    } catch {
+      resolvedRouting = null
+    }
+  }
+  const settings =
+    resolvedRouting && resolvedRouting.switches
+      ? resolvedRouting
+      : resolvedRouting
+        ? personaTemplateSettingsFromRouting(resolvedRouting)
+        : personaTemplateSettingsFallback()
+  const hopPreset = mode != null ? personaPresetFromHopMode(mode) : null
+  const preset = templatePresetFor(hopPreset || settings.preset)
+
+  // Compute tokens from Node-rendered `outbound` (both uncached and cached injected blocks)
+  const callerSystemJoined = new Set([...extractSystemTexts(baseline.system).map((t) => t.trim()), ...callerTexts])
+  let uncached = 0
+  let cacheHide = 0
+  const injectedTexts = []
+
+  const sysBlocks = Array.isArray(outbound.system)
+    ? outbound.system
+    : typeof outbound.system === 'string' && outbound.system
+      ? [{ type: 'text', text: outbound.system }]
+      : []
+
+  for (const block of sysBlocks) {
+    const text = typeof block === 'string' ? block : block?.text || ''
+    const trimmed = text.trim()
+    if (!trimmed || isBlankIdentitySlot(trimmed) || trimmed === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') continue
+    const isOfficial = isOfficialPersonaText(text) || isOfficialIdentityText(trimmed)
+    // Skip retained caller non-official blocks
+    if (!isOfficial && callerSystemJoined.has(trimmed)) continue
+    // If official block was already supplied verbatim by caller (in zero mode), skip unless billing
+    if (
+      isOfficial &&
+      preset === 'zero' &&
+      callerSystemJoined.has(trimmed) &&
+      !/^\s*x-anthropic-billing-header:/i.test(trimmed)
+    ) {
+      continue
+    }
+    const tokens = estimateClaudeInputTokens(text)
+    if (block && typeof block === 'object' && block.cache_control != null) {
+      cacheHide += tokens
+    } else {
+      uncached += tokens
+    }
+    injectedTexts.push(text)
+  }
+
+  // Also count injected `role === 'system'` messages (2.1.303 Environment / model sentence)
+  const baselineSysMsgs = new Set(extractSystemRoleTexts(baseline.messages).map((t) => t.trim()))
+  for (const t of extractSystemRoleTexts(outbound.messages)) {
+    const trimmed = String(t || '').trim()
+    if (!trimmed || baselineSysMsgs.has(trimmed) || callerTexts.has(trimmed)) continue
+    uncached += estimateClaudeInputTokens(t)
+    injectedTexts.push(t)
+  }
+
+  // Overlay / parked standing reminder
+  const afterReminder = extractParkedReminder(outbound.messages)
+  const beforeReminder = extractParkedReminder(baseline.messages)
+  let overlay = 0
+  if (afterReminder && afterReminder !== beforeReminder) {
+    overlay += estimateClaudeInputTokens(afterReminder)
+    injectedTexts.push(afterReminder)
+  }
+
+  const standingText = agentStandingVar(settings.switches, preset).trim()
+  if (standingText && preset !== 'zero') {
+    injectedTexts.push(standingText)
+  }
+
+  const tools = injectedToolsHideTokens(baseline, outbound)
+
+  // Kernel-injected PromptSpec blocks (crag-print / cli-hop) not already in outbound.system
+  if (promptSpec) {
+    const specParts = extractPromptSpecInjectedBlocks({
+      promptSpec,
+      outbound,
+      routing,
+      routingFile,
+      mode: preset,
+      identity,
+      cliVersion,
+      sessionId,
+      model: model || outbound?.model,
+      entrypoint,
+      callerTexts,
+    })
+    for (const text of specParts.uncachedBlocks) {
+      uncached += estimateClaudeInputTokens(text)
+      injectedTexts.push(text)
+    }
+    for (const text of specParts.cachedBlocks) {
+      cacheHide += estimateClaudeInputTokens(text)
+      injectedTexts.push(text)
+    }
+  }
+
+  if (preset !== 'zero') {
+    for (const exact of OFFICIAL_EXACT_MASK_STRINGS) injectedTexts.push(exact)
+    for (const constant of OFFICIAL_MULTI_PARAGRAPH_CONSTANTS) injectedTexts.push(constant)
+    injectedTexts.push(DEFAULT_AGENT_STANDING)
+  }
+
+  const hideTokens = boxHideTokens({
+    official: uncached + cacheHide,
+    uncached,
+    cacheHide,
+    overlay,
+    tools,
+    wipeCache: false,
+  })
+
+  const zeroReplacement = renderZeroPersonaTemplateText({
+    routing,
+    routingFile,
+    identity,
+    cliVersion,
+    sessionId,
+    model: model || outbound?.model,
+    entrypoint,
+    messages: inbound?.messages,
+  })
+
+  const responseMask = buildPersonaResponseMaskConfig({
+    injectedTexts,
+    zeroReplacement,
+    callerTexts,
+    includeBillingRegex: true,
+  })
+
+  return { enabled: true, hideTokens, responseMask }
 }

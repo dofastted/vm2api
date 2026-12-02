@@ -176,7 +176,11 @@ function PreviewLayerCard({
             {masked ? (
               <span
                 className='inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[10px]'
-                title={blockMasked ? '注入块不计 usage' : '常驻约束不计 usage'}
+                title={
+                  blockMasked
+                    ? '注入块回包遮蔽且不计 usage 与计费'
+                    : '常驻约束回包遮蔽且不计 usage 与计费'
+                }
               >
                 <EyeOff className='size-3' aria-hidden />
                 {blockMasked ? '遮罩' : '约束遮罩'}
@@ -301,17 +305,18 @@ export function SystemPreview({
 
   const standing = agentStandingVar(compat, preset).trimEnd()
   const envOn = isPresetEnvEnabled(compat, preset)
-  const usagePassthrough = presetFlagEnabled(
+  const hideSystemUsage = presetFlagEnabled(
     compat,
     'usage_passthrough_presets',
     preset
   )
   const standingMasked =
     !!standing &&
-    !usagePassthrough &&
+    hideSystemUsage &&
     presetFlagEnabled(compat, 'agent_standing_hide_presets', preset)
   const blocksMasked =
-    !usagePassthrough && personaHideEnabled(compat, preset, blocks)
+    hideSystemUsage &&
+    (personaHideEnabled(compat, preset, blocks) || preset !== 'zero')
   const selected = selectedPreviewBlocks(
     migrateLegacyOfficialTemplate(preset, blocks),
     compat,
@@ -549,9 +554,16 @@ export function SystemPreview({
         ) : rendered.length ? (
           <ol key={preset} className='space-y-3'>
             {rendered.map((block, i) => {
-              const blockMasked = blocksMasked && block.hide
+              const blockMasked =
+                blocksMasked &&
+                (block.hide ||
+                  (block.id !== 'caller_system' &&
+                    block.id !== 'agent_standing'))
               const masked =
-                blockMasked || (standingMasked && block.text.includes(standing))
+                blockMasked ||
+                (block.id !== 'caller_system' &&
+                  standingMasked &&
+                  block.text.includes(standing))
               return (
                 <PreviewLayerCard
                   key={`${block.id}-${i}`}
