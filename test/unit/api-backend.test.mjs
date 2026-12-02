@@ -1544,6 +1544,63 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
   }
 })
 
+test('session side-call skips the session seat while real follow-up turns keep it', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  try {
+    // Production shape (#2541): CC preamble + single short user turn + no tools
+    // + no tool_result, fired on the main thread while the previous turn is
+    // still generating. Text sits between the one-shot probe cap (64) and the
+    // side-call cap (200) so ONLY the new isSessionSideCall branch matches it.
+    const side = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        {
+          max_tokens: 64,
+          system: ccSystem,
+          messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(side.skipSessionSeat, true)
+    // A real follow-up turn carries the tool_result of the previous turn and
+    // must never be misjudged as a side-call.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    // A plain single-turn user message without the CC preamble keeps the seat
+    // (short enough to dodge isShortProbeRequest, too long for a side-call).
+    const person = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'sess-side' },
+        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(person.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Responses API backend keeps parallel done-only tools in one stream state', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-tools-'))
   const socket = path.join(root, 'run', 'api-kernel.sock')
