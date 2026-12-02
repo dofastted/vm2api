@@ -92,7 +92,7 @@ export function LiveElapsedDuration({
   return (
     <span
       data-live-elapsed='true'
-      className='tabular-nums text-sky-700 dark:text-sky-300'
+      className='text-sky-700 tabular-nums dark:text-sky-300'
     >
       {formatDuration(Math.max(0, now - startedAtMs))}
     </span>
@@ -192,8 +192,7 @@ function LogRow({
   const rate = calculateOutputRate(row.outputTokens, row.generationMs)
   const showRate = rate != null
   const effectiveTtftMs = live?.ttftMs ?? row.ttftMs
-  const hidePendingTokens =
-    inFlight && !row.inputTokens && !row.outputTokens
+  const hidePendingTokens = inFlight && !row.inputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
 
@@ -335,7 +334,7 @@ function LogRow({
                       </Badge>
                     ) : null}
                     <span className='ml-auto'>
-                      {formatTokenAmount(row.cacheCreationInputTokens)}
+                      {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
                     </span>
                   </div>
                   <span className='text-muted-foreground'>
@@ -416,7 +415,9 @@ function LogRow({
                 <div>首字节时间（TTFB）: {formatDuration(row.firstByteMs)}</div>
               ) : null}
               {effectiveTtftMs != null ? (
-                <div>首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}</div>
+                <div>
+                  首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
+                </div>
               ) : null}
               {row.generationMs != null && row.generationMs > 0 ? (
                 <div>

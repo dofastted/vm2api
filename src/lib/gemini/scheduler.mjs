@@ -856,7 +856,12 @@ function overlayProviderUsage(previous, providerResult) {
     incoming.cache_read_tokens = normalized.cache_read_tokens
     incoming.cache_read_input_tokens = normalized.cache_read_input_tokens
   }
-  if ((raw.cache_creation_input_tokens ?? raw.cached_write_tokens ?? raw.cachedWriteTokens) != null) {
+  if (
+    (raw.cache_creation_input_tokens ??
+      raw.cache_creation_tokens ??
+      raw.cached_write_tokens ??
+      raw.cachedWriteTokens) != null
+  ) {
     incoming.cache_creation_input_tokens = normalized.cache_creation_input_tokens
   }
   if (raw.thinking_tokens != null) incoming.reasoning_tokens = normalized.reasoning_tokens
@@ -871,7 +876,8 @@ function usageFromProviderResult(pr) {
   const cacheRead = Number.isFinite(Number(u.cache_read_input_tokens))
     ? Math.max(0, Number(u.cache_read_input_tokens))
     : 0
-  const rawCacheWrite = u.cache_creation_input_tokens ?? u.cached_write_tokens ?? u.cachedWriteTokens
+  const rawCacheWrite =
+    u.cache_creation_input_tokens ?? u.cache_creation_tokens ?? u.cached_write_tokens ?? u.cachedWriteTokens
   const cacheWrite = Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : 0
   const thinking = Number.isFinite(Number(u.thinking_tokens)) ? Math.max(0, Number(u.thinking_tokens)) : 0
   if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && thinking === 0) return null
@@ -1482,11 +1488,17 @@ async function consumePassthroughStreamResponse(
           const inTok = Number(u.input_tokens || 0)
           const outTok = Number(u.output_tokens || 0)
           const cacheTok = Number(u.cache_read_input_tokens || 0)
+          const rawCacheCreate = u.cache_creation_input_tokens ?? u.cache_creation_tokens
+          const cacheCreateTok =
+            rawCacheCreate != null && Number.isFinite(Number(rawCacheCreate))
+              ? Math.max(0, Number(rawCacheCreate))
+              : null
           usage = mergePassthroughUsage(usage, {
             input_tokens: inTok,
             output_tokens: outTok,
             cache_read_tokens: cacheTok,
             cache_read_input_tokens: cacheTok,
+            ...(cacheCreateTok != null ? { cache_creation_input_tokens: cacheCreateTok } : {}),
           })
         }
         pushDownstreamFrame(wireFrame)
@@ -1731,6 +1743,10 @@ async function consumePassthroughStreamResponse(
           } else if (usage?.cache_read_input_tokens == null) {
             incoming.cache_read_tokens = 0
             incoming.cache_read_input_tokens = 0
+          }
+          const rawCacheCreate = u.cache_creation_input_tokens ?? u.cache_creation_tokens
+          if (rawCacheCreate != null && Number.isFinite(Number(rawCacheCreate))) {
+            incoming.cache_creation_input_tokens = Math.max(0, Number(rawCacheCreate))
           }
           usage = mergePassthroughUsage(usage, incoming)
         }
@@ -2112,7 +2128,25 @@ async function consumePassthroughStreamResponse(
             const u = resp.usage
             const rawIn = Number(u.input_tokens || 0)
             const cached = Number(u.input_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
-            const uncachedIn = u.input_tokens_details?.cached_tokens != null ? Math.max(0, rawIn - cached) : rawIn
+            const rawCacheWrite =
+              u.input_tokens_details?.cache_write_tokens ??
+              u.input_tokens_details?.cache_creation_tokens ??
+              u.cache_write_tokens ??
+              u.cache_creation_tokens ??
+              u.cache_creation_input_tokens
+            const cacheWrite =
+              rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite))
+                ? Math.max(0, Number(rawCacheWrite))
+                : null
+            const hasInclusiveInput =
+              u.cache_creation_input_tokens == null &&
+              u.cache_read_input_tokens == null &&
+              (u.input_tokens_details != null || u.cache_write_tokens != null || u.cache_creation_tokens != null)
+            const uncachedIn = hasInclusiveInput
+              ? Math.max(0, rawIn - cached - (cacheWrite ?? 0))
+              : u.input_tokens_details?.cached_tokens != null
+                ? Math.max(0, rawIn - cached)
+                : rawIn
             const outTok = Number(u.output_tokens || 0)
             const thinkTok = Number(u.output_tokens_details?.reasoning_tokens ?? 0)
             usage = mergePassthroughUsage(usage, {
@@ -2120,6 +2154,7 @@ async function consumePassthroughStreamResponse(
               output_tokens: outTok,
               cache_read_tokens: cached,
               cache_read_input_tokens: cached,
+              ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite } : {}),
               reasoning_tokens: thinkTok,
             })
           }
@@ -2204,7 +2239,16 @@ async function consumePassthroughStreamResponse(
         const u = payload.usage
         const rawPrompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0)
         const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.cache_read_input_tokens ?? 0)
-        const uncachedIn = Math.max(0, rawPrompt - cached)
+        const rawCacheWrite =
+          u.prompt_tokens_details?.cache_write_tokens ??
+          u.prompt_tokens_details?.cache_creation_tokens ??
+          u.cache_write_tokens ??
+          u.cache_creation_tokens ??
+          u.cache_creation_input_tokens
+        const cacheWrite =
+          rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
+        const hasInclusivePrompt = u.cache_creation_input_tokens == null && u.cache_read_input_tokens == null
+        const uncachedIn = Math.max(0, rawPrompt - cached - (hasInclusivePrompt ? (cacheWrite ?? 0) : 0))
         const outTok = Number(u.completion_tokens ?? u.output_tokens ?? 0)
         const thinkTok = Number(u.completion_tokens_details?.reasoning_tokens ?? 0)
         usage = mergePassthroughUsage(usage, {
@@ -2212,6 +2256,7 @@ async function consumePassthroughStreamResponse(
           output_tokens: outTok,
           cache_read_tokens: cached,
           cache_read_input_tokens: cached,
+          ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite } : {}),
           reasoning_tokens: thinkTok,
         })
       }
@@ -5269,6 +5314,8 @@ export function createGeminiScheduler({
                 'input_tokens',
                 'output_tokens',
                 'cache_read_tokens',
+                'cache_creation_tokens',
+                'cache_creation_input_tokens',
                 'reasoning_tokens',
                 'total_tokens',
               ]) {
