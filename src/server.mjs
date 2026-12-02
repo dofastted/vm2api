@@ -39,6 +39,7 @@ import {
   syncGeminiSlotPrefsFromRegistry,
 } from './lib/gemini/slot-prefs.mjs'
 import {
+  createGeminiPanelUsageProbeMonitor,
   createGeminiPublicHandler,
   createGeminiTerminal,
   formatGoogleModelList,
@@ -592,6 +593,7 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let usageProbeMonitor = null
+let geminiUsageProbeMonitor = null
 let warmupMonitor = null
 let catalogMonitor = null
 let notifyMonitor = null
@@ -657,6 +659,9 @@ const routingRt = createRoutingRuntime({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
   },
   get warmupMonitor() {
     return warmupMonitor
@@ -1984,6 +1989,15 @@ const geminiScheduler = createGeminiScheduler({
 geminiScheduler.setLifecycleTracker?.(lifecycleTracker)
 geminiScheduler.setSlotRegistry?.(slotRegistry)
 geminiScheduler.setRequestLog?.(requestLog)
+geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
+  callHost: callGeminiHost,
+  proxyPool: () => proxyPool,
+  slotPrefs: geminiSlotPrefs,
+  geminiScheduler,
+  geminiOwnersRepo: geminiOwnersProxy,
+  getRoutingConfig: () => routingConfig,
+})
+geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
 const handleGeminiPublic = createGeminiPublicHandler({
   json,
   readBody,
@@ -2127,6 +2141,9 @@ const handlePanel = createPanelHandler({
   get usageProbeMonitor() {
     return usageProbeMonitor
   },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
+  },
   get warmupMonitor() {
     return warmupMonitor
   },
@@ -2234,6 +2251,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
+  } catch {}
+  try {
+    geminiUsageProbeMonitor?.stop?.()
   } catch {}
   try {
     warmupMonitor?.stop?.()
@@ -3258,6 +3278,18 @@ server.listen(cfg.port, cfg.host, () => {
       const checkTimer = setInterval(checkGemini, 60_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
+
+      // Periodic Gemini `/usage` (`agy -p /usage --output-format json`) quota monitor.
+      try {
+        geminiUsageProbeMonitor?.start?.({ immediate: false })
+      } catch (e) {
+        console.warn('[gemini-usage-probe] start failed', e?.message || e)
+      }
+      onLeaderStop(() => {
+        try {
+          geminiUsageProbeMonitor?.stop?.()
+        } catch {}
+      })
     }
     try {
       vmTestSchedule.start()

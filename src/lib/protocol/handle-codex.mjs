@@ -297,13 +297,12 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
   let quotaExceeded = false
-  if (
-    isCodexFailoverError(result) &&
-    (Number(result?.status) === 429 || /usage_limit_reached/.test(String(result?.body?.error?.code || '')))
-  ) {
+  const failureDecision = classifyCodexFailure(result)
+  const isUsageLimitFailure = failureDecision?.reason === 'usage_limit_reached'
+  if (isCodexFailoverError(result) && (Number(result?.status) === 429 || isUsageLimitFailure)) {
     const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
     limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
-    quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
+    quotaExceeded = isUsageLimitFailure
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })

@@ -1303,6 +1303,42 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(mixedHtml).toContain('Fable / 模型')
     expect(mixedHtml).toContain('>45%</span>')
     expect(mixedHtml).toContain('>4 模型</span>')
+
+    // Partially exhausted Gemini account surfaces available/total models & tooltip details
+    const partialExhaustedSlot = geminiSlot({
+      ...baseEnv,
+      id: 'gem-partial-exhausted',
+      models: ['gemini-2.5-pro-high', 'gemini-2.5-pro-low', 'gemini-2.5-flash'],
+      account: {
+        ...baseEnv.account!,
+        quotas: [
+          {
+            model: 'gemini-2.5-pro-high',
+            remaining_fraction: 0,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 0.65,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+        ],
+        quota_groups: [],
+      },
+      quota_status: {
+        state: 'partial',
+        snapshot_state: 'fresh',
+        model_count: 2,
+        unknown_count: 0,
+        checked_at: '2026-12-01T00:00:00Z',
+        exhausted_models: ['gemini-2.5-pro'],
+        reset_at: '2030-01-02T00:00:00Z',
+      },
+    })
+    const exhaustedHtml = renderTable(<VmTable vms={[partialExhaustedSlot]} />)
+    expect(exhaustedHtml).toContain('>可用 1/2 模型</span>')
+    expect(exhaustedHtml).toContain('gemini-2.5-pro：已耗尽')
+    expect(exhaustedHtml).toContain('gemini-2.5-flash：余 65%')
   })
 
   it('renders native Windows computer profile, egress geo, and Clearcut telemetry in VmRowDetail and handles legacy missing profile', () => {

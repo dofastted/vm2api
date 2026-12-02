@@ -38,6 +38,7 @@ import {
   geminiEvidenceDetail,
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
+  geminiModelAvailability,
   geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
@@ -831,18 +832,44 @@ function GeminiModelsCell({ vm, showMeta }: { vm: Vm; showMeta: boolean }) {
   const env = vm.gemini
   if (!env) return null
   const discovered = env.models_discovered === true
-  const count = env.models.length
+  const availability = geminiModelAvailability(env)
+  const count = availability.total
+  const availableCount = availability.availableCount
+  const exhaustedCount = availability.exhaustedCount
   const telemetry = geminiTelemetryBadge(env)
   const geo = env.computer_profile?.egress?.geo ?? null
   const geoChip = formatGeminiGeoChip(geo)
   const geoSource = classifyGeoSource(geo?.source)
   const metaLabel = telemetry?.label ?? geoChip ?? null
+  const displayModelId = (m: (typeof availability.models)[number]): string =>
+    m.provider === 'google' ? m.publicId : m.rawId
+  const modelDetailLines =
+    discovered &&
+    count > 0 &&
+    availability.models.some(
+      (m) => m.exhausted || m.remainingFraction != null || m.resetAt
+    )
+      ? availability.models.map((m) => {
+          const status = m.exhausted
+            ? '已耗尽'
+            : m.remainingFraction != null
+              ? `余 ${Math.round(m.remainingFraction * 100)}%`
+              : '可用'
+          const reset = m.resetAt
+            ? `（重置 ${fmtResetClock(m.resetAt) || m.resetAt}）`
+            : ''
+          return `· ${displayModelId(m)}：${status}${reset}`
+        })
+      : []
   const titleLines = [
     discovered
       ? count > 0
-        ? `可用模型（${count}）：${env.models.join('、')}`
+        ? exhaustedCount > 0
+          ? `可用模型 ${availableCount}/${count}（${exhaustedCount} 个额度耗尽）：${availability.models.map(displayModelId).join('、')}`
+          : `可用模型（${count}）：${availability.models.map(displayModelId).join('、')}`
         : '已拉取模型，但当前无可调用模型'
       : '尚未拉取模型列表',
+    ...modelDetailLines,
     telemetry?.title ?? null,
     geoChip
       ? `出口地区：${formatGeminiGeoLocation(geo)}${geoSource ? `（${geoSource.label}）` : ''}`
@@ -857,10 +884,18 @@ function GeminiModelsCell({ vm, showMeta }: { vm: Vm; showMeta: boolean }) {
         <span
           className={cn(
             'shrink-0 font-mono tabular-nums',
-            count > 0 ? 'font-medium text-foreground' : TERT
+            count === 0
+              ? TERT
+              : exhaustedCount === 0
+                ? 'font-medium text-foreground'
+                : availableCount === 0
+                  ? 'font-medium text-[color:var(--status-bad)]'
+                  : 'font-medium text-[color:var(--status-warn)]'
           )}
         >
-          {count} 模型
+          {exhaustedCount > 0
+            ? `可用 ${availableCount}/${count} 模型`
+            : `${count} 模型`}
         </span>
       ) : (
         <span className={cn('shrink-0', TERT)}>待拉取</span>
@@ -1695,7 +1730,9 @@ export function VmTable({
     const f =
       sort.key === 'fable' && pureGemini
         ? (r: RowData) =>
-            r.vm.gemini?.models_discovered ? r.vm.gemini.models.length : null
+            r.vm.gemini?.models_discovered
+              ? geminiModelAvailability(r.vm.gemini).availableCount
+              : null
         : SORT_VALUE[sort.key]
     // 无数据永远排在最后，不随方向翻转。
     return list

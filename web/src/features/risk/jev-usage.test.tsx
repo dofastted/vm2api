@@ -4,11 +4,19 @@ import { describe, expect, it, vi } from 'vitest'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
+import { SessionBlockCopySettings } from './session-block-copy-settings'
 import { RiskStatus } from './status-panel'
 
 const passReasonState = {
   isLoading: false,
   isError: false,
+  data: undefined as unknown,
+}
+
+const refusalGuardsState = {
+  isLoading: false,
+  isError: false,
+  error: null as Error | null,
   data: undefined as unknown,
 }
 
@@ -19,11 +27,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     useQuery: (options: { queryKey?: unknown[] }) =>
       options.queryKey?.[1] === 'protocol-entry'
         ? passReasonState
-        : {
-            data: { items: [], rows: [], more: false },
-            isLoading: false,
-            isError: false,
-          },
+        : options.queryKey?.[1] === 'refusal-guards'
+          ? refusalGuardsState
+          : {
+              data: { items: [], rows: [], more: false },
+              isLoading: false,
+              isError: false,
+            },
   }
 })
 
@@ -233,5 +243,65 @@ describe('risk pass reason states', () => {
     expect(empty).not.toMatch(/放行原因.*失败/)
     expect(empty).not.toBe(loading)
     expect(empty).not.toBe(failed)
+  })
+})
+
+describe('session block copy settings', () => {
+  it('displays default gentle examples and preset preview for gemini_upstream_unsupported', () => {
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    refusalGuardsState.data = {
+      risk_audit: {
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'bilingual',
+      },
+      session_block_copy_scenarios: [
+        { id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' },
+        {
+          id: 'gemini_upstream_unsupported',
+          label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
+        },
+      ],
+      session_block_copy_presets: [
+        {
+          id: 'bilingual',
+          label: '中英双语（国际商用）',
+          description: '中英文对照返回',
+          messages: {
+            third_party_client: 'tp',
+            flagged_session: 'flag',
+            api_error_refusal: 'refusal',
+            unable_to_respond: 'unable',
+            upstream_400: '上游 400{category_suffix}{expires_suffix}',
+            gemini_upstream_unsupported:
+              '上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}。 / Upstream does not support this request{expires_suffix_en}.',
+            jev_session: 'jev',
+          },
+        },
+      ],
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <SessionBlockCopySettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('上游 400 临时封锁（10 分钟）')
+      expect(html).toContain(
+        'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）'
+      )
+      expect(html).toContain(
+        '上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至 10 分钟后'
+      )
+      expect(html).toContain(
+        '上游不支持（上游拒绝内置工具调用），当前会话已临时封锁（至 10 分钟后）。 / Upstream does not support this request for 10 minutes.'
+      )
+    } finally {
+      client.clear()
+    }
   })
 })

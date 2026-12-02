@@ -86,6 +86,10 @@ export function createRoutingRuntime(ctx) {
   }
   const getHealth = () => (typeof ctx.getHealthMonitor === 'function' ? ctx.getHealthMonitor() : ctx.healthMonitor)
   const getUsage = () => ctx.usageProbeMonitor
+  const getGeminiUsageProbe = () =>
+    typeof ctx.getGeminiUsageProbeMonitor === 'function'
+      ? ctx.getGeminiUsageProbeMonitor()
+      : ctx.geminiUsageProbeMonitor
   const getWarmup = () => ctx.warmupMonitor
   const getCragZombieGuard = () => ctx.cragZombieGuard
   const getNotify = () => ctx.notifyMonitor
@@ -814,6 +818,11 @@ export function createRoutingRuntime(ctx) {
     const kernelReload = await reloadNeeded
     let geminiSync = null
     if (body.gemini) {
+      try {
+        getGeminiUsageProbe()?.reconfigure?.()
+      } catch (err) {
+        console.warn('[gemini-usage-probe] reconfigure failed', err?.message || err)
+      }
       const hostCaller = ctx.callGeminiHost || callGeminiHost
       try {
         const res = await hostCaller('apply-policy', { policy: routingConfig.gemini })

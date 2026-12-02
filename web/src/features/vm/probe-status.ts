@@ -21,7 +21,10 @@ export function latestProbe(...records: (ProbeCheck | null | undefined)[]) {
 }
 
 export function probeSourceLabel(source?: string) {
-  return source === 'messages-headers' ? '请求响应头（缓存）' : source || '—'
+  if (source === 'messages-headers') return '请求响应头（缓存）'
+  if (source === 'agy_usage') return 'agy --usage'
+  if (source === 'gemini_account_check') return '账号检查'
+  return source || '—'
 }
 
 export function probeOutcome(probe: ProbeCheck): string {

@@ -121,7 +121,11 @@ const TRANSPORT_FALLBACK_CODES = new Set([
  * `/internal/v1/accounts/{id}/messages` or `/internal/v1/messages` Unix socket,
  * matching `scripts/gemini-host.py::_extract_native_turn_body` semantics.
  */
-export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = false } = {}) {
+export function prepareDirectNativeTurnBody(
+  model,
+  bodyObj,
+  { preserveThought = false, stripThoughtSignatures = false } = {},
+) {
   if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return null
   for (const key of Object.keys(bodyObj)) {
     if (!ALLOWED_TOP_KEYS.has(key)) return null
@@ -166,7 +170,7 @@ export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = 
           }
         }
       }
-      if (part.thought === true && !preserveThought) continue
+      if (part.thought === true && (!preserveThought || stripThoughtSignatures)) continue
       const fd =
         part.fileData && typeof part.fileData === 'object' && !Array.isArray(part.fileData)
           ? part.fileData
@@ -179,13 +183,17 @@ export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = 
         cleanedParts.push({ text: uri ? `[Attached ${mime}: ${uri}]` : `[Attached ${mime}]` })
         continue
       }
-      if (
+      const hasSigKey = 'thoughtSignature' in part || 'thought_signature' in part
+      const hasDummySig =
         part.thoughtSignature === 'skip_thought_signature_validator' ||
         part.thought_signature === 'skip_thought_signature_validator'
-      ) {
+      if ((stripThoughtSignatures && hasSigKey) || hasDummySig) {
         const cleanedPart = {}
         for (const [k, v] of Object.entries(part)) {
-          if ((k === 'thoughtSignature' || k === 'thought_signature') && v === 'skip_thought_signature_validator') {
+          if (
+            (k === 'thoughtSignature' || k === 'thought_signature') &&
+            (stripThoughtSignatures || v === 'skip_thought_signature_validator')
+          ) {
             continue
           }
           cleanedPart[k] = v
@@ -319,6 +327,7 @@ export function buildDirectEnvelope({
   restartResume = false,
   wireProtocol = null,
   conversationId = null,
+  stripThoughtSignatures = false,
 }) {
   if (
     typeof model !== 'string' ||
@@ -361,6 +370,7 @@ export function buildDirectEnvelope({
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
+      stripThoughtSignatures,
     })
     if (!nativeBody) return null
     wireBody = nativeBody
@@ -482,6 +492,26 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
   'unsupported_media_type',
   'gemini_invalid_request',
 ])
+
+export const LOCAL_WORKER_VALIDATION_CODES = new Set([
+  ...[...WORKER_INVALID_REQUEST_CODES].filter((c) => c !== 'gemini_invalid_request'),
+  'request_size',
+  'unsupported_turn',
+  'gemini_unsupported_turn',
+  'conversation_not_found',
+  'resume_not_found',
+  'mcp_slot_not_found',
+])
+
+const LOCAL_PROXY_ERROR_CODES = new Set([
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'proxy_uncalibrated',
+  'proxy_unreachable',
+  'proxy_bridge_start_failed',
+])
+
+const LOCAL_HOST_ERROR_CODES = new Set(['gemini_host_protocol_error', 'gemini_host_unavailable'])
 
 export const WORKER_INVALID_OUTPUT_502_CODES = new Set([
   'empty_upstream_stream',
@@ -852,6 +882,7 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
   if (cls.proxyEdgeForbidden) {
     err.upstreamStatus = 403
     err.proxyEdgeForbidden = true
+    err.localError = true
   }
   if (cls.reason) err.upstreamReason = cls.reason
   return err
@@ -897,11 +928,18 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (extracted.appealUrl) err.appealUrl = extracted.appealUrl
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
-    if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
+    if (code === 'bridge_disconnected' && upstream == null) {
+      err.bridgeDisconnected = true
+      err.localError = true
+    }
     if (code === 'prompt_part_too_long' || extracted.workerCode === 'prompt_part_too_long') {
       const bounds = promptPartBounds(obj)
       if (bounds) err.details = { reason: 'prompt_part_too_long', ...bounds }
     }
+    return err
+  }
+  const markLocalError = (err) => {
+    err.localError = true
     return err
   }
   const markNonRetryableRequestError = (err) => {
@@ -911,20 +949,34 @@ export function mapCragWorkerError(httpStatus, payload) {
     return err
   }
   if (code && LICENSE_ERROR_CODES.has(code)) {
-    return makeErr(403, code, message || GEMINI_LICENSE_MESSAGES[code] || code)
+    return markLocalError(makeErr(403, code, message || GEMINI_LICENSE_MESSAGES[code] || code))
   }
   if (code === 'gemini_subscription_sync_pending') {
-    return makeErr(503, code, message || GEMINI_LICENSE_MESSAGES[code] || code)
+    return markLocalError(makeErr(503, code, message || GEMINI_LICENSE_MESSAGES[code] || code))
+  }
+  if (code && LOCAL_PROXY_ERROR_CODES.has(code)) {
+    const proxyCode = code === 'gemini_proxy_unavailable' ? 'gemini_proxy_unavailable' : 'gemini_proxy_error'
+    return markLocalError(makeErr(proxyCode === 'gemini_proxy_unavailable' ? 503 : 502, proxyCode, message))
+  }
+  if (code && LOCAL_HOST_ERROR_CODES.has(code)) {
+    return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
   const effectiveStatus = upstream ?? httpStatus
   if (code === 'unsupported_turn' || code === 'gemini_unsupported_turn') {
-    return markNonRetryableRequestError(makeErr(400, 'gemini_unsupported_turn', message))
+    return markLocalError(markNonRetryableRequestError(makeErr(400, 'gemini_unsupported_turn', message)))
   }
-  if (code === 'request_size') {
-    return markNonRetryableRequestError(makeErr(413, 'gemini_invalid_request', message))
+  if (code === 'request_size' || extracted.workerCode === 'request_size') {
+    return markLocalError(markNonRetryableRequestError(makeErr(413, 'gemini_invalid_request', message)))
   }
   if (code && WORKER_INVALID_REQUEST_CODES.has(code)) {
-    return markNonRetryableRequestError(makeErr(400, 'gemini_invalid_request', message))
+    const err = markNonRetryableRequestError(makeErr(400, 'gemini_invalid_request', message))
+    if (
+      LOCAL_WORKER_VALIDATION_CODES.has(code) ||
+      (extracted.workerCode && LOCAL_WORKER_VALIDATION_CODES.has(extracted.workerCode))
+    ) {
+      err.localError = true
+    }
+    return err
   }
   if (code === 'partial_output_nonretryable') {
     const err = makeErr(502, 'gemini_inference_invalid_output', message)
@@ -951,7 +1003,9 @@ export function mapCragWorkerError(httpStatus, payload) {
   }
   if (code && (WORKER_BUSY_503_CODES.has(code) || WORKER_UNAVAILABLE_503_CODES.has(code))) {
     const isBusy = WORKER_BUSY_503_CODES.has(code)
-    const err = makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
+    const err = markLocalError(
+      makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message),
+    )
     if (typeof extracted.retryable !== 'boolean') err.retryable = false
     if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
     if (isBusy) err.tripCircuit = false
@@ -1033,7 +1087,7 @@ export function mapCragWorkerError(httpStatus, payload) {
     return mapEffective403(obj, message, makeErr, extracted)
   }
   if (code === 'conversation_not_found' || code === 'resume_not_found' || code === 'mcp_slot_not_found') {
-    return markNonRetryableRequestError(makeErr(404, 'gemini_invalid_request', message))
+    return markLocalError(markNonRetryableRequestError(makeErr(404, 'gemini_invalid_request', message)))
   }
   if (effectiveStatus === 404 || code === 'model_not_found' || code === 'gemini_model_unavailable') {
     return makeErr(404, 'gemini_model_unavailable', message)
@@ -1358,6 +1412,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       sessionEphemeral = false,
       conversationId = null,
       passthroughHeaders = null,
+      stripThoughtSignatures = false,
       signal,
       timeoutMs = 300_000,
     },
@@ -1371,11 +1426,13 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       restartResume,
       wireProtocol,
       conversationId: effectiveConversationId,
+      stripThoughtSignatures,
     })
     if (!envelope) {
       const err = new Error('The selected Gemini environment does not support the requested turn.')
       err.status = 400
       err.code = 'gemini_unsupported_turn'
+      err.localError = true
       return Promise.resolve({ ok: false, fallback: false, error: err })
     }
     const bodyBuf = Buffer.from(JSON.stringify(envelope), 'utf8')
@@ -1383,6 +1440,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       const err = new Error('Direct CRAGGemini request body exceeds size limit.')
       err.status = 413
       err.code = 'gemini_inference_output_limit'
+      err.localError = true
       return Promise.resolve({ ok: false, fallback: false, error: err })
     }
     const headers = {

@@ -64,13 +64,18 @@ function pickTightestWindow(
   }
 }
 
+const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
 export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
+  // Hide numeric readings when no OAuth subscription exists or the snapshot
+  // was explicitly marked unknown. Stale snapshots retain their last valid
+  // non-expired window readings while surfacing stale copy via
+  // `geminiQuotaLabel` so cards never falsely collapse to "从未探测".
   if (
     environment.auth_method !== 'oauth' ||
-    environment.quota_status?.snapshot_state === 'stale' ||
     environment.quota_status?.snapshot_state === 'unknown'
   ) {
     return {
@@ -86,12 +91,26 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   const weeklyEntries = groups.flatMap((group) =>
     group.windows.filter((window) => window.period === 'weekly')
   )
+  const quotas = environment.account?.quotas ?? []
   const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
   const fiveHour =
     fiveHourFromGroups.utilization != null
       ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [], now)
-  const weekly = pickTightestWindow(weeklyEntries, now)
+      : pickTightestWindow(quotas, now)
+  const weeklyFromGroups = pickTightestWindow(weeklyEntries, now)
+  const longHorizonQuotas =
+    weeklyFromGroups.utilization == null && weeklyEntries.length === 0
+      ? quotas.filter((entry) => {
+          const reset = Date.parse(entry.reset_at ?? '')
+          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+        })
+      : []
+  const weekly =
+    weeklyFromGroups.utilization != null
+      ? weeklyFromGroups
+      : longHorizonQuotas.length > 0
+        ? pickTightestWindow(longHorizonQuotas, now)
+        : weeklyFromGroups
   return { fiveHour, weekly }
 }
 
@@ -288,7 +307,10 @@ export function geminiSlot(
           last_probe: {
             at: account.checked_at,
             ok: account.state === 'ok' || account.state === 'partial',
-            source: 'gemini_account_check',
+            source:
+              account.usage_source === 'agy_usage'
+                ? 'agy_usage'
+                : 'gemini_account_check',
             ...(account.error_code ? { code: account.error_code } : {}),
             ...(accountError ? { error: accountError } : {}),
             ...(typeof account.http_status === 'number'

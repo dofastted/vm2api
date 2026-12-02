@@ -32,6 +32,16 @@ const DEFAULT_GENTLE_EXAMPLES = [
     label: 'Unable to Respond（上游策略违规 · 封锁会话）',
     text: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
   },
+  {
+    id: 'upstream_400',
+    label: '上游 400 临时封锁（10 分钟）',
+    text: '此会话因上游 400 错误（工具调用历史配对损坏）已临时封禁至 10 分钟后，请开启新会话或稍后再试。',
+  },
+  {
+    id: 'gemini_upstream_unsupported',
+    label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
+    text: '上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至 10 分钟后，请开启新会话或稍后再试。',
+  },
 ] as const
 
 type CopyDraft = {
@@ -46,9 +56,13 @@ function draftOf(data: RefusalGuardConfig): CopyDraft {
   }
 }
 
-function formatCopyPreview(template: string) {
+function formatCopyPreview(template: string, scenarioId?: string) {
+  const categorySample =
+    scenarioId === 'gemini_upstream_unsupported'
+      ? '（上游拒绝内置工具调用）'
+      : '（工具调用历史配对损坏）'
   return template
-    .replace(/\{category_suffix\}/g, '（工具调用历史配对损坏）')
+    .replace(/\{category_suffix\}/g, categorySample)
     .replace(/\{expires_suffix\}/g, '（至 10 分钟后）')
     .replace(/\{expires_suffix_en\}/g, ' for 10 minutes')
 }
@@ -92,7 +106,9 @@ export function SessionBlockCopySettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(refusalGuardsQueryOptions())
-  const [draft, setDraft] = useState<CopyDraft | null>(null)
+  const [draft, setDraft] = useState<CopyDraft | null>(() =>
+    q.data ? draftOf(q.data) : null
+  )
 
   useEffect(() => {
     if (q.data) setDraft(draftOf(q.data))
@@ -277,7 +293,8 @@ export function SessionBlockCopySettings({
                         ).map((id) => ({ id, label: id }))
                     ).map((scenario) => {
                       const previewText = formatCopyPreview(
-                        selectedPreset.messages[scenario.id] ?? ''
+                        selectedPreset.messages[scenario.id] ?? '',
+                        scenario.id
                       )
                       return (
                         <li

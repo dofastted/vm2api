@@ -61,7 +61,9 @@ import { normalizeGeminiOAuthImport } from './oauth-import.mjs'
 import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
 import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
-import { isGeminiProtocolAllowed } from './routing-config.mjs'
+import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
+import { createGeminiHostClient } from './host-client.mjs'
+import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -90,6 +92,7 @@ import { compileWithProtoFront, protoFrontMode } from '../transport/proto-front-
 import {
   CLIENT_POOL_BUSY_MESSAGE,
   ErrorCode,
+  ErrorType,
   extractErrorLogFields,
   mapUpstreamError,
   resolveLoggedErrorCode,
@@ -97,10 +100,17 @@ import {
   rewritePoolErrorForClient,
   sanitizeClientLicenseInvalidError,
 } from '../core/errors.mjs'
-import { refusalPreview, refusalSessionId, resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+  refusalPreview,
+  refusalSessionId,
+  resolveAuditSessionIdentity,
+  riskPrincipal,
+} from '../core/refusal-guard.mjs'
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstreamUnsupportedSessionBlock,
   refusalSessionBlockDecision,
 } from '../protocol/intercept-gate.mjs'
 import {
@@ -274,6 +284,8 @@ const HOST_ERRORS = {
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
+  gemini_usage_probe_timeout: [504, 'Gemini 额度探测超时，请检查代理或稍后重试'],
+  gemini_usage_probe_failed: [502, 'Gemini 额度探测失败'],
   gemini_host_socket_missing: [503, '找不到 Gemini 控制 socket，请检查宿主服务和容器挂载'],
   gemini_host_socket_refused: [503, 'Gemini 控制 socket 拒绝连接，请检查宿主服务状态'],
   gemini_host_socket_denied: [503, '控制面无权访问 Gemini 控制 socket，请检查 vm2api 组和目录权限'],
@@ -747,24 +759,79 @@ function accountView(account) {
         ? { model: quota.model, remaining_fraction: quota.remaining_fraction, reset_at: text(quota.reset_at) }
         : null,
     ),
-    quota_groups: items(account.quota_groups, 12, (group) => {
-      const name = text(group?.name)
-      const windows = items(group?.windows, 4, (window) => {
-        if (
-          !modelName(window?.id) ||
-          !['5h', 'weekly'].includes(window.period) ||
-          !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
-        )
-          return null
-        return {
-          id: window.id,
-          period: window.period,
-          remaining_fraction: window.remaining_fraction,
-          reset_at: text(window.reset_at),
-        }
+    quota_groups: (() => {
+      const grouped = items(account.quota_groups, 12, (group) => {
+        const name = text(group?.name)
+        const windows = items(group?.windows, 4, (window) => {
+          if (
+            !modelName(window?.id) ||
+            !['5h', 'weekly'].includes(window.period) ||
+            !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
+          )
+            return null
+          return {
+            id: window.id,
+            period: window.period,
+            remaining_fraction: window.remaining_fraction,
+            reset_at: text(window.reset_at),
+          }
+        })
+        return name && windows.length ? { name, windows } : null
       })
-      return name && windows.length ? { name, windows } : null
-    }),
+      if (grouped.length > 0 || !Array.isArray(account.quota_groups)) return grouped
+      // Fallback: fold flat agy `/usage` buckets `{ id, group, window, remaining_fraction, reset_at }`.
+      const byGroup = new Map()
+      for (const bucket of account.quota_groups.slice(0, 48)) {
+        const period = bucket?.window || bucket?.period
+        if (
+          !modelName(bucket?.id) ||
+          !['5h', 'weekly'].includes(period) ||
+          !(bucket.remaining_fraction === null || isFraction(bucket.remaining_fraction))
+        )
+          continue
+        const gName = text(bucket.group || bucket.name) || 'Gemini Models'
+        if (!byGroup.has(gName)) {
+          if (byGroup.size >= 12) continue
+          byGroup.set(gName, [])
+        }
+        const list = byGroup.get(gName)
+        if (list.length < 4) {
+          list.push({
+            id: bucket.id,
+            period,
+            remaining_fraction: bucket.remaining_fraction,
+            reset_at: text(bucket.reset_at),
+          })
+        }
+      }
+      return [...byGroup.entries()].map(([name, windows]) => ({ name, windows }))
+    })(),
+    ...(typeof account.usage_source === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(account.usage_source)
+      ? { usage_source: account.usage_source }
+      : {}),
+    ...(text(account.usage_probed_at) ? { usage_probed_at: text(account.usage_probed_at) } : {}),
+    ...(account.usage_probe_error &&
+    typeof account.usage_probe_error === 'object' &&
+    !Array.isArray(account.usage_probe_error)
+      ? (() => {
+          const errCode =
+            typeof account.usage_probe_error.code === 'string' &&
+            /^[a-z0-9][a-z0-9._-]{0,63}$/.test(account.usage_probe_error.code)
+              ? account.usage_probe_error.code
+              : null
+          const errMsg = text(account.usage_probe_error.message, 240)
+          const errAt = text(account.usage_probe_error.at)
+          return errCode || errMsg || errAt
+            ? {
+                usage_probe_error: {
+                  ...(errCode ? { code: errCode } : {}),
+                  ...(errMsg ? { message: errMsg } : {}),
+                  ...(errAt ? { at: errAt } : {}),
+                },
+              }
+            : {}
+        })()
+      : {}),
     credits: items(account.credits, 16, (credit) => {
       const type = text(credit?.type)
       const amount = text(credit?.amount)
@@ -1728,6 +1795,85 @@ export async function checkGeminiAccounts({
   return report
 }
 
+/**
+ * Create the shared Gemini `/usage` (`agy -p /usage --output-format json`) probe monitor
+ * wired to the Gemini host client, slot proxy/egress resolver, and scheduler reconciliation.
+ */
+export function createGeminiPanelUsageProbeMonitor({
+  callHost = callGeminiHost,
+  proxyPool,
+  slotPrefs = null,
+  geminiScheduler = null,
+  geminiOwnersRepo = null,
+  getRoutingConfig = null,
+  now = Date.now,
+  logger = console,
+} = {}) {
+  const hostClient = createGeminiHostClient({ callHost })
+  const envOwnerOf = (id) => (id && geminiOwnersRepo ? geminiOwnersRepo.ownerOf(id) : null)
+  const resolvedSlotPrefs =
+    slotPrefs ||
+    createGeminiSlotPrefs({
+      settingsRepo: { get: (_k, fallback) => fallback, set() {} },
+    })
+
+  return createGeminiUsageProbeMonitor({
+    now,
+    logger,
+    getPolicy: () => {
+      const raw = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+      return normalizeGeminiRouting(raw?.gemini || raw || {})
+    },
+    listEnvironments: async () => {
+      const listed = await hostClient.list()
+      return Array.isArray(listed?.environments) ? listed.environments : []
+    },
+    getEnvironment: async (id) => await hostClient.get(id),
+    probeOne: async (env, { timeoutMs, manual }) => {
+      const id = env?.id
+      const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+      const ownerUserId = envOwnerOf(id)
+      const proxyUrl = proxyFor(pool, env.proxy_id, { ownerUserId })
+      const egressOptions = proxyEgressOptionsFor(pool, env.proxy_id, { ownerUserId })
+      const response = await hostClient.usageProbe(id, {
+        proxyUrl,
+        ...(egressOptions ? { egressOptions } : {}),
+        timeoutMs,
+      })
+      if (response?.ok === false) {
+        return {
+          ok: false,
+          error: response?.code || response?.error?.code || 'gemini_usage_probe_failed',
+          probe: response,
+        }
+      }
+      let latestEnv = response?.environment && typeof response.environment === 'object' ? response.environment : null
+      if (!latestEnv) {
+        try {
+          latestEnv = await hostClient.get(id)
+        } catch {
+          latestEnv = null
+        }
+      }
+      if (latestEnv) {
+        reconcileGeminiAccountCheck(id, latestEnv, {
+          slotPrefs: resolvedSlotPrefs,
+          geminiScheduler,
+          manual,
+        })
+      }
+      geminiScheduler?.invalidateCatalogCache?.()
+      return {
+        ok: true,
+        id,
+        source: response?.source || 'agy_usage',
+        environment: latestEnv,
+        probe: response,
+      }
+    },
+  })
+}
+
 export function createGeminiTerminal({ proxyPool, geminiOwnersRepo = null, callHost = callGeminiHost }) {
   return createGeminiTerminalBridge({
     callHost,
@@ -2245,6 +2391,7 @@ export function createGeminiPanelHandler({
   afoBackendModeStore = null,
   supplierTagStore = null,
   geminiMockStore = null,
+  usageProbeMonitor = null,
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
@@ -2517,13 +2664,69 @@ export function createGeminiPanelHandler({
       ...opts,
     })
   }
+  const resolvedUsageProbeMonitor =
+    usageProbeMonitor ||
+    geminiScheduler?.usageProbeMonitor ||
+    createGeminiPanelUsageProbeMonitor({
+      callHost,
+      proxyPool,
+      slotPrefs,
+      geminiScheduler,
+      geminiOwnersRepo,
+      getRoutingConfig,
+      now,
+    })
+  const respondUsageProbeFailure = (fail, outcome) => {
+    const code = typeof outcome?.error === 'string' && outcome.error ? outcome.error : 'gemini_usage_probe_failed'
+    if (code === 'gemini_proxy_unavailable') return fail(409, code, '需要绑定可用的 SOCKS5 / HTTP 代理')
+    if (code === 'gemini_environment_not_found') return fail(404, code, 'Gemini 环境不存在')
+    if (code === 'gemini_environment_conflict') return fail(409, code, 'Gemini 环境状态已变化，请刷新后重试')
+    if (code === 'gemini_oauth_required') {
+      return fail(401, code, HOST_ERRORS.gemini_oauth_required?.[1] || '需要重新授权 Gemini 账号')
+    }
+    if (Object.hasOwn(HOST_ERRORS, code)) {
+      const [status, message] = HOST_ERRORS[code]
+      return fail(status, code, message)
+    }
+    return fail(502, 'gemini_usage_probe_failed', 'Gemini 额度探测失败')
+  }
+  const formatUsageProbeSuccess = async (id, outcome) => {
+    let rawEnv =
+      outcome?.data?.environment && typeof outcome.data.environment === 'object' ? outcome.data.environment : null
+    if (!rawEnv) {
+      try {
+        rawEnv = await callHost('get', { id })
+      } catch {
+        rawEnv = null
+      }
+    }
+    const envView = rawEnv ? toEnvView(rawEnv) : null
+    const source = outcome?.data?.source || 'agy_usage'
+    const hostProbe = outcome?.data?.probe && typeof outcome.data.probe === 'object' ? outcome.data.probe : null
+    const probeSummary = {
+      ok: true,
+      id,
+      source,
+      duration_ms: Number(outcome?.duration_ms || 0),
+      ...(text(hostProbe?.checked_at) ? { checked_at: text(hostProbe.checked_at) } : {}),
+      ...(text(hostProbe?.usage_probed_at) ? { usage_probed_at: text(hostProbe.usage_probed_at) } : {}),
+      ...(Array.isArray(hostProbe?.quota_groups) ? { quota_groups: hostProbe.quota_groups } : {}),
+    }
+    return {
+      ok: true,
+      id,
+      source,
+      environment: envView,
+      probe: probeSummary,
+    }
+  }
   const environmentMutations = new Map()
-  return async function handleGeminiPanel(req, res, pathname) {
+  const handleGeminiPanel = async function handleGeminiPanel(req, res, pathname) {
     const resource = /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(\/.*)?$/.exec(pathname)
     const mutation =
       resource &&
       ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
-      !['/test-chat', '/terminal-ticket', '/proxy/probe'].includes(resource[2])
+      !['/test-chat', '/terminal-ticket', '/proxy/probe', '/usage'].includes(resource[2])
     if (!mutation) return handleGeminiPanelUnlocked(req, res, pathname)
     // Host operations yield. Serialize all configuration endpoints for the same
     // environment so rollback cannot overwrite a later operator edit.
@@ -2542,6 +2745,8 @@ export function createGeminiPanelHandler({
       if (environmentMutations.get(id) === pending) environmentMutations.delete(id)
     }
   }
+  handleGeminiPanel.usageProbeMonitor = resolvedUsageProbeMonitor
+  return handleGeminiPanel
   async function handleGeminiPanelUnlocked(req, res, pathname) {
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
@@ -2637,6 +2842,62 @@ export function createGeminiPanelHandler({
         }
         const data = await callHost('daemon-action', body)
         return ok(data)
+      }
+      if (pathname === `${PANEL_PATH}/usage-probe`) {
+        if (req.method === 'GET') {
+          const status = resolvedUsageProbeMonitor.getStatus()
+          const rawRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+          const normalized = normalizeGeminiRouting(rawRouting?.gemini || rawRouting || {})
+          return ok({
+            ...status,
+            policy: {
+              usage_probe_interval_secs: normalized.pool.usage_probe_interval_secs,
+              usage_probe_concurrency: normalized.pool.usage_probe_concurrency,
+              usage_probe_timeout_ms: normalized.pool.usage_probe_timeout_ms,
+              usage_probe_account_ids: normalized.pool.usage_probe_account_ids,
+            },
+          })
+        }
+        if (req.method === 'POST') {
+          const body = (await readBody(req, 16 * 1024).catch(() => ({}))) || {}
+          if (typeof body !== 'object' || Array.isArray(body)) {
+            return fail(400, 'invalid_request', '请求体必须是 JSON 对象')
+          }
+          if (body.id !== undefined) {
+            const targetId = typeof body.id === 'string' ? body.id.trim() : ''
+            if (!validId(targetId)) {
+              return fail(400, 'invalid_request', 'Gemini 环境 ID 无效')
+            }
+            const outcome = await resolvedUsageProbeMonitor.probeAccount(targetId, {
+              force: true,
+              reason: 'manual',
+            })
+            if (!outcome?.ok) return respondUsageProbeFailure(fail, outcome)
+            const payload = await formatUsageProbeSuccess(targetId, outcome)
+            return json(res, 200, { ...payload, data: payload })
+          }
+          let accountIds = null
+          if (body.account_ids !== undefined) {
+            if (!Array.isArray(body.account_ids) || body.account_ids.length > 512) {
+              return fail(400, 'invalid_request', 'account_ids 必须是长度不超过 512 的账号 ID 数组')
+            }
+            accountIds = []
+            for (const item of body.account_ids) {
+              const trimmed = typeof item === 'string' ? item.trim() : ''
+              if (!validId(trimmed)) {
+                return fail(400, 'invalid_request', 'account_ids 包含无效的 Gemini 环境 ID')
+              }
+              if (!accountIds.includes(trimmed)) accountIds.push(trimmed)
+            }
+          }
+          const summary = await resolvedUsageProbeMonitor.runNow({
+            reason: 'manual_batch',
+            manual: true,
+            ...(accountIds !== null ? { accountIds } : {}),
+          })
+          return ok(summary)
+        }
+        return fail(405, 'method_not_allowed')
       }
       if (req.method === 'GET' && pathname === `${PANEL_PATH}/crag-subscription`) {
         if (!cragSubscription) return fail(503, 'license_unconfigured', GEMINI_LICENSE_MESSAGES.license_unconfigured)
@@ -2951,7 +3212,7 @@ export function createGeminiPanelHandler({
         return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
-        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
+        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
           pathname,
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
@@ -4009,6 +4270,16 @@ export function createGeminiPanelHandler({
         geminiScheduler?.invalidateCatalogCache?.()
         return ok(toEnvView(refreshed))
       }
+      if (action === 'usage') {
+        if (req.method !== 'POST') return fail(405, 'method_not_allowed')
+        const outcome = await resolvedUsageProbeMonitor.probeAccount(id, {
+          force: true,
+          reason: 'manual',
+        })
+        if (!outcome?.ok) return respondUsageProbeFailure(fail, outcome)
+        const payload = await formatUsageProbeSuccess(id, outcome)
+        return json(res, 200, { ...payload, data: payload })
+      }
       if (action !== 'authorization') return fail(404, 'not_found')
       if (req.method === 'POST') {
         const rawEnv = await callHost('get', { id })
@@ -4677,8 +4948,14 @@ function writeStream(res, events) {
   res.end()
 }
 
-function protocolErrorBody(protocol, status, code, message, details = null) {
-  return formatGeminiProtocolError(protocol, status, code, message, details)
+function protocolErrorBody(protocol, status, code, message, details = null, errorType = null) {
+  const body = formatGeminiProtocolError(protocol, status, code, message, details)
+  if (protocol !== 'gemini' && body?.error && typeof body.error === 'object') {
+    const effectiveType =
+      errorType || (code === ErrorCode.REFUSAL_GUARD || code === ErrorCode.POLICY_BLOCKED ? ErrorType.POLICY : null)
+    if (effectiveType) body.error.type = effectiveType
+  }
+  return body
 }
 
 export function googleModelEntry(model) {
@@ -5624,8 +5901,8 @@ export function createGeminiPublicHandler({
       }
     }
 
-    const observeGeminiError = (error) => {
-      if (!error || controller.signal.aborted) return
+    const observeGeminiError = (error, { committed = false } = {}) => {
+      if (!error || controller.signal.aborted) return null
       const isContentRejected = error.code === 'gemini_content_rejected' || error.contentRejected === true
       const upstreamStatus = Number(error.upstreamStatus) || 0
       const errCode = typeof error.code === 'string' ? error.code : ''
@@ -5637,12 +5914,14 @@ export function createGeminiPublicHandler({
           errCode === 'gemini_operation_busy' ||
           errCode === 'conversation_not_found')
       ) {
-        return
+        return null
       }
       const observedResult = isContentRejected
         ? {
             ok: false,
             status: 403,
+            committed: committed === true,
+            contentRejected: true,
             finalState: 'content_filter',
             body: {
               error: {
@@ -5656,6 +5935,10 @@ export function createGeminiPublicHandler({
             ok: false,
             status: upstreamStatus,
             upstreamStatus,
+            committed: committed === true,
+            localError: error.localError === true,
+            ...(typeof error.workerCode === 'string' && error.workerCode ? { workerCode: error.workerCode } : {}),
+            ...(error.details && typeof error.details === 'object' ? { details: error.details } : {}),
             ...(error.finalState ? { finalState: error.finalState } : {}),
             ...(error.stopReason ? { stopReason: error.stopReason } : {}),
             body: {
@@ -5667,6 +5950,22 @@ export function createGeminiPublicHandler({
               },
             },
           }
+      if (!committed && !isContentRejected) {
+        const unsupported = recordGeminiUpstreamUnsupportedSessionBlock({
+          ...geminiRiskState,
+          inbound: body,
+          body,
+          headers: req.headers,
+          identity: geminiIdentity,
+          result: observedResult,
+          logBag,
+          requestId: activeLogCtx?.request_id || '',
+          classifier: logBag.classifier,
+        })
+        if (unsupported?.blocked) {
+          return unsupported
+        }
+      }
       const reason = observeUpstreamRisk({
         ...geminiRiskState,
         inbound: body,
@@ -5676,7 +5975,7 @@ export function createGeminiPublicHandler({
         result: observedResult,
         logBag,
         requestId: activeLogCtx?.request_id || '',
-        blockSessionOn400: !isContentRejected && upstreamStatus === 400,
+        blockSessionOn400: false,
       })
       if (reason) {
         logBag.risk_upstream_reason = reason
@@ -5703,6 +6002,31 @@ export function createGeminiPublicHandler({
           }
         }
       }
+      return null
+    }
+
+    const sendGeminiUpstreamUnsupported = (error, unsupported) => {
+      const clientErr = unsupported?.clientError
+      if (!clientErr) return false
+      logBag.error_code = ErrorCode.REFUSAL_GUARD
+      logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
+      if (clientErr.errorDetails) {
+        logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
+      }
+      logBag.final_state = 'refusal_session'
+      res.setHeader?.('x-should-retry', 'false')
+      respondJson(
+        clientErr.status || 400,
+        protocolErrorBody(
+          protocol,
+          clientErr.status || 400,
+          clientErr.body?.error?.code || ErrorCode.REFUSAL_GUARD,
+          clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+          clientErr.body?.error?.details || null,
+          clientErr.body?.error?.type || ErrorType.POLICY,
+        ),
+      )
+      return true
     }
 
     const inboundIdentity = resolveSchedulerIdentity({
@@ -5790,7 +6114,8 @@ export function createGeminiPublicHandler({
           finishOwnLog(499)
           return
         }
-        observeGeminiError(error)
+        const unsupported = observeGeminiError(error, { committed: false })
+        if (sendGeminiUpstreamUnsupported(error, unsupported)) return
         const mapped = publicError(error, {
           panelDiagnostics,
           diagnosticDetail: panelDiagnostics,
@@ -6195,7 +6520,8 @@ export function createGeminiPublicHandler({
         finishOwnLog(499)
         return
       }
-      observeGeminiError(error)
+      const unsupported = observeGeminiError(error, { committed: headersSent })
+      if (!headersSent && sendGeminiUpstreamUnsupported(error, unsupported)) return
       const mapped = publicError(error, {
         panelDiagnostics,
         diagnosticDetail: panelDiagnostics,

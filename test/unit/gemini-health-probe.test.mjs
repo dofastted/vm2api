@@ -15,6 +15,7 @@ import {
   healthPlatformOf,
   isHealthShape,
   isSnapshotValid,
+  listPlatformCatalogModels,
   normalizeHealthProbeConfig,
   resolvePlatformProbeModels,
   selectGeminiProbeModel,
@@ -726,4 +727,83 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   assert.equal(streamCalls.length, 2)
 
   monitor.stop()
+})
+
+test('Google probe excludes quota-exhausted models and never records a bogus gemini placeholder snapshot', async () => {
+  const futureReset = new Date(Date.now() + 3600_000).toISOString()
+  const probedModels = []
+  let catalogState = {
+    accounts: [
+      {
+        id: 'gem-1',
+        models: ['gemini-3-flash', 'gemini-3.1-pro-high'],
+        account: {
+          quotas: [
+            { model: 'gemini-3-flash', remaining_fraction: 0.9, reset_at: futureReset },
+            { model: 'gemini-3.1-pro-high', remaining_fraction: 0, reset_at: futureReset },
+          ],
+        },
+      },
+    ],
+    models: [{ id: 'gemini-3-flash' }, { id: 'gemini-3.1-pro' }],
+  }
+  const monitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      google: { enabled: true, all_models: true },
+    },
+    listPlatformModels: () => [
+      { id: 'gemini-3-flash', enabled: true },
+      { id: 'gemini-3.1-pro', enabled: true },
+    ],
+    listGeminiTargets: async () => catalogState,
+    runGeminiProbe: async ({ model }) => {
+      probedModels.push(model)
+      return {
+        ok: true,
+        status: 200,
+        text: `ok:${model}`,
+        account_id: 'gem-1',
+        model,
+        usage: { input_tokens: 3, output_tokens: 2 },
+      }
+    },
+  })
+
+  // Catalog marks exhausted model offline and only probes quota-available model.
+  const listed = listPlatformCatalogModels('google', {
+    geminiCatalog: catalogState,
+    listPlatformModels: () => [
+      { id: 'gemini-3-flash', enabled: true },
+      { id: 'gemini-3.1-pro', enabled: true },
+    ],
+  })
+  const byId = new Map(listed.map((item) => [item.id, item]))
+  assert.equal(byId.get('gemini-3-flash')?.online, true)
+  assert.equal(byId.get('gemini-3.1-pro')?.online, false)
+
+  await monitor.runRealProbe({ platform: 'google' })
+  assert.deepEqual(probedModels, ['gemini-3-flash'])
+  assert.equal(monitor.rawSnapshot('google', 'gemini'), null)
+
+  // Empty catalog must NOT synthesize a bogus 'gemini' model failure snapshot.
+  catalogState = { accounts: [], models: [] }
+  const emptyMonitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      google: { enabled: true, all_models: true },
+    },
+    listPlatformModels: () => [{ id: 'gemini-3-flash', enabled: true }],
+    listGeminiTargets: async () => catalogState,
+    runGeminiProbe: async () => {
+      throw new Error('should not run')
+    },
+  })
+  const emptyResult = await emptyMonitor.runRealProbe({ platform: 'google' })
+  assert.equal(emptyResult.ok, false)
+  assert.equal(emptyMonitor.rawSnapshot('google', 'gemini'), null)
+  assert.equal(Object.keys(emptyMonitor.getSnapshots().google.models || {}).length, 0)
+
+  monitor.stop()
+  emptyMonitor.stop()
 })

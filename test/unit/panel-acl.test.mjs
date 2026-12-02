@@ -374,3 +374,16 @@ test('credentials/lifecycles GET is allowed for all roles and filters by slot_id
   assert.equal(aliceOtherSlot.body.data.total, 0)
   assert.deepEqual(aliceOtherSlot.body.data.lifecycles, [])
 })
+
+test('Gemini usage-probe endpoints are strictly admin-only', () => {
+  const routes = [
+    ['POST', '/api/panel/gemini/environments/gem-01/usage'],
+    ['GET', '/api/panel/gemini/usage-probe'],
+    ['POST', '/api/panel/gemini/usage-probe'],
+  ]
+  for (const [method, routePath] of routes) {
+    assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
+  }
+})

@@ -157,33 +157,76 @@ describe('Gemini quota window freshness', () => {
     }
   )
 
-  it.each(['stale', 'unknown'] as const)(
-    'hides numeric readings for an explicitly %s snapshot',
-    (snapshotState) => {
-      const env = environment()
-      env.quota_status!.snapshot_state = snapshotState
-      env.account!.quotas = [
-        { model: env.models[0], remaining_fraction: 0, reset_at: future },
-      ]
-      env.account!.quota_groups = [
-        {
-          name: 'Gemini',
-          windows: [
-            {
-              id: 'gemini-weekly',
-              period: 'weekly',
-              remaining_fraction: 0,
-              reset_at: future,
-            },
-          ],
-        },
-      ]
-      expect(geminiQuotaWindows(env)).toEqual({
-        fiveHour: { utilization: null, resetAt: null },
-        weekly: { utilization: null, resetAt: null },
-      })
-    }
-  )
+  it('hides numeric readings for an explicitly unknown snapshot', () => {
+    const env = environment()
+    env.quota_status!.snapshot_state = 'unknown'
+    env.account!.quotas = [
+      { model: env.models[0], remaining_fraction: 0, reset_at: future },
+    ]
+    env.account!.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0,
+            reset_at: future,
+          },
+        ],
+      },
+    ]
+    expect(geminiQuotaWindows(env)).toEqual({
+      fiveHour: { utilization: null, resetAt: null },
+      weekly: { utilization: null, resetAt: null },
+    })
+  })
+
+  it('retains last valid non-expired readings for a stale snapshot', () => {
+    const env = environment()
+    env.quota_status!.snapshot_state = 'stale'
+    env.account!.quotas = [
+      { model: env.models[0], remaining_fraction: 0.4, reset_at: future },
+    ]
+    env.account!.quota_groups = [
+      {
+        name: 'Gemini',
+        windows: [
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.2,
+            reset_at: future,
+          },
+        ],
+      },
+    ]
+    expect(geminiQuotaWindows(env)).toEqual({
+      fiveHour: { utilization: 0.6, resetAt: future },
+      weekly: { utilization: 0.8, resetAt: future },
+    })
+  })
+
+  it('falls back to long-horizon quotas for weekly when quota_groups lacks weekly and surfaces agy_usage source', () => {
+    const env = environment()
+    const sevenDaysLater = '2026-12-06T12:00:00Z'
+    env.account!.usage_source = 'agy_usage'
+    env.account!.quota_groups = []
+    env.account!.quotas = [
+      {
+        model: env.models[0],
+        remaining_fraction: 0.35,
+        reset_at: sevenDaysLater,
+      },
+    ]
+    expect(geminiQuotaWindows(env).weekly).toEqual({
+      utilization: 0.65,
+      resetAt: sevenDaysLater,
+    })
+    const vm = geminiSlot(env)
+    expect(vm.last_probe?.source).toBe('agy_usage')
+    expect(vm.utilization_7d).toBeCloseTo(0.65)
+  })
 
   it.each([true, false])(
     'preserves old-host readings without snapshot freshness (projection: %s)',
