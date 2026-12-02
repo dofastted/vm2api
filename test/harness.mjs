@@ -102,6 +102,8 @@ export async function startGateway(opts = {}) {
     KIN_MOCK_TRACE_FILE: traceFile,
     KIN_MOCK_TEXT: opts.mockText || 'pong',
     KIN_CRS_MOCK: '1',
+    // No Gemini host runs beside a test gateway: fail its calls at once instead of retrying ~2s each.
+    KIN_GEMINI_HOST_CONNECT_RETRY_MS: 'none',
   }
   if (opts.env) Object.assign(env, opts.env)
 

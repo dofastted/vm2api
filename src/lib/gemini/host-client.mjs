@@ -18,6 +18,20 @@ export const GEMINI_HOST_USAGE_PROBE_OP = 'usage-probe'
 export const TRANSIENT_HOST_CONNECT_CODES = new Set(['ENOENT', 'ECONNREFUSED'])
 export const DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS = Object.freeze([150, 350, 700, 1000])
 
+/**
+ * Pre-connect retry schedule, overridable with `KIN_GEMINI_HOST_CONNECT_RETRY_MS`
+ * (comma-separated delays in ms; `none` for no retry). Unset or malformed keeps the
+ * default. Lets a gateway without a Gemini host -- a test, a Claude-only box --
+ * fail a host call at once instead of after ~2s of retries.
+ */
+export function hostConnectRetryDelaysMs(env = process.env) {
+  const raw = String(env.KIN_GEMINI_HOST_CONNECT_RETRY_MS ?? '').trim()
+  if (!raw) return DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS
+  if (raw === 'none') return []
+  const parts = raw.split(',').map((part) => part.trim())
+  return parts.every((part) => /^\d+$/.test(part)) ? parts.map(Number) : DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS
+}
+
 const MAX_RESPONSE_BYTES = 512 * 1024
 const SOCKET_ERRORS = new Map([
   ['ENOENT', 'gemini_host_unavailable'],
@@ -33,9 +47,9 @@ const SOCKET_ERRORS = new Map([
  */
 export async function withHostConnectRetry(
   attemptFn,
-  { signal = null, deadline = null, retryDelaysMs = DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS } = {},
+  { signal = null, deadline = null, retryDelaysMs = hostConnectRetryDelaysMs() } = {},
 ) {
-  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : hostConnectRetryDelaysMs()
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await attemptFn()
