@@ -82,6 +82,11 @@ import {
   syncUnifiedIdentityNetwork,
 } from '../identity/unified-identity.mjs'
 import { proxyGeoOf } from '../vm/proxy-pool.mjs'
+import {
+  normalizeSubscriptionAccountKey,
+  parseSubscriptionExpiresAt,
+  resolveEffectiveSubscriptionExpiry,
+} from '../vm/subscription-expiry.mjs'
 import { resolveCragGeminiPromptPolicy } from './system-prompt.mjs'
 import {
   previewGeminiToolDescriptionRules,
@@ -979,6 +984,10 @@ function geminiEmailOf(env) {
   return null
 }
 
+function geminiSubscriptionAccountKey(env) {
+  return normalizeSubscriptionAccountKey(geminiEmailOf(env))
+}
+
 function geminiCredentialKeyOf(env, { fallbackEmail = null, secretMaterial = null } = {}) {
   const email = geminiEmailOf(env) || fallbackEmail || null
   const googleSub = env?.account?.sub || env?.account?.id || null
@@ -999,7 +1008,6 @@ function isGeminiEnvCredentialHealthy(env) {
   const accountState = env.account?.state
   return !accountState || accountState === 'ok' || accountState === 'partial'
 }
-
 function environmentView(
   value,
   {
@@ -1180,6 +1188,12 @@ function environmentView(
           tokens: Number(usage.total_tokens || 0),
         }
       : null
+  const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
+    manualAt: slotPref?.subscription_expires_at ?? null,
+    manualAccount: slotPref?.subscription_expires_account ?? null,
+    currentAccount: geminiSubscriptionAccountKey(value) || normalizeSubscriptionAccountKey(resolvedEmail),
+    oauthAt: null,
+  })
   return {
     id: value.id,
     ...(resolvedSlotCode ? { slot_code: resolvedSlotCode } : {}),
@@ -1188,6 +1202,7 @@ function environmentView(
     proxy_id: value.proxy_id,
     ...(normalizedOwner ? { owner_user_id: normalizedOwner } : {}),
     ...(supplierTag !== undefined ? attachSupplierFields({}, supplierTag) : {}),
+    ...(effectiveSubscription.subscription_expires_at ? effectiveSubscription : {}),
     ...(withProxyReady && proxyPool && { proxy_ready: Boolean(proxyUrl) }),
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
@@ -2653,7 +2668,10 @@ export function createGeminiPanelHandler({
       inflight: Object.hasOwn(opts, 'inflight') ? opts.inflight : liveInflightOf(value?.id),
       completionEvidence: geminiScheduler?.completionEvidence,
       nowMs: now(),
-      slotPref: slotPrefs.resolved(value?.id),
+      slotPref: {
+        ...slotPrefs.resolved(value?.id),
+        subscription_expires_account: slotPrefs.get(value?.id).subscription_expires_account,
+      },
       globalConfig: slotPrefs.getConfig(),
       restriction: runtimeState.restriction,
       circuit: runtimeState.circuit,
@@ -3274,6 +3292,14 @@ export function createGeminiPanelHandler({
           nextTelemetryOverride = parsedTelemetry.value
           prefPatch.telemetry_enabled = parsedTelemetry.value
         }
+        const hasSubscriptionExpiresAt = Object.hasOwn(body, 'subscription_expires_at')
+        if (hasSubscriptionExpiresAt) {
+          const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
+          if (!parsedSub.ok) {
+            return fail(400, 'invalid_subscription_expires_at', parsedSub.error)
+          }
+          prefPatch.subscription_expires_at = parsedSub.value
+        }
         let maxConcurrency = null
         if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
           maxConcurrency = parseConcurrency(body.max_concurrency)
@@ -3310,6 +3336,11 @@ export function createGeminiPanelHandler({
           if (!validId(nextProxyId)) return fail(400, 'gemini_invalid_proxy_id')
         }
         const currentEnv = await callHost('get', { id })
+        if (hasSubscriptionExpiresAt) {
+          prefPatch.subscription_expires_account = prefPatch.subscription_expires_at
+            ? geminiSubscriptionAccountKey(currentEnv)
+            : null
+        }
         const previousOwner = envOwnerOf(id)
         const previousPrefs = slotPrefs.get(id)
         const previousTag = supplierTagStore?.get?.('gemini', id) || null
@@ -3628,6 +3659,7 @@ export function createGeminiPanelHandler({
           slot_code: prevPref?.slot_code ?? prevSlotIdent?.slot_code ?? null,
           slot_seq: prevPref?.slot_seq ?? prevSlotIdent?.slot_seq ?? null,
           telemetry_enabled: importTelemetryOverride,
+          subscription_expires_at: null,
         }
         if (created.id !== id) {
           let releaseAttempted = false
@@ -3794,6 +3826,14 @@ export function createGeminiPanelHandler({
           nextTelemetryOverride = parsedTelemetry.value
           prefPatch.telemetry_enabled = parsedTelemetry.value
         }
+        const hasSubscriptionExpiresAt = Object.hasOwn(body, 'subscription_expires_at')
+        if (hasSubscriptionExpiresAt) {
+          const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
+          if (!parsedSub.ok) {
+            return fail(400, 'invalid_subscription_expires_at', parsedSub.error)
+          }
+          prefPatch.subscription_expires_at = parsedSub.value
+        }
         let maxConcurrency = null
         if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
           maxConcurrency = parseConcurrency(body.max_concurrency)
@@ -3812,6 +3852,14 @@ export function createGeminiPanelHandler({
             telemetry_enabled: nextEffectiveTelemetry,
             telemetry_mode: telemetryModeOf(nextTelemetryOverride),
           })
+        }
+        if (!hostEnv) {
+          hostEnv = await callHost('get', { id })
+        }
+        if (hasSubscriptionExpiresAt) {
+          prefPatch.subscription_expires_account = prefPatch.subscription_expires_at
+            ? geminiSubscriptionAccountKey(hostEnv)
+            : null
         }
         if (Object.keys(prefPatch).length > 0) {
           slotPrefs.patch(id, prefPatch)
@@ -3836,9 +3884,6 @@ export function createGeminiPanelHandler({
               })
             } catch {}
           }
-        }
-        if (!hostEnv) {
-          hostEnv = await callHost('get', { id })
         }
         return ok(toEnvView(hostEnv, { id }))
       }

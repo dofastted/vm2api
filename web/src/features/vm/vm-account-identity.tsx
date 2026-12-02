@@ -17,6 +17,7 @@ import {
 import { claudeTier } from '@/lib/vm-status'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { VmRentedMark } from '@/features/vm/vm-owner-line'
 
 export function PlatformMark({ vm }: { vm: Vm }) {
@@ -59,9 +60,11 @@ export function SlotCodeBadge({
 export function VmAccountIdentity({
   vm,
   showSlotCode = true,
+  now,
 }: {
   vm: Vm
   showSlotCode?: boolean
+  now?: number
 }) {
   const email = slotRawEmail(vm)
   const code = slotCodeOf(vm)
@@ -115,6 +118,7 @@ export function VmAccountIdentity({
         </span>
         <span aria-hidden='true'>|</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>
+        <SubscriptionExpiryBadge vm={vm} now={now} compact />
         <VmRentedMark vm={vm} />
       </div>
       <div className='flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground'>

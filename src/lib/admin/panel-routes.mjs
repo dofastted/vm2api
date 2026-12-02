@@ -233,7 +233,9 @@ import {
   persistVmActiveHours,
   persistVmScheduleLevel,
   persistVmOwner,
+  persistVmSubscriptionExpiresAt,
   persistVmTimezone,
+  parseSubscriptionExpiresAt,
 } from '../vm/vm-registry.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -5535,6 +5537,7 @@ export function createPanelHandler(ctx) {
           const hasTimezone = body && Object.prototype.hasOwnProperty.call(body, 'timezone')
           const hasWeight = body && Object.prototype.hasOwnProperty.call(body, 'weight')
           const hasName = body && Object.prototype.hasOwnProperty.call(body, 'name')
+          const hasSubscriptionExpiresAt = body && Object.prototype.hasOwnProperty.call(body, 'subscription_expires_at')
           const hasMemory =
             body &&
             (Object.prototype.hasOwnProperty.call(body, 'memory') ||
@@ -5584,6 +5587,7 @@ export function createPanelHandler(ctx) {
             !hasTimezone &&
             !hasWeight &&
             !hasName &&
+            !hasSubscriptionExpiresAt &&
             !hasMemory &&
             !followProxyTz &&
             !afoPatch.any
@@ -5592,7 +5596,7 @@ export function createPanelHandler(ctx) {
               ok: false,
               error: {
                 message:
-                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, machine.memory or timezone_follow_proxy required',
+                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
               },
             })
           }
@@ -5611,6 +5615,20 @@ export function createPanelHandler(ctx) {
               })
             }
             nextName = parsedName.value
+          }
+          const parsedSubscriptionExpiresAt = hasSubscriptionExpiresAt
+            ? parseSubscriptionExpiresAt(body.subscription_expires_at)
+            : null
+          if (parsedSubscriptionExpiresAt && !parsedSubscriptionExpiresAt.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_subscription_expires_at',
+                message: parsedSubscriptionExpiresAt.error,
+                param: 'subscription_expires_at',
+              },
+            })
           }
           try {
             if (hasConcurrency && next !== null) strictInteger(next, 1, 256, 'max_concurrency')
@@ -5889,6 +5907,10 @@ export function createPanelHandler(ctx) {
             const vm = patchVmRecord(cfg.paths.project, id, (record) => ({
               policy: { ...(record.policy || {}), weight: nextWeight },
             }))
+            if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          if (parsedSubscriptionExpiresAt) {
+            const vm = persistVmSubscriptionExpiresAt(cfg.paths.project, id, parsedSubscriptionExpiresAt.value)
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           }
           let memoryRaiseResult = null
@@ -6665,6 +6687,8 @@ export function createPanelHandler(ctx) {
                   record.machine_profile_mode === '3os',
               )
               delete record.machine_profile
+              delete record.subscription_expires_at
+              delete record.subscription_expires_account
               if (hadMachineProfile) {
                 record.machine_profile_opt_in = true
                 if (record.fingerprint && typeof record.fingerprint === 'object') {

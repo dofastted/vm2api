@@ -63,7 +63,7 @@ test('Claude family PATCH validates both fields before writing and independently
   assert.equal(empty.status, 400)
   assert.equal(
     empty.body.error.message,
-    'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, machine.memory or timezone_follow_proxy required',
+    'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
   )
   for (const [key, bad] of [
     ['max_primary_sessions', 0],
