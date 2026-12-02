@@ -6154,8 +6154,16 @@ export function createGeminiPublicHandler({
       } else {
         // No session ban was written (no session id, or session blocking is off): the request
         // reached upstream and failed there. Log the real upstream error so the request log does
-        // not show it as a session/refusal interception; the client still gets the 上游不支持 copy.
+        // not show it as a session/refusal interception; the client still gets the 上游不支持 copy,
+        // so keep the fields describing that response but none that claim a block.
         logBag.error_code = typeof error?.code === 'string' && error.code ? error.code : 'gemini_upstream_error'
+        const {
+          blocked_by: _blockedBy,
+          reason: _reason,
+          ban_reason: _banReason,
+          ...responseDetails
+        } = clientErr.errorDetails || {}
+        logBag.error_details = { ...(logBag.error_details || {}), ...responseDetails }
         logBag.final_state = 'failed'
       }
       if (committed) {

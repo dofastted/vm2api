@@ -2664,7 +2664,12 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.equal(noSessRow.error_code, 'gemini_invalid_request')
   assert.equal(noSessRow.error_message, 'Unsupported field')
   assert.equal(noSessRow.error_details?.blocked_by, undefined)
+  assert.equal(noSessRow.error_details?.reason, undefined)
+  assert.equal(noSessRow.error_details?.ban_reason, undefined)
   assert.equal(noSessRow.error_details?.upstream_400_action, 'no_session')
+  // What the client received is still traceable.
+  assert.equal(noSessRow.error_details?.retryable, false)
+  assert.equal(noSessRow.error_details?.session_block_scenario, 'gemini_upstream_unsupported')
 
   // Same for a model the account's catalog does not have (panel test-chat sends no session id).
   nextAction = async () => {
