@@ -482,8 +482,82 @@ function parseErrorDetails(value) {
   }
 }
 
+function parseToolContinuations(recordJson) {
+  if (!recordJson) return []
+  try {
+    const rec = typeof recordJson === 'string' ? JSON.parse(recordJson) : recordJson
+    const raw = rec?.hop_meta?.tool_continuations
+    if (!Array.isArray(raw) || !raw.length) return []
+    const out = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const tools = Array.isArray(item.tools)
+        ? item.tools.map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean)
+        : []
+      out.push({
+        requestId: typeof item.request_id === 'string' && item.request_id.trim() ? item.request_id.trim() : null,
+        ts: isoOrNull(item.ts),
+        durationMs: nullableNum(item.duration_ms),
+        conversationId:
+          typeof item.conversation_id === 'string' && item.conversation_id.trim() ? item.conversation_id.trim() : null,
+        tools,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function candidateToolContinuationRequestIds(rows) {
+  return uniq(
+    (rows || [])
+      .filter((r) => r?.request_id && (r.has_tools || r.via === 'craggemini'))
+      .map((r) => String(r.request_id)),
+  )
+}
+
+function loadToolContinuations(db, rows) {
+  const map = new Map()
+  const ids = candidateToolContinuationRequestIds(rows)
+  if (!ids.length || !db?.prepare) return map
+  try {
+    const dbgRows = db
+      .prepare(`SELECT request_id, record_json FROM request_log_debug WHERE request_id IN (${placeholders(ids)})`)
+      .all(...ids)
+    for (const r of dbgRows) {
+      const list = parseToolContinuations(r?.record_json)
+      if (list.length) map.set(String(r.request_id), list)
+    }
+  } catch {}
+  return map
+}
+
+async function loadToolContinuationsAsync(db, rows) {
+  const map = new Map()
+  const ids = candidateToolContinuationRequestIds(rows)
+  if (!ids.length) return map
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool) {
+      try {
+        const res = await pgPool.query(
+          'SELECT request_id, record_json FROM request_log_debug WHERE request_id = ANY($1::text[])',
+          [ids],
+        )
+        for (const r of res?.rows || []) {
+          const list = parseToolContinuations(r?.record_json)
+          if (list.length) map.set(String(r.request_id), list)
+        }
+        return map
+      } catch {}
+    }
+  }
+  return loadToolContinuations(db, rows)
+}
+
 /** Raw `usage_logs` row (already `enrichLogRow`-ed) + batched names → `UsageLogRow`. */
-export function toUsageLogRow(row, names, chain = []) {
+export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
   const accountId = row.final_account_id || row.account_id || null
   const inputTokens = num(row.input_tokens)
   const outputTokens = num(row.output_tokens)
@@ -566,6 +640,7 @@ export function toUsageLogRow(row, names, chain = []) {
     apiKeyPresented: row.api_key_presented || null,
     specialSettings: specialSettings(row),
     providerChain: chain,
+    ...(Array.isArray(toolContinuations) && toolContinuations.length > 0 ? { toolContinuations } : {}),
   }
 }
 
@@ -1336,27 +1411,30 @@ export class UsageLogsView {
     if (baseRes && baseRes._rawRows === true) {
       const rows = Array.isArray(baseRes.rows) ? baseRes.rows : []
       const attempts = Array.isArray(baseRes.attempts) ? baseRes.attempts : []
-      const names = await lookupNamesAsync(
-        this.db,
-        {
-          userIds: [...rows.map((r) => r.user_id), ...filteredLive.map((item) => item.entry.user_id)],
-          keyIds: [...rows.map((r) => r.api_key_id), ...filteredLive.map((item) => item.entry.api_key_id)],
-          vmIds: [
-            ...rows.map((r) => r.vm_id),
-            ...attempts.map((a) => a.vm_id),
-            ...filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
-          ],
-          accountIds: [
-            ...rows.map((r) => r.final_account_id || r.account_id),
-            ...attempts.map((a) => a.account_id),
-            ...filteredLive.map(
-              (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
-            ),
-          ],
-        },
-        { cache },
-      )
-      pgLogs = this._hydrateWithNames(rows, attempts, names).map((row) => ({
+      const [names, continuations] = await Promise.all([
+        lookupNamesAsync(
+          this.db,
+          {
+            userIds: [...rows.map((r) => r.user_id), ...filteredLive.map((item) => item.entry.user_id)],
+            keyIds: [...rows.map((r) => r.api_key_id), ...filteredLive.map((item) => item.entry.api_key_id)],
+            vmIds: [
+              ...rows.map((r) => r.vm_id),
+              ...attempts.map((a) => a.vm_id),
+              ...filteredLive.map((item) => item.entry._live?.vm_id ?? item.entry.vm_id),
+            ],
+            accountIds: [
+              ...rows.map((r) => r.final_account_id || r.account_id),
+              ...attempts.map((a) => a.account_id),
+              ...filteredLive.map(
+                (item) => item.entry._live?.account_id ?? item.entry.final_account_id ?? item.entry.account_id,
+              ),
+            ],
+          },
+          { cache },
+        ),
+        loadToolContinuationsAsync(this.db, rows),
+      ])
+      pgLogs = this._hydrateWithNames(rows, attempts, names, continuations).map((row) => ({
         ...row,
         in_flight: false,
         inFlight: false,
@@ -1475,7 +1553,7 @@ export class UsageLogsView {
     }
   }
 
-  _hydrateWithNames(rows, attempts, names) {
+  _hydrateWithNames(rows, attempts, names, continuations = null) {
     if (!rows.length) return []
     const chains = new Map()
     for (const a of attempts) {
@@ -1486,7 +1564,8 @@ export class UsageLogsView {
     return rows.map((row) => {
       const own = (row.request_id && chains.get(row.request_id)) || []
       const chain = own.filter((a) => attemptWithinRow(a, row)).map((a) => toProviderChainItem(a, names))
-      return toUsageLogRow(row, names, chain)
+      const mergedTools = (row.request_id && continuations?.get(String(row.request_id))) || []
+      return toUsageLogRow(row, names, chain, mergedTools)
     })
   }
 
@@ -1511,7 +1590,8 @@ export class UsageLogsView {
       },
       { cache: this._cache },
     )
-    return this._hydrateWithNames(rows, attempts, names)
+    const continuations = loadToolContinuations(this.db, rows)
+    return this._hydrateWithNames(rows, attempts, names, continuations)
   }
 
   /**

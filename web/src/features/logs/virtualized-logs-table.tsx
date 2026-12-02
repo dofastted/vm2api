@@ -215,6 +215,15 @@ function LogRow({
     !inFlight &&
     ((row.statusCode != null && row.statusCode >= 400) || committedFail)
   const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const toolContinuations = row.toolContinuations ?? []
+  const mergedToolNames = Array.from(
+    new Set(toolContinuations.flatMap((c) => c.tools).filter(Boolean))
+  )
+  const mergedToolDurationMs = toolContinuations.reduce(
+    (sum, c) =>
+      sum + (c.durationMs != null && c.durationMs > 0 ? c.durationMs : 0),
+    0
+  )
 
   return (
     <>
@@ -488,6 +497,40 @@ function LogRow({
               >
                 {inlineError}
               </span>
+            ) : toolContinuations.length > 0 ? (
+              <Tooltip delayDuration={250}>
+                <TooltipTrigger asChild>
+                  <Badge
+                    variant='outline'
+                    data-slot='tool-continuations-badge'
+                    className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50'
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onOpenDetail(row, { tab: 'logic-trace' })
+                    }}
+                  >
+                    工具续接 ×{toolContinuations.length}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent
+                  side='bottom'
+                  className='max-w-xs space-y-1 text-xs'
+                >
+                  <div className='font-medium'>
+                    已合并 {toolContinuations.length} 次零 Token 工具调用
+                  </div>
+                  {mergedToolNames.length > 0 ? (
+                    <div className='font-mono text-[11px] text-muted-foreground'>
+                      工具: {mergedToolNames.join(', ')}
+                    </div>
+                  ) : null}
+                  {mergedToolDurationMs > 0 ? (
+                    <div className='text-muted-foreground'>
+                      续接耗时: {formatDuration(mergedToolDurationMs)}
+                    </div>
+                  ) : null}
+                </TooltipContent>
+              </Tooltip>
             ) : null}
           </span>
         </Button>
