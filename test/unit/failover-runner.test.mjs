@@ -274,6 +274,7 @@ class Scheduler {
     this.cooldowns = []
     this.successes = []
     this.releasedAccounts = []
+    this.releasedStickies = []
     this.selectCalls = 0
   }
 
@@ -296,6 +297,10 @@ class Scheduler {
 
   releaseAccountSessions(value) {
     this.releasedAccounts.push(value)
+  }
+
+  releaseSticky(candidate, vmId, sessionKeys = []) {
+    this.releasedStickies.push({ candidate, vmId, sessionKeys })
   }
 }
 
@@ -1831,6 +1836,75 @@ test('pin 401 without refresh does not forever-park the slot', async () => {
   assert.equal(result.status, 401)
   assert.equal(scheduler.cooldowns.length, 0)
   assert.equal(failures.length, 0)
+})
+
+test('seatless side-call credential death never releases the main session binding', async () => {
+  const scheduler = new Scheduler([{ ...candidate(1), hasRefresh: false }, candidate(2)])
+  const runner = new FailoverRunner({ scheduler, stickyRouter: {} })
+  const result = await runner.run({
+    requestId: 'req-sidecall-cred',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    skipSessionSeat: true,
+    stickyKey: 'sess:main-session',
+    stickyKeys: ['sess:main-session'],
+    // Production shape: handle-protocol nulls familyKey for side-call hops
+    // (they may spill onto a node the conversation never pinned), so a
+    // credential death there must take the account-sessions branch and never
+    // touch the main conversation's sticky binding (#2541).
+    familyKey: null,
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.accountId === 'account-1') {
+        return {
+          ok: false,
+          status: 401,
+          terminalState: 'rejected',
+          body: { error: { message: 'OAuth access token has been revoked' } },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  // The spilled side-call's failure disables the account it landed on but
+  // must not evict the main conversation's live sticky binding (#2541).
+  assert.equal(scheduler.cooldowns[0].update.reason, 'oauth_no_refresh')
+  assert.equal(scheduler.releasedStickies.length, 0)
+  assert.ok(scheduler.releasedAccounts.length >= 1)
+})
+
+test('a seatless hop with familyKey still cannot leak the conversation keys (bindKeys guard)', async () => {
+  const scheduler = new Scheduler([{ ...candidate(1), hasRefresh: false }, candidate(2)])
+  const runner = new FailoverRunner({ scheduler, stickyRouter: {} })
+  const result = await runner.run({
+    requestId: 'req-sidecall-keys',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    skipSessionSeat: true,
+    stickyKey: 'sess:main-session',
+    stickyKeys: ['sess:main-session'],
+    // Defense in depth: even if a future change reintroduces familyKey for
+    // seatless hops, bindKeys must stay empty so forgetCredential's
+    // releaseSticky branch receives no conversation keys (#2541).
+    familyKey: 'family2:main-session',
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.accountId === 'account-1') {
+        return {
+          ok: false,
+          status: 401,
+          terminalState: 'rejected',
+          body: { error: { message: 'invalid or expired credentials' } },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(scheduler.cooldowns[0].update.reason, 'oauth_no_refresh')
+  // forgetCredential took the releaseSticky branch (familyKey present) but with
+  // an EMPTY key list: the conversation binding survives.
+  assert.equal(scheduler.releasedStickies.length, 1)
+  assert.deepEqual(scheduler.releasedStickies[0].sessionKeys, [])
 })
 
 test('401 without refresh disables that slot then hops', async () => {

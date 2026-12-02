@@ -837,7 +837,7 @@ test('isSessionSideCall matches main-thread side hops while leaving real turns a
   assert.equal(isSessionSideCall({ system: ccSystem, messages: [user, { role: 'assistant', content: 'x' }, user] }), false)
   assert.equal(isSessionSideCall({ system: ccSystem, messages: [user], tools: [{ name: 'Bash' }] }), false)
   assert.equal(
-    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(201) }] }),
+    isSessionSideCall({ system: ccSystem, messages: [{ role: 'user', content: 'x'.repeat(121) }] }),
     false,
   )
   // A plain short user turn without the CC preamble is a person's message:
