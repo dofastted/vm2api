@@ -952,7 +952,7 @@ test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable ho
   assert.equal(switchCalls.length, 1)
   assert.equal(circuitFailures.length, 0)
 
-  // ERR-04: acp_builtin_tool_denied (502, failoverable: false, tripCircuit: false) -> stops after 1 attempt, 0 switches, 0 circuitFailures
+  // ERR-04: acp_builtin_tool_denied (502, failoverable: false, tripCircuit: false) -> stops after 1 attempt, 0 switches, 0 circuitFailures, returns HTTP 400 "上游不支持"
   directCalls.length = 0
   switchCalls.length = 0
   envBehavior = () => {
@@ -971,7 +971,11 @@ test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable ho
     stream: false,
     messages: [{ role: 'user', content: 'hello' }],
   })
-  assert.equal(rDenied.statusCode, 502)
+  assert.equal(rDenied.statusCode, 400)
+  assert.equal(rDenied.headers['x-should-retry'], 'false')
+  assert.equal(rDenied.payload?.error?.type, 'policy_blocked')
+  assert.equal(rDenied.payload?.error?.code, 'refusal_guard')
+  assert.match(rDenied.payload?.error?.message, /^上游不支持（上游拒绝内置工具调用）/)
   assert.equal(directCalls.length, 1)
   assert.equal(switchCalls.length, 0)
   assert.equal(circuitFailures.length, 0)

@@ -266,3 +266,16 @@ test('resetting another account 2FA is admin-only', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'super').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'user').ok, false)
 })
+
+test('Gemini usage-probe endpoints are strictly admin-only', () => {
+  const routes = [
+    ['POST', '/api/panel/gemini/environments/gem-01/usage'],
+    ['GET', '/api/panel/gemini/usage-probe'],
+    ['POST', '/api/panel/gemini/usage-probe'],
+  ]
+  for (const [method, routePath] of routes) {
+    assert.equal(authorizePanelRoute(method, routePath, 'admin').ok, true, `admin ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'super').ok, false, `super ${method} ${routePath}`)
+    assert.equal(authorizePanelRoute(method, routePath, 'user').ok, false, `user ${method} ${routePath}`)
+  }
+})

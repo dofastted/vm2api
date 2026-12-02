@@ -15,8 +15,8 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceLabel,
   geminiInferenceErrorLabel,
+  geminiModelAvailability,
   geminiUnschedulableLabel,
-  groupGeminiModels,
   safeGoogleAppealUrl,
   safeGoogleValidationUrl,
 } from '@/lib/gemini-account-status'
@@ -60,7 +60,9 @@ import {
   type GeminiTelemetryOverride,
   geminiError,
   isGeminiProxy,
+  probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
   useGeminiBusy,
   useGeminiMutation,
 } from './gemini-operations'
@@ -251,6 +253,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
     data_at?: string | null
+    usage_source?: string | null
     email: string | null
     project_id: string | null
     region: string | null
@@ -441,14 +444,32 @@ const percent = new Intl.NumberFormat(undefined, {
 function QuotaRow({
   label,
   reading,
+  badge,
 }: {
   label: string
   reading: QuotaReading
+  badge?: { text: string; tone: 'ok' | 'bad' | 'muted' } | null
 }) {
   const remaining = reading.remaining_fraction
   return (
     <li className='grid gap-x-4 gap-y-1 py-2.5 text-sm sm:grid-cols-[minmax(0,1fr)_auto]'>
-      <span className='break-all'>{label}</span>
+      <span className='flex flex-wrap items-center gap-1.5 break-all'>
+        <span>{label}</span>
+        {badge ? (
+          <span
+            className={cn(
+              'rounded px-1.5 py-0.5 text-[11px] font-medium',
+              badge.tone === 'bad'
+                ? 'bg-destructive/15 text-destructive'
+                : badge.tone === 'ok'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-muted text-muted-foreground'
+            )}
+          >
+            {badge.text}
+          </span>
+        ) : null}
+      </span>
       <span className='tabular-nums'>
         {remaining === null
           ? '未提供比例'
@@ -472,9 +493,14 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
   const account = environment.account
   const isOAuth = environment.auth_method === 'oauth'
   const isStale =
-    account?.state === 'error' || account?.state === 'reauth_required'
+    account?.state === 'error' ||
+    account?.state === 'reauth_required' ||
+    environment.quota_status?.snapshot_state === 'stale'
   const groups = isOAuth ? (account?.quota_groups ?? []) : []
-  const quotas = isOAuth ? (account?.quotas ?? []) : []
+  const modelAvailability = isOAuth
+    ? geminiModelAvailability(environment)
+    : null
+  const modelRows = modelAvailability?.models ?? []
   return (
     <section className='space-y-3 border-b pb-4' aria-label='额度与使用分析'>
       <h3 className='text-base font-semibold'>
@@ -482,10 +508,12 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
       </h3>
       {isOAuth ? (
         <>
-          {isStale ? (
+          {isStale && account ? (
             <p role='status' className='text-sm text-muted-foreground'>
-              {ACCOUNT_LABELS[account.state]} · 数据时间{' '}
-              {localTime(account.data_at)}
+              {account.state === 'error' || account.state === 'reauth_required'
+                ? ACCOUNT_LABELS[account.state]
+                : '额度快照已过期，显示上次成功的数据'}{' '}
+              · 数据时间 {localTime(account.data_at || account.checked_at)}
             </p>
           ) : null}
           {groups.length ? (
@@ -515,20 +543,31 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
               共享额度窗口未提供。
             </p>
           )}
-          {quotas.length ? (
+          {modelRows.length ? (
             <details open={!groups.length}>
               <summary className='cursor-pointer text-sm font-medium'>
-                按模型查看（{quotas.length}）
+                按模型查看（可用 {modelAvailability!.availableCount}/
+                {modelRows.length}）
               </summary>
               <p className='mt-1 text-xs text-muted-foreground'>
-                模型读数不与共享窗口叠加。
+                与下方可用模型列表采用同一策略折叠口径，模型读数不与共享窗口叠加。
               </p>
               <ul className='mt-1 divide-y border-y'>
-                {quotas.map((quota) => (
+                {modelRows.map((item) => (
                   <QuotaRow
-                    key={quota.model}
-                    label={quota.model}
-                    reading={quota}
+                    key={item.publicId}
+                    label={item.publicId}
+                    reading={{
+                      remaining_fraction: item.remainingFraction,
+                      reset_at: item.resetAt,
+                    }}
+                    badge={
+                      item.exhausted
+                        ? { text: '已耗尽', tone: 'bad' }
+                        : item.remainingFraction != null
+                          ? { text: '可用', tone: 'ok' }
+                          : { text: '未上报额度', tone: 'muted' }
+                    }
                   />
                 ))}
               </ul>
@@ -1065,26 +1104,40 @@ function EnvironmentData({
         <dt className='text-muted-foreground'>模型</dt>
         <dd className='break-words'>
           {(() => {
-            const groups = groupGeminiModels(
-              environment.models ?? [],
-              account?.model_catalog
-            )
+            const availability = geminiModelAvailability(environment)
+            const groups = availability.groups
             if (!groups.length) return '未提供'
+            const formatItem = (item: (typeof availability.models)[number]) =>
+              item.exhausted
+                ? `${item.publicId}（已耗尽）`
+                : item.remainingFraction != null
+                  ? `${item.publicId}（余 ${percent.format(item.remainingFraction)}）`
+                  : item.publicId
             if (groups.length === 1 && groups[0].provider === 'google') {
-              return groups[0].models.map((item) => item.publicId).join('、')
+              return groups[0].models.map(formatItem).join('、')
             }
             return (
               <div className='mt-1 space-y-1.5'>
-                {groups.map((group) => (
-                  <div key={group.provider} className='text-xs'>
-                    <span className='font-medium text-muted-foreground'>
-                      {group.label}（{group.models.length}）：
-                    </span>
-                    <span className='break-words'>
-                      {group.models.map((item) => item.publicId).join('、')}
-                    </span>
-                  </div>
-                ))}
+                {groups.map((group) => {
+                  const availCount = group.models.filter(
+                    (m) => m.available
+                  ).length
+                  const totalCount = group.models.length
+                  return (
+                    <div key={group.provider} className='text-xs'>
+                      <span className='font-medium text-muted-foreground'>
+                        {group.label}（
+                        {availCount < totalCount
+                          ? `${availCount}/${totalCount}`
+                          : totalCount}
+                        ）：
+                      </span>
+                      <span className='break-words'>
+                        {group.models.map(formatItem).join('、')}
+                      </span>
+                    </div>
+                  )
+                })}
               </div>
             )
           })()}
@@ -1448,6 +1501,7 @@ export function GeminiEnvironments({
         | 'disable'
         | 'delete'
         | 'refresh'
+        | 'usage'
         | 'bind_seat'
         | 'release_seat'
         | 'sync_subscription'
@@ -1607,6 +1661,12 @@ export function GeminiEnvironments({
         await api(`${resource}/disable`, { method: 'POST' })
       if (action.type === 'refresh')
         await api(`${resource}/refresh`, { method: 'POST' })
+      if (action.type === 'usage' && action.id) {
+        const payload = await probeGeminiEnvironmentUsage(action.id)
+        const updated = unwrapGeminiEnvironment(payload)
+        if (updated) await syncGeminiEnvironment(client, updated)
+        toast.success('已通过 agy /usage 更新额度')
+      }
       if (action.type === 'bind_seat')
         await api(`${resource}/crag-license/bind`, { method: 'POST' })
       if (action.type === 'release_seat')
@@ -1695,6 +1755,27 @@ export function GeminiEnvironments({
               : environment.auth_state === 'authorized'
                 ? '重新授权'
                 : 'Google 授权'}
+          </Button>
+        ) : null}
+        {environment.auth_method === 'oauth' &&
+        environment.auth_state === 'authorized' ? (
+          <Button
+            type='button'
+            variant='outline'
+            disabled={
+              busy || !payloadReady || environment.proxy_ready === false
+            }
+            loading={
+              operation.isPending &&
+              operation.variables?.type === 'usage' &&
+              operation.variables?.id === environment.id
+            }
+            title='通过 agy /usage 立即探测当前账号最新可用额度'
+            onClick={() =>
+              operation.mutate({ type: 'usage', id: environment.id })
+            }
+          >
+            探测额度 (agy /usage)
           </Button>
         ) : null}
         {environment.auth_state === 'authorized' ||
