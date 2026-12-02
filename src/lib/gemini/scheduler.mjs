@@ -5887,12 +5887,18 @@ export function createGeminiScheduler({
             }
 
             // Same-account pre-commit 429 retry keeps the active Rust lease & SessionGate intact.
+            // An upstream retry hint longer than the short wait cannot be honored by an immediate same-account
+            // retry (it would just 429 again); switch accounts instead. `max_same_account_retries: 0` disables it (#2554).
+            const rateLimitHintTooLong =
+              Number.isFinite(failure?.retryAfterMs) && failure.retryAfterMs > SHORT_RATE_LIMIT_MAX_MS
             const canRateLimitRetryOnce =
               !adminPinNodeKey &&
               !emittedOutput &&
               failureCode === 'gemini_quota_exhausted' &&
               failure?.contentRejected !== true &&
               failure?.retryable !== false &&
+              !rateLimitHintTooLong &&
+              effectiveMaxSameAccountRetries > 0 &&
               selectionReason !== 'cooldown_fallback' &&
               !rateLimitRetried.has(accountKey) &&
               attempts < maxAttempts &&
