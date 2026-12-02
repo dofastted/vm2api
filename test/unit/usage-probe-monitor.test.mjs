@@ -6,7 +6,11 @@ import {
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
-import { codexUnifiedForUsageProbe, buildCodexUsageView, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
+import {
+  codexUnifiedForUsageProbe,
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+} from '../../src/lib/protocol/codex-usage.mjs'
 
 const live = {
   id: 'vm-13',
@@ -126,9 +130,11 @@ test('invalid_grant slots are not usage-probe targets', () => {
   )
 })
 
+// A live window must reset in the future relative to the monitor's wall clock; a fixed
+// date silently turns this fixture into an elapsed window once the date passes.
 const liveExtra = {
   headers: {
-    '5h': { utilization: 0.2, status: 'allowed', reset: '2026-12-01T16:00:00.000Z' },
+    '5h': { utilization: 0.2, status: 'allowed', reset: new Date(Date.now() + 3 * 3600_000).toISOString() },
   },
 }
 
