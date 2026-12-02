@@ -526,7 +526,11 @@ function hostRequest(socketPath, operation, payload = {}) {
   if (!path.isAbsolute(socketPath || '')) throw hostError('gemini_host_invalid_socket')
   const terminal = operation.startsWith('terminal-')
   const timeout =
-    operation === 'models' ? 40000 : ['create', 'redeem', 'terminal-start'].includes(operation) ? 60000 : 30000
+    operation === 'models' || operation === 'refresh'
+      ? 45000
+      : ['create', 'redeem', 'terminal-start'].includes(operation)
+        ? 60000
+        : 30000
   const body = JSON.stringify(payload ?? {})
   return new Promise((resolve, reject) => {
     const request = http.request(
@@ -1771,6 +1775,7 @@ export async function checkGeminiAccounts({
         id: env.id,
         proxy_id: env.proxy_id,
         proxy_url: proxyUrl,
+        periodic: true,
         ...(egressOptions ? { egress_options: egressOptions } : {}),
       })
       report.checked += 1
