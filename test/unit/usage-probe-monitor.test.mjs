@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
@@ -343,4 +344,46 @@ test('codex extra: a summarized slot without codex_usage stays never-sampled', (
     due: true,
     reason: 'never_sampled_official',
   })
+})
+
+test('codex extra: an active codex slot with a stale sample hops before any reset elapses', () => {
+  // The mid-window burn shape: the 5h window is still live (reset in the
+  // future) but the newest sample is older than stale_sec. The elapsed-window
+  // hop (#1951) never fires here; `isActive` covering codex slots makes this
+  // `sample_stale` hop refresh the snapshot instead of serving on stale data.
+  const now = Date.parse('2026-12-02T06:20:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 0,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-12-02T10:33:53.000Z',
+    codex_7d_used_percent: 16,
+    codex_7d_window_minutes: 10080,
+    codex_7d_reset_at: '2026-12-09T05:33:53.000Z',
+    codex_usage_updated_at: '2026-12-02T02:15:29.484Z',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: true }), {
+    due: true,
+    reason: 'sample_stale',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: false }), {
+    due: false,
+    reason: 'list_passive_only',
+  })
+})
+
+test('server.mjs usageProbeActive covers codex slots instead of returning false', () => {
+  // server.mjs is the entry point and cannot be imported by tests; assert on
+  // its source the same way test/unit/handover.test.mjs does. The codex
+  // branch must consult the codex_vm sticky bindings — a blanket `return
+  // // false` leaves the monitor blind to codex staleness (production
+  // 2026-12-02: a pinned slot burned its 5h window mid-cycle and 400-ed for
+  // 50 minutes because only the elapsed-window hop existed).
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const start = src.indexOf('function usageProbeActive(')
+  const end = src.indexOf('\n}', start)
+  assert.ok(start > 0 && end > start, 'usageProbeActive must exist in src/server.mjs')
+  const body = src.slice(start, end)
+  assert.match(body, /isCodexVm\(vm\)/)
+  assert.match(body, /formatNodeKey\('codex_vm'/)
+  assert.doesNotMatch(body, /if \(isCodexVm\(vm\)\) return false/)
 })
