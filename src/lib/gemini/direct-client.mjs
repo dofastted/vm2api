@@ -121,7 +121,11 @@ const TRANSPORT_FALLBACK_CODES = new Set([
  * `/internal/v1/accounts/{id}/messages` or `/internal/v1/messages` Unix socket,
  * matching `scripts/gemini-host.py::_extract_native_turn_body` semantics.
  */
-export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = false } = {}) {
+export function prepareDirectNativeTurnBody(
+  model,
+  bodyObj,
+  { preserveThought = false, stripThoughtSignatures = false } = {},
+) {
   if (!bodyObj || typeof bodyObj !== 'object' || Array.isArray(bodyObj)) return null
   for (const key of Object.keys(bodyObj)) {
     if (!ALLOWED_TOP_KEYS.has(key)) return null
@@ -166,7 +170,7 @@ export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = 
           }
         }
       }
-      if (part.thought === true && !preserveThought) continue
+      if (part.thought === true && (!preserveThought || stripThoughtSignatures)) continue
       const fd =
         part.fileData && typeof part.fileData === 'object' && !Array.isArray(part.fileData)
           ? part.fileData
@@ -179,13 +183,17 @@ export function prepareDirectNativeTurnBody(model, bodyObj, { preserveThought = 
         cleanedParts.push({ text: uri ? `[Attached ${mime}: ${uri}]` : `[Attached ${mime}]` })
         continue
       }
-      if (
+      const hasSigKey = 'thoughtSignature' in part || 'thought_signature' in part
+      const hasDummySig =
         part.thoughtSignature === 'skip_thought_signature_validator' ||
         part.thought_signature === 'skip_thought_signature_validator'
-      ) {
+      if ((stripThoughtSignatures && hasSigKey) || hasDummySig) {
         const cleanedPart = {}
         for (const [k, v] of Object.entries(part)) {
-          if ((k === 'thoughtSignature' || k === 'thought_signature') && v === 'skip_thought_signature_validator') {
+          if (
+            (k === 'thoughtSignature' || k === 'thought_signature') &&
+            (stripThoughtSignatures || v === 'skip_thought_signature_validator')
+          ) {
             continue
           }
           cleanedPart[k] = v
@@ -319,6 +327,7 @@ export function buildDirectEnvelope({
   restartResume = false,
   wireProtocol = null,
   conversationId = null,
+  stripThoughtSignatures = false,
 }) {
   if (
     typeof model !== 'string' ||
@@ -361,6 +370,7 @@ export function buildDirectEnvelope({
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
+      stripThoughtSignatures,
     })
     if (!nativeBody) return null
     wireBody = nativeBody
@@ -1358,6 +1368,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       sessionEphemeral = false,
       conversationId = null,
       passthroughHeaders = null,
+      stripThoughtSignatures = false,
       signal,
       timeoutMs = 300_000,
     },
@@ -1371,6 +1382,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       restartResume,
       wireProtocol,
       conversationId: effectiveConversationId,
+      stripThoughtSignatures,
     })
     if (!envelope) {
       const err = new Error('The selected Gemini environment does not support the requested turn.')
