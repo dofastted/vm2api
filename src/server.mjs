@@ -863,7 +863,15 @@ const USAGE_ACTIVE_WINDOW_MS = 5 * 3600_000
 
 /** Serving traffic within one 5h window, or still holding pinned conversations (#163). */
 function usageProbeActive(vm, account) {
-  if (isCodexVm(vm)) return false
+  // Codex slots get the same staleness coverage as claude slots: their quota
+  // windows burn down under real traffic with no boundary firing mid-window,
+  // so a pinned codex slot must refresh its /usage sample within stale_sec.
+  // The elapsed-window hop (#1951) only fires after a reset has already
+  // passed — too late for a slot that exhausts mid-window and keeps 400-ing
+  // on a stale snapshot until an external probe intervenes.
+  if (isCodexVm(vm)) {
+    return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('codex_vm', vm?.id)))
+  }
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
   const lastUsed = Number(poolScheduler?.lastUsed?.get?.(id) || runtimeRepo?.get?.(id)?.last_used_at || 0)
   if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
