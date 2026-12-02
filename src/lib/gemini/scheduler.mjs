@@ -5635,7 +5635,9 @@ export function createGeminiScheduler({
               Array.isArray(collected.toolCalls) &&
               collected.toolCalls.length > 0 &&
               totalUsedTokens === 0 &&
-              (explicitLocalToolDrain || !providerModelFromResult(collected.providerResult))
+              // #2435: `providerModelVersion` is set only by upstream evidence (provider_result or a native
+              // `modelVersion` frame), never by a formatted-exit `model` echo; a native frame proves the model ran.
+              (explicitLocalToolDrain || !collected.providerModelVersion)
             const effectiveParentRequestId = isLocalToolDrain
               ? continuationBinding.parentRequestId || null
               : requestId || null
