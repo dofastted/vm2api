@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.022 — 2026-12-02 · Codex 额度烧尽的“只有消息、没有 code”的 400 形态，现在会停放并换号（#2523）
+
+这一版只含 1 个合并（#2523，外部贡献者 @grain-lu，生产 v1.4.329 上实测）。我合并前评审并验收了它：在合入 `v1.5.021` 之后 `dev` 的树上跑了测试，做了 6 处手破（含 1 个误伤检查）。**没有真实 Codex 账号、真实 Rust 调度器端到端和 `ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **Codex 槽 5h 窗烧尽后，上游返回 `HTTP 400 + error.type=api_error + error.message="The usage limit has been reached"`（不带 `error.code`）的这种形态，现在被当作额度耗尽处理**：此前三处判定只认 `status === 429` 或 `error.code === 'usage_limit_reached'`，所以①`ingestCodexHop` 的停放门不满足，`codex_limited_until` 不落盘，vm.json 里缓存的 5h 用量停在旧值，调度器仍把这个号当成额度最足的号；②`isCodexFailoverError` 没有分支，不换路，400 原样透传给客户端（`attemptCount=1`）；③`buildCodexFailureReport` 把它归为 `request` / `client` 而不是 `quota_exhausted`。结果是烧尽的号持续吃流量，用户反复看到 “The usage limit has been reached”。现在 `classifyCodexFailure` 的 usage-limit 分支新增消息正则 `/usage limit (?:has been |)reached/i`，`ingestCodexHop` 改为读分类器的 `reason === 'usage_limit_reached'` 来决定停放与 `quotaExceeded`，不再手写 code 匹配；`buildCodexFailureReport` 本来就委托分类器，自动得到正确归类。机器可读的 `error.code` 仍然优先（内容政策拒绝、组织被停用、令牌失效等分支都在这个分支之前）。
+- **后果**：这类 400 现在会让该 Codex 号被停放并换到别的号。如果上游别的 400 恰好带这句话，也会被当作额度耗尽。
+
+- **Codex 额度烧尽的消息形态 400 的停放与换路（#2523）**：
+  - **做了什么**：4 个文件（`src/lib/pool/codex-slot-pool.mjs`、`src/lib/protocol/handle-codex.mjs`，并入既有的 `codex-slot-pool` 与 `codex-quota-stale` 测试），+71 / −6，零新增测试文件，生产代码新增 14 行。
+  - **验证**：合入 `dev` `3c6053dd9` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 16 个文件 238/239、0 失败。对照：两个源码文件换回 `dev` 版、保留本 PR 的测试，3 例红（`codex-slot-pool` 2、`codex-quota-stale` 1），与 PR 自述一致。手破 6 处拦下 5 处：停放条件去掉消息正则、`isUsageLimit` 只认 code、`quotaExceeded` 退回只认 code、停放门退回只认 429 / code。
+  - **已知边界**：存活 1 处——把正则放宽成 `/usage/i`（任何含 “usage” 的消息）后四个测试文件全绿，也就是没有“不含该文案的 400 不应被判为额度耗尽”的反例用例；作者的实际正则很具体，我没有发现它会误伤。消息正则只覆盖 “usage limit (has been )reached” 这一族文案，ChatGPT 后端常见的另一种写法（“You’ve hit your usage limit …”）不在其中，上游再换文案需要再跟一条。用例走模拟调度器，没有真实烧尽账号的换路；作者的 usage_logs 取证是生产实测，我没有复现。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.021 — 2026-12-02 · Gemini 缓存写入 token 的透传与落库，日志页未上报缓存写入时显示 0（#2521）
+
+这一版只含 1 个合并（#2521，维护者自有 PR）。它被合入时没有经过我的合并前验收，我在合并后对 `dev` 头做了验证与手破，**并发现一个需要维护者定夺的计费口径问题（见“这一版会改变的行为”）**。没有真实 Gemini 流量、真实缓存写入上报样本、`ph24` 的验证。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 透传协议的缓存写入 token 被单独记录**：`routes.mjs`、`scheduler.mjs`、`api-protocol.mjs` 现在透传并落库显式上报的缓存写入（`cache_creation_input_tokens`、`cache_creation_tokens`、`cachedWriteTokens`，含 `0` 与正值），覆盖 openai-responses、openai-chat、anthropic 与 legacy host 汇总。
+- **对“输入包含缓存写入”的协议，普通输入改为总输入 − 缓存读取 − 缓存写入**（`hasInclusiveInput` / `hasInclusivePrompt` 判定：没有 `cache_creation_input_tokens` 与 `cache_read_input_tokens`，且存在 `input_tokens_details`、`cache_write_tokens` 或 `cache_creation_tokens`）。原生 Gemini 路径本来就是这个口径（`total_tokens = prompt + cacheWrite + output`），本版把另外几种协议对齐到它。
+- **⚠ 计费影响（需要维护者定夺，我没有改）**：内置价格表里 **Gemini 模型没有缓存写入价格**。我用真实的 `calculateCost` 对同一个请求（总输入 1000，其中 300 为缓存写入）做对比：`gemini-4-hydrogen-medium` 旧口径成本 0.0008、新口径 0.00065（少 19%）；`gemini-3-pro` 0.0032 → 0.0026（少 19%）；`claude-sonnet-4-6` 因为有缓存写入价格，0.0045 → 0.004725（略多）。也就是说，只要上游真的对 Gemini 请求上报了缓存写入，这部分 token 会按 0 计费。这不是本版新引入的缺口（原生路径早已如此），但本版让它覆盖到更多协议。**我没有真实流量数据说明 Gemini 上游会不会上报缓存写入，所以不知道实际影响面。** 可选做法：给 Gemini 补缓存写入价格（按普通输入价），或在没有缓存写入价格时不拆分。
+- **日志页**：已完成的 Codex / Gemini 请求，如果没有单独上报缓存写入（`cacheCreationInputTokens == null`），日志表和详情页显示 `0` 而不是 `-`；进行中的请求仍显示 `-`。接口与数据库层仍保留 `null` 与 `0` 的区别，不从未缓存输入推算，不影响 `total_tokens`。
+
+- **Gemini 缓存写入 token 透传与日志显示（#2521）**：
+  - **改了什么**：10 个文件（`src/lib/gemini/routes.mjs`、`scheduler.mjs`，`src/lib/pool/api-protocol.mjs`，`docs/PANEL_API.md`，web 的 `virtualized-logs-table.tsx`、`summary-tab.tsx`，以及 4 个并入既有文件的测试），+548 / −13，零新增测试文件。
+  - **验证**（合并后）：`dev` `baa3fac52`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 122 个文件容器内 8 个失败，本机复跑后只剩 `native-handoff` 的 `#1845` 用例（下面的已知回归）；web `tsc -b` 通过，改动涉及的 2 个测试文件 21/21，全量 vitest 只有 `vm-stats-error` 一例基线红，eslint 无 error，prettier 无差异。手破 7 处，拦下 5 处：chat 协议不扣缓存写入、responses 协议“包含型输入”恒为假、responses 协议不扣缓存写入、日志表与详情页不显示 0。
+  - **已知边界**：存活 2 处测试缺口——`routes.mjs` 里上游没给 `total` 时 `total_tokens` 回退分支不计入缓存写入，以及缓存写入去掉 `Math.max(0, …)` 下限（负数上报）；四个后端测试文件全绿。没有真实 Gemini 账号与真实缓存写入上报；没有 `ph24`。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：控制面（Node）、前端与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.020 — 2026-12-02 · Google 健康探测改走完整网关回环，不再享受 `x-kin-health-real` 对池系统提示词与 JEV 的豁免（#2516）
 
 这一版只含 1 个合并（#2516，维护者自有 PR）。我在合并前做了验证与手破，**但测试对这条改动的保护很弱：对它删除的豁免和保留的用量免扣做了 6 处手破，只拦下 2 处**，下面逐条写明。**没有真实 Gemini 账号上的健康探测验证，也没有 `ph24`。**

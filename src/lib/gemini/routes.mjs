@@ -1734,12 +1734,22 @@ function parseGeminiSseChunkIntoRun(rawJson, run) {
     const thoughtTokens = Number.isFinite(Number(meta.thoughtsTokenCount))
       ? Math.max(0, Math.trunc(meta.thoughtsTokenCount))
       : 0
+    const rawCacheWrite =
+      meta.cachedWriteTokens ??
+      meta.cached_write_tokens ??
+      meta.cacheCreationInputTokenCount ??
+      meta.cache_creation_input_tokens
+    const cacheWrite =
+      rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite))
+        ? Math.max(0, Math.trunc(Number(rawCacheWrite)))
+        : null
     const total = Number.isFinite(Number(meta.totalTokenCount)) ? Math.max(0, Math.trunc(meta.totalTokenCount)) : 0
     run.usage = {
       input_tokens: Math.max(0, promptTokens - cached),
       output_tokens: candTokens + thoughtTokens,
       ...(cached > 0 ? { cache_read_tokens: cached } : {}),
-      total_tokens: total || promptTokens + candTokens + thoughtTokens,
+      ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite, cache_creation_tokens: cacheWrite } : {}),
+      total_tokens: total || promptTokens + (cacheWrite ?? 0) + candTokens + thoughtTokens,
     }
   }
 }
@@ -5027,6 +5037,13 @@ export function createGeminiPublicHandler({
     const applyTurnLog = (turn) => {
       const usage = turn?.usage || {}
       const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
+      const rawCacheWrite =
+        usage.cache_creation_input_tokens ??
+        usage.cache_creation_tokens ??
+        usage.cached_write_tokens ??
+        usage.cachedWriteTokens
+      const cacheWrite =
+        rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
       const reasoning = usage.reasoning_tokens ?? 0
       const webSearches =
         Number.isSafeInteger(usage.web_search_requests) && usage.web_search_requests > 0
@@ -5092,6 +5109,7 @@ export function createGeminiPublicHandler({
         input_tokens: usage.input_tokens || 0,
         output_tokens: usage.output_tokens || 0,
         ...(cacheRead > 0 ? { cache_read_input_tokens: cacheRead, cache_read_tokens: cacheRead } : {}),
+        ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite, cache_creation_tokens: cacheWrite } : {}),
         ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
         ...(webSearches > 0 ? { web_search_requests: webSearches } : {}),
       }
@@ -5141,13 +5159,33 @@ export function createGeminiPublicHandler({
         if (timing.generationMs != null) logBag.generation_ms = timing.generationMs
       }
       const usage = error.usage
-      if (usage && (usage.input_tokens || usage.output_tokens || usage.cache_read_tokens || usage.reasoning_tokens)) {
+      const rawErrorCacheWrite =
+        usage?.cache_creation_input_tokens ??
+        usage?.cache_creation_tokens ??
+        usage?.cached_write_tokens ??
+        usage?.cachedWriteTokens
+      const errorCacheWrite =
+        rawErrorCacheWrite != null && Number.isFinite(Number(rawErrorCacheWrite))
+          ? Math.max(0, Number(rawErrorCacheWrite))
+          : null
+      if (
+        usage &&
+        (usage.input_tokens ||
+          usage.output_tokens ||
+          usage.cache_read_tokens ||
+          usage.cache_read_input_tokens ||
+          (errorCacheWrite ?? 0) > 0 ||
+          usage.reasoning_tokens)
+      ) {
         const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
         const reasoning = usage.reasoning_tokens ?? 0
         logBag.usage = {
           input_tokens: usage.input_tokens || 0,
           output_tokens: usage.output_tokens || 0,
           ...(cacheRead > 0 ? { cache_read_input_tokens: cacheRead, cache_read_tokens: cacheRead } : {}),
+          ...(errorCacheWrite != null
+            ? { cache_creation_input_tokens: errorCacheWrite, cache_creation_tokens: errorCacheWrite }
+            : {}),
           ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
         }
       }

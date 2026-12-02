@@ -94,9 +94,40 @@ test('capped 5h window parks the slot', () => {
   )
 })
 
+test('classifyCodexFailure treats the message-only 400 usage-limit form as quota_exhausted', async () => {
+  const { classifyCodexFailure } = await import('../../src/lib/pool/codex-slot-pool.mjs')
+  const now = 1_700_000_000_000
+  const cls = classifyCodexFailure(
+    { ok: false, status: 400, body: { error: { type: 'api_error', message: 'The usage limit has been reached' } } },
+    { now },
+  )
+  assert.equal(cls.reason, 'usage_limit_reached')
+  assert.equal(cls.errorClass, 'quota_exhausted')
+  assert.equal(cls.failoverable, true)
+})
+
 test('429 and usage_limit_reached fail over; committed hops do not', () => {
   assert.equal(isCodexFailoverError({ ok: false, status: 429, committed: false }), true)
   assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'usage_limit_reached' } } }), true)
+  // The ChatGPT backend reports spent credentials as HTTP 400 api_error with a
+  // message-only payload; that form must also fail over.
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 400,
+      body: { error: { type: 'api_error', message: 'The usage limit has been reached' } },
+    }),
+    true,
+  )
+  // A generic 400 message that merely mentions limits must not be conflated.
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 400,
+      body: { error: { type: 'api_error', message: 'store limit exceeded' } },
+    }),
+    false,
+  )
   assert.equal(isCodexFailoverError({ ok: false, status: 500, body: { error: { code: 'server_error' } } }), true)
   assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'provider_error' } } }), true)
   assert.equal(
