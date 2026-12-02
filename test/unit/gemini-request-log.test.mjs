@@ -2551,6 +2551,11 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.match(b1.error.message, /^上游不支持.*已临时封禁至/, label)
     assert.equal(b1.error.details.retryable, false, label)
     assert.equal(b1.error.details.blocked_by, 'session', label)
+    // A session ban was written, so the triggering row keeps the session-block labels.
+    const triggerRow = store.queryNormal({ limit: 1 }).items[0]
+    assert.equal(triggerRow.final_state, 'refusal_session', label)
+    assert.equal(triggerRow.error_code, 'refusal_guard', label)
+    assert.equal(triggerRow.error_details?.blocked_by, 'session', label)
 
     // Subsequent call on the same session is blocked pre-dispatch without hitting scheduler.stream,
     // returning byte-identical copy to the triggering request.
@@ -2651,6 +2656,38 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.match(rNoSess.jsonBody().error.message, /^上游不支持/)
   assert.doesNotMatch(rNoSess.jsonBody().error.message, /已临时封禁至/)
   assert.equal(devices.count(), banCountBefore)
+  // Nothing was blocked: the request log keeps the real upstream failure instead of a
+  // refusal_guard / refusal_session interception.
+  const noSessRow = store.queryNormal({ limit: 1 }).items[0]
+  assert.equal(noSessRow.status, 400)
+  assert.equal(noSessRow.final_state, 'failed')
+  assert.equal(noSessRow.error_code, 'gemini_invalid_request')
+  assert.equal(noSessRow.error_message, 'Unsupported field')
+  assert.equal(noSessRow.error_details?.blocked_by, undefined)
+  assert.equal(noSessRow.error_details?.reason, undefined)
+  assert.equal(noSessRow.error_details?.ban_reason, undefined)
+  assert.equal(noSessRow.error_details?.upstream_400_action, 'no_session')
+  // What the client received is still traceable.
+  assert.equal(noSessRow.error_details?.retryable, false)
+  assert.equal(noSessRow.error_details?.session_block_scenario, 'gemini_upstream_unsupported')
+
+  // Same for a model the account's catalog does not have (panel test-chat sends no session id).
+  nextAction = async () => {
+    throw Object.assign(new Error('Unknown model ID: gpt-oss-120b-medium'), {
+      status: 400,
+      upstreamStatus: 400,
+      code: 'gemini_invalid_request',
+    })
+  }
+  const rNoSessModel = await sendAnthropic('', 'no session unknown model')
+  assert.equal(rNoSessModel.statusCode, 400)
+  assert.match(rNoSessModel.jsonBody().error.message, /^上游不支持/)
+  assert.equal(devices.count(), banCountBefore)
+  const noSessModelRow = store.queryNormal({ limit: 1 }).items[0]
+  assert.equal(noSessModelRow.final_state, 'failed')
+  assert.equal(noSessModelRow.error_code, 'gemini_invalid_request')
+  assert.equal(noSessModelRow.error_details?.blocked_by, undefined)
+  assert.equal(noSessModelRow.error_details?.upstream_400_category, 'model_unavailable')
 
   // Negative cases: localError 400, account disabled 403, OAuth 401, 429 quota, 502, 504 idle_timeout.
   for (const [label, sid, makeErr] of [

@@ -6144,12 +6144,28 @@ export function createGeminiPublicHandler({
       const errMessage = clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
       const errDetails = clientErr.body?.error?.details || null
       const errType = clientErr.body?.error?.type || ErrorType.POLICY
-      logBag.error_code = ErrorCode.REFUSAL_GUARD
       logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
-      if (clientErr.errorDetails) {
-        logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
+      if (unsupported.ban) {
+        logBag.error_code = ErrorCode.REFUSAL_GUARD
+        if (clientErr.errorDetails) {
+          logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
+        }
+        logBag.final_state = 'refusal_session'
+      } else {
+        // No session ban was written (no session id, or session blocking is off): the request
+        // reached upstream and failed there. Log the real upstream error so the request log does
+        // not show it as a session/refusal interception; the client still gets the 上游不支持 copy,
+        // so keep the fields describing that response but none that claim a block.
+        logBag.error_code = typeof error?.code === 'string' && error.code ? error.code : 'gemini_upstream_error'
+        const {
+          blocked_by: _blockedBy,
+          reason: _reason,
+          ban_reason: _banReason,
+          ...responseDetails
+        } = clientErr.errorDetails || {}
+        logBag.error_details = { ...(logBag.error_details || {}), ...responseDetails }
+        logBag.final_state = 'failed'
       }
-      logBag.final_state = 'refusal_session'
       if (committed) {
         ownLogStatusOverride = 200
         try {
