@@ -114,6 +114,7 @@ describe('slot-machine-profile', () => {
       const p = deriveSlotMachineProfile({
         accountUuid: `bbbbbbbb-0000-4000-8000-${String(i).padStart(12, '0')}`,
         email: `team${String(i).padStart(2, '0')}@batch-domain.io`,
+        enable3Os: true,
       })
       osCounts[p.os_family] += 1
       assert.ok(!DISALLOWED_PERSONA_USERNAMES.has(p.username))

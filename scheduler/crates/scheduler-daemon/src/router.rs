@@ -212,6 +212,9 @@ async fn handle_delete_sticky(
         if body_q.node_key.is_some() {
             query.node_key = body_q.node_key;
         }
+        if body_q.record_reset.is_some() {
+            query.record_reset = body_q.record_reset;
+        }
     }
     Ok(Json(state.engine.delete_sticky(&query)))
 }

@@ -83,7 +83,7 @@ import {
   isCragZombieGuardTarget,
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
-import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
+import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
@@ -121,7 +121,7 @@ import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
-import { createSchedulerRuntime, formatNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
 import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
@@ -186,7 +186,9 @@ import { atomicWriteJson, vmLockBusy, withVmLock } from './lib/vm/vm-file.mjs'
 import { slotImageSpec } from './lib/cluster/slot-image.mjs'
 import { OS_CATALOG } from './lib/vm/os-catalog.mjs'
 import { isKvmRuntime } from './lib/vm/runtime-kind.mjs'
+import { slotHost } from './lib/vm/slot-host.mjs'
 import { resolveKernelDataplane } from './lib/vm/slot-engine.mjs'
+import { resetSlotSessionState } from './lib/protocol/issued-tool-replay.mjs'
 import {
   assertCragSubscriptionTarget,
   isCragSubscriptionSlotEnabled,
@@ -1982,6 +1984,55 @@ schedulerRuntime = createSchedulerRuntime({
   onError: (err, info) => {
     console.warn(`[scheduler-runtime] ${info?.phase || 'error'}:`, err?.message || err)
   },
+})
+schedulerRuntime.setResetSlotKernelHandler(async ({ filter = {}, nodeKey = null, sessionIds = [] } = {}) => {
+  const allowAll = Boolean(filter.allowAll || filter.all)
+  const targetSession = filter.session_id ? String(filter.session_id).trim() : null
+  const vmIds = new Set()
+  if (filter.node_id && (!filter.node_type || filter.node_type === 'claude_vm')) {
+    vmIds.add(String(filter.node_id).trim())
+  }
+  if (nodeKey) {
+    try {
+      const parsed = parseNodeKey(nodeKey)
+      if (parsed?.node_id && parsed.node_type === 'claude_vm') vmIds.add(String(parsed.node_id).trim())
+    } catch {}
+  }
+  if (allowAll) {
+    resetSlotSessionState({ all: true })
+  } else {
+    for (const sid of new Set([targetSession, ...(Array.isArray(sessionIds) ? sessionIds : [])].filter(Boolean))) {
+      resetSlotSessionState({ sessionId: sid })
+    }
+    if (!targetSession) {
+      for (const vmId of vmIds) {
+        const vm = getVm(cfg.paths.project, vmId)
+        resetSlotSessionState({
+          vmId,
+          accountId: vm?.claude?.account_uuid || vm?.account_uuid || null,
+        })
+      }
+    }
+  }
+  const targetVms = allowAll
+    ? listVms(cfg.paths.project, routingConfig)
+        .map((v) => v?.id)
+        .filter(Boolean)
+    : [...vmIds]
+  for (const vmId of targetVms) {
+    const vm = getVm(cfg.paths.project, vmId)
+    if (!vm || isCodexVm(vm)) continue
+    const slotDir = path.join(cfg.paths.project, 'vms', vmId)
+    if (!targetSession) {
+      try {
+        await slotHost(vm).resetSessionState?.(vm, slotDir)
+      } catch {}
+    }
+    triggerRustKernelSlotReset(vm, slotDir, {
+      sessionId: targetSession,
+      wipeDisk: !targetSession,
+    })
+  }
 })
 poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)

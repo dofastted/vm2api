@@ -61,6 +61,14 @@ pub struct StickyDeleteKeyDto {
     pub identity_id: CompactString,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyResetWatermarkDto {
+    /// "session:<id>" | "machine:<id>" | "node:<node_key>" | "pool:<pool_id>" | "all"
+    pub scope_key: CompactString,
+    pub reset_generation: u64,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodePenaltyDto {
     pub node_key: NodeKey,
@@ -155,6 +163,8 @@ pub struct BootstrapRequest {
     pub active_penalties: Vec<NodePenaltyDto>,
     #[serde(default)]
     pub initial_telemetry: Vec<NodeTelemetryUpdate>,
+    #[serde(default)]
+    pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,6 +272,18 @@ pub struct AcquireResponse {
     pub stood_in: bool,
     pub preserve_machine_home: bool,
     pub session_gate_wait_ms: u64,
+    #[serde(default)]
+    pub prior_node_key: Option<NodeKey>,
+    #[serde(default)]
+    pub prior_generation: u64,
+    #[serde(default)]
+    pub keep_session_pin: bool,
+    #[serde(default)]
+    pub parent_node_key: Option<NodeKey>,
+    #[serde(default)]
+    pub reset_generation: u64,
+    #[serde(default)]
+    pub sticky_generation: u64,
     pub explain: DecisionExplain,
 }
 
@@ -405,6 +427,8 @@ pub struct DrainResponse {
     pub penalty_upserts: Vec<NodePenaltyDto>,
     #[serde(default)]
     pub penalty_deletes: Vec<PenaltyDeleteKeyDto>,
+    #[serde(default)]
+    pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
     pub remaining: usize,
 }
 
@@ -424,6 +448,14 @@ pub struct StickyQuery {
     pub node_key: Option<NodeKey>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub record_reset: Option<bool>,
+}
+
+impl StickyQuery {
+    pub fn should_record_reset(&self) -> bool {
+        self.record_reset.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -437,6 +469,8 @@ pub struct StickyListResponse {
 pub struct StickyDeleteResponse {
     pub ok: bool,
     pub deleted: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_watermarks: Vec<StickyResetWatermarkDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

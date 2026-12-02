@@ -29,14 +29,18 @@ use scheduler_proto::{
     ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
-    StickyListResponse, StickyQuery, StickyScopeKind, SwitchRequest, TelemetryBatchRequest,
-    TelemetryBatchResponse, UnrestRequest, UnrestResponse,
+    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
+
+const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -65,6 +69,7 @@ pub struct SchedulerEngine {
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
     machine_sticks: DashMap<ScopedMachineKey, MachineStick>,
+    reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
     leases: DashMap<LeaseId, ActiveLease>,
     idempotency: DashMap<(RequestId, u32), CachedLeaseReply>,
@@ -95,6 +100,7 @@ impl SchedulerEngine {
             nodes: DashMap::new(),
             session_sticks: DashMap::new(),
             machine_sticks: DashMap::new(),
+            reset_watermarks: DashMap::new(),
             swrr_states: DashMap::new(),
             leases: DashMap::new(),
             idempotency: DashMap::new(),
@@ -209,6 +215,26 @@ impl SchedulerEngine {
                 }
             }
         }
+
+        // 3b. Hydrate reset watermarks (merge max generation without marking dirty in DirtyDeltaRing!)
+        for wm in &req.sticky_reset_watermarks {
+            if wm.scope_key.is_empty()
+                || wm.reset_generation == 0
+                || now.saturating_sub(wm.updated_at_ms) > RESET_WATERMARK_TTL_MS
+            {
+                continue;
+            }
+            self.reset_watermarks
+                .entry(wm.scope_key.clone())
+                .and_modify(|cur| {
+                    if wm.reset_generation > cur.reset_generation {
+                        cur.reset_generation = wm.reset_generation;
+                    }
+                    cur.updated_at_ms = cur.updated_at_ms.max(wm.updated_at_ms);
+                })
+                .or_insert_with(|| wm.clone());
+        }
+        self.prune_reset_watermarks(now);
 
         // 4. Hydrate active penalties (without marking dirty!)
         let mut penalties_loaded = 0usize;
@@ -1324,6 +1350,11 @@ impl SchedulerEngine {
             stood_in,
             preserve_machine_home,
             keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 1,
             committed: false,
             strict_session_overflow: pool.session_overflow_policy == SessionOverflowPolicy::Strict,
             gate_hold,
@@ -1428,10 +1459,167 @@ impl SchedulerEngine {
         }
     }
 
+    fn resolve_prior_session_stick(
+        &self,
+        s_key: &ScopedSessionKey,
+        origin_pool_id: &PoolId,
+        now: u64,
+    ) -> Option<(NodeKey, u64)> {
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, s_key, now) {
+            return Some((s.pinned_node, s.generation));
+        }
+        if *origin_pool_id != s_key.pool_id {
+            let origin_key =
+                ScopedSessionKey::new(origin_pool_id, s_key.model_family, &s_key.session_id);
+            if let Some(s) =
+                affinity::get_live_session_stick(&self.session_sticks, &origin_key, now)
+            {
+                return Some((s.pinned_node, s.generation));
+            }
+        }
+        if s_key.session_id.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u64, NodeKey, u64)> = None;
+        for entry in self.session_sticks.iter() {
+            let (k, v) = (entry.key(), entry.value());
+            if k.model_family == s_key.model_family
+                && k.session_id == s_key.session_id
+                && now <= v.expires_at_ms
+                && best.as_ref().is_none_or(|(ts, _, _)| v.last_seen_ms > *ts)
+            {
+                best = Some((v.last_seen_ms, v.pinned_node.clone(), v.generation));
+            }
+        }
+        best.map(|(_, nk, generation)| (nk, generation))
+    }
+
+    fn resolve_parent_node_key(&self, lease: &ActiveLease, now: u64) -> Option<NodeKey> {
+        let pk = lease.parent_session_key.as_ref()?;
+        if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, pk, now) {
+            return Some(s.pinned_node);
+        }
+        if lease.origin_pool_id != pk.pool_id {
+            let origin_pk =
+                ScopedSessionKey::new(&lease.origin_pool_id, pk.model_family, &pk.session_id);
+            if let Some(s) = affinity::get_live_session_stick(&self.session_sticks, &origin_pk, now)
+            {
+                return Some(s.pinned_node);
+            }
+        }
+        let mut best: Option<(u64, NodeKey)> = None;
+        for entry in self.session_sticks.iter() {
+            let (k, v) = (entry.key(), entry.value());
+            if k.model_family == pk.model_family
+                && k.session_id == pk.session_id
+                && now <= v.expires_at_ms
+                && best.as_ref().is_none_or(|(ts, _)| v.last_seen_ms > *ts)
+            {
+                best = Some((v.last_seen_ms, v.pinned_node.clone()));
+            }
+        }
+        best.map(|(_, nk)| nk)
+    }
+
+    fn max_reset_watermark(
+        &self,
+        s_key: &ScopedSessionKey,
+        resolved_pool_id: &PoolId,
+        node_key: &NodeKey,
+        machine_id: Option<&str>,
+        now: u64,
+    ) -> u64 {
+        let mut wm_max = 0u64;
+        let check_key = |scope_key: &str, cur_max: &mut u64| {
+            if let Some(entry) = self.reset_watermarks.get(scope_key) {
+                let v = entry.value();
+                if now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS {
+                    *cur_max = (*cur_max).max(v.reset_generation);
+                }
+            }
+        };
+        if !s_key.session_id.is_empty() {
+            let sk = format!("session:{}", s_key.session_id);
+            check_key(&sk, &mut wm_max);
+        }
+        if let Some(mid) = machine_id.filter(|m| !m.is_empty()) {
+            let mk = format!("machine:{mid}");
+            check_key(&mk, &mut wm_max);
+        }
+        if !node_key.is_empty() {
+            let nk = format!("node:{node_key}");
+            check_key(&nk, &mut wm_max);
+        }
+        if !resolved_pool_id.is_empty() {
+            let pk = format!("pool:{resolved_pool_id}");
+            check_key(&pk, &mut wm_max);
+        }
+        check_key("all", &mut wm_max);
+        wm_max
+    }
+
+    fn bump_reset_watermark(
+        &self,
+        scope_key: &CompactString,
+        min_removed_gen: u64,
+        now: u64,
+        bumped: &mut BTreeMap<CompactString, StickyResetWatermarkDto>,
+    ) {
+        if scope_key.is_empty() {
+            return;
+        }
+        if let Some(prev_in_call) = bumped.get_mut(scope_key) {
+            let target = prev_in_call.reset_generation.max(min_removed_gen);
+            if target > prev_in_call.reset_generation {
+                prev_in_call.reset_generation = target;
+                prev_in_call.updated_at_ms = now;
+                if let Some(mut cur) = self.reset_watermarks.get_mut(scope_key) {
+                    cur.reset_generation = cur.reset_generation.max(target);
+                    cur.updated_at_ms = cur.updated_at_ms.max(now);
+                }
+                self.delta_ring.record_reset_watermark(prev_in_call.clone());
+            }
+            return;
+        }
+        let next_gen = self
+            .reset_watermarks
+            .get(scope_key)
+            .map(|v| v.reset_generation)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(min_removed_gen);
+        let dto = StickyResetWatermarkDto {
+            scope_key: scope_key.clone(),
+            reset_generation: next_gen,
+            updated_at_ms: now,
+        };
+        self.reset_watermarks.insert(scope_key.clone(), dto.clone());
+        self.delta_ring.record_reset_watermark(dto.clone());
+        bumped.insert(scope_key.clone(), dto);
+    }
+
+    fn prune_reset_watermarks(&self, now: u64) {
+        self.reset_watermarks
+            .retain(|_, v| now.saturating_sub(v.updated_at_ms) <= RESET_WATERMARK_TTL_MS);
+        let len = self.reset_watermarks.len();
+        if len > RESET_WATERMARK_MAX_ENTRIES {
+            let mut entries: Vec<(CompactString, u64)> = self
+                .reset_watermarks
+                .iter()
+                .map(|e| (e.key().clone(), e.value().updated_at_ms))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_count = len.saturating_sub(RESET_WATERMARK_MAX_ENTRIES);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                self.reset_watermarks.remove(&k);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_acquire(
         &self,
-        lease: ActiveLease,
+        mut lease: ActiveLease,
         cand: &AdmittedCandidate<'_>,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
@@ -1441,6 +1629,48 @@ impl SchedulerEngine {
         t_total: Instant,
         event_kind: SchedulerEventKind,
     ) -> AcquireResponse {
+        let now = now_ms();
+        let prior_info =
+            self.resolve_prior_session_stick(&lease.session_key, &lease.origin_pool_id, now);
+        let prior_node_key = prior_info.as_ref().map(|(nk, _)| nk.clone());
+        let prior_generation = prior_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
+        let parent_node_key = self.resolve_parent_node_key(&lease, now);
+        let wm_max = self.max_reset_watermark(
+            &lease.session_key,
+            &pool.id,
+            &cand.node_key,
+            lease.machine_id.as_deref(),
+            now,
+        );
+        let reset_generation = if prior_info.as_ref().is_some_and(|(_, pg)| *pg > wm_max) {
+            0
+        } else {
+            wm_max
+        };
+        let sticky_generation =
+            if prior_node_key.as_ref() == Some(&cand.node_key) && reset_generation == 0 {
+                prior_generation.max(1)
+            } else if prior_node_key.is_none() && reset_generation == 0 {
+                1
+            } else {
+                prior_generation.max(reset_generation).saturating_add(1)
+            };
+
+        lease.prior_node_key = prior_node_key.clone();
+        lease.prior_generation = prior_generation;
+        lease.parent_node_key = parent_node_key.clone();
+        lease.reset_generation = reset_generation;
+        lease.target_generation = sticky_generation;
+        if !dry_run {
+            if let Some(mut entry) = self.leases.get_mut(&lease.lease_id) {
+                entry.prior_node_key = prior_node_key.clone();
+                entry.prior_generation = prior_generation;
+                entry.parent_node_key = parent_node_key.clone();
+                entry.reset_generation = reset_generation;
+                entry.target_generation = sticky_generation;
+            }
+        }
+
         let prompt_policy = snap.resolve_prompt_policy(pool, cand.node_cfg);
         explain.resolved_pool_id = pool.id.clone();
         explain.prompt_policy = prompt_policy.clone();
@@ -1465,11 +1695,16 @@ impl SchedulerEngine {
             stood_in: lease.stood_in,
             preserve_machine_home: lease.preserve_machine_home,
             session_gate_wait_ms: gate_wait_ms,
+            prior_node_key,
+            prior_generation,
+            keep_session_pin: lease.keep_session_pin,
+            parent_node_key,
+            reset_generation,
+            sticky_generation,
             explain,
         };
 
         if !dry_run {
-            let now = now_ms();
             self.idempotency.insert(
                 (lease.request_id.clone(), lease.attempt_no),
                 CachedLeaseReply {
@@ -1595,17 +1830,18 @@ impl SchedulerEngine {
                                 last_seen_ms: now,
                                 expires_at_ms: now.saturating_add(sess_ttl_ms),
                                 hits: 0,
-                                generation: 1,
+                                generation: lease_snapshot.target_generation.max(1),
                             });
-                    if entry.pinned_node != lease_snapshot.node_key
-                        && !lease_snapshot.keep_session_pin
-                    {
-                        entry.pinned_node = lease_snapshot.node_key.clone();
-                        entry.node_type = lease_snapshot.node_type;
-                        entry.node_id = lease_snapshot.node_id.clone();
-                        entry.generation = entry.generation.saturating_add(1);
-                    }
                     if !lease_snapshot.keep_session_pin {
+                        if entry.pinned_node != lease_snapshot.node_key {
+                            entry.pinned_node = lease_snapshot.node_key.clone();
+                            entry.node_type = lease_snapshot.node_type;
+                            entry.node_id = lease_snapshot.node_id.clone();
+                        }
+                        entry.generation = lease_snapshot
+                            .target_generation
+                            .max(entry.generation)
+                            .max(1);
                         entry.machine_id = lease_snapshot.machine_id.clone();
                         entry.stood_in = lease_snapshot.stood_in;
                     }
@@ -1951,7 +2187,11 @@ impl SchedulerEngine {
 
     /// `DELETE /internal/v1/sticky`
     pub fn delete_sticky(&self, q: &StickyQuery) -> StickyDeleteResponse {
+        let now = now_ms();
         let mut deleted = 0usize;
+        let record_reset = q.should_record_reset();
+        let mut bumped: BTreeMap<CompactString, StickyResetWatermarkDto> = BTreeMap::new();
+        let mut max_removed_gen: u64 = 0;
 
         let want_session = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Session);
         let want_machine = q.scope_kind.is_none() || q.scope_kind == Some(StickyScopeKind::Machine);
@@ -1974,14 +2214,51 @@ impl SchedulerEngine {
                 .collect();
 
             for k in keys {
-                if self.session_sticks.remove(&k).is_some() {
+                if let Some((removed_k, removed_v)) = self.session_sticks.remove(&k) {
                     deleted += 1;
+                    max_removed_gen = max_removed_gen.max(removed_v.generation);
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                         scope_kind: StickyScopeKind::Session,
-                        pool_id: k.pool_id,
-                        model_family: k.model_family,
-                        identity_id: k.session_id,
+                        pool_id: removed_k.pool_id,
+                        model_family: removed_k.model_family,
+                        identity_id: removed_k.session_id.clone(),
                     });
+                    if record_reset && !removed_k.session_id.is_empty() {
+                        let scope_key =
+                            CompactString::from(format!("session:{}", removed_k.session_id));
+                        self.bump_reset_watermark(
+                            &scope_key,
+                            removed_v.generation,
+                            now,
+                            &mut bumped,
+                        );
+                    }
+                }
+            }
+
+            if record_reset {
+                if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    let scope_key = CompactString::from(format!("session:{sid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(mid) = q.machine_id.as_deref().filter(|m| !m.is_empty()) {
+                    let scope_key = CompactString::from(format!("machine:{mid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(nk) = q.node_key.as_ref().filter(|n| !n.is_empty()) {
+                    let scope_key = CompactString::from(format!("node:{nk}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if let Some(pid) = q.pool_id.as_ref().filter(|p| !p.is_empty()) {
+                    let scope_key = CompactString::from(format!("pool:{pid}"));
+                    self.bump_reset_watermark(&scope_key, max_removed_gen, now, &mut bumped);
+                } else if q.model_family.is_none() {
+                    self.bump_reset_watermark(
+                        &CompactString::const_new("all"),
+                        max_removed_gen,
+                        now,
+                        &mut bumped,
+                    );
+                }
+                if !bumped.is_empty() {
+                    self.prune_reset_watermarks(now);
                 }
             }
         }
@@ -2013,7 +2290,11 @@ impl SchedulerEngine {
             }
         }
 
-        StickyDeleteResponse { ok: true, deleted }
+        StickyDeleteResponse {
+            ok: true,
+            deleted,
+            reset_watermarks: bumped.into_values().collect(),
+        }
     }
 
     /// `POST /internal/v1/admin/unrest`
@@ -2063,9 +2344,10 @@ impl SchedulerEngine {
         // 3. Purge expired poison windows (120s TTL)
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
 
-        // 4. Purge expired sticky bindings
+        // 4. Purge expired sticky bindings & reset watermarks
         self.session_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
+        self.prune_reset_watermarks(now);
 
         reaped
     }

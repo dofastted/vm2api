@@ -21,6 +21,7 @@
  */
 import crypto from 'node:crypto'
 import { formatMetadataUserId } from './vm-identity.mjs'
+import { deriveAccountSlotSessionId } from './tool-id-mapping.mjs'
 import { isShortProbeRequest } from '../pool/sticky-router.mjs'
 
 export const IDENTITY_REPLACE = Object.freeze([
@@ -656,15 +657,26 @@ function resolvePassthroughOutboundSessionId(caller, opts) {
 /**
  * Derives a slot-isolated parent session UUID when a sub-agent hop switches slots,
  * keeping parent/child correlation consistent inside the target slot while severing
- * cross-slot linkage.
+ * cross-slot linkage. Depends only on `(parentSessionId, accountId, vmId, parentEpoch)`
+ * (or `sessionIdSeed` + `parentEpoch`), never child `outboundSessionId`.
  */
 export function derivePurifiedParentSessionId(
   parentSessionId,
-  { accountId = '', vmId = '', outboundSessionId = '' } = {},
+  { accountId = '', vmId = '', parentEpoch = '', sessionIdSeed = '' } = {},
 ) {
   const parent = String(parentSessionId || '').trim()
   if (!parent) return ''
-  const scope = `${String(accountId || '').trim()}|${String(vmId || '').trim()}|${String(outboundSessionId || '').trim()}`
+  const cleanSeed = String(sessionIdSeed || '').trim()
+  if (cleanSeed) {
+    return deriveAccountSlotSessionId({
+      sessionIdSeed: cleanSeed,
+      clientSessionId: parent,
+      vmId,
+      slotEpoch: Number.isInteger(parentEpoch) && parentEpoch >= 0 ? parentEpoch : 0,
+    })
+  }
+  const epochTag = parentEpoch === '' || parentEpoch == null ? '' : String(parentEpoch).trim()
+  const scope = `${String(accountId || '').trim()}|${String(vmId || '').trim()}${epochTag ? `#${epochTag}` : ''}`
   return uuidFromSeed(`${PURIFIED_PARENT_SESSION_SEED}${scope}#${parent}`)
 }
 
@@ -672,11 +684,12 @@ export function derivePurifiedParentSessionId(
  * rebuild (default): same VM + same account reuses the sticky outbound id;
  * otherwise mint from inbound A (or the stable seed) + epoch.
  * passthrough keeps the old official-keeps-A / unofficial-hash behavior unless
- * `slotSwitched` is true, in which case a fresh purified outbound session is
- * always minted so the previous slot's session_id never leaks into the new slot.
+ * `slotSwitched` is true or `sessionIdSeed` is active (always bypassed under `strictPassthrough`).
  */
 export function resolveOutboundSessionId(callerSession, opts = {}) {
   const caller = String(callerSession || '').trim()
+  if (opts.strictPassthrough === true) return resolvePassthroughOutboundSessionId(caller, opts)
+
   const mode = opts.mode || outboundSessionMode(opts.routing)
   const boundSessionId = String(opts.boundSessionId || '').trim()
   const boundVmId = String(opts.boundVmId || '').trim()
@@ -692,7 +705,10 @@ export function resolveOutboundSessionId(callerSession, opts = {}) {
     return boundSessionId
   }
 
-  if (mode === 'passthrough' && !slotSwitched) return resolvePassthroughOutboundSessionId(caller, opts)
+  const cleanSessionIdSeed = String(opts.sessionIdSeed || '').trim()
+  if (mode === 'passthrough' && !slotSwitched && !cleanSessionIdSeed) {
+    return resolvePassthroughOutboundSessionId(caller, opts)
+  }
 
   const discriminator =
     opts.clientDiscriminator != null
@@ -704,6 +720,22 @@ export function resolveOutboundSessionId(callerSession, opts = {}) {
         })
   const firstUserIdentity = String(opts.firstUserIdentity || '')
   const baseIdentity = caller || buildStableSessionSeed(accountId, discriminator, firstUserIdentity)
+
+  if (cleanSessionIdSeed) {
+    const resolvedEpoch =
+      Number.isInteger(opts.slotEpoch) && opts.slotEpoch >= 0
+        ? opts.slotEpoch
+        : Number.isInteger(opts.epoch) && opts.epoch >= 0
+          ? opts.epoch
+          : 0
+    return deriveAccountSlotSessionId({
+      sessionIdSeed: cleanSessionIdSeed,
+      clientSessionId: baseIdentity || crypto.randomUUID(),
+      vmId,
+      slotEpoch: resolvedEpoch,
+    })
+  }
+
   if (slotSwitched && mode === 'passthrough') {
     const purifiedSeed = `${accountId}|${vmId}|${baseIdentity || crypto.randomUUID()}`
     return rebuildOutboundSession({ identity: purifiedSeed, epoch: opts.epoch ?? 'pending' })
@@ -748,6 +780,11 @@ export function applyCrsIdentityReplace(body, identity, inbound = {}, reqHeaders
       boundVmId: opts.boundVmId,
       vmId: opts.vmId || identity?.vmId || '',
       epoch: opts.epoch,
+      slotEpoch: opts.slotEpoch,
+      slotSwitched: opts.slotSwitched === true,
+      sessionPurified: opts.sessionPurified === true,
+      strictPassthrough: opts.strictPassthrough === true,
+      sessionIdSeed: opts.sessionIdSeed,
       clientDiscriminator: opts.clientDiscriminator,
       clientIp: opts.clientIp,
       userAgent: opts.userAgent || headerValue(reqHeaders, 'user-agent'),
