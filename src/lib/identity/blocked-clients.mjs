@@ -31,12 +31,26 @@ const OPENCLAW_SYSTEM_MARKERS = [
 ]
 const OPENCLAW_TOOL_PREFIX = 'mcp__openclaw__'
 
+// T3 Code uses the Claude Code harness and adds these application-owned markers.
+// Keep the signatures specific: merely discussing T3 Code must not match.
+const T3_CODE_SYSTEM_MARKERS = [
+  /<runtime_info>\s*In case you're asked:\s*you are running in T3 Code through the Claude Code harness\./i,
+  /^## T3 Code orchestration\s*$/m,
+]
+const T3_CODE_TOOL_PREFIX = 'mcp__t3-code__'
+
 export const BLOCKABLE_CLIENTS = Object.freeze([
   Object.freeze({
     id: 'openclaw',
     label: 'OpenClaw',
     systemMarkers: OPENCLAW_SYSTEM_MARKERS,
     toolPrefixes: [OPENCLAW_TOOL_PREFIX],
+  }),
+  Object.freeze({
+    id: 't3_code',
+    label: 'T3 Code',
+    systemMarkers: T3_CODE_SYSTEM_MARKERS,
+    toolPrefixes: [T3_CODE_TOOL_PREFIX],
   }),
 ])
 
@@ -73,24 +87,31 @@ function toolNames(body) {
   return tools.map((tool) => tool?.name ?? tool?.function?.name).filter((name) => typeof name === 'string')
 }
 
-/** The known client this request comes from, or null. */
-export function detectBlockableClient(body = {}) {
+function findBlockableClient(body, clients) {
   if (!body || typeof body !== 'object') return null
   const texts = systemTexts(body)
   const names = toolNames(body)
-  for (const client of BLOCKABLE_CLIENTS) {
+  for (const client of clients) {
     if (names.some((name) => client.toolPrefixes.some((prefix) => name.startsWith(prefix)))) return client
     if (texts.some((text) => client.systemMarkers.some((re) => re.test(text)))) return client
   }
   return null
 }
 
+/** The known client this request comes from, or null. */
+export function detectBlockableClient(body = {}) {
+  return findBlockableClient(body, BLOCKABLE_CLIENTS)
+}
+
 /** The blocked client this request comes from under the current routing, or null. */
 export function blockedClientFor(body, routing) {
   const on = blockedClientsFromRouting(routing)
   if (!on.length) return null
-  const client = detectBlockableClient(body)
-  return client && on.includes(client.id) ? client : null
+  // A disabled signature must not mask a different client whose switch is on.
+  return findBlockableClient(
+    body,
+    BLOCKABLE_CLIENTS.filter((client) => on.includes(client.id)),
+  )
 }
 
 export function blockedClientError(client) {
