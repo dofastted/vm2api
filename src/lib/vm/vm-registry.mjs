@@ -63,8 +63,14 @@ import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/opena
 import { runtimeKind } from './runtime-kind.mjs'
 import { hasBoundExit } from './egress.mjs'
 import { ensureSlotSmbios, VM_DISK_GB_MAX_TIER } from './machine-spec.mjs'
+import {
+  normalizeSubscriptionAccountKey,
+  parseSubscriptionExpiresAt,
+  resolveEffectiveSubscriptionExpiry,
+} from './subscription-expiry.mjs'
 
 export { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+export { parseSubscriptionExpiresAt } from './subscription-expiry.mjs'
 
 export function listVms(projectRoot, routing = null) {
   const dir = path.join(projectRoot, 'vms')
@@ -99,6 +105,24 @@ export function getVm(projectRoot, id, { mergeRuntime = true } = {}) {
   return mergeVmRuntime(vm)
 }
 
+export function vmSubscriptionAccountKey(vm, codex = null) {
+  if (!vm || typeof vm !== 'object') return null
+  if (isCodexVm(vm)) {
+    return (
+      normalizeSubscriptionAccountKey(codex?.chatgpt_account_id) ||
+      normalizeSubscriptionAccountKey(vm?.codex?.chatgpt_account_id) ||
+      normalizeSubscriptionAccountKey(codex?.email) ||
+      normalizeSubscriptionAccountKey(vm?.codex?.email) ||
+      normalizeSubscriptionAccountKey(vm?.email)
+    )
+  }
+  return (
+    normalizeSubscriptionAccountKey(vm?.claude?.account_uuid) ||
+    normalizeSubscriptionAccountKey(vm?.claude?.email) ||
+    normalizeSubscriptionAccountKey(vm?.email)
+  )
+}
+
 export function summarizeVm(rawVm, projectRoot = null, routing = null) {
   const kind = normalizeVmKind(rawVm)
   const vm = kind.kind === 'codex' ? mergeVmRuntime(rawVm) : rawVm
@@ -120,6 +144,13 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
   const globalOpenAI = normalizeOpenAIQuotaPolicy(routing?.codex?.quota)
   const openAIPolicy = kind.kind === 'codex' ? effectiveOpenAIPolicy(vm, globalOpenAI) : null
   const quotaGate = kind.kind === 'codex' ? evaluateCodexQuotaSchedule(vm, Date.now(), globalOpenAI) : null
+  const oauthSubscriptionUntil = kind.kind === 'codex' ? codex?.chatgpt_subscription_active_until || null : null
+  const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
+    manualAt: vm.subscription_expires_at,
+    manualAccount: vm.subscription_expires_account,
+    currentAccount: vmSubscriptionAccountKey(vm, codex),
+    oauthAt: oauthSubscriptionUntil,
+  })
   return {
     id: vm.id,
     name: vm.name,
@@ -268,7 +299,9 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     reset_credits: codex?.reset_credits || null,
     codex_credits: codex?.credits || null,
     plan_type: codex?.plan_type || null,
-    chatgpt_subscription_active_until: kind.kind === 'codex' ? codex?.chatgpt_subscription_active_until || null : null,
+    chatgpt_subscription_active_until: oauthSubscriptionUntil,
+    subscription_expires_at: effectiveSubscription.subscription_expires_at,
+    subscription_expires_source: effectiveSubscription.subscription_expires_source,
     chatgpt_plan_type: kind.kind === 'codex' ? codex?.chatgpt_plan_type || null : null,
     claude_reset_credits: kind.kind === 'codex' ? null : vm.claude_reset_credits || null,
   }
@@ -1194,6 +1227,22 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
     } catch {}
   }
   return summarizeVm(vm)
+}
+
+export function persistVmSubscriptionExpiresAt(projectRoot, id, nextValue) {
+  return patchVmRecord(projectRoot, id, (rec) => {
+    if (nextValue == null) {
+      delete rec.subscription_expires_at
+      delete rec.subscription_expires_account
+      return
+    }
+    const merged = isCodexVm(rec) ? mergeVmRuntime(rec) : rec
+    const codex = isCodexVm(merged) ? summarizeCodexSlot(projectRoot, merged) : null
+    const accountKey = vmSubscriptionAccountKey(merged, codex)
+    rec.subscription_expires_at = nextValue
+    if (accountKey) rec.subscription_expires_account = accountKey
+    else delete rec.subscription_expires_account
+  })
 }
 
 export function persistVmOwner(projectRoot, id, { ownerUserId = null, origin = null } = {}) {

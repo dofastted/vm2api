@@ -26,7 +26,9 @@ import {
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -45,7 +47,10 @@ import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-li
 import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
+import { geminiSlot } from '@/features/vm/gemini-slot'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
   type ParsedGeminiImportResult,
@@ -224,6 +229,8 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   supplier?: SupplierTag | null
   supplier_id?: string | null
   supplier_name?: string | null
+  subscription_expires_at?: string | null
+  subscription_expires_source?: 'manual' | 'oauth' | null
   mock?: boolean
   experimental?: boolean
   schedulable?: boolean
@@ -826,11 +833,17 @@ function GeminiBasicPrefs({
 function EnvironmentData({
   environment,
   proxy,
+  now,
 }: {
   environment: GeminiEnvironment
   proxy?: GeminiProxy | null
+  now?: number
 }) {
   const account = environment.account
+  const perms = useVmPerms()
+  const [subDialogOpen, setSubDialogOpen] = useState(false)
+  const envVm = geminiSlot(environment)
+  const subExpiry = resolveSubscriptionExpiry(envVm, now)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
       <div>
@@ -990,6 +1003,46 @@ function EnvironmentData({
       <div>
         <dt className='text-muted-foreground'>凭据有效期</dt>
         <dd>{localTime(account?.expires_at)}</dd>
+      </div>
+      <div>
+        <dt className='text-muted-foreground'>订阅到期</dt>
+        <dd className='flex flex-wrap items-center gap-1.5'>
+          <span
+            className={cn(
+              subExpiry?.tone === 'bad' && 'text-[color:var(--status-bad)]',
+              subExpiry?.tone === 'warn' && 'text-[color:var(--status-warn)]',
+              subExpiry?.tone === 'caution' &&
+                'text-[color:var(--status-caution)]',
+              !subExpiry && 'text-muted-foreground'
+            )}
+            title={subExpiry?.title}
+          >
+            {subExpiry ? subExpiry.detailText : '—'}
+          </span>
+          {subExpiry ? (
+            <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+              {subExpiry.source === 'manual' ? '手工' : '凭证'}
+            </span>
+          ) : null}
+          {perms.admin ? (
+            <>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                className='h-5 px-1.5 text-xs text-primary'
+                onClick={() => setSubDialogOpen(true)}
+              >
+                {subExpiry ? '修改' : '设置'}
+              </Button>
+              <SubscriptionExpiryDialog
+                vm={envVm}
+                open={subDialogOpen}
+                onOpenChange={setSubDialogOpen}
+              />
+            </>
+          ) : null}
+        </dd>
       </div>
       <div className='sm:col-span-2 lg:col-span-3'>
         <dt className='text-muted-foreground'>数据状态</dt>
@@ -1401,6 +1454,7 @@ export function GeminiEnvironments({
   const proxyPool = proxies.data?.proxies ?? []
   const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
   const busy = useGeminiBusy()
+  const now = useNow(60_000)
   const [name, setName] = useState('')
   const [proxyId, setProxyId] = useState('')
   const [telemetryEnabled, setTelemetryEnabled] =
@@ -1753,7 +1807,7 @@ export function GeminiEnvironments({
         busy={busy}
         globalTelemetryEnabled={globalTelemetryEnabled}
       />
-      <EnvironmentData environment={environment} proxy={boundProxy} />
+      <EnvironmentData environment={environment} proxy={boundProxy} now={now} />
       <div className='flex flex-wrap gap-2'>
         {environment.auth_method !== 'api_key' ? (
           <Button
