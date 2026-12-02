@@ -569,6 +569,40 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
               onUpstreamRisk?.(refused)
               return refused
             }
+            if (mode === 'kyc_400') {
+              const kyc400 = {
+                ok: false,
+                status: 400,
+                upstreamStatus: 400,
+                attemptCount: 1,
+                finalState: 'upstream_error',
+                body: {
+                  error: { type: 'invalid_request_error', message: 'Identity verification is required to continue.' },
+                },
+              }
+              onUpstreamRisk?.(kyc400)
+              return kyc400
+            }
+            if (mode === 'responses_overload_400') {
+              const overload400 = {
+                ok: false,
+                status: 400,
+                upstreamStatus: 400,
+                attemptCount: 1,
+                finalState: 'upstream_error',
+                body: {
+                  response: {
+                    error: {
+                      type: 'server_error',
+                      code: 'server_is_overloaded',
+                      message: 'The server is overloaded, please retry later',
+                    },
+                  },
+                },
+              }
+              onUpstreamRisk?.(overload400)
+              return overload400
+            }
             const terminal400 = {
               ok: false,
               status: 400,
@@ -644,6 +678,37 @@ test('handleProtocol blocks session for 10m only on terminal upstream 400 and no
       assert.equal(resBlocked2.statusCode, 400)
       assert.equal(upstreamRuns, 3)
       assert.equal(devices.get(ban.device_id).hit_count, 2)
+
+      // 3. Production protocol entry: KYC 400 and OpenAI Responses nested overload 400 must NOT block caller session.
+      mode = 'kyc_400'
+      const resKyc1 = makeMockRes()
+      await handleProtocol(makeReq('session-kyc-0001'), resKyc1, 'anthropic.messages', '/v1/messages')
+      assert.equal(resKyc1.statusCode, 400)
+      assert.equal(upstreamRuns, 4)
+      assert.equal(devices.findBan({ principal: 'key:key-proto-1', sessionId: 'session-kyc-0001' }), null)
+      const resKyc2 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-kyc-0001', 'retry after kyc'),
+        resKyc2,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamRuns, 5)
+
+      mode = 'responses_overload_400'
+      const resOv1 = makeMockRes()
+      await handleProtocol(makeReq('session-overload-0001'), resOv1, 'anthropic.messages', '/v1/messages')
+      assert.equal(resOv1.statusCode, 400)
+      assert.equal(upstreamRuns, 6)
+      assert.equal(devices.findBan({ principal: 'key:key-proto-1', sessionId: 'session-overload-0001' }), null)
+      const resOv2 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-overload-0001', 'retry after overload'),
+        resOv2,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(upstreamRuns, 7)
 
       // Immediate error mapping must receive the independently persisted session penalty.
       mode = 'api_refusal'
@@ -748,10 +813,47 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
   const skippedCases = [
     ['account_disabled', mk('This organization has been disabled.')],
     ['account_disabled', mk('OAuth authentication is currently not allowed for this organization.')],
+    ['account_disabled', mk('Identity verification is required before accessing this API.')],
+    ['account_disabled', mk('Workspace has been deactivated', { code: 'deactivated_workspace' })],
+    [
+      'account_disabled',
+      {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: { response: { error: { code: 'deactivated_workspace', message: 'Workspace has been deactivated' } } },
+      },
+    ],
     ['account_disabled', mk('Country, region, or territory not supported')],
     ['auth_credential', mk('OAuth token has been revoked', { code: 'token_revoked' })],
     ['auth_credential', mk('Invalid x-api-key provided', { type: 'authentication_error' })],
     ['auth_credential', mk('Refresh failed', { extra: { credential_ensure_failed: true } })],
+    ['upstream_overloaded', mk('The server is overloaded, please retry later', { code: 'server_is_overloaded' })],
+    ['upstream_overloaded', mk('Please slow down', { code: 'slow_down' })],
+    ['upstream_overloaded', mk('The selected model is at capacity. Please try again shortly.')],
+    [
+      'upstream_overloaded',
+      mk(
+        'An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_123.',
+      ),
+    ],
+    [
+      'upstream_overloaded',
+      {
+        ok: false,
+        status: 400,
+        upstreamStatus: 400,
+        body: {
+          response: {
+            error: {
+              type: 'server_error',
+              code: 'server_is_overloaded',
+              message: 'The server is overloaded, please retry later',
+            },
+          },
+        },
+      },
+    ],
     ['billing_credit', mk('Your credit balance is too low to access the Anthropic API.')],
     ['billing_credit', mk('Extra usage required to access this model.')],
     ['billing_credit', mk("You've hit your limit for this billing period.")],
@@ -827,18 +929,44 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
     const identity = { principal: 'user:clean' }
     const policy = { enabled: false, session_block_enabled: true }
 
-    for (const [expectedCategory, message] of [
-      ['account_disabled', 'This organization has been disabled.'],
-      ['billing_credit', 'Your credit balance is too low to access the Anthropic API.'],
-      ['auth_credential', 'OAuth token has been revoked'],
-      ['model_unavailable', "The model 'claude-unknown' does not exist."],
+    for (const [expectedCategory, body] of [
+      ['account_disabled', { error: { message: 'This organization has been disabled.' } }],
+      ['account_disabled', { error: { message: 'Identity verification is required to continue.' } }],
+      ['billing_credit', { error: { message: 'Your credit balance is too low to access the Anthropic API.' } }],
+      ['auth_credential', { error: { message: 'OAuth token has been revoked' } }],
+      ['model_unavailable', { error: { message: "The model 'claude-unknown' does not exist." } }],
+      [
+        'upstream_overloaded',
+        { error: { code: 'server_is_overloaded', message: 'The server is overloaded, please retry later' } },
+      ],
+      [
+        'upstream_overloaded',
+        {
+          error: {
+            message:
+              'An error occurred while processing your request. You can retry your request at help.openai.com with request id req_9.',
+          },
+        },
+      ],
+      [
+        'upstream_overloaded',
+        {
+          response: {
+            error: {
+              type: 'server_error',
+              code: 'server_is_overloaded',
+              message: 'The server is overloaded, please retry later',
+            },
+          },
+        },
+      ],
     ]) {
       const logBag = {}
       const ban = recordUpstream400SessionBlock({
         inbound: req('hello'),
         headers,
         identity,
-        result: { ok: false, status: 400, body: { error: { message } } },
+        result: { ok: false, status: 400, body },
         logBag,
         policy,
         devices,
