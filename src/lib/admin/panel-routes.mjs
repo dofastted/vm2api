@@ -444,6 +444,7 @@ import {
   validateNotifyRoutingPatch,
 } from './notify.mjs'
 import { UsageLogsView } from '../db/repos/usage-logs-view.mjs'
+import { getRefusalEvidenceAttempts, pruneOrphanedRefusalEvidence } from '../db/repos/refusal-evidence-logs-repo.mjs'
 import {
   applyOnboardingAction,
   buildOnboardingPayload,
@@ -3994,15 +3995,16 @@ export function createPanelHandler(ctx) {
             return json(res, 404, { ok: false, error: { message: 'debug log not found' } })
           }
         }
+        const liveAttempts =
+          (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(requestId) ||
+          []
+        const attempts = liveAttempts.length ? liveAttempts : getRefusalEvidenceAttempts(resolvePanelDb(), requestId)
         return json(
           res,
           200,
           panel.ok({
             request_id: requestId,
-            attempts:
-              (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(
-                requestId,
-              ) || [],
+            attempts,
           }),
         )
       }
@@ -9337,6 +9339,7 @@ export function createPanelHandler(ctx) {
             error: { type: 'not_found_error', code: 'refusal_guard_not_found', message: '指纹不存在' },
           })
         }
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-guards') {
@@ -9352,6 +9355,7 @@ export function createPanelHandler(ctx) {
           })
         }
         new RefusalGuardsRepo().clear()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-session-blocks') {
@@ -9368,6 +9372,7 @@ export function createPanelHandler(ctx) {
               error: { type: 'not_found_error', code: 'refusal_session_not_found', message: '会话不存在' },
             })
           }
+          pruneOrphanedRefusalEvidence(resolvePanelDb())
           return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
@@ -9382,6 +9387,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         devicesRepo.clearSessions()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'DELETE' && p === '/api/panel/refusal-device-blocks') {
@@ -9404,6 +9410,7 @@ export function createPanelHandler(ctx) {
           if (existing?.subject_kind === 'session' && existing.session_id) {
             sessionsRepo.remove(existing.session_id)
           }
+          pruneOrphanedRefusalEvidence(resolvePanelDb())
           return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
         }
         if (body?.confirm !== true) {
@@ -9418,6 +9425,7 @@ export function createPanelHandler(ctx) {
         }
         repo.clear()
         sessionsRepo.clear()
+        pruneOrphanedRefusalEvidence(resolvePanelDb())
         return json(res, 200, panel.ok(await refusalGuardSnapshotAsync({ bypassSettings: true })))
       }
       if (req.method === 'GET' && p === '/api/panel/protocol-entry') {

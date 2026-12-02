@@ -19,6 +19,7 @@ import {
 } from '../../admin/error-class.mjs'
 import { reportTimezone, zonedDayStartMs } from '../../core/timezone.mjs'
 import { THIRD_PARTY_CLIENT_SESSION_ID, modelMismatch } from '../../protocol/log-fields.mjs'
+import { evidenceSummaryBelongsToOwner, getRefusalEvidence } from './refusal-evidence-logs-repo.mjs'
 import {
   ERROR_PRED,
   PROMPT_TOKENS_SQL,
@@ -1200,6 +1201,28 @@ export class UsageLogsView {
       cursor = { createdAt: lastScanned.created_at, id: lastScanned.id }
     }
 
+    let evidenceAttempts = []
+    if (matches.length === 0 && !cursor && filters.request_id) {
+      const reqId = String(filters.request_id).trim()
+      if (reqId) {
+        const evidence = getRefusalEvidence(this.db, reqId)
+        if (evidence?.summary) {
+          const ownerOk =
+            !filters.owner_user_id || evidenceSummaryBelongsToOwner(this.db, evidence.summary, filters.owner_user_id)
+          const reqSid = filters.session_id ? String(filters.session_id).trim() : ''
+          const sessionOk =
+            !reqSid || evidence.summary.session_id === reqSid || evidence.summary.outbound_session_id === reqSid
+          if (ownerOk && sessionOk) {
+            const row = enrichLogRow(evidence.summary)
+            if (!keep || keep(row)) {
+              matches.push(row)
+              evidenceAttempts = evidence.attempts || []
+            }
+          }
+        }
+      }
+    }
+
     let page
     let next
     let hasMore
@@ -1219,13 +1242,16 @@ export class UsageLogsView {
     const nextCursor = next ? { createdAt: next.created_at, id: next.id } : null
     if (filters._rawRows === true) {
       const requestIds = uniq(page.map((r) => r.request_id))
-      const attempts = requestIds.length
+      let attempts = requestIds.length
         ? this.db
             .prepare(
               `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(requestIds)}) ORDER BY request_id, attempt_no`,
             )
             .all(...requestIds)
         : []
+      if (attempts.length === 0 && evidenceAttempts.length > 0) {
+        attempts = evidenceAttempts
+      }
       return {
         _rawRows: true,
         rows: page,
@@ -1235,7 +1261,7 @@ export class UsageLogsView {
       }
     }
     return {
-      logs: this._hydrate(page),
+      logs: this._hydrate(page, evidenceAttempts),
       nextCursor,
       hasMore,
     }
@@ -1491,16 +1517,19 @@ export class UsageLogsView {
   }
 
   /** Names + provider chains for a whole page: one attempts query, one lookup per entity kind. */
-  _hydrate(rows) {
+  _hydrate(rows, fallbackAttempts = []) {
     if (!rows.length) return []
     const requestIds = uniq(rows.map((r) => r.request_id))
-    const attempts = requestIds.length
+    let attempts = requestIds.length
       ? this.db
           .prepare(
             `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(requestIds)}) ORDER BY request_id, attempt_no`,
           )
           .all(...requestIds)
       : []
+    if (attempts.length === 0 && fallbackAttempts.length > 0) {
+      attempts = fallbackAttempts
+    }
     const names = lookupNames(
       this.db,
       {

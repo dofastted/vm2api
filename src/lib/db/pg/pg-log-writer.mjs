@@ -23,6 +23,10 @@
  */
 
 import crypto from 'node:crypto'
+import {
+  archiveReferencedRefusalEvidencePgAsync,
+  pruneOrphanedRefusalEvidencePgAsync,
+} from '../repos/refusal-evidence-logs-repo.mjs'
 
 // SSOT column specs matching PostgreSQL DDL (`001_init.sql` + `006` + `007`).
 const USAGE_LOG_COLUMN_SPECS = Object.freeze([
@@ -1448,6 +1452,7 @@ function resolveCleanupOptions(opts) {
   if (debugDays > retainDays) debugDays = retainDays
   const nowMs = Number.isFinite(Number(raw.now)) ? Number(raw.now) : Date.now()
   return {
+    nowIso: new Date(nowMs).toISOString(),
     usageCutoff: raw.usageCutoff || new Date(nowMs - retainDays * 86400_000).toISOString(),
     debugCutoff: raw.debugCutoff || new Date(nowMs - debugDays * 86400_000).toISOString(),
     maxBytes: Math.max(0, Number(raw.maxBytes) || 0),
@@ -1563,6 +1568,8 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
     usage_batches: 0,
     debug_batches: 0,
     attempts_batches: 0,
+    refusal_evidence_archived: 0,
+    refusal_evidence_pruned: 0,
   }
   if (!pool || typeof pool.query !== 'function') {
     return { ...empty, skipped: true, reason: 'no_pool' }
@@ -1581,6 +1588,11 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
         return { ...empty, skipped: true, reason: 'lock_busy' }
       }
     }
+
+    // 0. Snapshot logs still referenced by active ban/refusal records before pruning.
+    const refusalEvidenceArchived = await archiveReferencedRefusalEvidencePgAsync(runner, {
+      nowIso: cfg.nowIso,
+    })
 
     // 1. Archive & delete expired usage_logs in ctid-bounded atomic batches.
     let usageDeleted = 0
@@ -1658,6 +1670,9 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       if (n < cfg.batchSize) break
     }
 
+    // 6. Garbage-collect orphaned refusal evidence snapshots.
+    const refusalEvidencePruned = await pruneOrphanedRefusalEvidencePgAsync(runner)
+
     return {
       skipped: false,
       usage_logs: usageDeleted,
@@ -1668,6 +1683,8 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       usage_batches: usageBatches,
       debug_batches: debugBatches,
       attempts_batches: attemptsBatches,
+      refusal_evidence_archived: refusalEvidenceArchived,
+      refusal_evidence_pruned: refusalEvidencePruned,
     }
   } finally {
     if (useClient) {
