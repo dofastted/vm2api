@@ -8,7 +8,8 @@
  * and a runaway allocation can exhaust host memory within minutes.
  *   VM2API_TEST_FILE_TIMEOUT_MS     default 300000
  *   VM2API_TEST_FILE_MAX_RSS_MB     default 4096 (Linux only; 0 disables)
- *   VM2API_TEST_CONCURRENCY         default auto (1 when CI is set); an integer pins it
+ *   VM2API_TEST_CONCURRENCY         default auto (1 when CI is set); an integer pins it, and it
+ *                                   overrides a suite's --concurrency=<n|auto> argument
  *   VM2API_TEST_FILE_RSS_BUDGET_MB  default 512, memory reserved per worker by auto
  *   VM2API_TEST_MEM_RESERVE_MB      default min(4096, 10% of RAM)
  *   VM2API_TEST_TIMINGS_FILE        default node_modules/.cache/vm2api/test-timings.json; 0 disables
@@ -18,9 +19,10 @@
  * memory: a full run once took a 62G box down. The budget is a typical file's
  * footprint, not the kill limit above -- most files stay under 200MB -- so on
  * top of it no new file starts while available memory is under the reserve.
- * CI keeps its explicit setting, and stays serial without one. test:e2e pins 1 in
- * package.json: each of its files boots a whole gateway, and dozens booting at
- * once overrun the harness's 8s readiness wait.
+ * availableParallelism() already honours a cgroup CPU quota (docker --cpus). CI
+ * keeps its explicit setting, and stays serial without one. test:e2e passes
+ * --concurrency=1: each of its files boots a whole gateway, and dozens booting
+ * at once overrun the harness's 8s readiness wait.
  *
  * Every file ends with one line: its wall time, the peak resident memory of its
  * process group, and its exit status. Those durations are saved, and with more
@@ -34,15 +36,18 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 
 import os from 'node:os'
 import path from 'node:path'
 
-const dir = process.argv[2]
-const suffix = process.argv[3] || '.test.mjs'
+// --concurrency=<n|auto> sets the default for one suite; VM2API_TEST_CONCURRENCY still wins.
+const concurrencyFlag = process.argv.find((arg) => arg.startsWith('--concurrency='))?.slice('--concurrency='.length)
+const args = process.argv.slice(2).filter((arg) => !arg.startsWith('--concurrency='))
+const dir = args[0]
+const suffix = args[1] || '.test.mjs'
 if (!dir) {
-  console.error('usage: node scripts/run-isolated-tests.mjs <dir> [suffix] [test-name ...]')
+  console.error('usage: node scripts/run-isolated-tests.mjs [--concurrency=<n|auto>] <dir> [suffix] [test-name ...]')
   process.exit(2)
 }
 
 const available = readdirSync(dir).filter((name) => name.endsWith(suffix))
-const selected = process.argv.slice(4).map((name) => (name.endsWith(suffix) ? name : `${name}${suffix}`))
+const selected = args.slice(2).map((name) => (name.endsWith(suffix) ? name : `${name}${suffix}`))
 const missing = selected.filter((name) => !available.includes(name))
 if (missing.length) {
   console.error(`unknown test file(s) in ${dir}: ${missing.join(', ')}`)
@@ -67,9 +72,10 @@ const maxRssMb = positiveInt(process.env.VM2API_TEST_FILE_MAX_RSS_MB, 4096)
 const budgetMb = Math.max(1, positiveInt(process.env.VM2API_TEST_FILE_RSS_BUDGET_MB, 512))
 const totalMb = Math.min(os.totalmem(), process.constrainedMemory?.() || Number.POSITIVE_INFINITY) / 2 ** 20
 const reserveMb = positiveInt(process.env.VM2API_TEST_MEM_RESERVE_MB, Math.round(Math.min(4096, totalMb / 10)))
-const concurrency = Math.min(files.length, resolveConcurrency(process.env.VM2API_TEST_CONCURRENCY))
+const concurrency = Math.min(files.length, resolveConcurrency(process.env.VM2API_TEST_CONCURRENCY || concurrencyFlag))
 const timingsFile = resolveTimingsFile(process.env.VM2API_TEST_TIMINGS_FILE)
-const pollMs = 250
+// One /proc walk costs tens of ms on a busy host: sample faster only when files share the machine.
+const pollMs = concurrency > 1 ? 250 : 500
 
 function positiveInt(raw, fallback) {
   if (raw === undefined || raw === '') return fallback
@@ -79,7 +85,7 @@ function positiveInt(raw, fallback) {
 
 function resolveConcurrency(raw) {
   if (raw !== undefined && raw !== '' && raw !== 'auto') return Math.max(1, positiveInt(raw, 1))
-  if (raw === undefined && process.env.CI) return 1
+  if (!raw && process.env.CI) return 1
   const byMemory = Math.floor(memAvailableMb() / 2 / budgetMb)
   return Math.max(1, Math.min(os.availableParallelism(), byMemory))
 }
