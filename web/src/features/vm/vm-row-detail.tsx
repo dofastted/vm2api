@@ -30,6 +30,7 @@ import {
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
@@ -37,6 +38,7 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import type { VmPageTheme } from './vm-page-theme'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -223,7 +225,15 @@ function HealthCard({ vm }: { vm: Vm }) {
   )
 }
 
-function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
+function WindowsCard({
+  vm,
+  now,
+  theme = 'default',
+}: {
+  vm: Vm
+  now: number
+  theme?: VmPageTheme
+}) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm)
   const geminiGroups =
@@ -353,6 +363,9 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
                 ))}
               </div>
             </div>
+          ) : null}
+          {vm.gemini ? (
+            <GeminiRowDetailQuota vm={vm} now={now} theme={theme} />
           ) : null}
         </div>
       )}
@@ -754,19 +767,27 @@ export function VmRowDetail({
   now,
   onOpenDetail,
   id,
+  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
   onOpenDetail: () => void
   id: string
+  theme?: VmPageTheme
 }) {
+  const isOps = theme === 'ops'
   return (
     <div
       id={id}
       role='region'
       aria-label={`${vm.id} 明细`}
-      className='border-b border-border/40 bg-muted/40 py-3 pr-4 pl-12'
+      className={cn(
+        'border-b py-3 pr-4',
+        isOps
+          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-4'
+          : 'border-border/40 bg-muted/40 pl-12'
+      )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         {vm.gemini ? (
@@ -799,7 +820,7 @@ export function VmRowDetail({
       </div>
       <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
-        <WindowsCard vm={vm} now={now} />
+        <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
       {vm.gemini ? <GeminiComputerProfileSection vm={vm} /> : null}

@@ -17,8 +17,10 @@ import {
 import { claudeTier } from '@/lib/vm-status'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { GeminiCreditsBadge } from '@/features/vm/gemini-account-quota'
 import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { VmRentedMark } from '@/features/vm/vm-owner-line'
+import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 
 export function PlatformMark({ vm }: { vm: Vm }) {
   const gpt = isCodexVm(vm)
@@ -61,10 +63,12 @@ export function VmAccountIdentity({
   vm,
   showSlotCode = true,
   now,
+  theme = 'default',
 }: {
   vm: Vm
   showSlotCode?: boolean
   now?: number
+  theme?: VmPageTheme
 }) {
   const email = slotRawEmail(vm)
   const code = slotCodeOf(vm)
@@ -118,6 +122,9 @@ export function VmAccountIdentity({
         </span>
         <span aria-hidden='true'>|</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>
+        {vm.gemini ? (
+          <GeminiCreditsBadge vm={vm} compact theme={theme} />
+        ) : null}
         <SubscriptionExpiryBadge vm={vm} now={now} compact />
         <VmRentedMark vm={vm} />
       </div>

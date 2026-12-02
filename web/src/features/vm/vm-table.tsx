@@ -18,7 +18,7 @@ import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 
-export { VmTable } from './vm-list-table'
+export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
 
 export type VmSortKey =
   | 'slot'
