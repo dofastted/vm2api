@@ -37,6 +37,11 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 0 } } }), {
     code: 'invalid_gemini_pool',
   })
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 256 } } }))
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { max_sessions_per_account: 257 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.equal(normalizeGeminiRouting({ pool: { max_sessions_per_account: 300 } }).pool.max_sessions_per_account, 256)
   assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { eligibility_probe_interval_secs: 10 } } }), {
     code: 'invalid_gemini_pool',
   })

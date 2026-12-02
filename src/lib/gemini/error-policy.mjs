@@ -700,7 +700,14 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  const retryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
+  // For transient slot_busy (local worker momentarily at session/concurrency cap), emit a short 2s
+  // retry_after_sec so kin-scheduler steers away briefly instead of applying its 30s-600s node ladder.
+  const retryAfterSec =
+    retryAfterMs != null
+      ? Math.max(1, Math.ceil(retryAfterMs / 1000))
+      : effectivePolicy?.reason === 'slot_busy'
+        ? 2
+        : null
   return {
     http_status: httpStatus,
     error_class: errorClass,

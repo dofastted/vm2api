@@ -218,22 +218,26 @@ export const SHORT_PROBE_MAX_CHARS = 64
  * conversation: a real follow-up turn always carries the tool_result of the
  * previous one and never matches this shape.
  */
-export const SIDE_CALL_MAX_CHARS = 200
+export const SIDE_CALL_MAX_CHARS = 120
 
 export function isSessionSideCall(body = {}) {
   const tools = body?.tools
   if (Array.isArray(tools) ? tools.length > 0 : !!tools) return false
-  const msgs = Array.isArray(body?.messages) ? body.messages : []
+  const msgs = Array.isArray(body?.messages)
+    ? body.messages
+    : Array.isArray(body?.input)
+      ? body.input // OpenAI Responses hops carry the same single-turn shape in `input`
+      : []
   if (msgs.length !== 1) return false
   const first = msgs[0]
-  if (String(first?.role || '').toLowerCase() !== 'user') return false
-  const content = first?.content
+  if (String(first?.role || first?.type || '').toLowerCase() !== 'user') return false
+  const content = first?.content ?? first?.input
   let text = ''
   if (typeof content === 'string') text = content
   else if (Array.isArray(content)) {
     for (const part of content) {
       if (typeof part === 'string') text += part
-      else if (part?.type === 'text' && typeof part.text === 'string') text += part.text
+      else if ((part?.type === 'text' || part?.type === 'input_text') && typeof part.text === 'string') text += part.text
       else return false // tool_result / image / any structured block disqualifies
     }
   } else return false

@@ -111,6 +111,8 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
 MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
 MAX_CONCURRENCY = 64
+MAX_LIVE_ACP_SESSIONS = 256
+MAX_QUEUE = 64
 DEFAULT_ENV_CONCURRENCY = 20
 DEFAULT_MAX_SESSIONS = 20
 ELIGIBILITY_PROBE_INTERVAL = 180.0
@@ -546,7 +548,7 @@ def normalize_runtime_policy(raw=None, base=None):
     merged["max_sessions_per_account"] = _clamp_policy_int(
         pool.get("max_sessions_per_account", raw.get("max_sessions_per_account")),
         1,
-        MAX_CONCURRENCY,
+        MAX_LIVE_ACP_SESSIONS,
         merged["max_sessions_per_account"],
     )
     raw_live_acp = pool.get(
@@ -557,7 +559,7 @@ def normalize_runtime_policy(raw=None, base=None):
         merged["max_live_acp_sessions_per_account"] = _clamp_policy_int(
             raw_live_acp,
             1,
-            MAX_CONCURRENCY,
+            MAX_LIVE_ACP_SESSIONS,
             merged.get(
                 "max_live_acp_sessions_per_account",
                 merged["max_sessions_per_account"],
@@ -607,7 +609,7 @@ def normalize_runtime_policy(raw=None, base=None):
             raw_ttl, 10, 86400, merged["session_idle_ttl_secs"]
         )
     merged["max_queue"] = _clamp_policy_int(
-        pool.get("max_queue", raw.get("max_queue")), 0, 64, merged["max_queue"]
+        pool.get("max_queue", raw.get("max_queue")), 0, MAX_QUEUE, merged["max_queue"]
     )
     merged["queue_timeout_ms"] = _clamp_policy_int(
         pool.get("queue_timeout_ms", raw.get("queue_timeout_ms")),
@@ -4193,7 +4195,7 @@ class NativeAgy(Agy):
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
-            "max_queue": max(pol["max_queue"], self.max_concurrency * 2)
+            "max_queue": min(MAX_QUEUE, max(pol["max_queue"], self.max_concurrency * 2))
             if self.pool_mode
             else 1,
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
@@ -5092,7 +5094,7 @@ class CragDaemonShard:
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
-            "max_queue": max(pol["max_queue"], 16),
+            "max_queue": min(MAX_QUEUE, max(pol["max_queue"], 16)),
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
             "shm_response_bytes": pol["shm_response_mb"] * 1024 * 1024,
             "strategy": pol["strategy"],

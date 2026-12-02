@@ -4133,3 +4133,96 @@ test('Gemini public handler persists one 200 verified row on post-res.end() clos
     [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 12, output_tokens: 4 }],
   )
 })
+
+// #2572: CRAGGemini strips max_tokens / maxOutputTokens, so the control plane enforces the limit itself and cancels
+// the upstream turn (cancelDirectTurn). CRAGGemini answers that cancel with an in-stream error frame (409 `cancelled`
+// / "native turn cancelled") plus an incomplete provider result. That echo of our own cancel must not turn the
+// truncated result into a 502: the client gets 200 with stop_reason max_tokens / finishReason MAX_TOKENS.
+for (const [protocol, stream] of [
+  ['anthropic', false],
+  ['anthropic', true],
+  ['gemini', false],
+  ['gemini', true],
+]) {
+  test(`local max_tokens stop survives the CRAGGemini cancel echo (${protocol}, stream=${stream})`, async () => {
+    const longText = Array.from({ length: 300 }, (_, i) => i + 1).join(' ')
+    let live = null
+    const f = fixture({
+      native: true,
+      responseFactory: () => {
+        live = new Readable({ read() {} })
+        return live
+      },
+      onCancel: () => {
+        setTimeout(() => {
+          if (protocol === 'anthropic') {
+            live.push(
+              `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'native turn cancelled', code: 'cancelled' } })}\n\n`,
+            )
+          } else {
+            live.push(frame({ error: { code: 409, message: 'native turn cancelled', status: 'ABORTED' } }))
+          }
+          live.push(
+            `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: false, visible_output: true })}\n\n`,
+          )
+          live.push(null)
+        }, 5)
+      },
+    })
+    const sse = (ev, obj) => `event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`
+    const request =
+      protocol === 'anthropic'
+        ? {
+            path: '/v1/messages',
+            body: { model, max_tokens: 16, stream, messages: [{ role: 'user', content: 'count' }] },
+          }
+        : {
+            path: `/v1beta/models/${model}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`,
+            body: {
+              contents: [{ role: 'user', parts: [{ text: 'count' }] }],
+              generationConfig: { maxOutputTokens: 16 },
+            },
+          }
+    const pending = f.call(request.body, { path: request.path })
+    while (!live) await new Promise((resolve) => setImmediate(resolve))
+    if (f.directCalls[0].wireProtocol === 'anthropic') {
+      live.push(
+        sse('message_start', {
+          type: 'message_start',
+          message: { id: 'msg_x', type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 3 } },
+        }),
+      )
+      live.push(
+        sse('content_block_start', {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        }),
+      )
+      for (let i = 0; i < longText.length; i += 40) {
+        live.push(
+          sse('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: longText.slice(i, i + 40) },
+          }),
+        )
+      }
+    } else {
+      for (let i = 0; i < longText.length; i += 40) {
+        live.push(frame({ candidates: [{ content: { role: 'model', parts: [{ text: longText.slice(i, i + 40) }] } }] }))
+      }
+    }
+    const res = await pending
+    assert.equal(res.status, 200, res.text.slice(0, 400))
+    assert.equal(f.cancellations, 1, 'the local stop must cancel the upstream turn')
+    assert.doesNotMatch(res.text, /native turn cancelled/)
+    if (protocol === 'anthropic') {
+      assert.match(res.text, /"stop_reason":"max_tokens"/)
+      if (stream) assert.match(res.text, /event: message_stop/)
+    } else {
+      assert.match(res.text, /"finishReason":"MAX_TOKENS"/)
+    }
+    assert.ok(res.text.length > 0)
+  })
+}

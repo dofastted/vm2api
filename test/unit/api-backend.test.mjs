@@ -1544,34 +1544,35 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
   }
 })
 
-test('session side-call skips the session seat while real follow-up turns keep it', async () => {
+test('session side-call skips the session seat only mid-conversation; first turns keep it', async () => {
   const { dir, router } = realStickyRouter()
   const ccSystem = [
     { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
     { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
   ]
+  const sideBody = (session) =>
+    sessionBody(
+      { device_id: 'dev-side', session_id: session },
+      {
+        max_tokens: 64,
+        system: ccSystem,
+        // Text sits between the one-shot probe cap (64) and the side-call cap
+        // (200) so ONLY the new isSessionSideCall branch matches it.
+        messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+      },
+    )
   try {
-    // Production shape (#2541): CC preamble + single short user turn + no tools
-    // + no tool_result, fired on the main thread while the previous turn is
-    // still generating. Text sits between the one-shot probe cap (64) and the
-    // side-call cap (200) so ONLY the new isSessionSideCall branch matches it.
-    const side = await captureRunOpts({
-      body: sessionBody(
-        { device_id: 'dev-side', session_id: 'sess-side' },
-        {
-          max_tokens: 64,
-          system: ccSystem,
-          messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
-        },
-      ),
-      stickyRouter: router,
-    })
-    assert.equal(side.skipSessionSeat, true)
+    // Accepted boundary (review finding): a CC first turn matches the side-call
+    // shape and goes seatless too. The cost is bounded — turn 2 re-establishes
+    // the pin on commit, so only the hop-1 cache continuation is lost. The cap
+    // (120) keeps real opening prompts above the threshold.
+    const first = await captureRunOpts({ body: sideBody('sess-fresh'), stickyRouter: router })
+    assert.equal(first.skipSessionSeat, true)
     // A real follow-up turn carries the tool_result of the previous turn and
     // must never be misjudged as a side-call.
     const turn = await captureRunOpts({
       body: sessionBody(
-        { device_id: 'dev-side', session_id: 'sess-side' },
+        { device_id: 'dev-side', session_id: 'pinned' },
         {
           system: ccSystem,
           messages: [
@@ -1590,7 +1591,7 @@ test('session side-call skips the session seat while real follow-up turns keep i
     // (short enough to dodge isShortProbeRequest, too long for a side-call).
     const person = await captureRunOpts({
       body: sessionBody(
-        { device_id: 'dev-side', session_id: 'sess-side' },
+        { device_id: 'dev-side', session_id: 'pinned' },
         { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
       ),
       stickyRouter: router,

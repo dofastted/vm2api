@@ -1,3 +1,4 @@
+import { TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
 import crypto from 'node:crypto'
@@ -527,7 +528,7 @@ export function officialGeminiAuthUrl(value) {
   }
 }
 
-function hostRequest(socketPath, operation, payload = {}) {
+function hostRequest(socketPath, operation, payload = {}, { signal = null, connectRetryDelaysMs } = {}) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw hostError('gemini_host_unsupported_platform')
   if (!path.isAbsolute(socketPath || '')) throw hostError('gemini_host_invalid_socket')
   const terminal = operation.startsWith('terminal-')
@@ -538,56 +539,74 @@ function hostRequest(socketPath, operation, payload = {}) {
         ? 60000
         : 30000
   const body = JSON.stringify(payload ?? {})
-  return new Promise((resolve, reject) => {
-    const request = http.request(
-      {
-        socketPath,
-        method: 'POST',
-        path: `/${operation}`,
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        signal: AbortSignal.timeout(timeout),
-      },
-      async (response) => {
-        try {
-          const chunks = []
-          let total = 0
-          for await (const chunk of response) {
-            total += chunk.length
-            if (total > 512 * 1024) throw hostError(PROTOCOL_ERROR)
-            chunks.push(chunk)
-          }
-          const data = JSON.parse(Buffer.concat(chunks))
-          if (response.statusCode !== 200 && typeof data?.code === 'string' && Object.hasOwn(HOST_ERRORS, data.code)) {
-            const stage =
-              AUTH_STAGE_CODES.has(data.code) &&
-              typeof data.stage === 'string' &&
-              Object.hasOwn(AUTH_STAGE_MESSAGES, data.stage)
-                ? data.stage
-                : null
-            throw hostError(data.code, response.statusCode, stage ? { stage } : null)
-          }
-          if (!terminal && operation !== 'redeem' && response.statusCode === 401 && !data?.code)
-            throw hostError('gemini_oauth_required', 401)
-          if (!terminal && operation !== 'redeem' && response.statusCode === 403 && !data?.code)
-            throw hostError('gemini_account_ineligible', 403)
-          if (!terminal && operation !== 'redeem' && response.statusCode === 404)
-            throw hostError('gemini_environment_not_found', 404)
-          if (!terminal && operation !== 'redeem' && response.statusCode === 409)
-            throw hostError('gemini_environment_conflict', 409)
-          if (!terminal && operation !== 'redeem' && response.statusCode === 429 && !data?.code)
-            throw hostError('gemini_quota_exhausted', 429)
-          if (terminal && response.statusCode === 404) throw hostError('gemini_terminal_unavailable')
-          if (response.statusCode !== 200) throw hostError(FAILURE)
-          resolve(data)
-        } catch (error) {
-          response.destroy()
-          reject(error instanceof SyntaxError ? hostError(PROTOCOL_ERROR) : error)
-        }
-      },
-    )
-    request.once('error', (error) => reject(hostError(SOCKET_ERRORS.get(error.code) || FAILURE)))
-    request.end(body)
-  })
+  const deadline = AbortSignal.timeout(timeout)
+  const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+  return withHostConnectRetry(
+    () =>
+      new Promise((resolve, reject) => {
+        const request = http.request(
+          {
+            socketPath,
+            method: 'POST',
+            path: `/${operation}`,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            signal: reqSignal,
+          },
+          async (response) => {
+            try {
+              const chunks = []
+              let total = 0
+              for await (const chunk of response) {
+                total += chunk.length
+                if (total > 512 * 1024) throw hostError(PROTOCOL_ERROR)
+                chunks.push(chunk)
+              }
+              const data = JSON.parse(Buffer.concat(chunks))
+              if (
+                response.statusCode !== 200 &&
+                typeof data?.code === 'string' &&
+                Object.hasOwn(HOST_ERRORS, data.code)
+              ) {
+                const stage =
+                  AUTH_STAGE_CODES.has(data.code) &&
+                  typeof data.stage === 'string' &&
+                  Object.hasOwn(AUTH_STAGE_MESSAGES, data.stage)
+                    ? data.stage
+                    : null
+                throw hostError(data.code, response.statusCode, stage ? { stage } : null)
+              }
+              if (!terminal && operation !== 'redeem' && response.statusCode === 401 && !data?.code)
+                throw hostError('gemini_oauth_required', 401)
+              if (!terminal && operation !== 'redeem' && response.statusCode === 403 && !data?.code)
+                throw hostError('gemini_account_ineligible', 403)
+              if (!terminal && operation !== 'redeem' && response.statusCode === 404)
+                throw hostError('gemini_environment_not_found', 404)
+              if (!terminal && operation !== 'redeem' && response.statusCode === 409)
+                throw hostError('gemini_environment_conflict', 409)
+              if (!terminal && operation !== 'redeem' && response.statusCode === 429 && !data?.code)
+                throw hostError('gemini_quota_exhausted', 429)
+              if (terminal && response.statusCode === 404) throw hostError('gemini_terminal_unavailable')
+              if (response.statusCode !== 200) throw hostError(FAILURE)
+              resolve(data)
+            } catch (error) {
+              response.destroy()
+              reject(error instanceof SyntaxError ? hostError(PROTOCOL_ERROR) : error)
+            }
+          },
+        )
+        request.once('error', (error) =>
+          reject(
+            hostError(
+              SOCKET_ERRORS.get(error.code) || FAILURE,
+              503,
+              TRANSIENT_HOST_CONNECT_CODES.has(error?.code) ? { rawSocketCode: error.code } : null,
+            ),
+          ),
+        )
+        request.end(body)
+      }),
+    { signal, deadline, retryDelaysMs: connectRetryDelaysMs },
+  )
 }
 
 function redactProxyAuth(value) {
@@ -1478,41 +1497,56 @@ async function resolveProxyGeoAndIp(pool, proxyId, { ownerUserId = null, explici
   return { proxyGeo: usableGeo, egressIp }
 }
 
-function hostStreamRequest(socketPath, operation, payload = {}, { signal, timeoutMs = 300_000 } = {}) {
+function hostStreamRequest(
+  socketPath,
+  operation,
+  payload = {},
+  { signal, timeoutMs = 300_000, connectRetryDelaysMs } = {},
+) {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw hostError('gemini_host_unsupported_platform')
   if (!path.isAbsolute(socketPath || '')) throw hostError('gemini_host_invalid_socket')
   const body = JSON.stringify(payload ?? {})
   const deadline = AbortSignal.timeout(timeoutMs)
   const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const request = http.request(
-      {
-        socketPath,
-        method: 'POST',
-        path: `/${operation}`,
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        signal: reqSignal,
-      },
-      (res) => {
-        if (settled) return
-        settled = true
-        resolve(res)
-      },
-    )
-    request.on('error', (error) => {
-      if (settled) return
-      settled = true
-      if (signal?.aborted) return reject(error)
-      if (deadline.aborted) return reject(hostError('gemini_inference_timeout', 504))
-      reject(hostError(SOCKET_ERRORS.get(error.code) || FAILURE))
-    })
-    request.end(body)
-  })
+  return withHostConnectRetry(
+    () =>
+      new Promise((resolve, reject) => {
+        let settled = false
+        const request = http.request(
+          {
+            socketPath,
+            method: 'POST',
+            path: `/${operation}`,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            signal: reqSignal,
+          },
+          (res) => {
+            if (settled) return
+            settled = true
+            resolve(res)
+          },
+        )
+        request.on('error', (error) => {
+          if (settled) return
+          settled = true
+          if (signal?.aborted) return reject(error)
+          if (deadline.aborted) return reject(hostError('gemini_inference_timeout', 504))
+          reject(
+            hostError(
+              SOCKET_ERRORS.get(error.code) || FAILURE,
+              503,
+              TRANSIENT_HOST_CONNECT_CODES.has(error?.code) ? { rawSocketCode: error.code } : null,
+            ),
+          )
+        })
+        request.end(body)
+      }),
+    { signal: signal ?? null, deadline, retryDelaysMs: connectRetryDelaysMs },
+  )
 }
 
-export const callGeminiHost = (operation, payload = {}) =>
-  hostRequest(process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock', operation, payload)
+export const callGeminiHost = (operation, payload = {}, options) =>
+  hostRequest(process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock', operation, payload, options)
 
 export const callGeminiHostStream = (operation, payload = {}, options) =>
   hostStreamRequest(
@@ -1836,7 +1870,8 @@ export function createGeminiPanelUsageProbeMonitor({
   logger = console,
 } = {}) {
   const hostClient = createGeminiHostClient({ callHost })
-  const envOwnerOf = (id) => (id && geminiOwnersRepo ? geminiOwnersRepo.ownerOf(id) : null)
+  // server.mjs passes the shared owners proxy, which exposes `getOwner` (same as the other call sites); `ownerOf` does not exist.
+  const envOwnerOf = (id) => (id ? (geminiOwnersRepo?.getOwner?.(id) ?? null) : null)
   const resolvedSlotPrefs =
     slotPrefs ||
     createGeminiSlotPrefs({
