@@ -48,6 +48,7 @@ export const UPSTREAM_400_CATEGORIES = Object.freeze({
   gateway_local: Object.freeze({ label: '网关/内核本地前置拒绝', blockSession: false, group: 'skip' }),
   account_disabled: Object.freeze({ label: '上游账号/组织被禁用或受限', blockSession: false, group: 'skip' }),
   auth_credential: Object.freeze({ label: '上游凭据或鉴权失效', blockSession: false, group: 'skip' }),
+  upstream_overloaded: Object.freeze({ label: '上游过载或瞬时容量抖动', blockSession: false, group: 'skip' }),
   billing_credit: Object.freeze({ label: '上游账号余额或额度不足', blockSession: false, group: 'skip' }),
   model_unavailable: Object.freeze({ label: '上游模型不可用或无权限', blockSession: false, group: 'skip' }),
 
@@ -688,7 +689,26 @@ const UPSTREAM_400_GATEWAY_LOCAL_CODES = new Set([
 const UPSTREAM_400_LICENSE_CODE_RE =
   /^license_(?:required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/i
 const UPSTREAM_400_ACCOUNT_DISABLED_RE =
-  /organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported/i
+  /organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|workspace[_\s-]?(?:deactivated|disabled|suspended)|deactivated_workspace|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|tos_violation|verification_required|identity verification is required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported/i
+const UPSTREAM_400_OVERLOADED_CODES = new Set([
+  'overloaded_error',
+  'provider_overloaded',
+  'pool_overloaded',
+  'server_is_overloaded',
+  'slow_down',
+])
+const UPSTREAM_CAPACITY_OVERLOAD_RE =
+  /servers?\s+(?:is|are)(?:\s+currently)?\s+overloaded|selected model is at capacity/i
+const UPSTREAM_400_TRANSIENT_PROCESSING_RE =
+  /an error occurred while processing your request|you can retry your request[\s\S]{0,200}help\.openai\.com[\s\S]{0,200}request id/i
+
+function isUpstream400TransientOverload(codes, text) {
+  return (
+    codes.some((code) => UPSTREAM_400_OVERLOADED_CODES.has(code)) ||
+    UPSTREAM_CAPACITY_OVERLOAD_RE.test(text) ||
+    UPSTREAM_400_TRANSIENT_PROCESSING_RE.test(text)
+  )
+}
 const UPSTREAM_400_AUTH_CREDENTIAL_CODES = new Set([
   'authentication_error',
   'oauth_revoked',
@@ -1014,6 +1034,9 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
   ) {
     return makeGeminiUpstreamUnsupportedVerdict('auth_credential', { status, blockSession: false })
   }
+  if (isUpstream400TransientOverload(codes, text)) {
+    return makeGeminiUpstreamUnsupportedVerdict('upstream_overloaded', { status, blockSession: false })
+  }
   if (isThirdPartyClientMessage(text)) {
     return makeGeminiUpstreamUnsupportedVerdict('third_party_client', { status, blockSession: true })
   }
@@ -1061,10 +1084,13 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
   if (result.credential_ensure_failed === true) return makeUpstream400Verdict('auth_credential', status)
 
   const error = result?.body?.error
+  const responseError = result?.body?.response?.error
   const codes = [
     error?.code,
     error?.upstream_code,
     error?.type,
+    responseError?.code,
+    responseError?.type,
     result?.upstreamError?.code,
     result?.upstreamError?.type,
     result?.code,
@@ -1076,6 +1102,9 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
     error?.type,
     error?.code,
     error?.upstream_code,
+    responseError?.type,
+    responseError?.code,
+    responseError?.message,
     result?.upstreamError?.type,
     result?.upstreamError?.code,
     result?.upstreamError?.message,
@@ -1098,6 +1127,10 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
     UPSTREAM_400_AUTH_CREDENTIAL_RE.test(text)
   ) {
     return makeUpstream400Verdict('auth_credential', status)
+  }
+  // OpenAI occasionally wraps transient capacity/server-overload failures in HTTP 400.
+  if (isUpstream400TransientOverload(codes, text)) {
+    return makeUpstream400Verdict('upstream_overloaded', status)
   }
   // Check third-party extra-usage rejection BEFORE account billing_credit because its wording mentions "extra usage".
   if (isThirdPartyClientMessage(text)) {

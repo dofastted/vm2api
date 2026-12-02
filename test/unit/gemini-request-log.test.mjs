@@ -2891,3 +2891,492 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   }
   settingsMap.delete('risk_audit_policy')
 })
+
+test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuations in normal mode across all 4 wire protocols and hydrates UsageLogsView', async (t) => {
+  const protocols = [
+    {
+      name: 'anthropic',
+      url: '/v1/messages',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        max_tokens: 1024,
+        stream: true,
+        tools: [
+          { name: 'Read', input_schema: { type: 'object', properties: {} } },
+          { name: 'Grep', input_schema: { type: 'object', properties: {} } },
+        ],
+        messages: [{ role: 'user', content: 'inspect repo' }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        max_tokens: 1024,
+        stream: true,
+        tools: [
+          { name: 'Read', input_schema: { type: 'object', properties: {} } },
+          { name: 'Grep', input_schema: { type: 'object', properties: {} } },
+        ],
+        messages: [
+          { role: 'user', content: 'inspect repo' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'call_ant_1', name: 'Read', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_ant_1', content: 'ok' }] },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_ant_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon-xhigh',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 1200, output_tokens: 0, cache_read_input_tokens: 300 },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'call_ant_1', name: 'Read', input: {} },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use', stop_sequence: null },
+          usage: { output_tokens: 90 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_use',
+          usage: { input_tokens: 1200, output_tokens: 90, cache_read_input_tokens: 300, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      // Turn 2 echoes `message.model` AND omits `local_tool_drain` (legacy craggemini shape) — relaxed match must fold it!
+      turn2Frames: (convId) => [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_ant_2',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon-xhigh',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'call_ant_2', name: 'Grep', input: {} },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use', stop_sequence: null },
+          usage: { output_tokens: 0 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          awaiting_tool_results: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_use',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'openai-chat',
+      url: '/v1/chat/completions',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [
+          { type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } },
+          { type: 'function', function: { name: 'Grep', parameters: { type: 'object', properties: {} } } },
+        ],
+        messages: [{ role: 'user', content: 'inspect repo' }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [
+          { type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } },
+          { type: 'function', function: { name: 'Grep', parameters: { type: 'object', properties: {} } } },
+        ],
+        messages: [
+          { role: 'user', content: 'inspect repo' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'call_chat_1', type: 'function', function: { name: 'Read', arguments: '{}' } }],
+          },
+          { role: 'tool', tool_call_id: 'call_chat_1', content: 'ok' },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_chat_1', type: 'function', function: { name: 'Read', arguments: '{}' } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\n`,
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [],
+          usage: { prompt_tokens: 1500, completion_tokens: 80, total_tokens: 1580 },
+        })}\n\n`,
+        'data: [DONE]\n\n',
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_calls',
+          usage: { input_tokens: 1500, output_tokens: 80, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      turn2Frames: (convId) => [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_2',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon-xhigh',
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_chat_2', type: 'function', function: { name: 'Grep', arguments: '{}' } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\n`,
+        'data: [DONE]\n\n',
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'tool_calls',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'openai-responses',
+      url: '/v1/responses',
+      turn1Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        tools: [
+          { type: 'function', name: 'Read', parameters: { type: 'object', properties: {} } },
+          { type: 'function', name: 'Grep', parameters: { type: 'object', properties: {} } },
+        ],
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect repo' }] }],
+      },
+      turn2Body: {
+        model: 'gemini-4-neon-xhigh',
+        stream: true,
+        tools: [
+          { type: 'function', name: 'Read', parameters: { type: 'object', properties: {} } },
+          { type: 'function', name: 'Grep', parameters: { type: 'object', properties: {} } },
+        ],
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect repo' }] },
+          { type: 'function_call', call_id: 'call_resp_1', name: 'Read', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call_resp_1', output: 'ok' },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `event: response.created\ndata: ${JSON.stringify({
+          type: 'response.created',
+          response: {
+            id: 'resp_1',
+            object: 'response',
+            status: 'in_progress',
+            model: 'gemini-4-neon-xhigh',
+            output: [],
+          },
+        })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: {
+            id: 'fc_1',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_resp_1',
+            name: 'Read',
+            arguments: '{}',
+          },
+        })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon-xhigh',
+            output: [
+              {
+                id: 'fc_1',
+                type: 'function_call',
+                status: 'completed',
+                call_id: 'call_resp_1',
+                name: 'Read',
+                arguments: '{}',
+              },
+            ],
+            usage: { input_tokens: 1800, output_tokens: 70, total_tokens: 1870 },
+          },
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: false,
+          session_mode: 'created',
+          response_id: 'resp_1',
+          awaiting_tool_results: true,
+          local_tool_drain: false,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 1800, output_tokens: 70, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      turn2Frames: (convId) => [
+        `event: response.created\ndata: ${JSON.stringify({
+          type: 'response.created',
+          response: {
+            id: 'resp_2',
+            object: 'response',
+            status: 'in_progress',
+            model: 'gemini-4-neon-xhigh',
+            output: [],
+          },
+        })}\n\n`,
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: {
+            id: 'fc_2',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_resp_2',
+            name: 'Grep',
+            arguments: '{}',
+          },
+        })}\n\n`,
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_2',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon-xhigh',
+            output: [
+              {
+                id: 'fc_2',
+                type: 'function_call',
+                status: 'completed',
+                call_id: 'call_resp_2',
+                name: 'Grep',
+                arguments: '{}',
+              },
+            ],
+            usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+          },
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          schema: 'kin_provider_result_v2',
+          conversation_id: convId,
+          native_session_hit: true,
+          session_mode: 'reused',
+          response_id: 'resp_2',
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, thinking_tokens: 0 },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+    {
+      name: 'gemini',
+      url: '/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse',
+      turn1Body: {
+        tools: [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }] }],
+        contents: [{ role: 'user', parts: [{ text: 'inspect repo' }] }],
+      },
+      turn2Body: {
+        tools: [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }] }],
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_gem_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_gem_1', name: 'Read', response: { ok: true } } }] },
+        ],
+      },
+      turn1Frames: (convId) => [
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [{ functionCall: { id: 'call_gem_1', name: 'Read', args: {} } }] },
+              finishReason: 'STOP',
+            },
+          ],
+          modelVersion: 'gemini-4-neon',
+          usageMetadata: { promptTokenCount: 2000, candidatesTokenCount: 60, totalTokenCount: 2060 },
+          craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+        })}\n\n`,
+      ],
+      // Turn 2 echoes `modelVersion` (would previously fail `!collected.providerModelVersion`), plus explicit `local_tool_drain: true`.
+      turn2Frames: (convId) => [
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [{ functionCall: { id: 'call_gem_2', name: 'Grep', args: {} } }] },
+              finishReason: 'STOP',
+            },
+          ],
+          modelVersion: 'gemini-4-neon',
+          craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+        })}\n\n`,
+      ],
+      expectedMergedTool: 'Grep',
+    },
+  ]
+
+  for (const proto of protocols) {
+    await t.test(
+      `${proto.name} folds 0-token tool continuation into parent row and hydrates toolContinuations`,
+      async () => {
+        const store = tmpLogStore('normal')
+        t.after(() => {
+          store.db.close()
+          fs.rmSync(store.dataDir, { recursive: true, force: true })
+        })
+        const convId = 'cs_0123456789abcdef01234567'
+        let callCount = 0
+        const scheduler = createGeminiScheduler({
+          schedulerRuntime: createMockSchedulerRuntime(),
+          directClient: {
+            resolveTarget: async () => ({
+              protocolCapabilities: {
+                internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+                provider_result_v2: true,
+              },
+            }),
+            openDirectStream: async () => {
+              callCount += 1
+              const frames = callCount === 1 ? proto.turn1Frames(convId) : proto.turn2Frames(convId)
+              return {
+                ok: true,
+                res: delayedSseResponse(frames.map((data) => ({ delayMs: 8, data }))),
+              }
+            },
+            cancelDirectTurn: async () => {},
+            invalidate() {},
+          },
+          callHost: async (op) => {
+            if (op === 'list')
+              return {
+                payload_state: 'installed',
+                environments: [
+                  {
+                    id: `env-${proto.name}-1`,
+                    proxy_id: 'px-1',
+                    auth_state: 'authorized',
+                    auth_method: 'oauth',
+                    models_discovered: true,
+                    models: ['gemini-4-neon-xhigh'],
+                    capabilities: [...FULL_GEMINI_CAPABILITIES],
+                  },
+                ],
+              }
+            if (op === 'get') return { id: `env-${proto.name}-1`, proxy_id: 'px-1', auth_method: 'oauth' }
+            throw new Error(`unexpected op ${op}`)
+          },
+          callHostStream: async () => {
+            throw new Error('expected direct passthrough stream')
+          },
+          resolveProxy: () => 'socks5h://192.0.2.10:1080',
+        })
+        const handler = createGeminiPublicHandler({
+          json: jsonResponder,
+          readBody: async () => ({}),
+          scheduler,
+          requestLog: store,
+          groupsRepo: { rateMultiplier: () => 1 },
+        })
+
+        const res1 = makeRes()
+        await handler(makeReq({ url: proto.url, body: proto.turn1Body }), res1)
+        assert.equal(res1.statusCode, 200)
+
+        const res2 = makeRes()
+        await handler(makeReq({ url: proto.url, body: proto.turn2Body }), res2)
+        assert.equal(res2.statusCode, 200)
+
+        // Exactly 1 parent row in usage_logs — zero standalone 0-token row!
+        const rows = store.db.prepare('SELECT request_id, log_mode, input_tokens, output_tokens FROM usage_logs').all()
+        assert.equal(rows.length, 1, `${proto.name}: 0-token tool continuation must fold into parent row`)
+        assert.equal(rows[0].log_mode, 'normal')
+        assert.ok(rows[0].input_tokens > 0)
+
+        // UsageLogsView surfaces folded toolContinuations on the parent row even in normal mode.
+        const view = new UsageLogsView(store.db)
+        const batch = view.listBatch({ limit: 10 })
+        assert.equal(batch.logs.length, 1)
+        assert.equal(batch.logs[0].requestId, rows[0].request_id)
+        assert.equal(batch.logs[0].toolContinuations?.length, 1)
+        assert.deepEqual(batch.logs[0].toolContinuations[0].tools, [proto.expectedMergedTool])
+        assert.equal(batch.logs[0].toolContinuations[0].conversationId, convId)
+      },
+    )
+  }
+})

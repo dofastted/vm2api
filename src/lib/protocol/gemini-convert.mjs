@@ -5063,6 +5063,7 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         nativeConversationId:
           typeof effectiveMeta.native_conversation_id === 'string' ? effectiveMeta.native_conversation_id : '',
         awaitingToolResults: effectiveMeta.awaiting_tool_results === true,
+        localToolDrain: effectiveMeta.local_tool_drain === true,
       })
     }
     const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : []
@@ -5161,13 +5162,15 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
         if (
           typeof pr.conversation_id === 'string' ||
           typeof pr.native_conversation_id === 'string' ||
-          typeof pr.awaiting_tool_results === 'boolean'
+          typeof pr.awaiting_tool_results === 'boolean' ||
+          typeof pr.local_tool_drain === 'boolean'
         ) {
           emit({
             kind: 'meta',
             conversationId: typeof pr.conversation_id === 'string' ? pr.conversation_id : '',
             nativeConversationId: typeof pr.native_conversation_id === 'string' ? pr.native_conversation_id : '',
             awaitingToolResults: pr.awaiting_tool_results === true,
+            localToolDrain: pr.local_tool_drain === true,
           })
         }
         if (isPlainObject(pr.usage)) {
@@ -5566,6 +5569,7 @@ export function createGeminiCollector({ fallbackModel = '' } = {}) {
           meta = {
             conversationId: event.conversationId || meta?.conversationId || '',
             awaitingToolResults: event.awaitingToolResults === true || meta?.awaitingToolResults === true,
+            localToolDrain: event.localToolDrain === true || meta?.localToolDrain === true,
           }
           break
         case 'provider_result':

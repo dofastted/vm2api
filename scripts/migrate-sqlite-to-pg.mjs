@@ -54,6 +54,7 @@ export const MIGRATION_TABLES = [
   'risk_device_aliases',
   'refusal_guards',
   'refusal_session_blocks',
+  'refusal_evidence_logs',
   'request_attempts',
   'sticky_sessions',
   'vm_pools',
