@@ -246,9 +246,10 @@ export function createImportCommit(ctx) {
     }
     if (accountSwapped) {
       try {
-        await slotHost(existing).clearSlotState?.(existing, slotDir)
+        await (slotHost(existing).wipeSlotCredentials?.(existing, slotDir) ??
+          slotHost(existing).clearSlotState?.(existing, slotDir))
       } catch (err) {
-        console.warn(`[import-commit] vm=${vmId} clearSlotState failed before swap: ${err?.message || err}`)
+        console.warn(`[import-commit] vm=${vmId} wipeSlotCredentials failed before swap: ${err?.message || err}`)
       }
       wipeSlotSessionAndTelemetryState(slotDir)
     }

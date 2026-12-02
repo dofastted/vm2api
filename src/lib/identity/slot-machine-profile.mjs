@@ -149,6 +149,36 @@ export function shouldEnable3OsMachineProfile(vm, options = {}) {
 }
 
 /**
+ * Determine whether automatic 3-OS (`darwin`/`win32`/`linux`) selection is opted in
+ * when `osFamily` is omitted. Default is `'linux'` until opted in or the target
+ * kernel advertises `slot_machine_profile_v1`.
+ */
+export function is3OsDistributionOptInEnabled(input = {}) {
+  const envVal = String(process.env.KIN_SLOT_MACHINE_3OS ?? '')
+    .trim()
+    .toLowerCase()
+  if (envVal === '1' || envVal === 'true') return true
+  if (!input || typeof input !== 'object') return false
+  if (
+    input.enable3Os === true ||
+    input.enable_3os === true ||
+    input.optIn === true ||
+    input.osMode === '3os' ||
+    input.os_mode === '3os' ||
+    input.machine_profile_mode === '3os' ||
+    input.slot_machine_profile_v1 === true
+  ) {
+    return true
+  }
+  const caps = Array.isArray(input.capabilities)
+    ? input.capabilities
+    : Array.isArray(input.workerStatus?.capabilities)
+      ? input.workerStatus.capabilities
+      : null
+  return Boolean(caps && caps.includes('slot_machine_profile_v1'))
+}
+
+/**
  * Explicit opt-in gate for one-way OS/Git persona text rewriting (`Platform:`,
  * `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`, `user.email=`, `# userEmail`).
  * Default is OFF so user-visible tool/Bash/Git context is never mutated unexpectedly.
@@ -1117,7 +1147,9 @@ export function deriveSlotMachineProfile(input = {}) {
 
   const osBuf = hmacBuf(rootKey, 'os-family-select-v1')
   const explicitOs = normalizeOsFamily(input.osFamily ?? input.os_family)
-  const os_family = explicitOs || OS_FAMILIES[osBuf.readUInt32BE(0) % OS_FAMILIES.length]
+  const os_family =
+    explicitOs ||
+    (is3OsDistributionOptInEnabled(input) ? OS_FAMILIES[osBuf.readUInt32BE(0) % OS_FAMILIES.length] : 'linux')
 
   const persona = derivePersonaFromRootKey(rootKey)
   const hwBuf = hmacBuf(rootKey, 'hardware-select-v1')
@@ -1628,6 +1660,13 @@ export function ensureVmSlotMachineProfile(vm, accountHints = {}, options = {}) 
     reseedNonce: nextNonce,
     fallbackSeed,
     osFamily: preservedOs || undefined,
+    enable3Os:
+      opts.enable3Os ??
+      opts.enable_3os ??
+      opts.optIn ??
+      (targetVm.machine_profile_mode === '3os' || hints.enable3Os === true || undefined),
+    capabilities: opts.capabilities ?? hints.capabilities ?? targetVm.capabilities,
+    workerStatus: opts.workerStatus ?? hints.workerStatus,
     timezoneHint: hints.timezoneHint ?? hints.timezone ?? targetVm.timezone ?? existing?.timezone,
     locale: hints.locale ?? targetVm.locale ?? existing?.locale,
     pepper: opts.pepper,

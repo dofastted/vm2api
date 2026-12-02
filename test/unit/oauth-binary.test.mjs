@@ -383,71 +383,81 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
     { flavor: 'cai', returnedState: 'provider-exchange-state' },
     { flavor: 'cai', returnedState: undefined },
     { flavor: 'setup_token', returnedState: 'session' },
+    { flavor: 'setup_token', returnedState: 'session', callbackUrl: true },
   ]) {
-    await t.test(`${scenario.flavor}: ${scenario.returnedState || 'no state suffix'}`, async () => {
-      const generated = generateAuthUrl({ vmId: vm.id, proxyUrl, flavor: scenario.flavor })
-      const url = new URL(generated.auth_url)
-      // Both flavors ask for the login scope; only the lifetime differs.
-      assert.equal(url.searchParams.get('scope'), FULL_OAUTH_SCOPE)
-      const session = peekAuthUrlSession(generated.session_id)
-      const state = scenario.returnedState === 'session' ? url.searchParams.get('state') : scenario.returnedState
-      expectedExchange = {
-        code: 'binary-auth-code',
-        challenge: url.searchParams.get('code_challenge'),
-        redirectUri: url.searchParams.get('redirect_uri'),
-        state,
-      }
-      const requestStart = requests.length
-      const credential = await run({
-        operation: 'exchange_code',
-        code: state ? `${expectedExchange.code}#${state}` : expectedExchange.code,
-        code_verifier: session.codeVerifier,
-        redirect_uri: session.redirectUri,
-        runtime_mode: scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth',
-      })
-      assert.equal(credential.access_token, accessToken)
-      assert.equal(credential.refresh_token, refreshToken)
-      assert.equal(credential.email, 'exchange@example.test')
-      assert.equal(credential.account_uuid, 'account-exchange')
-      assert.equal(credential.org_uuid, org)
-      assert.equal(credential.scope, FULL_OAUTH_SCOPE)
-      assert.equal(credential.mode, scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth')
-      const flow = requests.slice(requestStart)
-      const token = flow[0]
-      const profile = flow.find((item) => item.url === '/api/oauth/profile')
-      const evals = flow.filter((item) => item.url === '/api/eval/sdk-zAZezfDKGoZuXXKe')
-      const bootstrap = flow.find((item) => String(item.url).startsWith('/api/claude_cli/bootstrap?'))
-      const setup = scenario.flavor === 'setup_token'
-      assert.equal(token.payload.grant_type, 'authorization_code')
-      assert.equal(token.payload.client_id, CLIENT_ID)
-      assert.equal(token.headers.cookie, undefined)
-      assert.equal(token.payload.expires_in, mintsYear && setup ? SETUP_TOKEN_TTL_SECONDS : undefined)
-      assert.equal(token.headers['user-agent'], 'axios/1.15.2')
-      assert.equal(token.headers['sec-ch-ua'], undefined)
-      assert.equal(profile.headers.authorization, `Bearer ${accessToken}`)
-      assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
-      assert.equal(evals.length, 2)
-      assert.equal(evals[0].payload.attributes.entrypoint, 'sdk-cli')
-      assert.match(evals[0].payload.attributes.sdkCachePartition, /^served-to-bearer:/)
-      assert.equal(evals[1].payload.attributes.sdkCachePartition, undefined)
-      assert.equal(evals[1].payload.attributes.subscriptionType, 'pro')
-      assert.equal(evals[1].payload.attributes.rateLimitTier, 'default')
-      assert.equal(evals[1].payload.attributes.organizationRole, 'admin')
-      assert.equal(evals[1].payload.attributes.accountUUID, 'account-exchange')
-      assert.equal(evals[1].payload.attributes.organizationUUID, org)
-      assert.equal(evals[1].payload.attributes.subscriptionCreatedAt, Date.parse('2020-01-01T00:00:00.000Z'))
-      assert.equal(evals[1].payload.forcedFeatures.length, 0)
-      assert.equal(evals[1].payload.url, '')
-      assert.equal(bootstrap.headers.authorization, `Bearer ${accessToken}`)
-      assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
-      assert.match(bootstrap.url, /^\/api\/claude_cli\/bootstrap\?entrypoint=sdk-cli&model=claude-opus-5-5$/)
-      assert.equal(
-        flow.some((item) => item.url === '/api/oauth/account/settings'),
-        false,
-      )
-    })
+    await t.test(
+      `${scenario.flavor}: ${scenario.callbackUrl ? 'callback URL' : scenario.returnedState || 'no state suffix'}`,
+      async () => {
+        const generated = generateAuthUrl({ vmId: vm.id, proxyUrl, flavor: scenario.flavor })
+        const url = new URL(generated.auth_url)
+        // Both flavors ask for the login scope; only the lifetime differs.
+        assert.equal(url.searchParams.get('scope'), FULL_OAUTH_SCOPE)
+        const session = peekAuthUrlSession(generated.session_id)
+        const state = scenario.returnedState === 'session' ? url.searchParams.get('state') : scenario.returnedState
+        expectedExchange = {
+          code: 'binary-auth-code',
+          challenge: url.searchParams.get('code_challenge'),
+          redirectUri: url.searchParams.get('redirect_uri'),
+          state,
+        }
+        const requestStart = requests.length
+        const codeInput = scenario.callbackUrl
+          ? `${REDIRECT_URI}?code=${expectedExchange.code}&state=${state}`
+          : state
+            ? `${expectedExchange.code}#${state}`
+            : expectedExchange.code
+        const credential = await run({
+          operation: 'exchange_code',
+          code: codeInput,
+          ...(scenario.callbackUrl ? { state } : {}),
+          code_verifier: session.codeVerifier,
+          redirect_uri: session.redirectUri,
+          runtime_mode: scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth',
+        })
+        assert.equal(credential.access_token, accessToken)
+        assert.equal(credential.refresh_token, refreshToken)
+        assert.equal(credential.email, 'exchange@example.test')
+        assert.equal(credential.account_uuid, 'account-exchange')
+        assert.equal(credential.org_uuid, org)
+        assert.equal(credential.scope, FULL_OAUTH_SCOPE)
+        assert.equal(credential.mode, scenario.flavor === 'setup_token' ? 'setup-token' : 'oauth')
+        const flow = requests.slice(requestStart)
+        const token = flow[0]
+        const profile = flow.find((item) => item.url === '/api/oauth/profile')
+        const evals = flow.filter((item) => item.url === '/api/eval/sdk-zAZezfDKGoZuXXKe')
+        const bootstrap = flow.find((item) => String(item.url).startsWith('/api/claude_cli/bootstrap?'))
+        const setup = scenario.flavor === 'setup_token'
+        assert.equal(token.payload.grant_type, 'authorization_code')
+        assert.equal(token.payload.client_id, CLIENT_ID)
+        assert.equal(token.headers.cookie, undefined)
+        assert.equal(token.payload.expires_in, mintsYear && setup ? SETUP_TOKEN_TTL_SECONDS : undefined)
+        assert.equal(token.headers['user-agent'], 'axios/1.15.2')
+        assert.equal(token.headers['sec-ch-ua'], undefined)
+        assert.equal(profile.headers.authorization, `Bearer ${accessToken}`)
+        assert.equal(profile.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.equal(evals.length, 2)
+        assert.equal(evals[0].payload.attributes.entrypoint, 'sdk-cli')
+        assert.match(evals[0].payload.attributes.sdkCachePartition, /^served-to-bearer:/)
+        assert.equal(evals[1].payload.attributes.sdkCachePartition, undefined)
+        assert.equal(evals[1].payload.attributes.subscriptionType, 'pro')
+        assert.equal(evals[1].payload.attributes.rateLimitTier, 'default')
+        assert.equal(evals[1].payload.attributes.organizationRole, 'admin')
+        assert.equal(evals[1].payload.attributes.accountUUID, 'account-exchange')
+        assert.equal(evals[1].payload.attributes.organizationUUID, org)
+        assert.equal(evals[1].payload.attributes.subscriptionCreatedAt, Date.parse('2020-01-01T00:00:00.000Z'))
+        assert.equal(evals[1].payload.forcedFeatures.length, 0)
+        assert.equal(evals[1].payload.url, '')
+        assert.equal(bootstrap.headers.authorization, `Bearer ${accessToken}`)
+        assert.equal(bootstrap.headers['user-agent'], `claude-code/${OFFICIAL_CLI_VERSION}`)
+        assert.match(bootstrap.url, /^\/api\/claude_cli\/bootstrap\?entrypoint=sdk-cli&model=claude-opus-5-5$/)
+        assert.equal(
+          flow.some((item) => item.url === '/api/oauth/account/settings'),
+          false,
+        )
+      },
+    )
   }
-  assert.equal(tokenRequests, 3)
+  assert.equal(tokenRequests, 4)
   for (const runtimeMode of ['oauth', 'setup-token']) {
     await t.test(`session cookie: ${runtimeMode}`, async () => {
       const requestStart = requests.length
@@ -627,7 +637,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       })
     },
   )
-  assert.equal(tokenRequests, supportsAttestation ? 7 : 5)
+  assert.equal(tokenRequests, supportsAttestation ? 8 : 6)
   for (const mode of ['stale', 'state_mismatch', 'attestation']) {
     await t.test(`session cookie rejects ${mode} before token exchange`, async () => {
       authorizeMode = mode
@@ -644,7 +654,7 @@ test('guest OAuth helper preserves provider state, PKCE and cookie authorization
       )
     })
   }
-  assert.equal(tokenRequests, supportsAttestation ? 7 : 5)
+  assert.equal(tokenRequests, supportsAttestation ? 8 : 6)
   await t.test(
     'legacy kernel authorization-link and Cookie exchanges use the real helper and bound SOCKS exit',
     async (t) => {

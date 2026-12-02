@@ -15,6 +15,7 @@ const FEISTEL_ROUNDS = 8
 const HEX_RE = /^[0-9a-fA-F]+$/
 const ALL_ZERO_HEX_RE = /^0+$/
 const CLAUDE_COAUTHOR_RE = /\b(?:claude|anthropic|noreply@anthropic\.com)\b/i
+const USE_BLOCK_TYPES = new Set(['tool_use', 'server_tool_use', 'mcp_tool_use'])
 
 function resolveSeedBuffer(seedHex) {
   const clean = String(seedHex ?? '').trim()
@@ -114,8 +115,8 @@ export function createGitPersonaRewriter(profile = {}, options = {}) {
       mapped = feistelHex(seedHex, low, 'encrypt')
       forwardSha.set(low, mapped)
       reverseSha.set(mapped, low)
-      if (low.length >= 12) {
-        for (let k = 7; k <= Math.min(12, low.length); k++) {
+      if (low.length > 7) {
+        for (let k = 7; k < low.length && k <= 12; k++) {
           const vPrefix = mapped.slice(0, k)
           const rPrefix = low.slice(0, k)
           if (!reversePrefixSha.has(vPrefix)) {
@@ -238,7 +239,7 @@ export function createGitPersonaRewriter(profile = {}, options = {}) {
         } else if (Array.isArray(block.content)) {
           rewriteBlocksForward(block.content)
         }
-      } else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && block.input) {
+      } else if (USE_BLOCK_TYPES.has(block.type) && block.input) {
         rewriteValueStrings(block.input, rewriteGitTextForward)
       }
     }
@@ -292,7 +293,7 @@ export function createGitPersonaRewriter(profile = {}, options = {}) {
 
       if (block.type === 'text' && typeof block.text === 'string') {
         block.text = rewriteResponseText(block.text)
-      } else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && block.input) {
+      } else if (USE_BLOCK_TYPES.has(block.type) && block.input) {
         rewriteValueStrings(block.input, rewriteResponseText)
       } else if (Array.isArray(block.content)) {
         rewriteResponseBlocks(block.content)
@@ -305,7 +306,7 @@ export function createGitPersonaRewriter(profile = {}, options = {}) {
     if (msgObj.type === 'thinking' || msgObj.type === 'redacted_thinking') return msgObj
     if (msgObj.type === 'text' && typeof msgObj.text === 'string') {
       msgObj.text = rewriteResponseText(msgObj.text)
-    } else if ((msgObj.type === 'tool_use' || msgObj.type === 'server_tool_use') && msgObj.input) {
+    } else if (USE_BLOCK_TYPES.has(msgObj.type) && msgObj.input) {
       rewriteValueStrings(msgObj.input, rewriteResponseText)
     }
     if (Array.isArray(msgObj.content)) {
