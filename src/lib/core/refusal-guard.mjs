@@ -895,12 +895,13 @@ function makeGeminiUpstreamUnsupportedVerdict(category, { status = 400, blockSes
  * Classify a real Gemini upstream semantic/request rejection that should block
  * the caller session for 10 minutes and return HTTP 400 ("上游不支持").
  *
- * Scoped strictly to pre-commit real upstream errors on the Gemini channel:
- * - Real Google upstream 400 / 413 / 422 (after excluding local/account/auth/billing)
- * - Real upstream 404 model unavailable (`gemini_model_unavailable`)
- * - `acp_builtin_tool_denied`
+ * Scoped to real upstream errors on the Gemini channel:
+ * - Pre-commit real Google upstream 400 / 413 / 422 (after excluding local/account/auth/billing)
+ * - Pre-commit real upstream 404 model unavailable (`gemini_model_unavailable`)
+ * - `acp_builtin_tool_denied` (both pre-commit and thought-only post-commit where CRAGGemini
+ *   guarantees zero visible API output)
  *
- * Returns `null` when the error is outside this scope (e.g. localError, committed,
+ * Returns `null` when the error is outside this scope (e.g. localError, non-ACP committed errors,
  * content/policy refusal, 401/403/429/5xx, timeout, cancel, bridge/proxy/license).
  */
 export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classifier = null } = {}) {
@@ -910,7 +911,6 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
     result.upstreamExecutions === 0 ||
     result.transportError === true ||
     result.via === 'kernel-preflight' ||
-    result.committed === true ||
     result.localError === true ||
     result.contentRejected === true ||
     result.finalState === 'content_filter'
@@ -933,6 +933,10 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
   ]
     .filter((v) => typeof v === 'string' && v.trim())
     .map((v) => v.trim().toLowerCase())
+  const isAcpBuiltinToolDenied = workerCode === 'acp_builtin_tool_denied' || codes.includes('acp_builtin_tool_denied')
+  if (result.committed === true && !isAcpBuiltinToolDenied) {
+    return null
+  }
   const text = [
     error?.type,
     error?.code,
@@ -963,7 +967,7 @@ export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classi
   const status = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status) || 0
 
   // 1. ACP built-in tool denied by upstream/kernel contract.
-  if (workerCode === 'acp_builtin_tool_denied' || codes.includes('acp_builtin_tool_denied')) {
+  if (isAcpBuiltinToolDenied) {
     return makeGeminiUpstreamUnsupportedVerdict('acp_builtin_tool_denied', {
       status: status || 400,
       blockSession: true,
