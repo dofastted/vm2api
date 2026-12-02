@@ -379,6 +379,10 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
   return preferLastResult(lastResult, lastPolicy, fallback, extras)
 }
 
+function attemptUpstreamStatus(result) {
+  return result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status ?? null
+}
+
 function buildRustFailureReport(result, policy, error = null) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
   const sub503 =
@@ -1561,7 +1565,7 @@ export class FailoverRunner {
 
           if (shouldCancelAttempt(result, signal)) {
             this.attemptsRepo?.complete?.(reqId, attemptNo, {
-              upstreamStatus: result?.status ?? null,
+              upstreamStatus: attemptUpstreamStatus(result),
               errorScope: 'request',
               action: 'stop',
               downstreamCommitted: !!(result?.committed || committed),
@@ -1731,7 +1735,7 @@ export class FailoverRunner {
             )
           }
           this.attemptsRepo?.complete?.(reqId, attemptNo, {
-            upstreamStatus: result?.status ?? null,
+            upstreamStatus: attemptUpstreamStatus(result),
             errorScope: policy.scope,
             action: policy.action,
             cooldownUntil: policy.cooldownUntil,

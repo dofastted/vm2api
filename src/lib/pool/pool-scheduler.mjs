@@ -416,6 +416,7 @@ export class PoolScheduler extends EventEmitter {
         ? Math.max(0, Number(config.heartbeat_quiet_window_ms) || 0)
         : DEFAULT_HEARTBEAT_QUIET_WINDOW_MS
     this.maintenanceTimer = null
+    this.maintenanceKickoff = null
     this.maintenanceFlight = null
     this.maintenanceStopped = false
     this.lastUsed = new Map()
@@ -856,7 +857,7 @@ export class PoolScheduler extends EventEmitter {
     if (this.maintenanceTimer) return
     this.maintenanceStopped = false
     const tick = () => {
-      if (this.maintenanceFlight) return
+      if (this.maintenanceStopped || this.maintenanceFlight) return
       this.maintenanceFlight = this.maintain()
         .catch((error) => {
           console.error('[pool-maintenance]', error.message)
@@ -867,10 +868,18 @@ export class PoolScheduler extends EventEmitter {
     }
     this.maintenanceTimer = setInterval(tick, Math.max(1000, this.config.worker_health_ttl_ms))
     this.maintenanceTimer.unref()
-    tick()
+    this.maintenanceKickoff = setImmediate(() => {
+      this.maintenanceKickoff = null
+      tick()
+    })
+    this.maintenanceKickoff.unref?.()
   }
 
   stopMaintenance() {
+    if (this.maintenanceKickoff) {
+      clearImmediate(this.maintenanceKickoff)
+      this.maintenanceKickoff = null
+    }
     clearInterval(this.maintenanceTimer)
     this.maintenanceTimer = null
     this.maintenanceStopped = true
