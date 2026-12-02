@@ -126,7 +126,18 @@ export function parseSseDataLine(line) {
   }
 }
 
+function isGoogleGeminiProtocol(protocol = '') {
+  const normalized = String(protocol || '')
+    .trim()
+    .toLowerCase()
+  return normalized === 'google.gemini' || normalized === 'gemini'
+}
+
 export function resolveKeepaliveChunk({ protocol = 'anthropic.messages', userAgent = '', state = {} } = {}) {
+  // Google's official Go SDK (google.golang.org/genai iterateResponseStream)
+  // rejects SSE comment lines (`: keepalive`) as invalid stream chunks and
+  // immediately aborts the stream (HTTP 499 gemini_inference_cancelled).
+  if (isGoogleGeminiProtocol(protocol)) return ''
   if (String(protocol || '') !== 'anthropic.messages') return buildCommentKeepalive()
   if (
     shouldUseClaudeCodeNoopDeltaKeepalive(userAgent) &&
@@ -150,6 +161,7 @@ export function createDownstreamKeepalive({
   write,
 } = {}) {
   const interval = Math.max(0, Number(intervalMs) || 0)
+  const disabled = interval <= 0 || isGoogleGeminiProtocol(protocol)
   let state = { blockIndex: -1, deltaType: '', done: false }
   let lastWriteAt = 0
   let timer = null
@@ -168,7 +180,7 @@ export function createDownstreamKeepalive({
   }
 
   const due = () => {
-    if (!armed || state.done || inFrame || interval <= 0) return false
+    if (disabled || !armed || state.done || inFrame) return false
     if (written) return Date.now() - lastWriteAt >= interval
     // Inside an attempt the first ping still waits one interval: a fast
     // upstream failure can change HTTP status and move to another slot.
@@ -179,8 +191,10 @@ export function createDownstreamKeepalive({
   const beat = () => {
     if (!due()) return
     if (typeof write !== 'function') return
+    const chunk = resolveKeepaliveChunk({ protocol, userAgent, state })
+    if (!chunk) return
     try {
-      write(resolveKeepaliveChunk({ protocol, userAgent, state }))
+      write(chunk)
       written = true
       markWrite()
     } catch {
@@ -189,7 +203,7 @@ export function createDownstreamKeepalive({
   }
 
   const start = () => {
-    if (timer || interval <= 0) return
+    if (timer || disabled) return
     timer = setInterval(beat, Math.min(interval, 1000))
     timer.unref?.()
   }
@@ -208,7 +222,7 @@ export function createDownstreamKeepalive({
   }
 
   const arm = () => {
-    if (state.done || interval <= 0) return
+    if (state.done || disabled) return
     attemptActive = true
     armed = true
     if (!written) markWrite()
@@ -228,7 +242,7 @@ export function createDownstreamKeepalive({
    * Later idle pings use the same interval as an in-attempt keepalive.
    */
   const armAfter = (delayMs) => {
-    if (state.done || interval <= 0) return
+    if (state.done || disabled) return
     const delay = Math.max(0, Number(delayMs) || 0)
     armed = true
     start()
