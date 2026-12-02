@@ -465,3 +465,41 @@ test('tenant vm scope lists each owned slot and hides pool slots', async () => {
     closeDatabase()
   }
 })
+
+test('VM-dimension statistics and leaderboard hydrate vm_code, email, and tenant-owned Gemini slots', () => {
+  const db = freshDb()
+  try {
+    const now = Date.parse('2026-05-01T12:00:00Z')
+    const at = '2026-05-01T09:00:00.000Z'
+    const gemRaw = 'gemini-aabbccddeeff001122334455'
+    const gemSlot = `gemini:${gemRaw}`
+    db.exec(`
+      UPDATE vms SET owner_user_id = 'u1' WHERE id = 'vm-a';
+      INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ('${gemRaw}', 'u1', '${at}');
+      INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES
+        ('vm-a', 'vm-a', 'anthropic', 1, 'vm-a-01', 'claude@example.com', 'Slot A', 1, '${at}', '${at}'),
+        ('${gemSlot}', '${gemRaw}', 'gemini', 1, 'g-01', 'gem@gmail.com', 'Gem 1', 1, '${at}', '${at}');
+    `)
+    seed(db, [
+      { created_at: at, user_id: 'u1', api_key_id: 'k1', vm_id: gemSlot, total_cost: 5, input_tokens: 50 },
+      { created_at: at, user_id: 'u1', api_key_id: 'k1', vm_id: 'vm-a', total_cost: 2, input_tokens: 20 },
+    ])
+    const repo = new StatisticsRepo(db)
+    const chart = repo.statistics({ range: 'today', dimension: 'vm', tz: 'UTC', now })
+    const gemSeries = chart.series.find((s) => s.id === gemSlot)
+    assert.equal(gemSeries.name, 'g-01')
+    assert.equal(gemSeries.vm_code, 'g-01')
+    assert.equal(gemSeries.email, 'gem@gmail.com')
+
+    const board = repo.leaderboard({ range: 'today', scope: 'vm', tz: 'UTC', now, owner_user_id: 'u1' })
+    assert.deepEqual(
+      board.entries.map((e) => ({ id: e.id, name: e.name, vm_code: e.vm_code, email: e.email })),
+      [
+        { id: gemSlot, name: 'g-01', vm_code: 'g-01', email: 'gem@gmail.com' },
+        { id: 'vm-a', name: 'vm-a-01', vm_code: 'vm-a-01', email: 'claude@example.com' },
+      ],
+    )
+  } finally {
+    db.close()
+  }
+})

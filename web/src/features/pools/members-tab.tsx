@@ -22,7 +22,12 @@ import {
 import { toast } from 'sonner'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  slotCodeOf,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -113,12 +118,15 @@ function buildCandidates(
               : Number(vm.utilization_7d)
           )
         : null
+    const vmCode = slotCodeOf(vm)
+    const vmEmail = slotRawEmail(vm) || null
+    const vmTitle = slotDisplayTitle(vm)
     out.push({
       node_type,
       node_id: vm.id,
       node_key: nodeKeyOf(node_type, vm.id),
-      name: vm.name || vm.id,
-      email: vm.email || null,
+      name: vmCode && vmCode !== vmTitle ? `${vmCode} · ${vmTitle}` : vmTitle,
+      email: vmEmail,
       plan_tier:
         vm.subscription_type || vm.plan_type || vm.account_tier || null,
       runtime_kind,
@@ -142,12 +150,23 @@ function buildCandidates(
   }
   for (const env of geminiEnvs) {
     const lvl = Number(env.schedule_level)
+    const envEmail =
+      env.email ||
+      env.account?.email ||
+      env.account?.principal_email ||
+      env.computer_profile?.account?.principal_email ||
+      null
+    const envCode = String(env.slot_code || '').trim()
+    const envPrimary = envEmail || env.name || env.id
     out.push({
       node_type: 'gemini_env',
       node_id: env.id,
       node_key: nodeKeyOf('gemini_env', env.id),
-      name: env.name || env.id,
-      email: env.account?.email || null,
+      name:
+        envCode && envCode !== envPrimary
+          ? `${envCode} · ${envPrimary}`
+          : envPrimary,
+      email: envEmail,
       plan_tier: geminiPlanLabel(env.account) || 'gemini',
       runtime_kind: 'gemini',
       protocol: 'gemini',

@@ -45,6 +45,19 @@ import {
   listAllCodexRuntimeAsync,
   upsertCodexRuntimeBatchPgAsync,
 } from '../../src/lib/db/repos/codex-runtime-repo.mjs'
+import {
+  SlotIdentitiesRepo,
+  listAllSlotIdentitiesPgAsync,
+  markSlotIdentityInactivePgAsync,
+  upsertSlotIdentitiesBatchPgAsync,
+} from '../../src/lib/db/repos/slot-identities-repo.mjs'
+import {
+  CredentialLifecyclesRepo,
+  aggregateCredentialKeyPgAsync,
+  applyCredentialLifecycleDeltasPgAsync,
+  listActiveCredentialLifecyclesPgAsync,
+  upsertCredentialLifecyclesBatchPgAsync,
+} from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
 import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { ApiEndpointsRepo } from '../../src/lib/db/repos/api-endpoints-repo.mjs'
 import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
@@ -1302,6 +1315,81 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     retargetVmId('vm-codex-parity', 'vm-codex-parity-renamed')
     assert.equal(codexRepo.get('vm-codex-parity'), null)
     assert.equal(codexRepo.get('vm-codex-parity-renamed')?.plan_type, 'pro')
+
+    // 4b. Verify SlotIdentitiesRepo + CredentialLifecyclesRepo PG UNNEST batch upsert & delta parity
+    const slotIdentRepo = new SlotIdentitiesRepo(db)
+    const credLcRepo = new CredentialLifecyclesRepo(db)
+    await upsertSlotIdentitiesBatchPgAsync(pgPool, [
+      {
+        slot_id: 'vm-parity-a1',
+        raw_id: 'vm-parity-a1',
+        provider: 'anthropic',
+        slot_seq: 1,
+        slot_code: 'vm-a-01',
+        email: 'a1@parity.test',
+        display_name: '01',
+        active: true,
+        created_at: tOld,
+        updated_at: tNew,
+      },
+    ])
+    const allSlotsPg = await listAllSlotIdentitiesPgAsync(pgPool, { provider: 'anthropic', activeOnly: true })
+    assert.equal(allSlotsPg.find((r) => r.slot_id === 'vm-parity-a1')?.slot_code, 'vm-a-01')
+    assert.equal(slotIdentRepo.get('vm-parity-a1')?.email, 'a1@parity.test')
+    assert.equal(await markSlotIdentityInactivePgAsync(pgPool, 'vm-parity-a1', tNew), true)
+    assert.equal(slotIdentRepo.get('vm-parity-a1')?.active, false)
+
+    await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+      {
+        lifecycle_id: 'lc-parity-1',
+        credential_key: 'claude:parity-uuid-1',
+        provider: 'anthropic',
+        auth_method: 'oauth',
+        slot_id: 'vm-parity-a1',
+        slot_code: 'vm-a-01',
+        external_account_id: 'parity-uuid-1',
+        email: 'a1@parity.test',
+        status: 'active',
+        loaded_at: tOld,
+        active_since: tOld,
+        last_state: 'ok',
+        created_at: tOld,
+        updated_at: tOld,
+      },
+    ])
+    await applyCredentialLifecycleDeltasPgAsync(pgPool, [
+      {
+        lifecycle_id: 'lc-parity-1',
+        active_ms_delta: 60_000,
+        refresh_count: 1,
+        last_refreshed_at: tNew,
+        first_used_at: tOld,
+        last_used_at: tNew,
+        requests: 3,
+        success_requests: 2,
+        error_requests: 1,
+        status_429_count: 1,
+        input_tokens: 1000,
+        output_tokens: 400,
+        cache_read_tokens: 200,
+        cache_creation_tokens: 50,
+        total_cost: 0.25,
+        actual_cost: 0.3,
+        duration_ms_sum: 3000,
+        ttft_ms_sum: 600,
+        ttft_count: 2,
+        updated_at: tNew,
+      },
+    ])
+    const activePgLc = await listActiveCredentialLifecyclesPgAsync(pgPool, { provider: 'anthropic' })
+    const parityLc = activePgLc.find((r) => r.lifecycle_id === 'lc-parity-1')
+    assert.ok(parityLc)
+    assert.equal(parityLc.requests, 3)
+    assert.equal(parityLc.active_ms, 60_000)
+    assert.equal(credLcRepo.get('lc-parity-1')?.status_429_count, 1)
+    const aggPg = await aggregateCredentialKeyPgAsync(pgPool, 'claude:parity-uuid-1')
+    assert.equal(aggPg?.requests, 3)
+    assert.equal(aggPg?.total_tokens, 1650)
 
     // 5. Verify 016 pre-agg columns + actual_cost IS NULL parity + repriceRangeAsync immediate stats refresh
     //    + windowStats ORDER BY minute ASC + UsageLogsView UNION ALL account_id/model parity against SQLite

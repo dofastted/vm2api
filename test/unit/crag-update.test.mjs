@@ -13,7 +13,7 @@ import {
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
-import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { syncSharedStoreCrag, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 
 function setPackageVersion(dir, version) {
   const file = path.join(dir, 'manifest.json')
@@ -479,3 +479,78 @@ test('updateCrag defaults to pinned deploy/payload.json (latest=false) unless la
     latest: true,
   })
 })
+
+const unixTest = process.platform === 'win32' ? test.skip : test
+
+unixTest(
+  'updateCrag detects shared store CRAG/Claude drift on crag-debian13 slots and fails closed if panel leaves store stale',
+  async (t) => {
+    const f = fixture(t, { installedVersion: '5.0.3', targetVersion: '5.0.3' })
+    const vmFile = path.join(f.root, 'vms', 'vm-live.json')
+    const vmRec = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    fs.writeFileSync(vmFile, JSON.stringify({ ...vmRec, kernel: 'crag-debian13', runtime: { type: 'kvm' } }))
+
+    // Align vm-live's slot .kin/crag-v2 with the latest target package so only shared store drift remains.
+    const latestPkg = path.join(f.root, 'share/crag/kernels/v2/amd64')
+    const liveInstalled = path.join(f.root, 'vms/vm-live/cli-home/.kin/crag-v2')
+    fs.rmSync(liveInstalled, { recursive: true, force: true })
+    fs.cpSync(latestPkg, liveInstalled, { recursive: true })
+    const latestCore = JSON.parse(fs.readFileSync(path.join(latestPkg, 'manifest.json'), 'utf8')).payload
+      .plaintext_sha256
+
+    // Case 1: panel reports success without syncing store/ -> fail closed with crag_shared_store_mismatch.
+    const submitted = []
+    let items
+    const staleApi = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        submitted.push(body.targets.map((entry) => entry.id))
+        items = body.targets.map(({ id, payload_tag }) => {
+          const vm = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`), 'utf8'))
+          const dest = path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(latestPkg, dest, { recursive: true })
+          return { id, ok: true, status: vm.status, payload_tag }
+        })
+        return { job_id: 'stale-store-job' }
+      }
+      return { state: 'completed', report: { ok: true, items } }
+    }
+    await assert.rejects(
+      updateCrag(f.root, { ...f, api: staleApi, coreHashes: async () => [latestCore] }),
+      /crag_shared_store_mismatch:vm-live/,
+    )
+    assert.ok(submitted[0].includes('vm-live'))
+
+    // Case 2: panel syncs shared store (both crag/current and claude/current) -> succeeds and subsequent run is a no-op.
+    const syncedApi = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        submitted.push(body.targets.map((entry) => entry.id))
+        const synced = syncSharedStoreCrag(f.root, { arch: 'amd64', createIfMissing: true })
+        assert.equal(synced.ok, true, synced.error)
+        items = body.targets.map(({ id, payload_tag }) => {
+          const vm = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`), 'utf8'))
+          const dest = path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(latestPkg, dest, { recursive: true })
+          return { id, ok: true, status: vm.status, payload_tag }
+        })
+        return { job_id: 'synced-store-job' }
+      }
+      return { state: 'completed', report: { ok: true, items } }
+    }
+    const okRes = await updateCrag(f.root, { ...f, api: syncedApi, coreHashes: async () => [latestCore] })
+    assert.equal(okRes.ok, true)
+    assert.equal(fs.readlinkSync(path.join(f.root, 'store/crag/current')), 'versions/5.0.3')
+    assert.equal(fs.readlinkSync(path.join(f.root, 'store/claude/current')), 'versions/2.1.321/claude')
+
+    // Re-running once store/crag/current and store/claude/current match submits zero targets.
+    let secondCalled = false
+    const noopApi = async () => {
+      secondCalled = true
+      return { job_id: 'unexpected' }
+    }
+    const noopRes = await updateCrag(f.root, { ...f, api: noopApi, coreHashes: async () => [latestCore] })
+    assert.equal(noopRes.ok, true)
+    assert.equal(secondCalled, false)
+  },
+)

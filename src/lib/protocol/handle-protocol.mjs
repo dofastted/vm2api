@@ -27,6 +27,7 @@ import {
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
   invalidateRiskBanCache,
@@ -213,9 +214,8 @@ import {
   ensureBillingAttribution,
   extractFirstUserText,
   officialFamilyBodyPassthrough,
-  personaHidesUsageFromRoutingFile,
+  personaUsagePassthroughFromRouting,
   personaUsagePassthroughFromRoutingFile,
-  standingUsageFromRoutingFile,
   personaModeFromRoutingFile,
 } from '../identity/crs-persona.mjs'
 import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
@@ -241,10 +241,12 @@ import {
   truncationReason,
 } from './stream-truncation.mjs'
 import {
+  createPersonaResponseSseMasker,
+  hidePersonaUsage,
   hidePersonaUsageInSseLine,
   hidePersonaUsageOnMessage,
-  personaHideForUnofficial,
-  personaHideForCliZero,
+  maskPersonaResponseMessage,
+  resolvePersonaHideAndMask,
 } from '../identity/crs-persona-usage.mjs'
 import {
   applyCacheBreakpoints,
@@ -2530,6 +2532,9 @@ export function createHandleProtocol(deps) {
         isAdminDiagnostic: panelDiagnostics,
         allowQueue: queueAllowedByHeaders(req.headers),
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
       }
       // Pre-dispatch JEV has already run before slot admission (zero Phase-3 inversion).
       if (protocol === 'anthropic.messages') {
@@ -3120,6 +3125,7 @@ export function createHandleProtocol(deps) {
           (message) => Array.isArray(message?.content) && message.content.some((block) => block?.cache_control != null),
         ))
     let personaHideTokens = 0
+    let personaResponseMask = null
     const renderApiAttemptBody = (attemptPrompt) => {
       let attemptBody = shallowCopyBody(personaIn)
       const attemptPreserveCaller =
@@ -3153,19 +3159,26 @@ export function createHandleProtocol(deps) {
       }
       const apiEffectivePersonaMode =
         attemptPrompt?.applies && attemptPrompt.cliPreset ? attemptPrompt.cliPreset : personaMode
-      const hideTokens =
-        requestContext ||
-        apiNonAnthropic ||
-        attemptPreserveCaller ||
+      const apiHideEnabled =
+        !requestContext &&
+        !apiNonAnthropic &&
+        !attemptPreserveCaller &&
         personaUsagePassthroughFromRoutingFile(routingConfigPath, apiEffectivePersonaMode)
-          ? 0
-          : personaHideForUnofficial(personaIn, attemptBody, {
-              officialClient: officialPassthrough,
-              mode: apiEffectivePersonaMode,
-              hides: personaHidesUsageFromRoutingFile(routingConfigPath, apiEffectivePersonaMode),
-              standing: standingUsageFromRoutingFile(routingConfigPath, apiEffectivePersonaMode),
-            })
-      return { attemptBody, hideTokens }
+      const { hideTokens, responseMask } = apiHideEnabled
+        ? resolvePersonaHideAndMask({
+            enabled: true,
+            inbound: personaIn,
+            outbound: attemptBody,
+            routingFile: routingConfigPath,
+            mode: apiEffectivePersonaMode,
+            officialClient: officialPassthrough,
+            cliVersion: OFFICIAL_CLI_VERSION,
+            sessionId: outboundSessionId,
+            model: attemptBody?.model || personaIn?.model || '',
+            entrypoint: ccEntrypointFromRouting(getRouting()),
+          })
+        : { hideTokens: 0, responseMask: null }
+      return { attemptBody, hideTokens, responseMask }
     }
 
     if (inferenceBackend === 'api') {
@@ -3340,6 +3353,7 @@ export function createHandleProtocol(deps) {
           const rendered = renderApiAttemptBody(attemptPrompt)
           apiFinalConvertedBody = rendered.attemptBody
           personaHideTokens = rendered.hideTokens
+          personaResponseMask = rendered.responseMask
 
           let apiStreamingNoted = false
           result = await runApiInference({
@@ -3357,6 +3371,7 @@ export function createHandleProtocol(deps) {
             signal: clientAbort.signal,
             timeoutMs: cfg.limits.upstream_timeout_ms,
             personaHideTokens,
+            personaResponseMask,
             cacheTtl,
             onPublicLine: (line) => {
               if (!apiStreamingNoted) {
@@ -3546,7 +3561,10 @@ export function createHandleProtocol(deps) {
       logBag.account_id = result?.accountId || null
       logBag.final_account_id = result?.accountId || null
       logBag.upstream_status = result?.upstreamStatus ?? null
-      logBag.usage = usageForLog(result?.usage || result?.body?.usage || null, { cacheTtl })
+      const rawApiUsage = result?.usage || result?.body?.usage || null
+      const billedApiUsage =
+        personaHideTokens && rawApiUsage ? hidePersonaUsage(rawApiUsage, personaHideTokens, cacheTtl) : rawApiUsage
+      logBag.usage = usageForLog(billedApiUsage, { cacheTtl })
       logBag.upstream_model = result?.model || null
       // TTFT is generated content; the upstream window also includes hidden reasoning.
       logBag.first_token_ms = Number.isFinite(result?.firstTokenAt)
@@ -3594,7 +3612,10 @@ export function createHandleProtocol(deps) {
       if (apiGemini) {
         output = result.body
       } else {
-        const clientBody = hidePersonaUsageOnMessage(result.body, personaHideTokens)
+        const maskedApiBody = personaResponseMask
+          ? maskPersonaResponseMessage(result.body, personaResponseMask)
+          : result.body
+        const clientBody = hidePersonaUsageOnMessage(maskedApiBody, personaHideTokens, cacheTtl)
         if (protocol === 'anthropic.messages') output = clientBody
         else if (protocol === 'openai.chat') output = fromClaudeToOpenAIChat(clientBody, inbound.model)
         else if (protocol === 'openai.completions') output = fromClaudeToOpenAICompletions(clientBody, inbound.model)
@@ -3785,6 +3806,7 @@ export function createHandleProtocol(deps) {
       result = await getFailoverRunner().run({
         requestId: logCtx.request_id,
         requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
         canonicalBody,
         model: canonicalBody.model,
         stickyKey: isProbe ? null : stickyKey,
@@ -4311,7 +4333,31 @@ export function createHandleProtocol(deps) {
               }
               preserveCacheBreakpoints = strictPassthrough || (officialPassthrough && !cacheControlRepaired)
               cacheTtl = null
-              personaHideTokens = 0
+              const cragPoolPassthrough = attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough'
+              const cragHideEnabled =
+                !requestContext &&
+                !strictPassthrough &&
+                !officialPassthrough &&
+                !cragPoolPassthrough &&
+                personaUsagePassthroughFromRouting(routingNow, cragPersona)
+              const cragMask = cragHideEnabled
+                ? resolvePersonaHideAndMask({
+                    enabled: true,
+                    inbound: preRelocateBody,
+                    outbound: hopBody,
+                    promptSpec: cragPromptSpec,
+                    routing: routingNow,
+                    mode: cragPersona,
+                    officialClient: officialPassthrough,
+                    identity,
+                    cliVersion: profileForPreset(cragPersona)?.cliVersion || OFFICIAL_CLI_VERSION,
+                    sessionId: attemptSessionId,
+                    model: hopBody?.model || personaIn?.model || '',
+                    entrypoint: entrypointNow,
+                  })
+                : { hideTokens: 0, responseMask: null }
+              personaHideTokens = cragMask.hideTokens
+              personaResponseMask = cragMask.responseMask
               logBag.inference_engine = resolveInferenceEngine(selected.vm, routingNow)
               logBag.persona_preset = cragPersona
               logBag.crag_print = {
@@ -4520,7 +4566,6 @@ export function createHandleProtocol(deps) {
             // not an accounting authority; retain the upstream 5m/1h split.
             cacheTtl = null
 
-            personaHideTokens = 0
             logBag.inference_engine = resolveInferenceEngine(selected.vm, routingNow)
             logBag.persona_preset = effectiveCliPersona
             logBag.outbound_profile = { cli_version: outboundProfile.cliVersion }
@@ -4560,6 +4605,29 @@ export function createHandleProtocol(deps) {
                   { poolSystemApplied: cliPoolSystemApplied },
                 ).promptSpec
               : null
+            const cliHideEnabled =
+              !requestContext &&
+              !effectiveOfficialPassthrough &&
+              !cliPoolPassthrough &&
+              personaUsagePassthroughFromRouting(routingNow, effectiveCliPersona)
+            const cliMask = cliHideEnabled
+              ? resolvePersonaHideAndMask({
+                  enabled: true,
+                  inbound: preRelocateBody,
+                  outbound: hopBody,
+                  promptSpec: cliPromptSpec,
+                  routing: routingNow,
+                  mode: effectiveCliPersona,
+                  officialClient: effectiveOfficialPassthrough,
+                  identity,
+                  cliVersion: outboundProfile.cliVersion,
+                  sessionId: attemptSessionId,
+                  model: hopBody?.model || attemptPersonaIn?.model || '',
+                  entrypoint: entrypointNow,
+                })
+              : { hideTokens: 0, responseMask: null }
+            personaHideTokens = cliMask.hideTokens
+            personaResponseMask = cliMask.responseMask
             logBag.outbound_session_id = sessionIdForLog(sessionIdFromOutboundBody(hopBody) || attemptSessionId)
             return {
               body: hopBody,
@@ -4596,11 +4664,12 @@ export function createHandleProtocol(deps) {
             attemptPoolPrompt.applies && attemptPoolPrompt.cliPreset
               ? attemptPoolPrompt.cliPreset
               : modeOverride || resolveSlotPersonaPreset(selected.vm, routingNow)
+          personaHideTokens = 0
+          personaResponseMask = null
           if (!requestContext && !effectiveHttpOfficialPassthrough) {
             if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'passthrough') {
               hopBody = officialMessagesBody(shallowCopyBody(attemptPersonaIn))
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
-              personaHideTokens = 0
             } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
               const overridden = applyPoolPromptToAnthropicBody(shallowCopyBody(attemptPersonaIn), attemptPoolPrompt)
               const rewritten = repairCacheBreakpoints(
@@ -4624,7 +4693,6 @@ export function createHandleProtocol(deps) {
               )
               hopBody = officialMessagesBody(rewritten)
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
-              personaHideTokens = 0
             } else {
               let rendered = applyCrsUnofficialPersona(shallowCopyBody(attemptPersonaIn), {
                 officialClient: false,
@@ -4648,14 +4716,24 @@ export function createHandleProtocol(deps) {
               })
               hopBody = officialMessagesBody(rewritten)
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
-              personaHideTokens = personaUsagePassthroughFromRoutingFile(routingConfigPath, configuredMode)
-                ? 0
-                : personaHideForUnofficial(attemptPersonaIn, rewritten, {
-                    officialClient: false,
+              const httpMask = personaUsagePassthroughFromRouting(routingNow, configuredMode)
+                ? resolvePersonaHideAndMask({
+                    enabled: true,
+                    inbound: preRelocateBody,
+                    outbound: rewritten,
+                    routing: routingNow,
+                    routingFile: routingConfigPath,
                     mode: configuredMode,
-                    hides: personaHidesUsageFromRoutingFile(routingConfigPath, configuredMode),
-                    standing: standingUsageFromRoutingFile(routingConfigPath, configuredMode),
+                    officialClient: false,
+                    identity,
+                    cliVersion: OFFICIAL_CLI_VERSION,
+                    sessionId: attemptSessionId,
+                    model: attemptPersonaIn?.model || hopBody?.model || '',
+                    entrypoint: entrypointNow,
                   })
+                : { hideTokens: 0, responseMask: null }
+              personaHideTokens = httpMask.hideTokens
+              personaResponseMask = httpMask.responseMask
             }
           }
           if (attemptReplayScope) {
@@ -4834,8 +4912,9 @@ export function createHandleProtocol(deps) {
             })
           keepalive.arm()
           const skipResponseHeaders = createResponseHeadersSseFilter()
-          const emitTransformedSseLine = (rawTransformedLine) => {
-            let line = rawTransformedLine
+          const personaSseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
+          const emitFinalSseLine = (rawFinalLine) => {
+            let line = rawFinalLine
             if (personaHideTokens) line = hidePersonaUsageInSseLine(line, personaHideTokens, cacheTtl)
             keepalive.observeLine(line)
             if (protocol === 'anthropic.messages') {
@@ -4867,6 +4946,25 @@ export function createHandleProtocol(deps) {
               return
             }
             writeChunks(claudeSSELineToResponsesEvents(line, state))
+          }
+          const emitTransformedSseLine = (rawTransformedLine) => {
+            if (!personaSseMasker) {
+              emitFinalSseLine(rawTransformedLine)
+              return
+            }
+            for (const maskedLine of personaSseMasker.transformLine(rawTransformedLine)) {
+              emitFinalSseLine(maskedLine)
+            }
+          }
+          let personaSseFlushed = false
+          const flushPersonaSseTail = () => {
+            if (personaSseFlushed || !personaSseMasker || res.writableEnded || res.destroyed) return
+            personaSseFlushed = true
+            try {
+              for (const flushedLine of personaSseMasker.flush()) {
+                emitFinalSseLine(flushedLine)
+              }
+            } catch {}
           }
           const attemptStreamIdentity = loadVmIdentity(candidate.exec)
           if (attemptStreamIdentity && attemptMeta?.sessionId) {
@@ -4953,6 +5051,7 @@ export function createHandleProtocol(deps) {
               },
             })
             flushSlotSseTail()
+            flushPersonaSseTail()
             if (protocol === 'google.gemini' && streamed?.ok && geminiCrossSseLines?.length) {
               const tc = await transcodeWithProtoFront({
                 cfg,
@@ -4971,6 +5070,7 @@ export function createHandleProtocol(deps) {
             return streamed
           } finally {
             flushSlotSseTail()
+            flushPersonaSseTail()
             if (anthropicKeepalive) anthropicKeepalive.endAttempt()
             else keepalive.stop()
           }
@@ -4997,6 +5097,28 @@ export function createHandleProtocol(deps) {
     logBag.vm_id = result?.vmId || null
     logBag.account_id = result?.accountId || null
     logBag.final_account_id = result?.accountId || null
+    if (result?.vmId || result?.accountId) {
+      const vmRec = result?.vmId && cfg?.paths?.project ? getVm(cfg.paths.project, result.vmId) : null
+      const vmEmail = vmRec?.claude?.email || vmRec?.email || null
+      const authMethod = vmRec?.claude?.mode || 'oauth'
+      const rawUuid =
+        vmRec?.claude?.account_uuid ||
+        (result?.accountId && result.accountId !== result.vmId ? result.accountId : null) ||
+        null
+      if (vmEmail && !logBag.email) logBag.email = vmEmail
+      if (authMethod && !logBag.auth_method) logBag.auth_method = authMethod
+      if (!logBag.usage_account_id && !rawUuid) {
+        const secretMat = vmRec?.claude?.api_key || vmRec?.claude?.access_token || vmRec?.claude?.refresh_token || null
+        logBag.usage_account_id =
+          deriveCredentialKey({
+            provider: 'anthropic',
+            accountUuid: null,
+            email: vmEmail,
+            secretMaterial: secretMat,
+            authMethod,
+          }) || null
+      }
+    }
     if (result?.threadBetas) logBag.hop_meta = { ...logBag.hop_meta, thread_betas: result.threadBetas }
     const correlation = extractProviderCorrelation(result)
     if (correlation.hop_request_id) {
@@ -5050,7 +5172,10 @@ export function createHandleProtocol(deps) {
     logBag.final_state = result?.finalState || result?.terminalState || null
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
-    logBag.usage = usageForLog(result?.usage || result?.body?.usage || null, {
+    const rawPoolUsage = result?.usage || result?.body?.usage || null
+    const billedPoolUsage =
+      personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
+    logBag.usage = usageForLog(billedPoolUsage, {
       cacheTtl,
       requestedSpeed: wantsFastMode(ctx.body) ? 'fast' : null,
     })
@@ -5233,7 +5358,10 @@ export function createHandleProtocol(deps) {
     }
 
     let output
-    const clientBody = hidePersonaUsageOnMessage(result.body, personaHideTokens, cacheTtl)
+    const maskedPoolBody = personaResponseMask
+      ? maskPersonaResponseMessage(result.body, personaResponseMask)
+      : result.body
+    const clientBody = hidePersonaUsageOnMessage(maskedPoolBody, personaHideTokens, cacheTtl)
     if (protocol === 'anthropic.messages') {
       output = { ...clientBody }
       if (String(req.headers['x-kin-debug'] || '') === '1') {
@@ -5425,6 +5553,9 @@ export function createHandleProtocol(deps) {
         poolAccess: searchPoolAccess,
         originPoolId: searchPoolAccess.originPool?.id || searchPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
         recordFinal400: (result) =>
           recordUpstream400SessionBlock({
             ...searchRiskState,
@@ -5517,6 +5648,9 @@ export function createHandleProtocol(deps) {
           poolAccess: req._poolAccess || null,
           originPoolId: req._poolAccess?.originPool?.id || req._poolAccess?.effectivePool?.id || null,
           schedulerRuntime: getSchedulerRuntime(req),
+          requestLog,
+          lifecycleTracker: deps.lifecycleTracker || null,
+          slotRegistry: deps.slotRegistry || null,
           recordFinal400,
           ops: deps.codexOps || {},
           ...(keyScope ? { keyScope } : {}),
@@ -5745,6 +5879,9 @@ export function createHandleProtocol(deps) {
         poolAccess: imagesPoolAccess,
         originPoolId: imagesPoolAccess.originPool?.id || imagesPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
         recordFinal400: (result) =>
           recordUpstream400SessionBlock({
             ...imagesRiskState,

@@ -25,6 +25,8 @@ import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
+import { enrichExportRows } from '../db/repos/usage-logs-view.mjs'
+import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import {
   ERROR_PRED,
   PROMPT_TOKENS_SQL,
@@ -665,6 +667,8 @@ export class RequestLogStore {
     pgLogWriter = null,
     pgPool = null,
     forceSyncWrite = false,
+    lifecycleTracker = null,
+    slotRegistry = null,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -684,6 +688,8 @@ export class RequestLogStore {
     this._pgLogWriter = pgLogWriter
     this._pgPool = pgPool
     this._forceSyncWrite = !!forceSyncWrite
+    this._lifecycleTracker = lifecycleTracker || null
+    this._slotRegistry = slotRegistry || null
     this._recentNormalCount = 0
     this._memMax = 200
     this._totalRowsCache = { value: null, at: 0 }
@@ -701,6 +707,14 @@ export class RequestLogStore {
 
   get _jsonlWriteChain() {
     return this._jsonlDrainPromise || Promise.resolve()
+  }
+
+  setLifecycleTracker(tracker) {
+    this._lifecycleTracker = tracker || null
+  }
+
+  setSlotRegistry(registry) {
+    this._slotRegistry = registry || null
   }
 
   _getCache() {
@@ -1394,6 +1408,24 @@ export class RequestLogStore {
 
     summary.vm_owner_user_id = extra.vm_owner_user_id ?? this._resolveVmOwner(extra.vm_id)
 
+    if (this._lifecycleTracker && typeof this._lifecycleTracker.recordRequest === 'function' && summary.vm_id) {
+      try {
+        const failedFinal = Boolean(summary.final_state && summary.final_state !== 'verified')
+        const httpStatus = Number(summary.status) || 0
+        const ok =
+          httpStatus >= 200 && httpStatus < 300 && !summary.error_code && !classified?.error_class && !failedFinal
+        this._lifecycleTracker.recordRequest({
+          ...summary,
+          created_at: summary.ts,
+          ok,
+          email: extra.email || null,
+          auth_method: extra.auth_method || null,
+          provider: extra.provider || null,
+          credential_key: extra.credential_key || summary.usage_account_id || null,
+        })
+      } catch {}
+    }
+
     this._finishLive(ctx.request_id, {
       ...summary,
       created_at: summary.ts,
@@ -1538,7 +1570,11 @@ export class RequestLogStore {
 
   exportRows(opts = {}) {
     const limit = Math.max(1, Math.min(5000, Number(opts.limit) || 2000))
-    return this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    const result = this.queryNormal({ ...opts, limit, offset: 0, maxLimit: 5000 })
+    if (Array.isArray(result?.items) && result.items.length) {
+      result.items = enrichExportRows(this.db, result.items, { cache: this._cache })
+    }
+    return result
   }
 
   /** Aggregated stats for charts. */
@@ -1865,6 +1901,15 @@ export class RequestLogStore {
       error_code: row.error_code || null,
     }))
 
+    const errorRows = errorRowsRes?.rows || []
+    let errorSlotMap = null
+    if (errorRows.length) {
+      const vmIds = [...new Set(errorRows.map((r) => r?.vm_id).filter(Boolean))]
+      if (vmIds.length) {
+        errorSlotMap = await listSlotIdentitiesByIdsPgAsync(pool, vmIds).catch(() => null)
+      }
+    }
+
     return {
       since: sinceIso,
       until: untilIso || new Date().toISOString(),
@@ -1917,7 +1962,7 @@ export class RequestLogStore {
         avg_duration_ms: r.avg_duration_ms == null ? null : Number(r.avg_duration_ms),
       })),
       error_collection: {
-        ...collectErrors(errorRowsRes?.rows || []),
+        ...collectErrors(errorRows, { slotMap: errorSlotMap }),
         ingress_hits: ingressHits,
       },
     }
@@ -2123,6 +2168,9 @@ const EXPORT_COLUMNS = [
   'path',
   'protocol',
   'status',
+  'final_state',
+  'via',
+  'attempt_count',
   'error_class',
   'error_code',
   'error_message',
@@ -2131,6 +2179,8 @@ const EXPORT_COLUMNS = [
   'error_details',
   'model',
   'vm_id',
+  'vm_code',
+  'account_email',
   'ip',
   'api_key_presented',
   'duration_ms',
@@ -2139,7 +2189,10 @@ const EXPORT_COLUMNS = [
   'generation_ms',
   'input_tokens',
   'output_tokens',
+  'cache_read_tokens',
+  'cache_creation_tokens',
   'total_cost',
+  'actual_cost',
   'api_key_id',
   'api_key_kind',
 ]

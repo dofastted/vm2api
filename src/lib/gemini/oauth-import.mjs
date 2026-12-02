@@ -270,7 +270,13 @@ function extractOptionalAuthMeta(sources, fallbackProjectId = null) {
       }
     }
     if (!out.principal_email) {
-      const emailRaw = doc.principal_email ?? doc.principalEmail ?? doc.id_token_email
+      const emailRaw =
+        doc.principal_email ??
+        doc.principalEmail ??
+        doc.id_token_email ??
+        doc.email ??
+        doc.account_email ??
+        doc.email_address
       if (typeof emailRaw === 'string') {
         const email = emailRaw.trim()
         if (email && email.length <= 254 && EMAIL_RE.test(email)) {

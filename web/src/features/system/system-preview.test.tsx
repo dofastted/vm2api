@@ -15,6 +15,7 @@ import {
   nextTabIndexForKey,
   splitLongPreviewBlock,
 } from './prompt-presentation'
+import { SystemPromptWorkspace } from './prompt-workspace'
 import { personaPreviewVarsQueryOptions } from './queries'
 import {
   buildAnthropicRawJsonPayload,
@@ -81,6 +82,46 @@ describe('SystemPromptPage brand labels', () => {
     expect(html).toContain('>Anthropic<')
     expect(html).toContain('>Google<')
     expect(html).not.toMatch(/crag|antigravity|cli-node|cli-hop|\bagy\b/i)
+  })
+
+  it('renders the hide-system-prompt & billing-deduction switch in SystemPromptWorkspace with inverted semantics', () => {
+    const qc = createSeededClient()
+    const offHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPromptWorkspace
+          compat={{ persona_preset: 'official' }}
+          server={{ persona_preset: 'official' }}
+          onChange={() => {}}
+          onProblemsChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(offHtml).toContain('打开隐藏system提示词回传,同时扣除计费')
+    expect(offHtml).toContain(
+      '关闭无动作；开启后隐藏回包中的系统提示词（替换为 0 注入样板），同时在对外 usage 与计费统计中扣除系统注入 token。'
+    )
+    expect(offHtml).toMatch(
+      /<button(?=[^>]*aria-label="打开隐藏system提示词回传,同时扣除计费")(?=[^>]*aria-checked="false")/
+    )
+    expect(offHtml).not.toContain('对外完整透传 usage')
+    expect(offHtml).not.toContain('不扣除系统注入')
+
+    const onHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPromptWorkspace
+          compat={{
+            persona_preset: 'official',
+            usage_passthrough_presets: { official: true },
+          }}
+          server={{ persona_preset: 'official' }}
+          onChange={() => {}}
+          onProblemsChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(onHtml).toMatch(
+      /<button(?=[^>]*aria-label="打开隐藏system提示词回传,同时扣除计费")(?=[^>]*aria-checked="true")/
+    )
   })
 })
 
@@ -436,5 +477,59 @@ describe('SystemPreview showcase & Mode 1 live preview updates', () => {
         { id: 'env', role: 'system', type: 'text', text: '# Environment' },
       ],
     })
+  })
+
+  it('shows mask badges on injected blocks only when usage_passthrough_presets is ON (false=no-op, true=mask+deduct)', () => {
+    const qc = createSeededClient()
+    const offHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={{ agent_standing_presets: { official_full: true } }}
+        />
+      </QueryClientProvider>
+    )
+    expect(offHtml).not.toContain('注入块回包遮蔽且不计 usage 与计费')
+    expect(offHtml).not.toContain('常驻约束回包遮蔽且不计 usage 与计费')
+
+    const onCompat = setPresetFlag(
+      { agent_standing_presets: { official_full: true } },
+      'usage_passthrough_presets',
+      'official_full',
+      true,
+      {}
+    )
+    const onHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='official_full'
+          blocks={DEFAULT_PERSONA_TEMPLATES.official_full}
+          compat={onCompat}
+        />
+      </QueryClientProvider>
+    )
+    expect(onHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
+    const callerIdx = onHtml.indexOf('>调用方提示词<')
+    expect(callerIdx).toBeGreaterThan(-1)
+    const callerHeader = onHtml.slice(callerIdx, callerIdx + 600)
+    expect(callerHeader).not.toContain('注入块回包遮蔽且不计 usage 与计费')
+
+    const zeroOnHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPreview
+          preset='zero'
+          blocks={DEFAULT_PERSONA_TEMPLATES.zero}
+          compat={setPresetFlag(
+            {},
+            'usage_passthrough_presets',
+            'zero',
+            true,
+            {}
+          )}
+        />
+      </QueryClientProvider>
+    )
+    expect(zeroOnHtml).toContain('注入块回包遮蔽且不计 usage 与计费')
   })
 })

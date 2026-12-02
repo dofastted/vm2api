@@ -27,6 +27,9 @@ export async function probeAccount(opts = {}) {
       ...result,
       subscription_type: identity?.subscription_type || null,
       rate_limit_tier: identity?.rate_limit_tier || null,
+      email: identity?.email || null,
+      account_uuid: identity?.account_uuid || null,
+      org_uuid: identity?.org_uuid || null,
       subscription_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     }
   }

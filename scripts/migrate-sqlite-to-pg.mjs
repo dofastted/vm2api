@@ -65,6 +65,8 @@ export const MIGRATION_TABLES = [
   'scheduler_node_penalties',
   'vms',
   'codex_slot_runtime',
+  'slot_identities',
+  'credential_lifecycles',
   'vm_daily_session_creations',
   'vm_daily_session_reservations',
   'thinking_signature_owners',

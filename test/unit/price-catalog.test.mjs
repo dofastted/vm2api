@@ -282,6 +282,67 @@ test('validatePrice fills optional cache writes', () => {
   assert.equal(o.ok, true)
   assert.equal(o.price.cache_5m, 0)
   assert.equal(o.price.cache_1h, 0)
+  const g = validatePrice(
+    { input: 2, output: 12, cache_read: 0.2, tiers: [{ above: 200_000, input: 4, output: 18, cache_read: 0.4 }] },
+    { platform: 'google' },
+  )
+  assert.equal(g.ok, true)
+  assert.equal(g.price.cache_5m, 2)
+  assert.equal(g.price.cache_1h, 2)
+  assert.equal(g.price.tiers[0].cache_5m, 4)
+  assert.equal(g.price.tiers[0].cache_1h, 4)
+  const gExplicit = validatePrice({ input: 2, output: 12, cache_read: 0.2, cache_5m: 0.5 }, { platform: 'google' })
+  assert.equal(gExplicit.price.cache_5m, 0.5)
+  assert.equal(gExplicit.price.cache_1h, 0.5)
+})
+
+test('Gemini cache writes bill at 1× input in the builtin and models.dev layers', async () => {
+  const builtin = resolvePrice('gemini-4-hydrogen')
+  assert.equal(builtin.source, 'builtin')
+  assert.equal(builtin.price.cache_5m, 0.5)
+  assert.equal(builtin.price.cache_1h, 0.5)
+  const longTier = resolvePrice('gemini-4-neon').price.tiers[0]
+  assert.equal(longTier.cache_5m, 4)
+  assert.equal(longTier.cache_1h, 4)
+
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: {
+          models: {
+            'gemini-4-hydrogen': { name: 'Hydrogen', cost: { input: 1.5, output: 7.5, cache_read: 0.075 } },
+          },
+        },
+      }),
+  })
+  const md = resolvePrice('gemini-4-hydrogen')
+  assert.equal(md.source, 'models.dev')
+  assert.equal(md.price.cache_5m, 1.5)
+  assert.equal(md.price.cache_1h, 1.5)
+})
+
+test('gemini-4-carbon has a builtin row at the 2026-12-02 doubled price', async () => {
+  const b = resolvePrice('gemini-4-carbon')
+  assert.equal(b.source, 'builtin')
+  assert.deepEqual(
+    [b.price.input, b.price.output, b.price.cache_read, b.price.cache_5m, b.price.cache_1h],
+    [8, 40, 0.4, 8, 8],
+  )
+
+  // A stale models.dev row outranks builtin; the panel row must flag the conflict so an override can be set.
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: { models: { 'gemini-4-carbon': { name: 'Carbon', cost: { input: 4, output: 20, cache_read: 0.2 } } } },
+      }),
+  })
+  assert.equal(resolvePrice('gemini-4-carbon').price.input, 4)
+  const row = listPriceCatalog().find((e) => e.platform === 'google' && e.id === 'gemini-4-carbon')
+  assert.equal(row.diff, true)
+  assert.equal(setPriceOverride('google/gemini-4-carbon', { input: 8, output: 40, cache_read: 0.4 }).ok, true)
+  const ov = resolvePrice('gemini-4-carbon')
+  assert.equal(ov.source, 'override')
+  assert.deepEqual([ov.price.input, ov.price.cache_5m], [8, 8])
 })
 
 test('saving an override invalidates the memoized catalog', () => {

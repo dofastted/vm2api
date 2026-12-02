@@ -331,7 +331,7 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
     }
   })
 
-  it('keeps usage passthrough off by default and stores it per preset', () => {
+  it('keeps hide-system-prompt & billing-deduction flag off by default, stores per preset, and handles ON->OFF round-trip', () => {
     for (const key of PERSONA_PRESETS)
       expect(presetFlagEnabled({}, 'usage_passthrough_presets', key)).toBe(
         false
@@ -347,6 +347,27 @@ describe('Mode 1/2/3 defaults, toggles, and system preview', () => {
       official: false,
       official_full: false,
       zero: true,
+      custom: false,
+    })
+    const backOff = setPresetFlag(
+      enabled,
+      'usage_passthrough_presets',
+      'zero',
+      false,
+      {}
+    )
+    expect('usage_passthrough_presets' in backOff).toBe(false)
+    const serverHadOff = setPresetFlag(
+      enabled,
+      'usage_passthrough_presets',
+      'zero',
+      false,
+      { usage_passthrough_presets: { zero: true } }
+    )
+    expect(serverHadOff.usage_passthrough_presets).toEqual({
+      official: false,
+      official_full: false,
+      zero: false,
       custom: false,
     })
   })

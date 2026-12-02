@@ -10086,6 +10086,7 @@ class Host:
         has_call_models = isinstance(call_models, list) and len(call_models) > 0
         return {
             "id": env["id"],
+            **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
             "name": env["name"],
             "proxy_id": env["proxy_id"],
             "auth_state": env["auth_state"],

@@ -2,10 +2,14 @@ import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
   billingRowSlot,
+  credentialLifecycleTooltip,
+  formatLifecycleDuration,
   isLeftoverUsageAccount,
   isLeftoverUsageRow,
   usageAccountForVm,
   vmTotalCost,
+  vmTotalRequests,
+  vmTotalTokens,
 } from '@/lib/vm-usage'
 import { vmCostLedger } from './vm-usage'
 
@@ -113,5 +117,43 @@ describe('vm cost ledger labels', () => {
     // 可见标签本身必须能区分两种口径：`note` 走 `title`，触屏无悬停、
     // 这两处又是不可聚焦的 `<td>`/`<span>`，不能让它承载唯一的区分。
     expect(retained[2].label).not.toBe(archived[2].label)
+  })
+
+  it('prefers credential_lifecycle for cost/tokens/requests and labels ledger as 凭证累计', () => {
+    const lcVm = {
+      id: 'vm-a-01',
+      total_cost: 4,
+      total_tokens: 9,
+      lifetime_usage: { cost: 12, tokens: 30, requests: 2 },
+      credential_lifecycle: {
+        lifecycle_id: 'lc-1',
+        credential_key: 'anthropic:uuid-1',
+        provider: 'anthropic',
+        status: 'active',
+        loaded_at: '2026-11-20T08:00:00Z',
+        active_ms: 90_000_000,
+        requests: 42,
+        success_requests: 40,
+        error_requests: 2,
+        total_tokens: 120_000,
+        total_cost: 18.5,
+      },
+    } as Vm
+
+    expect(vmTotalCost(lcVm)).toBe(18.5)
+    expect(vmTotalTokens(lcVm)).toBe(120_000)
+    expect(vmTotalRequests(lcVm)).toBe(42)
+    expect(formatLifecycleDuration(90_000_000)).toBe('1天1时')
+    expect(formatLifecycleDuration(45_000)).toBe('45秒')
+    expect(credentialLifecycleTooltip(lcVm.credential_lifecycle)).toContain(
+      '42 请求 (成功率 95.2%)'
+    )
+    const ledger = vmCostLedger(lcVm)
+    expect(ledger[2]).toMatchObject({
+      label: '凭证累计',
+      cost: 18.5,
+      tokens: 120_000,
+    })
+    expect(ledger[2].note).toContain('凭证全生命周期统计')
   })
 })

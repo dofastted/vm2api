@@ -85,6 +85,7 @@ const USER_EXACT_GET = new Set([
   '/api/panel/onboarding',
   '/api/panel/vms',
   '/api/panel/vms/create-options',
+  '/api/panel/credentials/lifecycles',
   '/api/panel/pool/stream',
   '/api/panel/api-keys',
   '/api/panel/request-logs',
@@ -254,6 +255,7 @@ export function authorizePanelRoute(method, path, role) {
     (p === '/api/panel/dashboard' ||
       p === '/api/panel/usage' ||
       p === '/api/panel/vms' ||
+      p === '/api/panel/credentials/lifecycles' ||
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||
