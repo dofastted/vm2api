@@ -506,29 +506,57 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             f"expected empty models when undiscovered: {unpulled_view['models']}"
         )
 
+        class _FakeModelsRun:
+            def __init__(self, models_list):
+                self._models_list = models_list
+                self.closed = False
+
+            def poll(self):
+                return {"state": "completed", "models": list(self._models_list)}
+
+            def close(self):
+                self.closed = True
+
+        agy_run = _FakeModelsRun([MODEL, "claude-opus-5-5-high"])
         with (
             patch.object(impl, "now", return_value=fresh_ts),
             patch.object(impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(impl, "Headless", return_value=agy_run) as headless_mock,
+            patch.object(host, "_sync_profile_token"),
+        ):
+            pulled = bound(host, "models", OAUTH)
+            assert headless_mock.call_count == 1
+            assert agy_run.closed is True
+            assert pulled["models_discovered"] is True
+            assert pulled["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert pulled["account"]["checked_at"] == fresh_ts
+            assert pulled["account"]["data_at"] == fresh_ts
+            assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
+
+        # Subsequent refresh_account preserves authoritative agy_models list instead of clobbering with fetchAvailableModels.
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
             patch.object(host, "_profile_token_state", return_value=(True, False)),
             patch.object(
                 impl,
                 "read_account",
                 return_value={
                     "state": "ok",
-                    "models": [MODEL],
-                    "quotas": [{"model": MODEL, "remaining_fraction": 0.9}],
+                    "models": ["gemini-legacy-from-api"],
                     "checked_at": fresh_ts,
+                    "data_at": fresh_ts,
                 },
             ),
         ):
-            pulled = bound(host, "models", OAUTH)
-            assert pulled["models_discovered"] is True
-            assert pulled["models"] == [MODEL]
-            assert pulled["account"]["checked_at"] == fresh_ts
-            assert pulled["account"]["data_at"] == fresh_ts
+            kept = bound(host, "refresh", OAUTH)
+            assert kept["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert host.environments[OAUTH]["account"]["models"] == [MODEL, "claude-opus-5-5-high"]
+            assert host.environments[OAUTH]["account"]["models_source"] == "agy_models"
 
-        # Reset call_models empty and verify refresh_account populates call_models from account.models.
+        # Reset call_models empty and verify refresh_account populates call_models from account.models when agy cannot run.
         host.environments[OAUTH]["call_models"] = []
+        host.environments[OAUTH]["account"].pop("models_source", None)
         with (
             patch.object(impl, "now", return_value=fresh_ts),
             patch.object(host, "_profile_token_state", return_value=(True, False)),
@@ -546,6 +574,36 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             refreshed = bound(host, "refresh", OAUTH)
             assert refreshed["models_discovered"] is True
             assert refreshed["models"] == [MODEL]
+
+        # Verify parse_models & model_catalog_from_slugs on real agy 1.5.22 `agy models` output
+        inf_mod = impl.invocation_module()
+        real_agy_models_stdout = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+            "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+            "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n"
+        )
+        parsed_slugs = inf_mod.parse_models(real_agy_models_stdout)
+        assert parsed_slugs == [
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-medium",
+        ]
+        parsed_cat = {r["id"]: r for r in inf_mod.model_catalog_from_slugs(parsed_slugs)}
+        assert parsed_cat["claude-opus-5-5-high"] == {
+            "id": "claude-opus-5-5-high",
+            "provider": "anthropic",
+            "quota_group": "3p",
+        }
+        assert parsed_cat["gemini-pro-orchestrator-argon"] == {
+            "id": "gemini-pro-orchestrator-argon",
+            "provider": "google",
+            "quota_group": "gemini-argon-wtu",
+        }
 
         # Verify POST /usage-probe:
         # 1. Parses real #23 `agy -p /usage --output-format json` payload, persists canonical quota_groups,
