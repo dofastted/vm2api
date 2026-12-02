@@ -296,3 +296,12 @@ test('verify-os-image-secrets allows etc/ssh/sshd_config.kin + usr/local/bin/cla
     false,
   )
 })
+
+test('crag-debian13 OS builders declare store-managed Claude Code instead of a hardcoded version', () => {
+  const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'docker', 'kin-os', 'debian-13', 'Dockerfile'), 'utf8')
+  const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-custom-debian13-os.sh'), 'utf8')
+  assert.match(dockerfile, /claude-code=store-managed/)
+  assert.doesNotMatch(dockerfile, /claude-code=2\.1\.321/)
+  assert.match(buildScript, /claude-code=store-managed/)
+  assert.doesNotMatch(buildScript, /claude-code=2\.1\.321/)
+})
