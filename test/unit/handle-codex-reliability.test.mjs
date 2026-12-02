@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -440,6 +441,103 @@ for (const [code, status, committed, expectedHops] of [
     }
   })
 }
+
+// Drive a real client disconnect through the handler; only the scheduler and kernel are simulated.
+function leaseHandoff(t, { beforeSwitch, onSwitch = ({ grant }) => grant() } = {}) {
+  const hops = []
+  const releases = []
+  const live = new Set(['codex-lease-1', 'unrelated'])
+  const fx = fixture(t, {
+    hop: async ({ exec }) => {
+      hops.push(exec.vmId)
+      if (hops.length > 1) return { ok: true, status: 200, body: response }
+      beforeSwitch?.(abort)
+      return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  const abort = () => fx.args.req.emit('aborted')
+  const rt = fx.args.schedulerRuntime
+  const switchNode = t.mock.method(rt, 'switchNode', async ({ release_lease_id, next_attempt }) => {
+    const consume = () => assert.ok(live.delete(release_lease_id))
+    const grant = async () => {
+      consume()
+      const next = await rt.acquireNode(next_attempt)
+      live.add(next.lease_id)
+      return next
+    }
+    return onSwitch({ abort, consume, grant })
+  })
+  rt.releaseLease = async (id, { outcome }) => {
+    const released = live.delete(id)
+    releases.push([id, outcome, released])
+    return { ok: true, released }
+  }
+  return { ...fx, run: () => handleCodexProtocol(fx.args), hops, releases, live, switchNode }
+}
+
+test('lease handoff: cancellation before switch skips the RPC and releases the original lease', async (t) => {
+  const fx = leaseHandoff(t, { beforeSwitch: (abort) => abort() })
+  await fx.run()
+  assert.equal(fx.switchNode.mock.callCount(), 0)
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', true]])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+for (const consumed of [false, true]) {
+  test(`lease handoff: cancellation during switch, old lease consumed=${consumed}`, async (t) => {
+    const fx = leaseHandoff(t, {
+      onSwitch({ abort, consume }) {
+        if (consumed) consume()
+        abort()
+        throw new DOMException('client disconnected', 'AbortError')
+      },
+    })
+    await fx.run()
+    assert.deepEqual(fx.hops, ['gpt-a'])
+    assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', !consumed]])
+    assert.deepEqual([...fx.live], ['unrelated'])
+    assert.equal(fx.args.logBag.final_state, 'cancelled')
+  })
+}
+
+test('lease handoff: cancellation as switch acknowledges releases the replacement without dispatch', async (t) => {
+  const fx = leaseHandoff(t, {
+    async onSwitch({ abort, grant }) {
+      const next = await grant()
+      abort()
+      return next
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'aborted', true]])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+test('lease handoff: successful switch uses the replacement and releases it after the hop', async (t) => {
+  const fx = leaseHandoff(t, { onSwitch: ({ grant }) => grant() })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a', 'gpt-b'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'ok', true]])
+  assert.equal(fx.res.statusCode, 200)
+})
+
+test('lease handoff: ordinary switch rejection after consumption keeps the original failure', async (t) => {
+  const fx = leaseHandoff(t, {
+    onSwitch({ consume }) {
+      consume()
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'no replacement' })
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.res.body.error.code, 'no_capacity')
+})
 
 test('busy failover respects the attempt budget and preserves the last error', async (t) => {
   let hops = 0
