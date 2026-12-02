@@ -17,6 +17,7 @@ import {
   createResponsesWsHandler,
   createSseJsonBridge,
   decodeResponseInterrupt,
+  expandPreviousResponse,
   interruptTargetResponseId,
   isProtocolWarmup,
   responseInterruptAcceptedFrame,
@@ -2036,4 +2037,284 @@ test('sessionless Responses WS previous_response_id chain propagates stable _res
   } finally {
     await live.close()
   }
+})
+
+test('7-slot pool + real handleProtocol + kin-scheduler keeps sessionless WS warmup, previous_response_id, and unchained follow-ups on the same slot', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-7slot-'))
+  for (let i = 1; i <= 7; i += 1) writeGptVm(root, `vm-gpt-${i}`)
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  let hopSeq = 0
+  const callsByConnection = []
+  let activeCalls = null
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: `ws-7slot-${hopSeq + 1}`, t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ exec, body, envelope, onEvent }) => {
+        hopSeq += 1
+        const respId = `resp_7slot_${hopSeq}`
+        activeCalls.push({
+          vmId: exec.vmId,
+          outboundSessionId: envelope?.session?.session_id || null,
+          headerSessionId: envelope?.headers?.['session-id'] || null,
+          promptCacheKey: body?.prompt_cache_key || null,
+          instructions: body?.instructions,
+          tools: body?.tools,
+          generate: body?.generate,
+          wsReplay: envelope?.options?.ws_replay || null,
+        })
+        await onEvent(`data: ${JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } })}\n\n`)
+        await onEvent(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: respId,
+              status: 'completed',
+              output: [
+                { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `ok-${hopSeq}` }] },
+              ],
+            },
+          })}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const firstTurnSlots = new Set()
+    const baseTools = [{ type: 'function', name: 'shell', parameters: { type: 'object', properties: {} } }]
+    for (let connIdx = 0; connIdx < 12; connIdx += 1) {
+      const connCalls = []
+      callsByConnection.push(connCalls)
+      activeCalls = connCalls
+      const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+      assert.equal(opened.ok, true)
+      const { ws } = opened
+
+      // Turn 1: generate: false warmup with empty input and request defaults
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          generate: false,
+          instructions: `You are Codex conn-${connIdx}.`,
+          tools: baseTools,
+          input: [],
+        }),
+      )
+      const warmDone = await nextFrame(ws, (f) => f.type === 'response.completed')
+      const warmId = warmDone.response.id
+
+      // Turn 2: previous_response_id continuation omitting instructions and tools
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          previous_response_id: warmId,
+          input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `run task ${connIdx}` }] }],
+        }),
+      )
+      await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id !== warmId)
+
+      // Turn 3: unchained turn on the same WS omitting previous_response_id
+      ws.send(
+        JSON.stringify({
+          type: 'response.create',
+          model: 'gpt-5.4',
+          input: [
+            {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: `unchained follow-up ${connIdx}` }],
+            },
+          ],
+        }),
+      )
+      await nextFrame(ws, (f) => f.type === 'response.completed')
+
+      ws.close()
+      await once(ws, 'close')
+
+      assert.equal(connCalls.length, 3)
+      const [turn1, turn2, turn3] = connCalls
+      firstTurnSlots.add(turn1.vmId)
+      assert.ok(turn1.outboundSessionId)
+      assert.equal(turn2.vmId, turn1.vmId, `conn ${connIdx} turn 2 drifted from ${turn1.vmId} to ${turn2.vmId}`)
+      assert.equal(turn3.vmId, turn1.vmId, `conn ${connIdx} turn 3 drifted from ${turn1.vmId} to ${turn3.vmId}`)
+      assert.equal(turn2.outboundSessionId, turn1.outboundSessionId)
+      assert.equal(turn3.outboundSessionId, turn1.outboundSessionId)
+      assert.equal(turn2.headerSessionId, turn1.headerSessionId)
+      assert.equal(turn3.headerSessionId, turn1.headerSessionId)
+      assert.equal(turn2.promptCacheKey, turn1.promptCacheKey)
+      assert.equal(turn3.promptCacheKey, turn1.promptCacheKey)
+      assert.equal(turn1.generate, false)
+      assert.equal(turn2.generate, undefined)
+      assert.equal(turn2.instructions, `You are Codex conn-${connIdx}.`)
+      assert.deepEqual(turn2.tools, baseTools)
+      assert.deepEqual(turn2.wsReplay, { previous_response_id: warmId })
+    }
+    assert.ok(firstTurnSlots.size > 1, 'initial turns must distribute across multiple slots in the 7-slot pool')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('real handleProtocol + kin-scheduler isolates client_metadata.session_id and client_metadata.thread_id across 4 GPT slots on one WS', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-client-meta-'))
+  for (let i = 1; i <= 4; i += 1) writeGptVm(root, `vm-cm-${i}`)
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  const calls = []
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: `ws-cm-${calls.length + 1}`, t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ exec, body, envelope, onEvent }) => {
+        const idx = calls.length + 1
+        const respId = `resp_cm_${idx}`
+        calls.push({
+          vmId: exec.vmId,
+          outboundSessionId: envelope?.session?.session_id || null,
+          bodyClientMetadata: body?.client_metadata,
+          turnStateHeader: envelope?.headers?.['x-codex-turn-state'] || null,
+        })
+        await onEvent(`data: ${JSON.stringify({ type: 'response.created', response: { id: respId, output: [] } })}\n\n`)
+        await onEvent(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: respId,
+              status: 'completed',
+              output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `cm-${idx}` }] }],
+            },
+          })}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-upgrade-owner',
+      'x-codex-turn-state': 'turn-state-owner',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        client_metadata: { session_id: 'sess-cm-1' },
+        input: 'hello cm 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        client_metadata: { thread_id: 'sess-cm-2' },
+        input: 'hello cm 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_2')
+
+    // Follow-up via previous_response_id omitting client_metadata retains sess-cm-1's slot & session
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_cm_1',
+        input: 'follow-up cm 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_cm_3')
+
+    assert.equal(calls.length, 3)
+    assert.equal(calls[0].bodyClientMetadata, undefined)
+    assert.equal(calls[1].bodyClientMetadata, undefined)
+    assert.equal(calls[2].bodyClientMetadata, undefined)
+    assert.equal(calls[0].turnStateHeader, null)
+    assert.equal(calls[1].turnStateHeader, null)
+    assert.equal(calls[2].turnStateHeader, null)
+    assert.notEqual(calls[0].outboundSessionId, calls[1].outboundSessionId)
+    assert.equal(calls[2].vmId, calls[0].vmId)
+    assert.equal(calls[2].outboundSessionId, calls[0].outboundSessionId)
+
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('expandPreviousResponse inherits requestDefaults from snapshot unless explicitly overridden', () => {
+  const snapshot = {
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] }],
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'reply-1' }] }],
+    requestDefaults: {
+      instructions: 'default sys',
+      tools: [{ type: 'function', name: 'read_file' }],
+      tool_choice: 'auto',
+      parallel_tool_calls: true,
+    },
+  }
+  const inherited = expandPreviousResponse(
+    {
+      model: 'gpt-5.4',
+      previous_response_id: 'resp_1',
+      input: 'second',
+    },
+    snapshot,
+  )
+  assert.equal(inherited.previous_response_id, undefined)
+  assert.equal(inherited.instructions, 'default sys')
+  assert.deepEqual(inherited.tools, [{ type: 'function', name: 'read_file' }])
+  assert.equal(inherited.tool_choice, 'auto')
+  assert.equal(inherited.parallel_tool_calls, true)
+  assert.equal(inherited.input.length, 3)
+
+  const overridden = expandPreviousResponse(
+    {
+      model: 'gpt-5.4',
+      previous_response_id: 'resp_1',
+      instructions: 'override sys',
+      tools: [],
+      parallel_tool_calls: false,
+      input: 'third',
+    },
+    snapshot,
+  )
+  assert.equal(overridden.instructions, 'override sys')
+  assert.deepEqual(overridden.tools, [])
+  assert.equal(overridden.tool_choice, 'auto')
+  assert.equal(overridden.parallel_tool_calls, false)
 })

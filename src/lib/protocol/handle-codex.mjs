@@ -1034,12 +1034,14 @@ export async function handleCodexProtocol({
     (protocol === 'anthropic.messages' || protocol === 'google.gemini' || (protocol === 'openai.completions' && stream))
   const inboundSession = sessionFrom(req, converted.body)
   const sessionMode = outboundSessionMode(routing)
+  const wsChainSessionId = String(req?._responsesWsChainSessionId || '').trim()
+  const isResponsesWs = Boolean(req?._responsesWsReplay && typeof req._responsesWsReplay === 'object')
   const callerSession =
     extractCallerSession({
-      inbound: converted.body,
-      body: converted.body,
+      inbound: inbound || body || ctx?.body || converted.body,
+      body: body || ctx?.body || converted.body,
       headers: req.headers,
-    }) || String(req?._responsesWsChainSessionId || '').trim()
+    }) || wsChainSessionId
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
   const hop = ops.streamCodexKernel || streamCodexKernel
@@ -1056,11 +1058,18 @@ export async function handleCodexProtocol({
     inboundIdentity ||
     ctx?.inboundIdentity ||
     resolveSchedulerIdentity({
-      inbound: inbound || body || converted.body,
+      inbound: inbound || body || ctx?.body || converted.body,
+      body: body || ctx?.body || converted.body,
       headers: req.headers,
       poolId: originPoolId || effectivePoolAccess?.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
+      wsChainSessionId,
+      isResponsesWs,
     })
+  const resolvedAcquireSessionId =
+    (effectiveIdentity?.generated ? callerSession || effectiveIdentity.sessionId : effectiveIdentity?.sessionId) ||
+    callerSession ||
+    crypto.randomUUID()
   const resolvedOriginPoolId =
     originPoolId ||
     effectivePoolAccess?.originPool?.id ||
@@ -1086,12 +1095,16 @@ export async function handleCodexProtocol({
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
-    sessionId: effectiveIdentity?.sessionId || callerSession || crypto.randomUUID(),
-    sessionIdSource: effectiveIdentity?.sessionSource || null,
+    sessionId: resolvedAcquireSessionId,
+    sessionIdSource:
+      effectiveIdentity?.generated && callerSession ? 'explicit' : effectiveIdentity?.sessionSource || null,
     parentSessionId: effectiveIdentity?.parentSessionId || null,
-    isEphemeralProbe: Boolean(effectiveIdentity?.isEphemeralProbe),
+    isEphemeralProbe: isResponsesWs ? false : Boolean(effectiveIdentity?.isEphemeralProbe),
     // Previous-response continuations must retain FIFO ordering on every attempt.
-    ...(codex.skip_session_gate && !body?.previous_response_id && !inboundSession.previous_response_id
+    ...(codex.skip_session_gate &&
+    !body?.previous_response_id &&
+    !inboundSession.previous_response_id &&
+    !req?._responsesWsReplay?.previous_response_id
       ? { skipSessionGate: true }
       : {}),
     noQueue: allowQueue === false || !queueAllowedByHeaders(req.headers),

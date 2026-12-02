@@ -51,6 +51,11 @@ export const CALLER_SESSION_BODY_KEYS = Object.freeze([
   'prompt_cache_key',
 ])
 
+export const CLIENT_METADATA_SESSION_KEYS = Object.freeze([
+  ...CALLER_SESSION_BODY_KEYS,
+  ...CALLER_SESSION_HEADER_KEYS.filter((k) => !CALLER_SESSION_BODY_KEYS.includes(k)),
+])
+
 export const UNOFFICIAL_SESSION_SEED = 'kin-unofficial-session:'
 
 /** Prefix so a stable seed cannot collide with an unofficial caller hash. */
@@ -447,10 +452,20 @@ function rootCallerSession({ inbound, body, headers }) {
     const v = cleanIdentityValue(headerValue(headers, key))
     if (v) return v
   }
-  const src = inbound && typeof inbound === 'object' && Object.keys(inbound).length ? inbound : body
-  for (const key of CALLER_SESSION_BODY_KEYS) {
-    const v = cleanIdentityValue(src?.[key])
-    if (v) return v
+  for (const src of [inbound, body]) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+    for (const key of CALLER_SESSION_BODY_KEYS) {
+      const v = cleanIdentityValue(src[key])
+      if (v) return v
+    }
+  }
+  for (const meta of [inbound?.client_metadata, body?.client_metadata]) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue
+    for (const key of CLIENT_METADATA_SESSION_KEYS) {
+      if (EPHEMERAL_SESSION_HEADER_KEYS.has(String(key).toLowerCase())) continue
+      const v = cleanIdentityValue(meta[key])
+      if (v) return v
+    }
   }
   const codexWindow = cleanIdentityValue(headerValue(headers, CODEX_WINDOW_HEADER_KEY))
   if (codexWindow) return codexWindow
@@ -541,7 +556,15 @@ function extractExplicitParentSession({ inbound = {}, body = {}, headers = {} } 
  *   for single-turn / anchorless requests. Zero custom prefixes/suffixes or response headers.
  * - Flags ephemeral short probes via isShortProbeRequest.
  */
-export function resolveSchedulerIdentity({ inbound = {}, body = {}, headers = {}, poolId = '', apiKeyId = '' } = {}) {
+export function resolveSchedulerIdentity({
+  inbound = {},
+  body = {},
+  headers = {},
+  poolId = '',
+  apiKeyId = '',
+  wsChainSessionId = '',
+  isResponsesWs = false,
+} = {}) {
   const primaryBody = inbound && typeof inbound === 'object' && Object.keys(inbound).length ? inbound : body
   const { machineId: rawMachineId, machineSource } = extractMachineIdentity({ inbound, body, headers })
   const machineId = rawMachineId || null
@@ -549,12 +572,15 @@ export function resolveSchedulerIdentity({ inbound = {}, body = {}, headers = {}
   const deviceId = baseInbound.deviceId || null
 
   const agentId = claudeCodeAgentId(headers) || null
+  const callerRoot = rootCallerSession({ inbound, body, headers })
+  const wsRoot = cleanIdentityValue(wsChainSessionId)
   const explicitRoot =
-    rootCallerSession({ inbound, body, headers }) ||
+    callerRoot ||
+    wsRoot ||
     cleanIdentityValue(primaryBody?.previous_response_id) ||
     cleanIdentityValue(body?.previous_response_id)
 
-  const isEphemeralProbe = isShortProbeRequest(primaryBody)
+  const isEphemeralProbe = isResponsesWs || Boolean(wsRoot) ? false : isShortProbeRequest(primaryBody)
 
   let sessionId = ''
   let parentSessionId = null
