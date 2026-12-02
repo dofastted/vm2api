@@ -1389,3 +1389,91 @@ test('SSOT format profile & thinking resolver cover level/budget/adaptive/effort
     setGeminiModelPolicyTestHooks(null)
   }
 })
+
+test('loadGeminiModelPolicy v3->v4 migration preserves admin settings on source=google and sync never re-enables disabled models', async () => {
+  const { resolvePrice } = await import('../../src/lib/admin/price-catalog.mjs')
+  const { calculateCost } = await import('../../src/lib/admin/pricing.mjs')
+  // Builtin rates exist for newly default-enabled Gemini 3.6/3.7 Flash models
+  for (const id of ['gemini-3.6-flash', 'gemini-3.7-flash']) {
+    const p = resolvePrice(id)
+    assert.equal(p?.id, id, `${id} must resolve from builtin rates`)
+    assert.equal(p?.platform, 'google')
+    const cost = calculateCost({ input_tokens: 1_000_000, output_tokens: 1_000_000 }, id)
+    assert.equal(cost.known, true)
+    assert.equal(cost.input_cost, 0.5)
+    assert.equal(cost.output_cost, 3)
+  }
+
+  // 1. v3 + source='google' (the real production shape after catalog-monitor runs):
+  //    existing enabled flags & default_effort must be preserved; missing v4 seeds are backfilled;
+  //    missing allow_third_party_models defaults to true, while explicit false is preserved.
+  const v3Missing3p = makeMemorySettings({
+    gemini_model_policy: {
+      version: 1,
+      seed_version: 3,
+      source: 'google',
+      platform: 'google',
+      models: {
+        'gemini-3.8-flash': { id: 'gemini-3.8-flash', enabled: false, params: { default_effort: 'low' } },
+        'gemini-2.5-pro': { id: 'gemini-2.5-pro', enabled: true, params: { default_effort: 'low' } },
+        'gemini-4-neon': { id: 'gemini-4-neon', enabled: true, params: { default_effort: 'medium' } },
+      },
+    },
+  })
+  setGeminiModelPolicyTestHooks({ settings: v3Missing3p })
+  try {
+    const migrated = loadGeminiModelPolicy({ force: true })
+    assert.equal(migrated.seed_version, 4)
+    assert.equal(migrated.allow_third_party_models, true)
+    assert.equal(migrated.models['gemini-3.8-flash'].enabled, false)
+    assert.equal(migrated.models['gemini-2.5-pro'].enabled, true)
+    assert.equal(migrated.models['gemini-4-neon'].params.default_effort, 'medium')
+    assert.equal(migrated.models['ag-claude-opus-4-6'].enabled, true)
+    assert.equal(migrated.models['gemini-3.6-flash'].enabled, true)
+    assert.equal(migrated.models['gemini-3.7-flash'].enabled, true)
+    assert.equal(migrated.models['gemini-3.1-pro'].enabled, true)
+
+    // Explicit allow_third_party_models: false in v3 must NOT be flipped to true
+    const v3ExplicitFalse = makeMemorySettings({
+      gemini_model_policy: {
+        version: 1,
+        seed_version: 3,
+        source: 'google',
+        platform: 'google',
+        allow_third_party_models: false,
+        models: {
+          'gemini-3.8-flash': { id: 'gemini-3.8-flash', enabled: false, params: { default_effort: 'low' } },
+          'gemini-2.5-pro': { id: 'gemini-2.5-pro', enabled: true, params: { default_effort: 'low' } },
+          'gemini-4-neon': { id: 'gemini-4-neon', enabled: true, params: { default_effort: 'medium' } },
+        },
+      },
+    })
+    setGeminiModelPolicyTestHooks({ settings: v3ExplicitFalse })
+    const migratedFalse = loadGeminiModelPolicy({ force: true })
+    assert.equal(migratedFalse.seed_version, 4)
+    assert.equal(migratedFalse.allow_third_party_models, false)
+    assert.equal(migratedFalse.models['gemini-3.8-flash'].enabled, false)
+    assert.equal(migratedFalse.models['gemini-2.5-pro'].enabled, true)
+    assert.equal(migratedFalse.models['gemini-4-neon'].params.default_effort, 'medium')
+
+    // 2. Panel disables ag-claude-opus-4-6 -> 1st catalog sync (writes source='google') ->
+    //    2nd OAuth slot sync with default_enabled: true must keep it disabled.
+    const fresh = makeMemorySettings()
+    setGeminiModelPolicyTestHooks({ settings: fresh })
+    const pol = loadGeminiModelPolicy({ force: true })
+    pol.models['ag-claude-opus-4-6'].enabled = false
+    saveGeminiModelPolicy(pol)
+    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
+
+    syncGeminiIdsIntoPolicy([{ id: 'ag-claude-opus-4-6', supported_efforts: ['low', 'high'] }], { source: 'google' })
+    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
+
+    syncGeminiIdsIntoPolicy([{ id: 'ag-claude-opus-4-6', supported_efforts: ['low', 'high'], default_enabled: true }], {
+      source: 'google',
+    })
+    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
+    assert.equal(isGeminiModelEnabled(getGeminiModelPolicy(), 'ag-claude-opus-4-6'), false)
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
+})

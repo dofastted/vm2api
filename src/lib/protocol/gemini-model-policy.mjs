@@ -837,7 +837,8 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
       const storedSeedVersion = Number(stored.seed_version) || 0
       const needsMigration = storedSeedVersion < GEMINI_SEED_VERSION
       const isPanelSource = stored.source === 'panel'
-      const shouldMigrateDefaults = needsMigration && !isPanelSource
+      const isLegacySeedMigration = storedSeedVersion < 3
+      const shouldMigrateDefaults = isLegacySeedMigration && !isPanelSource
       if (shouldMigrateDefaults) {
         const seed = seedGeminiPolicy()
         const normalized = normalizeStoredModels(stored.models, {
@@ -869,13 +870,13 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           ...stored,
           platform: 'google',
           seed_version: GEMINI_SEED_VERSION,
-          allow_third_party_models: storedSeedVersion < 4 ? true : stored.allow_third_party_models !== false,
+          allow_third_party_models: true,
           models: normalized,
           updated_at: new Date().toISOString(),
         }
         policy.source = policy.source || 'settings'
         persist()
-      } else if (needsMigration && isPanelSource) {
+      } else if (needsMigration) {
         const seed = seedGeminiPolicy()
         const normalized = normalizeStoredModels(stored.models, {
           mergeSeed: false,
@@ -893,11 +894,11 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
           ...stored,
           platform: 'google',
           seed_version: GEMINI_SEED_VERSION,
-          allow_third_party_models: storedSeedVersion < 4 ? true : stored.allow_third_party_models !== false,
+          allow_third_party_models: isLegacySeedMigration ? true : stored.allow_third_party_models !== false,
           models: normalized,
           updated_at: new Date().toISOString(),
         }
-        policy.source = 'panel'
+        policy.source = isPanelSource ? 'panel' : stored.source || 'settings'
         persist()
       } else {
         const live = (stored.source === 'google' || stored.source === 'panel') && Object.keys(stored.models).length > 0
@@ -1482,9 +1483,7 @@ export function syncGeminiIdsIntoPolicy(
     const ctxWin =
       row.context || contextOf?.(row.id) || prev?.capabilities?.context_window || defaultCaps.context_window
     const enabled = existingKey
-      ? policy.source !== 'panel' && row.defaultEnabled === true && prev.enabled === false
-        ? true
-        : prev.enabled !== false
+      ? prev.enabled !== false
       : row.defaultEnabled === true
         ? true
         : seedRow

@@ -2636,7 +2636,9 @@ export function createGeminiPanelHandler({
           default_enabled: true,
         }))
       if (discovered.length) syncGeminiIdsIntoPolicy(discovered, { source: 'google' })
-    } catch {}
+    } catch (err) {
+      console.warn(`[gemini] syncDiscoveredAgySlotModels failed env=${env?.id || 'unknown'}:`, err?.message || err)
+    }
   }
   const syncGeminiSlotAndLifecycle = (env, { loaded = false, fallbackEmail = null, secretMaterial = null } = {}) => {
     if (!env?.id) return null
