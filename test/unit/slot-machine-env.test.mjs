@@ -834,13 +834,22 @@ describe('KVM / Docker physical fingerprint sync invariants (K1/K2/K3/K4/S1/S2)'
     }
   })
 
-  it('S2: persistVmTimezone updates vm.machine_profile, vm.fingerprint, credentials.json, and run/kernel.json in lockstep', () => {
+  it('S2: persistVmTimezone updates vm.machine_profile, vm.fingerprint, credentials.json, and run/kernel.json in lockstep (and obeys M6 on crag-v2 <= 5.0.0)', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tz-sync-'))
     try {
       const id = 'vm-12'
       const slotDir = path.join(root, 'vms', id)
       fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+      fs.mkdirSync(path.join(slotDir, 'cli-home', '.kin', 'crag-v2'), { recursive: true })
       fs.mkdirSync(path.join(slotDir, 'run'), { recursive: true })
+      fs.writeFileSync(
+        path.join(slotDir, 'cli-home', '.kin', 'crag-v2', 'manifest.json'),
+        JSON.stringify({
+          software_version: '5.0.2',
+          officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+          capabilities: ['slot_machine_profile_v1'],
+        }),
+      )
       const mac = deriveSlotMachineProfile({
         accountUuid: '44444444-5555-4666-8777-888888888888',
         email: 's2@example.com',
@@ -882,6 +891,33 @@ describe('KVM / Docker physical fingerprint sync invariants (K1/K2/K3/K4/S1/S2)'
         assert.equal(fs.statSync(credPath).mode & 0o777, 0o444, 'credentials.json must stay sealed 0444')
         assert.equal(fs.statSync(kernelPath).mode & 0o777, 0o640, 'kernel.json must preserve 0640 mode')
       }
+
+      // P1-2: crag-v2 <= 5.0.0 must NEVER get machineProfile/machine_profile injected on persistVmTimezone
+      const legacyId = 'vm-12-legacy-crag'
+      const legacySlotDir = path.join(root, 'vms', legacyId)
+      fs.mkdirSync(path.join(legacySlotDir, 'cli-home', '.claude'), { recursive: true })
+      fs.mkdirSync(path.join(legacySlotDir, 'cli-home', '.kin', 'crag-v2'), { recursive: true })
+      fs.mkdirSync(path.join(legacySlotDir, 'run'), { recursive: true })
+      fs.writeFileSync(
+        path.join(legacySlotDir, 'cli-home', '.kin', 'crag-v2', 'manifest.json'),
+        JSON.stringify({
+          software_version: '5.0.0',
+          officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+          capabilities: ['headless_claude_bridge_v1'],
+        }),
+      )
+      fs.writeFileSync(path.join(root, 'vms', `${legacyId}.json`), JSON.stringify({ ...vm, id: legacyId }))
+      const legacyCredPath = path.join(legacySlotDir, 'cli-home', '.claude', 'credentials.json')
+      fs.writeFileSync(legacyCredPath, JSON.stringify({ access_token: 'tok-old' }))
+      const legacyKernelPath = path.join(legacySlotDir, 'run', 'kernel.json')
+      fs.writeFileSync(legacyKernelPath, JSON.stringify({ timezone: 'America/Los_Angeles' }))
+
+      persistVmTimezone(root, legacyId, 'Europe/London', { source: 'manual' })
+      const legacyCred = JSON.parse(fs.readFileSync(legacyCredPath, 'utf8'))
+      const legacyKernel = JSON.parse(fs.readFileSync(legacyKernelPath, 'utf8'))
+      assert.equal(legacyCred.machineProfile, undefined, 'crag-v2 <= 5.0.0 credentials.json must stay ungated')
+      assert.equal(legacyKernel.timezone, 'Europe/London')
+      assert.equal(legacyKernel.machine_profile, undefined, 'crag-v2 <= 5.0.0 kernel.json must omit machine_profile')
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -1498,5 +1534,50 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       slotEpoch: epochAfterRestart,
     })
     assert.notEqual(sid2, sid0, 'persisted slot_epoch must prevent session UUID rollback after restart')
+  })
+
+  it('P2-1: SettingsRepo.setIfAbsent is first-writer-wins and resolveMachineProfilePepper caches per DB handle', async () => {
+    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { SettingsRepo } = await import('../../src/lib/db/repos/settings-repo.mjs')
+    const { MACHINE_PROFILE_PEPPER_SETTINGS_KEY, resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } =
+      await import('../../src/lib/identity/slot-machine-profile.mjs')
+    const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
+    delete process.env.KIN_MACHINE_PROFILE_PEPPER
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-race-'))
+    try {
+      const db = openDatabase({ dbPath: path.join(dir, 'race.sqlite') })
+      const repo1 = new SettingsRepo(db)
+      const repo2 = new SettingsRepo(db)
+      const firstVal = '11'.repeat(32)
+      const secondVal = '22'.repeat(32)
+      assert.equal(repo1.setIfAbsent(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, firstVal), firstVal)
+      assert.equal(
+        repo2.setIfAbsent(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, secondVal),
+        firstVal,
+        'second concurrent writer must observe first persisted pepper without overwriting',
+      )
+      assert.equal(repo1.get(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, null), firstVal)
+
+      // Verify per-DB caching avoids repeated db.prepare() calls on hot path
+      resetCachedMachineProfilePepperForTest()
+      let prepareCalls = 0
+      const origPrepare = db.prepare.bind(db)
+      db.prepare = (...args) => {
+        prepareCalls += 1
+        return origPrepare(...args)
+      }
+      assert.equal(resolveMachineProfilePepper({ db }), firstVal)
+      const callsAfterFirst = prepareCalls
+      assert.ok(callsAfterFirst > 0)
+      assert.equal(resolveMachineProfilePepper({ db }), firstVal)
+      assert.equal(resolveMachineProfilePepper({ db }), firstVal)
+      assert.equal(prepareCalls, callsAfterFirst, 'cached DB pepper must not re-prepare SettingsRepo statements')
+    } finally {
+      closeDatabase()
+      resetCachedMachineProfilePepperForTest()
+      if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
+      else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

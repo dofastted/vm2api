@@ -81,26 +81,63 @@ export const MACHINE_PROFILE_PEPPER_SETTINGS_KEY = 'slot_machine_profile_pepper'
 export const OS_FAMILIES = Object.freeze(['darwin', 'win32', 'linux'])
 
 let cachedProcessPepper = null
+let cachedDbRepos = new WeakMap()
+let cachedDbPeppers = new WeakMap()
+
+function getSettingsRepoForDb(targetDb) {
+  let repo = cachedDbRepos.get(targetDb)
+  if (!repo) {
+    repo = new SettingsRepo(targetDb)
+    cachedDbRepos.set(targetDb, repo)
+  }
+  return repo
+}
 
 /**
  * Resolve the per-installation HMAC pepper for machine-profile derivation.
  * Priority: explicit `pepper` -> `KIN_MACHINE_PROFILE_PEPPER` env ->
  * persisted 32-byte random hex in DB `settings` table (`slot_machine_profile_pepper`,
- * matching `panel-2fa.mjs` challenge signing key) -> per-process random fallback
- * when no DB is open (isolated unit tests). Never uses a hardcoded source constant.
+ * matching `panel-2fa.mjs` challenge signing key, concurrency-safe via `setIfAbsent`
+ * and cached per DB handle) -> per-process random fallback when no DB is open
+ * (isolated unit tests). Never uses a hardcoded source constant.
  */
 export function resolveMachineProfilePepper({ pepper = null, db = null, settingsRepo = null } = {}) {
   const explicit = String(pepper ?? '').trim()
   if (explicit) return explicit
   const fromEnv = String(process.env.KIN_MACHINE_PROFILE_PEPPER ?? '').trim()
   if (fromEnv) return fromEnv
-  const repo = settingsRepo || (db ? new SettingsRepo(db) : isDbOpen() ? new SettingsRepo(getDb()) : null)
-  if (repo) {
+  if (settingsRepo) {
+    let secret = settingsRepo.get(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, null)
+    if (typeof secret !== 'string' || secret.length < 32) {
+      const candidate = crypto.randomBytes(32).toString('hex')
+      if (typeof settingsRepo.setIfAbsent === 'function') {
+        secret = settingsRepo.setIfAbsent(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+      } else {
+        settingsRepo.set(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+        secret = settingsRepo.get(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+      }
+      if (typeof secret !== 'string' || secret.length < 32) {
+        settingsRepo.set(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+        secret = candidate
+      }
+    }
+    return secret
+  }
+  const targetDb = db || (isDbOpen() ? getDb() : null)
+  if (targetDb) {
+    const cached = cachedDbPeppers.get(targetDb)
+    if (typeof cached === 'string' && cached.length >= 32) return cached
+    const repo = getSettingsRepoForDb(targetDb)
     let secret = repo.get(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, null)
     if (typeof secret !== 'string' || secret.length < 32) {
-      secret = crypto.randomBytes(32).toString('hex')
-      repo.set(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, secret)
+      const candidate = crypto.randomBytes(32).toString('hex')
+      secret = repo.setIfAbsent(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+      if (typeof secret !== 'string' || secret.length < 32) {
+        repo.set(MACHINE_PROFILE_PEPPER_SETTINGS_KEY, candidate)
+        secret = candidate
+      }
     }
+    cachedDbPeppers.set(targetDb, secret)
     return secret
   }
   if (!cachedProcessPepper) {
@@ -111,6 +148,8 @@ export function resolveMachineProfilePepper({ pepper = null, db = null, settings
 
 export function resetCachedMachineProfilePepperForTest() {
   cachedProcessPepper = null
+  cachedDbRepos = new WeakMap()
+  cachedDbPeppers = new WeakMap()
 }
 
 /**

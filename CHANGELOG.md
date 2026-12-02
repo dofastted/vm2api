@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.016 — 2026-12-02 · 3-OS 槽位机器画像的后续整改：清凭保留 opt-in、M6 能力门控收口、DB pepper 并发安全（#2482）
+
+这一版只含 1 个合并（#2482），是对 v1.5.014 里 #2472 的后续整改。我合并前评审并验收了它：上一轮发现的 1 处回归作者已在 13 分钟内修掉，我在合入最新 `dev` 的树上重跑了关联测试，并独立做了 7 处手破（拦下 5 处，存活 1 处，见“已知边界”）。**没有真实内核、真实账号、`ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **`POST /api/panel/vms/:id/credential/clear` 不再把 3-OS 槽位降级**：槽位原本是 3-OS 机器画像时，清凭据后保留 `machine_profile_opt_in = true`，清掉遗留的 `fingerprint.device_id` 与 `fingerprint.os_family`（保留物理 `guest_machine_id`）；换绑另一个账号后会派生独立的 `device_id`，不再继承旧账号的。`reset-fingerprint` 在生成有效的 3-OS 机器画像后同样持久化 `machine_profile_opt_in = true`。（PR 自述，用例覆盖“清凭 → 换绑 B”的状态转移，我手破了其中的门控。）
+- **旧内核（`crag-v2 <= 5.0.0`）的 `credentials.json` 不再被写入 `machineProfile`**：新增单源判定 `slotSupportsMachineProfileKernel`（`slot_machine_profile_v1` 能力或 CRAG `>= 5.0.2`），`persistVmTimezone`、`reset-fingerprint`、`PUT /seed-settings`、按出口同步时区、`commitVmPackage` / `writeCredential` 统一受它门控，避免旧内核下 `credentials.json` 与 `run/kernel.json` 两个文件不一致。
+- **机器画像 pepper 的首次初始化并发安全**：新增 `SettingsRepo.setIfAbsent(key, value)`（`INSERT … ON CONFLICT(key) DO NOTHING` 后回读实际胜出的值），pepper 按数据库句柄缓存；热路径不再重复构造。多实例共用同一库时，先写入的值胜出。
+- **原生登录保存凭据时不再探测推理内核**（恢复 #1143 的契约）：没有 `manifest.json` 时沿用“没有已观测能力就保留 `existing.machine_profile`”的保守分支；有 `manifest.json`（含 `<= 5.0.0` 降级）时仍按 M6 门控剥离。
+
+- **3-OS 槽位机器画像后续整改（#2482）**：
+  - **评审发现并已修**：第二个提交 `d98b7c14d` 给“`fromNativeLogin` 且无 `manifest.json`”的情形新增了对内核 socket 的 `rustKernelHealth` 探测，违反 #1143；`claude-auth-login` 5 例里 1 例红（`dev` 上 5/5）。这个文件不在 `test:ci`，所以 CI 是绿的。我手破确认归因（去掉那一行回到 5/5），作者采纳“去掉探测”（`cf7db5d30`）。
+  - **验证**：合入 `dev` `f02d491aa` 的树上，Node 22 容器 + 真实 `kin-scheduler`，`test:ci` 259/259；本机复跑最相关的 10 个文件全部通过：`oauth-credentials` 39、`slot-machine-env` 31、`claude-auth-login` 5、`vm-package` 9、`vm-recreate` 15、`panel-vm-seed-settings` 8、`routing-runtime-load` 31、`settings-routing-audit` 10、`panel-route-coverage` 4、`scheduler-m3-cutover` 9。上一轮在 `dev` `3e0974cfb` 上对同一 PR 头跑过完整关联集合（153 个文件），本机复跑后只剩 `issue-1776-active-usage-reconcile`（基线红）和 `native-handoff`（`v1.5.015` 的已知回归，#2484 引入，不是本 PR）。**发版时，当前 `dev` 上的完整关联集合验证还没有跑完。**
+  - **手破**（每处唯一锚点、改完立即还原并核对 sha256）：7 处里拦下 5 处——`vm-package.writeCredential` 门控恒为 `true`、`panel-routes.mjs` 第 6570 与 6829 行两处 M6 门控恒为 `true`、`setIfAbsent` 改成覆盖写、`setIfAbsent` 返回自己提议的值而不是胜出值。作者自述的两处（`credential/clear` 保留 opt-in、`persistVmTimezone` 门控）我没有独立重做。
+  - **已知边界**：存活 1 处——`PATCH /api/panel/vms/:id` 改代理后按出口同步时区那条路径（`panel-routes.mjs` 第 7606 行）的 M6 能力门控改成恒为 `true`，所有测试仍通过；后果是旧内核（`<= 5.0.0`）会被写进 `credentials.json` 的 `machineProfile`，正是本 PR 要防的“双文件分裂”。这是测试缺口，不是我发现代码已出错。`setIfAbsent` 在 PG 下的语法（`ON CONFLICT(key) DO NOTHING`）合法，但没有对真实 PG18 运行，多进程并发首次初始化也没有验证。没有真实 CRAG `<= 5.0.0` / `>= 5.0.2` 内核、真实账号与 `ph24`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.015 — 2026-12-02 · 调度器粘性重置水位线与跨槽会话净化收敛；用量日志关流落盘；Gemini 直通 usage / 工具诊断 / 503 策略；Setup Token 授权链接流程；Docker 槽位 `cli-node` 启动崩溃修复（#2494）；CRAG 5.0.3、CRAGGemini 0.6.5、kin-kernel / cli-node、kin-oauth-auth 钉选
 
 这一版含 8 个功能 / 钉选合并（#2483、#2484、#2485、#2486、#2488、#2489、#2490、#2498）和发版 PR #2491。**只有 #2483 是我在合并前评审并验收的；其余 7 个都是另一个会话在我发版期间（10:25–11:09）连续合入的，我没有在合并前评审**，只读了 PR 正文、核对了所有钉选摘要、并对合并后的 `dev` 头做了体检。我原本想把发版固定在只含 #2483 的一个提交上，但 `dev` 在我写说明的几十分钟里又合入了 7 个，所以改成发 `dev` 当时的头，说明覆盖全部合并。**其间 #2498 说明 #2490 钉选的 `kin-kernel` / `cli-node` 是有缺陷的二进制，我据此重写了钉选与 #2494 的描述，并重新比对了全部摘要。****没有真实流量、没有 `ph24`、没有任何真实账号的验证。**
