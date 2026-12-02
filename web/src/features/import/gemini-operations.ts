@@ -160,21 +160,35 @@ export type GeminiEnvironmentMutationResponse =
   | GeminiEnvironment
   | {
       ok?: boolean
-      environment?: GeminiEnvironment
+      environment?: GeminiEnvironment | null
     }
 
+export type GeminiUsageProbeResponse = {
+  ok?: boolean
+  id?: string
+  source?: string
+  environment?: GeminiEnvironment | null
+  probe?: Record<string, unknown> | null
+}
+
 export function unwrapGeminiEnvironment(
-  payload: GeminiEnvironmentMutationResponse | null | undefined
+  payload:
+    | GeminiEnvironmentMutationResponse
+    | GeminiUsageProbeResponse
+    | null
+    | undefined
 ): GeminiEnvironment | null {
   if (!payload || typeof payload !== 'object') return null
-  if ('id' in payload && typeof payload.id === 'string') return payload
-  if (
-    'environment' in payload &&
-    payload.environment &&
-    typeof payload.environment === 'object' &&
-    typeof payload.environment.id === 'string'
-  ) {
-    return payload.environment
+  if ('environment' in payload) {
+    return payload.environment &&
+      typeof payload.environment === 'object' &&
+      typeof payload.environment.id === 'string'
+      ? payload.environment
+      : null
+  }
+  if ('probe' in payload) return null
+  if ('id' in payload && typeof payload.id === 'string') {
+    return payload as GeminiEnvironment
   }
   return null
 }
@@ -196,6 +210,12 @@ export function resetGeminiEnvironmentFingerprint(id: string) {
       method: 'POST',
     }
   )
+}
+
+export function probeGeminiEnvironmentUsage(id: string) {
+  return api<GeminiUsageProbeResponse>(`${geminiResource(id)}/usage`, {
+    method: 'POST',
+  })
 }
 
 export type GeminiError = {

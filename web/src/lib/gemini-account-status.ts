@@ -31,8 +31,10 @@ export type GeminiPanelEvidence = {
   quota_status?: {
     state: 'available' | 'partial' | 'exhausted' | 'unknown'
     model_count: number
+    available_count?: number
     exhausted_models: string[]
     unknown_count: number
+    unknown_models?: string[]
     reset_at: string | null
     checked_at: string | null
     snapshot_state?: 'fresh' | 'stale' | 'unknown'
@@ -62,6 +64,8 @@ export function geminiQuotaLabel(
       : '额度耗尽，等待恢复'
   if (quota.state === 'partial')
     return `部分模型受限（${quota.exhausted_models.length}/${quota.model_count}）`
+  if (quota.state === 'available' && quota.snapshot_state === 'stale')
+    return '额度快照已过期，待刷新'
   if (quota.state === 'unknown')
     return quota.snapshot_state === 'stale'
       ? '额度快照已过期，待刷新'
@@ -473,6 +477,192 @@ export function groupGeminiModels(
     }))
 }
 
+export type GeminiModelQuotaEntry = {
+  model: string
+  remaining_fraction: number | null
+  reset_at?: string | null
+}
+
+export type GeminiQuotaGroupEntry = {
+  name: string
+  windows: ReadonlyArray<{
+    id: string
+    period: '5h' | 'weekly'
+    remaining_fraction: number | null
+    reset_at?: string | null
+  }>
+}
+
+export type GeminiModelAvailabilityEntry = GeminiGroupedModel & {
+  remainingFraction: number | null
+  resetAt: string | null
+  exhausted: boolean
+  available: boolean
+}
+
+export type GeminiModelAvailabilityGroup = {
+  provider: GeminiModelProvider
+  label: string
+  models: GeminiModelAvailabilityEntry[]
+}
+
+export type GeminiModelAvailabilitySummary = {
+  groups: GeminiModelAvailabilityGroup[]
+  models: GeminiModelAvailabilityEntry[]
+  total: number
+  availableCount: number
+  exhaustedCount: number
+}
+
+function canonicalModelMatchKey(rawId: string): string {
+  const trimmed = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  if (!trimmed) return ''
+  const unprefixed = trimmed.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+    ? trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+    : trimmed
+  if (
+    inferModelProvider(unprefixed) === 'google' &&
+    isGoogleGeminiBase(unprefixed)
+  ) {
+    return abstractGoogleGeminiId(unprefixed).baseId.toLowerCase()
+  }
+  return unprefixed.toLowerCase()
+}
+
+function isQuotaFraction(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 1
+  )
+}
+
+function isFutureOrOpenReset(
+  resetAt: string | null | undefined,
+  now: number
+): boolean {
+  const ms = Date.parse(resetAt ?? '')
+  return !Number.isFinite(ms) || ms > now
+}
+
+/**
+ * Single source of truth for per-model availability & tightest quota reading across
+ * VM list cells and Gemini environment detail drawers.
+ */
+export function geminiModelAvailability(
+  environment: {
+    models?: readonly string[]
+    account?: {
+      model_catalog?: readonly GeminiModelCatalogEntry[]
+      quotas?: readonly GeminiModelQuotaEntry[]
+      quota_groups?: readonly GeminiQuotaGroupEntry[]
+    } | null
+    quota_status?: {
+      exhausted_models?: readonly string[]
+    } | null
+  },
+  now = Date.now()
+): GeminiModelAvailabilitySummary {
+  const rawModels =
+    environment.models && environment.models.length > 0
+      ? environment.models
+      : (environment.account?.quotas ?? []).map((q) => q.model)
+  const baseGroups = groupGeminiModels(
+    rawModels,
+    environment.account?.model_catalog
+  )
+  const exhaustedSet = new Set(
+    (environment.quota_status?.exhausted_models ?? [])
+      .map(canonicalModelMatchKey)
+      .filter(Boolean)
+  )
+  const quotasByKey = new Map<string, GeminiModelQuotaEntry[]>()
+  for (const quota of environment.account?.quotas ?? []) {
+    const key = canonicalModelMatchKey(quota?.model)
+    if (!key) continue
+    const list = quotasByKey.get(key)
+    if (list) list.push(quota)
+    else quotasByKey.set(key, [quota])
+  }
+  const groupWindows = (environment.account?.quota_groups ?? []).flatMap(
+    (g) => g?.windows ?? []
+  )
+
+  const groups: GeminiModelAvailabilityGroup[] = baseGroups.map((group) => ({
+    provider: group.provider,
+    label: group.label,
+    models: group.models.map((entry) => {
+      const matchKey = canonicalModelMatchKey(entry.publicId)
+      const applicableGroups = new Set<string>([entry.quotaGroup])
+      if (entry.quotaGroup === 'gemini-argon-wtu')
+        applicableGroups.add('gemini')
+
+      const candidates: Array<{
+        remaining_fraction: number | null
+        reset_at?: string | null
+      }> = []
+      for (const q of quotasByKey.get(matchKey) ?? []) {
+        if (isFutureOrOpenReset(q.reset_at, now)) candidates.push(q)
+      }
+      for (const win of groupWindows) {
+        const match = /^(gemini-argon-wtu|gemini|3p)-(5h|weekly)$/.exec(
+          win?.id ?? ''
+        )
+        if (
+          match &&
+          applicableGroups.has(match[1]) &&
+          isFutureOrOpenReset(win.reset_at, now)
+        ) {
+          candidates.push(win)
+        }
+      }
+
+      let minRemaining: number | null = null
+      let resetAt: string | null = null
+      for (const c of candidates) {
+        if (!isQuotaFraction(c.remaining_fraction)) continue
+        if (minRemaining == null || c.remaining_fraction < minRemaining) {
+          minRemaining = c.remaining_fraction
+          resetAt = c.reset_at ?? null
+        } else if (
+          c.remaining_fraction === minRemaining &&
+          !resetAt &&
+          c.reset_at
+        ) {
+          resetAt = c.reset_at
+        }
+      }
+      if (minRemaining == null) {
+        resetAt = candidates.find((c) => c.reset_at)?.reset_at ?? null
+      }
+
+      const exhausted =
+        exhaustedSet.has(matchKey) ||
+        (minRemaining != null && minRemaining <= 0)
+      return {
+        ...entry,
+        remainingFraction: minRemaining,
+        resetAt,
+        exhausted,
+        available: !exhausted,
+      }
+    }),
+  }))
+
+  const models = groups.flatMap((g) => g.models)
+  const exhaustedCount = models.filter((m) => m.exhausted).length
+  return {
+    groups,
+    models,
+    total: models.length,
+    availableCount: models.length - exhaustedCount,
+    exhaustedCount,
+  }
+}
+
 function isBlockedTestModel(id: string): boolean {
   const lower = id.trim().toLowerCase()
   return (
@@ -881,6 +1071,7 @@ function candidateBlocker(
 }
 
 type GeminiGroup =
+  | 'pool'
   | 'off'
   | 'none'
   | 'bad'
@@ -962,9 +1153,19 @@ export function geminiAccountStatus(
         } else if (inference.key === 'failed') {
           group = 'host_failed'
           tone = inference
+        } else if (inference.key === 'running') {
+          group = 'pending'
+          tone = inference
+        } else if (
+          (environment.quota_status?.state === 'available' ||
+            environment.quota_status?.state === 'partial') &&
+          environment.quota_status?.snapshot_state === 'fresh'
+        ) {
+          group = 'pool'
+          tone = { key: 'pool', cls: 'ok', text: '可用' }
         } else {
           group = 'pending'
-          tone = inference.key === 'running' ? inference : PENDING_TONE
+          tone = PENDING_TONE
         }
         break
       default:

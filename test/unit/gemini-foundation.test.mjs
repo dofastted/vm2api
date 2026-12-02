@@ -1015,7 +1015,7 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 are re
   })
   const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async () => ({}), scheduler })
 
-  // 1. Upstream 400 returns 400 without failover and never records circuit failure.
+  // 1. Real upstream 400 returns HTTP 400 "上游不支持" (refusal_guard) without failover and never records circuit failure.
   const res400 = makeRes()
   await handler(
     makeReq({
@@ -1025,7 +1025,10 @@ test('Gemini 400 invalid_request, local unsupported turn, and license 403 are re
     res400,
   )
   assert.equal(res400.statusCode, 400)
-  assert.equal(res400.jsonBody().error.code, 'gemini_invalid_request')
+  assert.equal(res400.headers['x-should-retry'], 'false')
+  assert.equal(res400.jsonBody().error.type, 'policy_blocked')
+  assert.equal(res400.jsonBody().error.code, 'refusal_guard')
+  assert.match(res400.jsonBody().error.message, /^上游不支持/)
   assert.equal(inferCalls, 1)
   assert.equal(tracker.calls.failure.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[400, 'client4xx']])

@@ -5,6 +5,7 @@ must call close() when retiring an invocation (including on client cancellation)
 """
 
 import json
+import math
 import os
 import re
 import signal
@@ -12,6 +13,11 @@ import subprocess
 
 
 MODEL_ARGS = ("models",)
+USAGE_ARGS = ("-p", "/usage", "--output-format", "json", "--print-timeout", "12s")
+_AUTH_REQUIRED_STDERR = re.compile(
+    r"authentication required|waiting for authentication|please visit the url to log in|reauthentication required",
+    re.I,
+)
 _MODEL_SLUG = r"[a-z0-9][a-z0-9._-]{0,127}"
 _MODEL_ROW = re.compile(rf"[ \t]*({_MODEL_SLUG})([ \t]+)\S.*")
 _SGR = re.compile(r"\x1b\[[0-9;:]*m")
@@ -130,6 +136,194 @@ def parse_models(output):
         if match and (len(match[2]) >= 2 or "\t" in match[2]):
             slugs[match[1]] = None
     return list(slugs)
+
+
+def _as_clean_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        text = bytes(value).decode("utf-8", errors="replace")
+    elif isinstance(value, str):
+        text = value
+    else:
+        return ""
+    return _SGR.sub("", text)
+
+
+def _redact_usage_text(value, *, max_len=512):
+    if not isinstance(value, str):
+        return ""
+    cleaned = _CONTROL.sub("", _SGR.sub("", value)).strip()
+    if not cleaned:
+        return ""
+    return _CREDENTIAL.sub("[redacted]", cleaned)[:max_len]
+
+
+def is_auth_required_stderr(line):
+    """Return True if agy stderr indicates an interactive OAuth login prompt.
+
+    agy's auth stage blocks up to 60s even under `--print-timeout` and DEVNULL stdin;
+    callers should kill the subprocess immediately and report `gemini_oauth_required`.
+    """
+    text = _as_clean_text(line)
+    if not text:
+        return False
+    return bool(_AUTH_REQUIRED_STDERR.search(text))
+
+
+def _usage_error(code, detail=None):
+    resolved = code if code in _ERROR_MESSAGES else "gemini_inference_invalid_output"
+    error = {
+        "code": resolved,
+        "message": _ERROR_MESSAGES[resolved],
+    }
+    clean_detail = _redact_usage_text(detail, max_len=256)
+    if clean_detail:
+        error["detail"] = clean_detail
+    return {
+        "ok": False,
+        "error": error,
+        "quota_groups": [],
+        "groups": [],
+    }
+
+
+def _extract_last_json_object(text):
+    """Extract the last valid JSON object from stdout, tolerating leading/trailing noise."""
+    if not text or not text.strip():
+        return None
+    for raw_line in reversed(text.splitlines()):
+        candidate = raw_line.strip()
+        if not candidate or not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(
+                candidate,
+                parse_int=_bounded_int,
+                parse_constant=_invalid_constant,
+                object_pairs_hook=_object,
+            )
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    # Fallback for pretty-printed multi-line JSON objects.
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(
+                stripped,
+                parse_int=_bounded_int,
+                parse_constant=_invalid_constant,
+                object_pairs_hook=_object,
+            )
+        except (ValueError, RecursionError):
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _normalize_usage_window(raw):
+    if not isinstance(raw, str):
+        return ""
+    trimmed = raw.strip()
+    lower = trimmed.lower()
+    if lower in ("5h", "weekly"):
+        return lower
+    return _redact_usage_text(trimmed, max_len=64)
+
+
+def parse_usage_json(stdout_text, stderr_text=""):
+    """Parse `agy -p /usage --output-format json` output into normalized quota buckets.
+
+    Never raises uncaught exceptions; returns `{ok, quota_groups, groups, ...}` or
+    `{ok: False, error: {code, message}, quota_groups: [], groups: []}`.
+    """
+    try:
+        stdout = _as_clean_text(stdout_text)
+        stderr = _as_clean_text(stderr_text)
+        payload = _extract_last_json_object(stdout)
+        if payload is None:
+            if is_auth_required_stderr(stderr) or is_auth_required_stderr(stdout):
+                return _usage_error("gemini_oauth_required", stderr or stdout)
+            code = _diagnostic_code(stderr, stdout) or "gemini_inference_invalid_output"
+            return _usage_error(code, stderr or stdout)
+
+        status = payload.get("status")
+        if status != "SUCCESS":
+            err_field = payload.get("error") if isinstance(payload.get("error"), str) else ""
+            if is_auth_required_stderr(stderr) or is_auth_required_stderr(err_field):
+                return _usage_error("gemini_oauth_required", err_field or stderr)
+            code = _diagnostic_code(err_field, stderr) or "gemini_inference_failed"
+            return _usage_error(code, err_field or stderr)
+
+        command = payload.get("command")
+        if not isinstance(command, dict) or command.get("name") != "usage":
+            return _usage_error("gemini_inference_invalid_output")
+        data = command.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+            return _usage_error("gemini_inference_invalid_output")
+
+        quota_groups = []
+        groups_summary = []
+        saw_raw_bucket = False
+        for raw_group in data["groups"]:
+            if not isinstance(raw_group, dict):
+                continue
+            group_name = _redact_usage_text(raw_group.get("name"), max_len=128)
+            group_desc = _redact_usage_text(raw_group.get("description"), max_len=512)
+            raw_buckets = raw_group.get("buckets")
+            group_buckets = []
+            if isinstance(raw_buckets, list):
+                for raw_bucket in raw_buckets:
+                    saw_raw_bucket = True
+                    if not isinstance(raw_bucket, dict):
+                        continue
+                    raw_frac = raw_bucket.get("remaining_fraction")
+                    if (
+                        isinstance(raw_frac, bool)
+                        or not isinstance(raw_frac, (int, float))
+                        or not math.isfinite(float(raw_frac))
+                    ):
+                        continue
+                    clamped_frac = max(0.0, min(1.0, float(raw_frac)))
+                    reset_raw = raw_bucket.get("reset_time")
+                    reset_at = (
+                        _redact_usage_text(reset_raw, max_len=64)
+                        if isinstance(reset_raw, str) and reset_raw.strip()
+                        else None
+                    )
+                    bucket_entry = {
+                        "id": _redact_usage_text(raw_bucket.get("id"), max_len=128),
+                        "name": _redact_usage_text(raw_bucket.get("name"), max_len=128),
+                        "group": group_name,
+                        "window": _normalize_usage_window(raw_bucket.get("window")),
+                        "remaining_fraction": clamped_frac,
+                        "reset_at": reset_at,
+                        "description": _redact_usage_text(raw_bucket.get("description"), max_len=512),
+                    }
+                    quota_groups.append(bucket_entry)
+                    group_buckets.append(dict(bucket_entry))
+            groups_summary.append(
+                {
+                    "name": group_name,
+                    "description": group_desc,
+                    "buckets": group_buckets,
+                }
+            )
+
+        if saw_raw_bucket and not quota_groups:
+            return _usage_error("gemini_inference_invalid_output")
+
+        return {
+            "ok": True,
+            "quota_groups": quota_groups,
+            "groups": groups_summary,
+            "description": _redact_usage_text(data.get("description"), max_len=1024),
+        }
+    except Exception:
+        return _usage_error("gemini_inference_invalid_output")
 
 
 def _bounded_int(value):
