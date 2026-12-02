@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-cli-node-cache-prefix-v1",
+  "release": "payload-2026.12.02-cli-node-cache-prefix-v2",
   "crag_release": "payload-2026.12.02-crag-5.0.3",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -110,8 +110,8 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27939656,
-      "sha256": "89c11fff094e1a405049caab796bcf9573d8785183ffd7677343e073649bd367"
+      "size": 27948444,
+      "sha256": "364314258c1e957d0bec49f4b869dd89dda946476fb48010aec89ea82d86c72b"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
