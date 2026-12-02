@@ -1078,7 +1078,7 @@ test('runRetentionCleanupAsync performs ctid batched archive+delete, monotonic p
         unlocked = true
         return { rows: [{ pg_advisory_unlock: true }] }
       }
-      if (sql.includes('INSERT INTO refusal_evidence_logs')) {
+      if (sql.includes('INSERT INTO refusal_evidence_logs') && !sql.includes('DELETE FROM request_log_debug')) {
         assert.equal(usageCallIdx, 0, 'refusal evidence must be archived before deleting usage_logs')
         return { rows: [], rowCount: 2 }
       }

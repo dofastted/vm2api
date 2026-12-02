@@ -1503,10 +1503,34 @@ SELECT
 `
 
 const CTID_DELETE_OLD_DEBUG_SQL = `
-DELETE FROM request_log_debug
-WHERE ctid IN (
-  SELECT ctid FROM request_log_debug WHERE ts < $1 LIMIT $2
+WITH doomed AS (
+  DELETE FROM request_log_debug
+  WHERE ctid IN (
+    SELECT ctid FROM request_log_debug WHERE ts < $1 LIMIT $2
+  )
+  RETURNING request_id, record_json
+),
+active_ids AS (
+  SELECT source_request_id AS request_id FROM refusal_guards
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_device_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_session_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+),
+archived AS (
+  INSERT INTO refusal_evidence_logs (request_id, debug_json, created_at, updated_at)
+  SELECT d.request_id, d.record_json, $3, $3
+  FROM doomed d
+  JOIN active_ids a ON a.request_id = d.request_id
+  ON CONFLICT (request_id) DO UPDATE SET
+    debug_json = COALESCE(EXCLUDED.debug_json, refusal_evidence_logs.debug_json),
+    updated_at = EXCLUDED.updated_at
+  RETURNING 1
 )
+SELECT (SELECT COUNT(*)::bigint FROM doomed) AS deleted_count
 `
 
 const DEBUG_SIZE_CUTOFF_SQL = `
@@ -1527,13 +1551,37 @@ LIMIT 1
 `
 
 const CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL = `
-DELETE FROM request_log_debug
-WHERE ctid IN (
-  SELECT ctid
-  FROM request_log_debug
-  WHERE ts < $1 OR (ts = $1 AND request_id <= $2)
-  LIMIT $3
+WITH doomed AS (
+  DELETE FROM request_log_debug
+  WHERE ctid IN (
+    SELECT ctid
+    FROM request_log_debug
+    WHERE ts < $1 OR (ts = $1 AND request_id <= $2)
+    LIMIT $3
+  )
+  RETURNING request_id, record_json
+),
+active_ids AS (
+  SELECT source_request_id AS request_id FROM refusal_guards
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_device_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+  UNION
+  SELECT source_request_id AS request_id FROM refusal_session_blocks
+    WHERE source_request_id IS NOT NULL AND source_request_id <> ''
+),
+archived AS (
+  INSERT INTO refusal_evidence_logs (request_id, debug_json, created_at, updated_at)
+  SELECT d.request_id, d.record_json, $4, $4
+  FROM doomed d
+  JOIN active_ids a ON a.request_id = d.request_id
+  ON CONFLICT (request_id) DO UPDATE SET
+    debug_json = COALESCE(EXCLUDED.debug_json, refusal_evidence_logs.debug_json),
+    updated_at = EXCLUDED.updated_at
+  RETURNING 1
 )
+SELECT (SELECT COUNT(*)::bigint FROM doomed) AS deleted_count
 `
 
 const CTID_DELETE_OLD_ATTEMPTS_SQL = `
@@ -1631,8 +1679,8 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
     let debugByAge = 0
     let debugBatches = 0
     for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_DELETE_OLD_DEBUG_SQL, [cfg.debugCutoff, cfg.batchSize])
-      const n = Number(res.rowCount ?? 0)
+      const res = await runner.query(CTID_DELETE_OLD_DEBUG_SQL, [cfg.debugCutoff, cfg.batchSize, cfg.nowIso])
+      const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
       if (n <= 0) break
       debugByAge += n
       debugBatches += 1
@@ -1648,8 +1696,13 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       const cutoffReqId = cutoffRow?.cutoff_request_id ?? null
       if (cutoffTs != null && cutoffTs !== '' && cutoffReqId != null && cutoffReqId !== '') {
         for (let i = 0; i < cfg.maxBatches; i += 1) {
-          const delRes = await runner.query(CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL, [cutoffTs, cutoffReqId, cfg.batchSize])
-          const n = Number(delRes.rowCount ?? 0)
+          const delRes = await runner.query(CTID_DELETE_DEBUG_UP_TO_CUTOFF_SQL, [
+            cutoffTs,
+            cutoffReqId,
+            cfg.batchSize,
+            cfg.nowIso,
+          ])
+          const n = Number(delRes.rows?.[0]?.deleted_count ?? delRes.rowCount ?? 0)
           if (n <= 0) break
           debugBySize += n
           debugBatches += 1

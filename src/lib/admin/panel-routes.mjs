@@ -445,6 +445,7 @@ import {
 } from './notify.mjs'
 import { UsageLogsView } from '../db/repos/usage-logs-view.mjs'
 import { getRefusalEvidenceAttempts, pruneOrphanedRefusalEvidence } from '../db/repos/refusal-evidence-logs-repo.mjs'
+import { rowToAttempt } from '../db/repos/request-attempts-repo.mjs'
 import {
   applyOnboardingAction,
   buildOnboardingPayload,
@@ -3998,7 +3999,9 @@ export function createPanelHandler(ctx) {
         const liveAttempts =
           (typeof ctx.getAttemptsRepo === 'function' ? ctx.getAttemptsRepo() : ctx.attemptsRepo)?.list?.(requestId) ||
           []
-        const attempts = liveAttempts.length ? liveAttempts : getRefusalEvidenceAttempts(resolvePanelDb(), requestId)
+        const attempts = liveAttempts.length
+          ? liveAttempts
+          : getRefusalEvidenceAttempts(resolvePanelDb(), requestId).map(rowToAttempt).filter(Boolean)
         return json(
           res,
           200,

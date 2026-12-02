@@ -1209,14 +1209,18 @@ export class UsageLogsView {
         if (evidence?.summary) {
           const ownerOk =
             !filters.owner_user_id || evidenceSummaryBelongsToOwner(this.db, evidence.summary, filters.owner_user_id)
-          const reqSid = filters.session_id ? String(filters.session_id).trim() : ''
-          const sessionOk =
-            !reqSid || evidence.summary.session_id === reqSid || evidence.summary.outbound_session_id === reqSid
-          if (ownerOk && sessionOk) {
-            const row = enrichLogRow(evidence.summary)
-            if (!keep || keep(row)) {
-              matches.push(row)
-              evidenceAttempts = evidence.attempts || []
+          if (ownerOk) {
+            const matched = matchAndNormalizeLiveEntry(
+              evidence.summary,
+              { ...filters, owner_user_id: null },
+              this.mutedErrorClasses,
+            )
+            if (matched) {
+              const row = enrichLogRow(evidence.summary)
+              if (!keep || keep(row)) {
+                matches.push(row)
+                evidenceAttempts = evidence.attempts || []
+              }
             }
           }
         }

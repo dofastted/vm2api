@@ -55,9 +55,13 @@ attempts AS (
          json_agg(ra ORDER BY ra.attempt_no)::text AS attempts_json
   FROM request_attempts ra
   JOIN active_ids a ON a.request_id = ra.request_id
-  LEFT JOIN refusal_evidence_logs e ON e.request_id = ra.request_id
-  WHERE e.attempts_json IS NULL
   GROUP BY ra.request_id
+),
+attempts_changed AS (
+  SELECT at.request_id, at.attempts_json
+  FROM attempts at
+  LEFT JOIN refusal_evidence_logs e ON e.request_id = at.request_id
+  WHERE e.attempts_json IS DISTINCT FROM at.attempts_json
 ),
 merged AS (
   SELECT
@@ -68,7 +72,7 @@ merged AS (
   FROM active_ids a
   LEFT JOIN summaries s ON s.request_id = a.request_id
   LEFT JOIN debugs d ON d.request_id = a.request_id
-  LEFT JOIN attempts at ON at.request_id = a.request_id
+  LEFT JOIN attempts_changed at ON at.request_id = a.request_id
   WHERE s.summary_json IS NOT NULL
      OR d.debug_json IS NOT NULL
      OR at.attempts_json IS NOT NULL
@@ -194,9 +198,12 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
       const row = getDebug.get(requestId)
       if (row?.record_json) debugJson = row.record_json
     }
-    if (!existing?.attempts_json && getAttempts) {
+    if (getAttempts) {
       const rows = getAttempts.all(requestId)
-      if (rows && rows.length > 0) attemptsJson = JSON.stringify(rows)
+      if (rows && rows.length > 0) {
+        const serialized = JSON.stringify(rows)
+        if (serialized !== existing?.attempts_json) attemptsJson = serialized
+      }
     }
 
     if (summaryJson !== null || debugJson !== null || attemptsJson !== null) {

@@ -12,6 +12,8 @@ import {
 } from '../../src/lib/db/repos/refusal-evidence-logs-repo.mjs'
 import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
+import { RequestAttemptsRepo, rowToAttempt } from '../../src/lib/db/repos/request-attempts-repo.mjs'
+import { archiveReferencedRefusalEvidence } from '../../src/lib/db/repos/refusal-evidence-logs-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
@@ -275,5 +277,114 @@ test('orphaned refusal evidence is pruned only after all referencing ban/refusal
     assert.equal(pruneOrphanedRefusalEvidence(db), 1)
     assert.equal(getRefusalEvidence(db, 'req_shared'), null)
     assert.equal(repo.getDebug('req_shared'), null)
+  })
+})
+
+test('RequestAttemptsRepo.cleanup archives referenced attempts before deleting and rowToAttempt normalizes archived rows', async () => {
+  await withTempDb(({ db }) => {
+    const repo = new UsageLogsRepo(db)
+    const attemptsRepo = new RequestAttemptsRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const oldTs = new Date(Date.now() - 20 * 86400_000).toISOString()
+
+    insertOldRequest(db, repo, { requestId: 'req_startup_att', ts: oldTs, sessionId: 'sess-startup' })
+    db.prepare(
+      `UPDATE request_attempts
+       SET error_details_json = ?, usage_json = ?, downstream_committed = 1, provider_attempt_id = 'attempt_1'
+       WHERE request_id = ?`,
+    ).run(
+      JSON.stringify({ upstream_type: 'policy_refusal', message: 'blocked by policy' }),
+      JSON.stringify({ input_tokens: 100, output_tokens: 5 }),
+      'req_startup_att',
+    )
+    sessions.block({ sessionId: 'sess-startup', requestId: 'req_startup_att', reason: 'policy_refusal' })
+
+    // Simulate startup cleanup running RequestAttemptsRepo.cleanup() before UsageLogsRepo.cleanup().
+    assert.equal(attemptsRepo.cleanup(7), 1)
+    assert.equal(attemptsRepo.list('req_startup_att').length, 0)
+
+    const archived = getRefusalEvidenceAttempts(db, 'req_startup_att').map(rowToAttempt)
+    assert.equal(archived.length, 1)
+    assert.deepEqual(archived[0].error_details, { upstream_type: 'policy_refusal', message: 'blocked by policy' })
+    assert.deepEqual(archived[0].usage, { input_tokens: 100, output_tokens: 5 })
+    assert.equal(archived[0].downstream_committed, true)
+    assert.equal(archived[0].upstream_type, 'policy_refusal')
+  })
+})
+
+test('archiveReferencedRefusalEvidence refreshes attempts_json when live attempt rows finalize before pruning', async () => {
+  await withTempDb(({ db }) => {
+    const repo = new UsageLogsRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const oldTs = new Date(Date.now() - 20 * 86400_000).toISOString()
+
+    insertOldRequest(db, repo, { requestId: 'req_refresh_att', ts: oldTs, sessionId: 'sess-refresh' })
+    // Put attempt in initial unfinished state first.
+    db.prepare(
+      'UPDATE request_attempts SET completed_at = NULL, upstream_status = NULL, terminal_state = NULL WHERE request_id = ?',
+    ).run('req_refresh_att')
+    sessions.block({ sessionId: 'sess-refresh', requestId: 'req_refresh_att', reason: 'policy_refusal' })
+
+    // First archive sees unfinished attempt.
+    assert.equal(archiveReferencedRefusalEvidence(db), 1)
+    const initial = getRefusalEvidenceAttempts(db, 'req_refresh_att')
+    assert.equal(initial[0].upstream_status, null)
+
+    // Live attempt finalizes before retention deletes it.
+    db.prepare(
+      `UPDATE request_attempts
+       SET completed_at = ?, upstream_status = 400, terminal_state = 'upstream_refusal', error_details_json = ?
+       WHERE request_id = ?`,
+    ).run(oldTs, JSON.stringify({ code: 'policy_violation' }), 'req_refresh_att')
+
+    repo.cleanup({ retainDays: 7, debugRetainDays: 3 })
+    db.prepare('DELETE FROM request_attempts WHERE request_id = ?').run('req_refresh_att')
+
+    const finalized = getRefusalEvidenceAttempts(db, 'req_refresh_att').map(rowToAttempt)
+    assert.equal(finalized.length, 1)
+    assert.equal(finalized[0].upstream_status, 400)
+    assert.equal(finalized[0].terminal_state, 'upstream_refusal')
+    assert.deepEqual(finalized[0].error_details, { code: 'policy_violation' })
+  })
+})
+
+test('UsageLogsView archived fallback enforces all SQL-backed filters alongside request_id', async () => {
+  await withTempDb(({ db }) => {
+    const repo = new UsageLogsRepo(db)
+    const view = new UsageLogsView(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const oldTs = new Date(Date.now() - 20 * 86400_000).toISOString()
+
+    insertOldRequest(db, repo, { requestId: 'req_filter_check', ts: oldTs, sessionId: 'sess-filter' })
+    sessions.block({ sessionId: 'sess-filter', requestId: 'req_filter_check', reason: 'policy_refusal' })
+    repo.cleanup({ retainDays: 7, debugRetainDays: 3 })
+
+    // Matching filters return the archived row.
+    assert.equal(
+      view.listBatch({
+        request_id: 'req_filter_check',
+        status_code: 400,
+        model: 'claude-sonnet-4-6',
+        include_muted: true,
+      }).logs.length,
+      1,
+    )
+    // Non-matching status_code, model, or start_time must filter out the archived row.
+    assert.equal(
+      view.listBatch({ request_id: 'req_filter_check', status_code: 200, include_muted: true }).logs.length,
+      0,
+    )
+    assert.equal(
+      view.listBatch({ request_id: 'req_filter_check', model: 'claude-opus-4-6', include_muted: true }).logs.length,
+      0,
+    )
+    assert.equal(
+      view.listBatch({
+        request_id: 'req_filter_check',
+        start_time: new Date(Date.now() - 1 * 86400_000).toISOString(),
+        include_muted: true,
+      }).logs.length,
+      0,
+    )
   })
 })
