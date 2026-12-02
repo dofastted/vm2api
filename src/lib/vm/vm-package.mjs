@@ -40,7 +40,9 @@ import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, isValidVmId } from './vm-file.mjs'
 import { bindVmProxy, getVm, listVms } from './vm-registry.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
+import { resolveMigratedVmName } from './slot-code.mjs'
 import { normalizeVmConfig, resolveMachineSpec } from './machine-spec.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import {
   SESSION_SLOT_MAX,
   SESSION_SLOT_MIN,
@@ -709,6 +711,8 @@ export async function commitVmPackage({
   proxyPool,
   occupied = [],
   telemetryDefaultEnabled = false,
+  slotRegistry = null,
+  lifecycleTracker = null,
 }) {
   if (!parsed?.ok)
     return { ok: false, status: 400, error: parsed?.error || { code: 'invalid_package', message: '包无效' } }
@@ -819,6 +823,78 @@ export async function commitVmPackage({
   // Flag already follows the bound exit from attachProxy.
   saved.updated_at = new Date().toISOString()
   atomicWriteJson(file, saved, { mode: 0o600 })
+  try {
+    const provider = spec.codex ? 'openai' : 'anthropic'
+    const email = spec.codex
+      ? saved.codex?.email || written.account?.email || null
+      : saved.claude?.email || spec.credential?.oauth?.email || null
+    const ensuredSlot = slotRegistry?.ensureSlot?.({
+      rawId: id,
+      provider,
+      email,
+      displayName: saved.name || null,
+    })
+    if (ensuredSlot?.slot_code) {
+      const nextName = resolveMigratedVmName(saved.name, id, ensuredSlot.slot_code)
+      if (
+        saved.slot_code !== ensuredSlot.slot_code ||
+        saved.slot_seq !== ensuredSlot.slot_seq ||
+        saved.name !== nextName
+      ) {
+        saved.slot_code = ensuredSlot.slot_code
+        saved.slot_seq = ensuredSlot.slot_seq
+        saved.name = nextName
+        saved.updated_at = new Date().toISOString()
+        atomicWriteJson(file, saved, { mode: 0o600 })
+        slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, displayName: nextName })
+      }
+    }
+    if (lifecycleTracker && spec.credential) {
+      if (spec.codex && written.account) {
+        const credKey =
+          deriveCredentialKey({
+            provider: 'openai',
+            chatgptAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
+            email,
+            secretMaterial: written.account.refresh_token || written.account.access_token || null,
+            authMethod: 'oauth',
+          }) || `openai:slot:${id}`
+        lifecycleTracker.onCredentialLoaded({
+          slotId: id,
+          provider: 'openai',
+          credentialKey: credKey,
+          authMethod: 'oauth',
+          externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
+          email,
+          state: 'normal',
+          isHealthy: saved.schedulable !== false,
+          slotCode: ensuredSlot?.slot_code || null,
+        })
+      } else if (!spec.codex && spec.credential.oauth) {
+        const oauth = spec.credential.oauth
+        const authMethod = oauth.mode || saved.claude?.mode || 'oauth'
+        const credKey =
+          deriveCredentialKey({
+            provider: 'anthropic',
+            accountUuid: saved.claude?.account_uuid || oauth.account_uuid || null,
+            email,
+            secretMaterial: oauth.api_key || oauth.refresh_token || oauth.access_token || null,
+            authMethod,
+          }) || `anthropic:slot:${id}`
+        lifecycleTracker.onCredentialLoaded({
+          slotId: id,
+          provider: 'anthropic',
+          credentialKey: credKey,
+          authMethod,
+          externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
+          email,
+          state: 'ok',
+          isHealthy: saved.schedulable !== false,
+          slotCode: ensuredSlot?.slot_code || null,
+        })
+      }
+    }
+  } catch {}
   return { ok: true, status: create ? 201 : 200, vm: saved, renamed_from: renamedFrom }
 }
 

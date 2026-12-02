@@ -13,12 +13,13 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
 import {
   usageAccountForVm,
   vmCacheHitPct,
   vmCostLedger,
   vmTodayStats,
+  vmTotalRequests,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
@@ -28,6 +29,7 @@ import {
   formatGeminiPlatform,
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
+import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
@@ -397,7 +399,10 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
     {
       label: ledger[2].label,
       note: ledger[2].note,
-      req: null,
+      req:
+        vm.credential_lifecycle != null || vm.lifetime_usage?.requests != null
+          ? vmTotalRequests(vm, accounts)
+          : null,
       tokens: ledger[2].tokens,
       cost: ledger[2].cost,
       total: true,
@@ -472,6 +477,10 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           <b className={KV_VALUE}>{hit == null ? '—' : `${hit.toFixed(0)}%`}</b>
         </div>
       </div>
+      <CredentialLifecycleStrip
+        lifecycle={vm.credential_lifecycle}
+        className='mt-2.5'
+      />
     </section>
   )
 }
@@ -762,6 +771,11 @@ export function VmRowDetail({
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         {vm.gemini ? (
           <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
+            {slotCodeOf(vm) ? (
+              <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+                {slotCodeOf(vm)}
+              </span>
+            ) : null}
             <span>{slotRawEmail(vm) || '未提供邮箱'}</span>
             <span>{geminiPlanLabel(vm.gemini.account) || 'Gemini'}</span>
             <span>

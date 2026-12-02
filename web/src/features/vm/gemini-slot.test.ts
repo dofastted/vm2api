@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { geminiQuotaWindows } from './gemini-slot'
+import { geminiQuotaWindows, geminiSlot } from './gemini-slot'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -220,5 +220,37 @@ describe('Gemini quota window freshness', () => {
       utilization: null,
       resetAt: null,
     })
+  })
+
+  it('maps slot_code, slot_seq, top-level email, lifetime_usage, and credential lifecycle fields onto Vm', () => {
+    const env = environment()
+    env.slot_code = 'g-03'
+    env.slot_seq = 3
+    env.email = 'top@gmail.com'
+    env.lifetime_usage = { cost: 5.5, tokens: 12000, requests: 9 }
+    env.credential_lifecycle = {
+      lifecycle_id: 'lc-g3',
+      credential_key: 'gemini:top',
+      provider: 'gemini',
+      slot_code: 'g-03',
+      email: 'top@gmail.com',
+      status: 'active',
+      loaded_at: now,
+      requests: 9,
+      success_requests: 9,
+      error_requests: 0,
+      total_tokens: 12000,
+      total_cost: 5.5,
+    }
+    const mapped = geminiSlot(env)
+    expect(mapped.slot_code).toBe('g-03')
+    expect(mapped.slot_seq).toBe(3)
+    expect(mapped.email).toBe('top@gmail.com')
+    expect(mapped.lifetime_usage).toEqual({
+      cost: 5.5,
+      tokens: 12000,
+      requests: 9,
+    })
+    expect(mapped.credential_lifecycle?.lifecycle_id).toBe('lc-g3')
   })
 })

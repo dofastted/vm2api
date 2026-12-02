@@ -51,7 +51,13 @@ import {
   SLOT_BG,
   type SlotState,
 } from '@/lib/vm-health'
-import { formatSlotEmail, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isAutoSlotName,
+  slotCodeOf,
+  slotCustomName,
+  slotRawEmail,
+  slotUnboundLabel,
+} from '@/lib/vm-kind'
 import {
   claudeTier,
   localProxyOptsFromProxy,
@@ -62,7 +68,12 @@ import {
   type ScheduleStateLabel,
   vmRequestingCount,
 } from '@/lib/vm-status'
-import { vmCostLedger, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import {
+  credentialLifecycleTooltip,
+  vmCostLedger,
+  vmTodayStats,
+  vmWeekOutcome,
+} from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -81,7 +92,7 @@ import {
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
-import { PlatformMark } from '@/features/vm/vm-account-identity'
+import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
@@ -993,7 +1004,17 @@ const COLS: Col[] = [
     sort: 'total',
     num: true,
     dim: true,
-    cell: (r) => (r.total ? fmtUsd(r.total, 0) : '—'),
+    cell: (r) => (
+      <span
+        title={
+          r.vm.credential_lifecycle
+            ? credentialLifecycleTooltip(r.vm.credential_lifecycle)
+            : undefined
+        }
+      >
+        {r.total ? fmtUsd(r.total, 0) : '—'}
+      </span>
+    ),
   },
 ]
 
@@ -1001,26 +1022,28 @@ function ProdCell({
   vm,
   customWidth,
   split = false,
+  showSlotCode = true,
 }: {
   vm: Vm
   customWidth: boolean
   /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
   split?: boolean
+  showSlotCode?: boolean
 }) {
   const me = useQuery(meQueryOptions())
   const actions = useVmActions()
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
-  const rawName = String(vm.name || '').trim()
   const email = slotRawEmail(vm)
+  const code = slotCodeOf(vm)
+  const customName = slotCustomName(vm)
+  const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
+  const fallbackPrimary = customName || nonAutoId || slotUnboundLabel(vm)
+  const isUnboundPrimary = !email && !customName && !nonAutoId
 
   if (vm.gemini) {
     const fullPlan = geminiPlanLabel(vm.gemini.account)
     const planBadge = compactGeminiPlanBadge(fullPlan)
-    const sameNameAndEmail = Boolean(
-      rawName && email && rawName.toLowerCase() === email.toLowerCase()
-    )
-    const showNameAndEmail = Boolean(rawName && email && !sameNameAndEmail)
     const geo = vm.gemini.computer_profile?.egress?.geo ?? null
     const geoChip = formatGeminiGeoChip(geo)
     const geoSource =
@@ -1043,50 +1066,48 @@ function ProdCell({
           .join(' · ')
       : undefined
     const telemetry = geminiTelemetryBadge(vm.gemini)
+    const primaryTitle = Array.from(
+      new Set([code, email, customName, vm.id].filter(Boolean))
+    ).join(' · ')
 
     return (
       <>
         <PlatformMark vm={vm} />
-        {showNameAndEmail ? (
+        {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+        {email ? (
           <>
             <span
               className={cn(
-                'font-mono font-semibold',
-                customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
-              )}
-              title={vm.name ? `${vm.name} · ${vm.id}` : vm.id}
-            >
-              {rawName}
-            </span>
-            <span
-              className={cn(
-                'text-[11.5px] text-muted-foreground',
+                'font-semibold',
                 customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
               )}
-              title={email}
+              title={primaryTitle}
             >
               {email}
             </span>
+            {customName ? (
+              <span
+                className={cn(
+                  'text-[11px] text-muted-foreground',
+                  customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
+                )}
+                title={`${customName} · ${vm.id}`}
+              >
+                {customName}
+              </span>
+            ) : null}
           </>
-        ) : email ? (
-          <span
-            className={cn(
-              'font-semibold',
-              customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
-            )}
-            title={`${email} · ${vm.id}`}
-          >
-            {email}
-          </span>
         ) : (
           <span
             className={cn(
-              'font-mono font-semibold',
+              isUnboundPrimary
+                ? 'font-medium text-muted-foreground'
+                : 'font-semibold',
               customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
             )}
-            title={vm.name ? `${vm.name} · ${vm.id}` : vm.id}
+            title={primaryTitle || vm.id}
           >
-            {rawName || vm.id}
+            {fallbackPrimary}
           </span>
         )}
         {planBadge ? (
@@ -1176,31 +1197,54 @@ function ProdCell({
   const tier = claudeTier(vm)
   const plan = tier.label
   const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
+  const idSummary = Array.from(
+    new Set([code, email, customName, vm.id].filter(Boolean))
+  ).join(' · ')
+  const primaryTitle = split
+    ? idSummary || vm.id
+    : [idSummary || vm.id, slotAccountSummary(vm), slotExitSummary(vm)]
+        .filter(Boolean)
+        .join('\n')
   return (
     <>
       <PlatformMark vm={vm} />
-      <span
-        className={cn(
-          'font-mono font-semibold',
-          customWidth ? 'min-w-0 truncate' : 'shrink-0'
-        )}
-        title={
-          split
-            ? vm.name
-              ? `${vm.name} · ${vm.id}`
-              : vm.id
-            : // 不常显时次要信息不再透明占位（会把名字挤截），改为悬停提示 + 右侧悬浮出口芯片。
-              [
-                vm.name ? `${vm.name} · ${vm.id}` : vm.id,
-                slotAccountSummary(vm),
-                slotExitSummary(vm),
-              ]
-                .filter(Boolean)
-                .join('\n')
-        }
-      >
-        {vm.name || vm.id}
-      </span>
+      {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
+      {email ? (
+        <>
+          <span
+            className={cn(
+              'font-semibold',
+              customWidth ? 'min-w-0 flex-1 truncate' : 'shrink-0'
+            )}
+            title={primaryTitle}
+          >
+            {email}
+          </span>
+          {customName ? (
+            <span
+              className={cn(
+                'text-[11px] text-muted-foreground',
+                customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
+              )}
+              title={primaryTitle}
+            >
+              {customName}
+            </span>
+          ) : null}
+        </>
+      ) : (
+        <span
+          className={cn(
+            isUnboundPrimary
+              ? 'font-medium text-muted-foreground'
+              : 'font-semibold',
+            customWidth ? 'min-w-0 truncate' : 'shrink-0'
+          )}
+          title={primaryTitle}
+        >
+          {fallbackPrimary}
+        </span>
+      )}
       {plan && plan !== '—' ? (
         <span
           className={cn(
@@ -1308,10 +1352,10 @@ function AccountCell({ vm }: { vm: Vm }) {
   return (
     <>
       <span
-        className='shrink-0 text-[11.5px] text-muted-foreground'
+        className='max-w-[200px] shrink-0 truncate text-[11.5px] text-muted-foreground'
         title={email}
       >
-        {email ? formatSlotEmail(email) : '未绑定邮箱'}
+        {email || '未绑定邮箱'}
       </span>
       <span className='flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground'>
         <span>{vm.runtime_type === 'kvm' ? 'kvm' : 'vm'}</span>
@@ -1427,7 +1471,24 @@ function Kpi({
   )
 }
 
-function SummaryBar({ a }: { a: Agg }) {
+function summaryTopLabel(vm: Vm, showSlotCode: boolean): string {
+  const email = slotRawEmail(vm)
+  const custom = slotCustomName(vm)
+  const code = slotCodeOf(vm)
+  if (showSlotCode && code) return code
+  if (email) return email
+  if (custom) return custom
+  if (!code && vm.id && !isAutoSlotName(vm.id)) return vm.id
+  return slotUnboundLabel(vm)
+}
+
+function SummaryBar({
+  a,
+  showSlotCode = true,
+}: {
+  a: Agg
+  showSlotCode?: boolean
+}) {
   const pct = aggPct(a)
   const geminiZones = GEMINI_EVIDENCE_ZONES.filter((z) => a.by[z.key] > 0)
   return (
@@ -1469,7 +1530,11 @@ function SummaryBar({ a }: { a: Agg }) {
       <Kpi
         k='7 天窗口花费'
         v={a.spend ? fmtUsd(a.spend, 2) : '—'}
-        x={a.top ? `最高 ${a.top.vm.id} ${fmtUsd(a.top.spend, 0)}` : ''}
+        x={
+          a.top
+            ? `最高 ${summaryTopLabel(a.top.vm, showSlotCode)} ${fmtUsd(a.top.spend, 0)}`
+            : ''
+        }
       />
       <Kpi
         k='执行位占用'
@@ -1582,12 +1647,14 @@ export function VmTable({
   vms,
   accounts,
   zoom = 100,
+  showSlotCode = true,
   selection,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
+  showSlotCode?: boolean
   selection?: VmBatchSelection
 }) {
   const actions = useVmActions()
@@ -1845,7 +1912,7 @@ export function VmTable({
 
   return (
     <div className='space-y-2'>
-      <SummaryBar a={total} />
+      <SummaryBar a={total} showSlotCode={showSlotCode} />
       <div className='flex flex-wrap items-center justify-end gap-1.5'>
         {customWidth ? (
           <Button
@@ -2249,6 +2316,7 @@ export function VmTable({
                                 vm={vm}
                                 customWidth={customWidth}
                                 split={accountCol && !vm.gemini}
+                                showSlotCode={showSlotCode}
                               />
                             </div>
                             {accountCol ? (

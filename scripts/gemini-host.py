@@ -9605,6 +9605,7 @@ class Host:
         )
         return {
             "id": env["id"],
+            **({"slot": env["slot"]} if isinstance(env.get("slot"), int) else {}),
             "name": env["name"],
             "proxy_id": env["proxy_id"],
             "auth_state": env["auth_state"],

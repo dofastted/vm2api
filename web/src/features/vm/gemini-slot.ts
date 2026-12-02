@@ -167,6 +167,8 @@ export function geminiSlot(
         : null
   return {
     id: environment.id,
+    slot_code: environment.slot_code ?? null,
+    slot_seq: environment.slot_seq ?? null,
     name: environment.name,
     gemini: environment,
     owner_user_id: environment.owner_user_id ?? null,
@@ -202,10 +204,25 @@ export function geminiSlot(
       : {}),
     ...(circuit ? { circuit } : {}),
     email:
+      environment.email ||
       account?.email ||
+      account?.principal_email ||
       environment.computer_profile?.account?.principal_email ||
+      environment.credential_lifecycle?.email ||
       undefined,
     expires_at: account?.expires_at || undefined,
+    ...(environment.lifetime_usage
+      ? { lifetime_usage: environment.lifetime_usage }
+      : {}),
+    ...(environment.credential_lifecycle !== undefined
+      ? { credential_lifecycle: environment.credential_lifecycle }
+      : {}),
+    ...(environment.credential_aggregate !== undefined
+      ? { credential_aggregate: environment.credential_aggregate }
+      : {}),
+    ...(environment.credential_history !== undefined
+      ? { credential_history: environment.credential_history }
+      : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
       id: environment.proxy_id,

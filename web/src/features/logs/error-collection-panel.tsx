@@ -129,9 +129,11 @@ function IngressHitsTable({ hits }: { hits: IngressHit[] }) {
 function ByCodeTable({
   codes,
   onSelectClass,
+  onSelectVm,
 }: {
   codes: ErrorCodeBucket[]
   onSelectClass: (id: string) => void
+  onSelectVm?: (vmId: string) => void
 }) {
   return (
     <div className='rounded-lg border border-border/60'>
@@ -144,10 +146,18 @@ function ByCodeTable({
         <div className='min-w-[160px] flex-[2.5] truncate px-1.5'>最近</div>
       </div>
       {codes.map((row) => (
-        <button
+        <div
           key={`${row.error_class}:${row.error_code}`}
-          type='button'
+          role='button'
+          tabIndex={0}
           onClick={() => onSelectClass(row.error_class)}
+          onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onSelectClass(row.error_class)
+            }
+          }}
           className='flex h-9 w-full cursor-pointer items-center border-b border-border/40 px-3 text-left text-xs transition-colors last:border-b-0 hover:bg-accent/50'
         >
           <div className='min-w-[80px] flex-1 truncate'>
@@ -159,13 +169,34 @@ function ByCodeTable({
           <div className='min-w-[56px] flex-[0.5] truncate px-1.5 text-right font-mono'>
             {row.count}
           </div>
-          <div className='min-w-[160px] flex-[2.5] truncate px-1.5 text-muted-foreground'>
-            {row.last_message || '—'}
-            {row.last_model
-              ? ` · ${String(row.last_model).replace(/-\d{8}$/, '')}`
-              : ''}
+          <div className='flex min-w-[160px] flex-[2.5] items-center gap-1.5 overflow-hidden px-1.5 text-muted-foreground'>
+            {row.last_vm_code ? (
+              onSelectVm && row.last_vm_id ? (
+                <button
+                  type='button'
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onSelectVm(row.last_vm_id!)
+                  }}
+                  title={`点击按槽位 ${row.last_vm_code} 筛选日志`}
+                  className='shrink-0 cursor-pointer rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground transition-colors hover:border-primary/50 hover:text-primary'
+                >
+                  {row.last_vm_code}
+                </button>
+              ) : (
+                <span className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-px font-mono text-[10.5px] leading-[1.4] text-foreground'>
+                  {row.last_vm_code}
+                </span>
+              )
+            ) : null}
+            <span className='min-w-0 truncate'>
+              {row.last_message || '—'}
+              {row.last_model
+                ? ` · ${String(row.last_model).replace(/-\d{8}$/, '')}`
+                : ''}
+            </span>
           </div>
-        </button>
+        </div>
       ))}
     </div>
   )
@@ -177,12 +208,14 @@ export function ErrorCollectionPanel({
   activeClass,
   onToggleMute,
   onSelectClass,
+  onSelectVm,
 }: {
   collection: ErrorCollection
   muted: string[]
   activeClass: string
   onToggleMute: (id: string) => void
   onSelectClass: (id: string) => void
+  onSelectVm?: (vmId: string) => void
 }) {
   // 值班时的展开偏好跨会话保留；默认展开（异常信号不能默认藏起来）。
   const [open, setOpen] = useState(() => localStorage.getItem(LS_OPEN) !== '0')
@@ -292,7 +325,11 @@ export function ErrorCollectionPanel({
           ) : null}
           {codes.length ? (
             <div className='pt-1'>
-              <ByCodeTable codes={codes} onSelectClass={onSelectClass} />
+              <ByCodeTable
+                codes={codes}
+                onSelectClass={onSelectClass}
+                onSelectVm={onSelectVm}
+              />
             </div>
           ) : null}
           {showHits ? (

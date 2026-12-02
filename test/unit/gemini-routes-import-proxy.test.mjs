@@ -77,6 +77,7 @@ test('POST /environments forwards Format 1 & Format 2 metadata (oauth_client_key
   assert.equal(r1.status, 200)
   assert.deepEqual(calls.at(-1).payload.oauth_account, {
     refresh_token: '1//06M_Format1Token_abc',
+    principal_email: 'u1@gmail.com',
   })
   assert.equal(calls.at(-1).payload.proxy_url, 'http://user:pass@proxy.example.com:8080')
   assert.deepEqual(calls.at(-1).payload.egress_options, {
@@ -113,6 +114,7 @@ test('POST /environments forwards Format 1 & Format 2 metadata (oauth_client_key
     refresh_token: '1//06Q_Format2Token_xyz',
     oauth_client_key: 'antigravity_enterprise',
     is_gcp_tos: false,
+    principal_email: 'u2@gmail.com',
     project_id: 'aicode-consumers',
   })
 
@@ -140,6 +142,7 @@ test('POST /environments forwards Format 1 & Format 2 metadata (oauth_client_key
     refresh_token: '1//06R_SecondAccount_999',
     oauth_client_key: 'consumer',
     is_gcp_tos: true,
+    principal_email: 'u3@gmail.com',
     project_id: 'proj-second',
   })
 })
@@ -888,4 +891,127 @@ test('Gemini 3-region US geo fallback when detectGeo fails, PATCH Strategy 2A pr
   } finally {
     fs.rmSync(tmpComputers, { recursive: true, force: true })
   }
+})
+
+test('Gemini panel integrates slotRegistry g-XX carry across replacement import and exposes lifecycle detail', async (t) => {
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-lc-'))
+  const db = createDatabase({ dbPath: path.join(tmpDir, 'test.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
+
+  const envMap = new Map([
+    [
+      'gemini-aaaaaaaaaaaaaaaaaaaaaaaa',
+      {
+        id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa',
+        name: 'First Gem',
+        proxy_id: 'px-platform',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        models: ['gemini-2.5-pro'],
+        account: { state: 'ok', email: 'gem1@gmail.com', project_id: 'proj-1' },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+  ])
+
+  const response = {
+    headers: new Map(),
+    setHeader(k, v) {
+      this.headers.set(k, v)
+    },
+  }
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    proxyPool: () => ({
+      snapshot: () => ({
+        proxies: [
+          { id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5h://203.0.113.10:1080' },
+        ],
+      }),
+      getProxyById: (id) =>
+        id === 'px-platform'
+          ? { id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5h://203.0.113.10:1080' }
+          : null,
+      getProxyByIdWithAuth: (id) =>
+        id === 'px-platform'
+          ? { id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5h://203.0.113.10:1080' }
+          : null,
+    }),
+    slotRegistry,
+    lifecycleTracker,
+    requestLog: { billingStats: () => ({ accounts: [] }) },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [...envMap.values()] }
+      if (op === 'get') return envMap.get(payload.id)
+      if (op === 'create') {
+        const nextId = 'gemini-bbbbbbbbbbbbbbbbbbbbbbbb'
+        const created = {
+          id: nextId,
+          name: payload.name,
+          proxy_id: payload.proxy_id,
+          auth_state: 'authorized',
+          auth_method: 'oauth',
+          models: ['gemini-2.5-pro'],
+          account: { state: 'ok', email: 'gem2@gmail.com', project_id: 'proj-2' },
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        }
+        envMap.set(nextId, created)
+        return created
+      }
+      if (op === 'delete') {
+        envMap.delete(payload.id)
+        return { deleted: true }
+      }
+      return {}
+    },
+  })
+  const run = (method, pathname, body) => panel({ method, pathname, body }, response, pathname)
+
+  // 1. GET list backfills g-01 + lifecycle + top-level email
+  const listed = await run('GET', root)
+  assert.equal(listed.status, 200)
+  const first = listed.body.data.environments[0]
+  assert.equal(first.slot_code, 'g-01')
+  assert.equal(first.slot_seq, 1)
+  assert.equal(first.email, 'gem1@gmail.com')
+  assert.equal(first.credential_lifecycle.slot_code, 'g-01')
+
+  // 2. GET detail + /stats include aggregate + history
+  const detail = await run('GET', `${root}/environments/gemini-aaaaaaaaaaaaaaaaaaaaaaaa`)
+  assert.equal(detail.status, 200)
+  assert.equal(detail.body.data.slot_code, 'g-01')
+  assert.ok(detail.body.data.credential_aggregate)
+  assert.deepEqual(detail.body.data.credential_history, [])
+
+  const stats = await run('GET', `${root}/environments/gemini-aaaaaaaaaaaaaaaaaaaaaaaa/stats`)
+  assert.equal(stats.status, 200)
+  assert.equal(stats.body.data.credential_lifecycle.slot_code, 'g-01')
+
+  // 3. POST /import replacement preserves g-01 on new physical ID and migrates lifecycle
+  const replaced = await run('POST', `${root}/environments/gemini-aaaaaaaaaaaaaaaaaaaaaaaa/import`, {
+    oauth_account: [{ email: 'gem2@gmail.com', refresh_token: '1//06ReplacementGemToken_abc' }],
+  })
+  assert.equal(replaced.status, 200)
+  assert.equal(replaced.body.data.id, 'gemini-bbbbbbbbbbbbbbbbbbbbbbbb')
+  assert.equal(replaced.body.data.slot_code, 'g-01')
+  assert.equal(replaced.body.data.email, 'gem2@gmail.com')
+  assert.equal(slotRegistry.getByRawId('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').active, false)
+  assert.equal(slotRegistry.getByRawId('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').slot_code, 'g-01')
+
+  // 4. DELETE ends lifecycle as deleted and marks slot inactive
+  const deleted = await run('DELETE', `${root}/environments/gemini-bbbbbbbbbbbbbbbbbbbbbbbb`)
+  assert.equal(deleted.status, 200)
+  assert.equal(slotRegistry.getByRawId('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').active, false)
+  assert.equal(lifecycleTracker.getSlotLifecycleSummary('gemini:gemini-bbbbbbbbbbbbbbbbbbbbbbbb'), null)
 })

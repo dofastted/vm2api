@@ -293,6 +293,10 @@ export class UsageLogsRepo {
     `)
     this._getDebug = db.prepare('SELECT record_json FROM request_log_debug WHERE request_id = ?')
     this._vmOwner = db.prepare('SELECT owner_user_id FROM vms WHERE id = ?')
+    this._geminiOwner = null
+    try {
+      this._geminiOwner = db.prepare('SELECT owner_user_id FROM gemini_environment_owners WHERE env_id = ?')
+    } catch {}
     this._listDebug = db.prepare('SELECT record_json FROM request_log_debug ORDER BY ts DESC LIMIT ?')
     this._getByRequestId = db.prepare('SELECT * FROM usage_logs WHERE request_id = ?')
     this._addDurationByRequestId = db.prepare(
@@ -355,7 +359,18 @@ export class UsageLogsRepo {
 
   vmOwnerOf(vmId) {
     if (!vmId) return null
-    return this._vmOwner.get(String(vmId))?.owner_user_id || null
+    const id = String(vmId).trim()
+    if (!id) return null
+    if (id.startsWith('gemini:') || id.startsWith('gemini-') || id.startsWith('gmock-')) {
+      const envId = id.startsWith('gemini:') ? id.slice('gemini:'.length) : id
+      if (envId && this._geminiOwner) {
+        try {
+          const owner = this._geminiOwner.get(envId)?.owner_user_id
+          if (owner) return String(owner).trim() || null
+        } catch {}
+      }
+    }
+    return this._vmOwner.get(id)?.owner_user_id || null
   }
 
   /** INSERT OR IGNORE (legacy import path). @returns true when inserted */
@@ -2342,7 +2357,7 @@ export class UsageLogsRepo {
     `)
       .all(...params, ...own.params)
     return {
-      ...collectErrors(rows),
+      ...collectErrors(rows, { db: this.db }),
       ingress_hits: this.ingressHits({ since, until, owner_user_id }),
     }
   }

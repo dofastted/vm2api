@@ -73,6 +73,7 @@ import {
 import { classifyCodexFailure, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled, resolveGptFastAlias } from './gpt-model-policy.mjs'
@@ -685,6 +686,68 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
   return result
 }
 
+function resolveCodexAccountIdentity(projectRoot, vm, slotRegistry = null) {
+  if (!vm?.id) return { accountId: null, usageAccountId: null, email: null, chatgptAccountId: null, slotCode: null }
+  const rtRow = getActiveCodexRuntimeStore()?.get?.(vm.id) || null
+  const cred = searchCredentials(projectRoot, vm)
+  const chatgptAccountId =
+    String(rtRow?.chatgpt_account_id || vm.codex?.chatgpt_account_id || vm.org_uuid || cred?.accountId || '').trim() ||
+    null
+  let slotIdent = null
+  if (slotRegistry) {
+    try {
+      slotIdent = slotRegistry.resolveSlotIdentity?.(vm.id) || slotRegistry.getBySlotId?.(vm.id) || null
+    } catch {}
+  }
+  const email =
+    String(rtRow?.email || vm.codex?.email || vm.email || cred?.first?.email || slotIdent?.email || '').trim() || null
+  const usageAccountId =
+    openaiUsageAccountId(chatgptAccountId) ||
+    deriveCredentialKey({
+      provider: 'openai',
+      chatgptAccountId,
+      email,
+      secretMaterial: cred?.access || cred?.refresh || null,
+      authMethod: 'oauth',
+    }) ||
+    null
+  const accountId = email || chatgptAccountId || vm.id
+  return {
+    accountId,
+    usageAccountId,
+    email,
+    chatgptAccountId,
+    slotCode: slotIdent?.slot_code || null,
+  }
+}
+
+function emitCodexLivePhase({ requestLog, requestId, patch }) {
+  if (!requestId || !patch) return
+  if (requestLog && typeof requestLog.updatePhase === 'function') {
+    try {
+      requestLog.updatePhase(requestId, patch)
+      return
+    } catch {}
+  }
+  try {
+    const liveLogs = getCacheRuntime()?.liveLogs
+    if (liveLogs && typeof liveLogs.updatePhase === 'function') {
+      liveLogs.updatePhase(requestId, patch)
+    }
+  } catch {}
+}
+
+function recordCodexAttemptError(lifecycleTracker, vmId, statusCode = 0) {
+  if (!lifecycleTracker || typeof lifecycleTracker.recordAttemptError !== 'function' || !vmId) return
+  try {
+    lifecycleTracker.recordAttemptError({
+      slotId: vmId,
+      provider: 'openai',
+      statusCode: Number(statusCode) || 0,
+    })
+  } catch {}
+}
+
 export async function handleCodexProtocol({
   req,
   res,
@@ -720,7 +783,14 @@ export async function handleCodexProtocol({
   allowQueue = undefined,
   schedulerRuntime = null,
   cfg = null,
+  requestLog = null,
+  lifecycleTracker = null,
+  slotRegistry = null,
+  deps = null,
 }) {
+  const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
+  const effectiveSlotRegistry = slotRegistry || deps?.slotRegistry || null
+  const effectiveRequestLog = requestLog || deps?.requestLog || null
   const pfMode = protoFrontMode()
   const codex = normalizeCodexRouting(routing.codex)
   const allowed =
@@ -1108,6 +1178,7 @@ export async function handleCodexProtocol({
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
+      const failedVmId = activeVmId
       releaseLocalInFlightNow()
       if (gone.signal.aborted) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -1140,6 +1211,7 @@ export async function handleCodexProtocol({
           },
           { signal: gone.signal },
         )
+        recordCodexAttemptError(effectiveLifecycleTracker, failedVmId, failureReport?.http_status || 0)
         activeLeaseId = switched.lease_id
         if (gone.signal.aborted) {
           await releaseActiveLeaseNow({ outcome: 'aborted' })
@@ -1249,11 +1321,25 @@ export async function handleCodexProtocol({
       }
 
       hops += 1
+      const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
       logBag.vm_id = vm.id
+      logBag.account_id = codexIdent.accountId
+      logBag.final_account_id = codexIdent.accountId
       logBag.attempt_count += 1
-      const cachedAccountId =
-        getActiveCodexRuntimeStore()?.get?.(vm.id)?.chatgpt_account_id || vm.codex?.chatgpt_account_id || ''
-      logBag.usage_account_id = openaiUsageAccountId(cachedAccountId || searchCredentials(projectRoot, vm).accountId)
+      logBag.usage_account_id = codexIdent.usageAccountId
+      if (codexIdent.email) logBag.email = codexIdent.email
+      const liveRequestId = res?._kinRequestId || req?._kinRequestId || null
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: liveRequestId,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: logBag.attempt_count,
+          vm_id: vm.id,
+          account_id: codexIdent.accountId,
+          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+        },
+      })
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
@@ -1296,6 +1382,7 @@ export async function handleCodexProtocol({
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
       let hopEmitted = false
+      let streamingPhaseEmitted = false
       let clientFirstWriteMs = null
       const hopExec = ready?.health
         ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
@@ -1364,6 +1451,21 @@ export async function handleCodexProtocol({
           onEvent: async (line) => {
             hopEmitted = true
             markCommitted()
+            if (!streamingPhaseEmitted) {
+              streamingPhaseEmitted = true
+              emitCodexLivePhase({
+                requestLog: effectiveRequestLog,
+                requestId: liveRequestId,
+                patch: {
+                  phase: 'streaming',
+                  attempt_count: logBag.attempt_count,
+                  vm_id: vm.id,
+                  account_id: codexIdent.accountId,
+                  ttft_ms: Math.max(0, Date.now() - requestStartedAt),
+                  ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+                },
+              })
+            }
             if (conversionError) return
             const tier = serviceTierFromSseLine(line)
             if (tier) responseServiceTier = tier
@@ -1483,13 +1585,26 @@ export async function handleCodexProtocol({
           signal: gone.signal,
         })
       ) {
+        recordCodexAttemptError(effectiveLifecycleTracker, vm.id, result?.status || 0)
         sameAccountRetries += 1
         attempts += 1
         hops += 1
         logBag.attempt_count += 1
         logBag.codex_same_account_retried = sameAccountRetries
+        emitCodexLivePhase({
+          requestLog: effectiveRequestLog,
+          requestId: liveRequestId,
+          patch: {
+            phase: 'retrying',
+            attempt_count: logBag.attempt_count,
+            vm_id: vm.id,
+            account_id: codexIdent.accountId,
+            ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+          },
+        })
         await new Promise((resolve) => setTimeout(resolve, sameRetryDelayMs))
         hopEmitted = false
+        streamingPhaseEmitted = false
         const retried = await runAttempt()
         result = retried.result
         policyRefusal = retried.policyRefusal
@@ -2008,7 +2123,14 @@ export async function handleCodexSearch({
   originPoolId = null,
   schedulerRuntime = null,
   recordFinal400 = null,
+  requestLog = null,
+  lifecycleTracker = null,
+  slotRegistry = null,
+  deps = null,
 }) {
+  const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
+  const effectiveSlotRegistry = slotRegistry || deps?.slotRegistry || null
+  const effectiveRequestLog = requestLog || deps?.requestLog || null
   logBag.via = 'codex-search'
   const reject = (status, type, code, message) => {
     stats.errors++
@@ -2160,9 +2282,23 @@ export async function handleCodexSearch({
         stats.by_route['openai.search'] = (stats.by_route['openai.search'] || 0) + 1
       }
       attempts += 1
+      const searchIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
       logBag.vm_id = vm.id
-      logBag.account_id = vm.id
+      logBag.account_id = searchIdent.accountId
+      logBag.final_account_id = searchIdent.accountId
+      if (searchIdent.email) logBag.email = searchIdent.email
       logBag.attempt_count = attempts
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: res?._kinRequestId || req?._kinRequestId || null,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: attempts,
+          vm_id: vm.id,
+          account_id: searchIdent.accountId,
+          ...(searchIdent.slotCode ? { active_provider: searchIdent.slotCode } : {}),
+        },
+      })
       const releaseSearchObs = beginCodexHopObservability(vm.id)
       try {
         last = await post({
@@ -2176,7 +2312,7 @@ export async function handleCodexSearch({
       } finally {
         releaseSearchObs()
       }
-      logBag.usage_account_id = openaiUsageAccountId(last.accountId)
+      logBag.usage_account_id = openaiUsageAccountId(last.accountId) || searchIdent.usageAccountId
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
       const attemptResult = {
@@ -2227,6 +2363,7 @@ export async function handleCodexSearch({
           },
           { signal: gone.signal },
         )
+        recordCodexAttemptError(effectiveLifecycleTracker, vm.id, failureReport?.http_status || last?.status || 0)
         activeLeaseId = sw.lease_id
         activeVmId = String(sw.selected_node?.node_id || '')
       } catch (switchErr) {
@@ -2302,7 +2439,14 @@ export async function handleCodexImages({
   originPoolId = null,
   schedulerRuntime = null,
   recordFinal400 = null,
+  requestLog = null,
+  lifecycleTracker = null,
+  slotRegistry = null,
+  deps = null,
 }) {
+  const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
+  const effectiveSlotRegistry = slotRegistry || deps?.slotRegistry || null
+  const effectiveRequestLog = requestLog || deps?.requestLog || null
   logBag.via = 'codex-images'
   const reject = (status, type, code, message) => {
     stats.errors++
@@ -2490,9 +2634,23 @@ export async function handleCodexImages({
         stats.by_route['openai.images'] = (stats.by_route['openai.images'] || 0) + 1
       }
       attempts += 1
+      const imageIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
       logBag.vm_id = vm.id
-      logBag.account_id = vm.id
+      logBag.account_id = imageIdent.accountId
+      logBag.final_account_id = imageIdent.accountId
+      if (imageIdent.email) logBag.email = imageIdent.email
       logBag.attempt_count = attempts
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: res?._kinRequestId || req?._kinRequestId || null,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: attempts,
+          vm_id: vm.id,
+          account_id: imageIdent.accountId,
+          ...(imageIdent.slotCode ? { active_provider: imageIdent.slotCode } : {}),
+        },
+      })
       const releaseImagesObs = beginCodexHopObservability(vm.id)
       try {
         last = await post({
@@ -2509,7 +2667,7 @@ export async function handleCodexImages({
       } finally {
         releaseImagesObs()
       }
-      logBag.usage_account_id = openaiUsageAccountId(last.accountId)
+      logBag.usage_account_id = openaiUsageAccountId(last.accountId) || imageIdent.usageAccountId
       logBag.upstream_status = last.status || null
       const parsedBody = parseJson(last.text)
       const attemptResult = {
@@ -2560,6 +2718,7 @@ export async function handleCodexImages({
           },
           { signal: gone.signal },
         )
+        recordCodexAttemptError(effectiveLifecycleTracker, vm.id, failureReport?.http_status || last?.status || 0)
         activeLeaseId = sw.lease_id
         activeVmId = String(sw.selected_node?.node_id || '')
       } catch (switchErr) {

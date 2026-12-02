@@ -2265,3 +2265,125 @@ test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries
   assert.equal(row.cache_creation_tokens, 75)
   assert.equal(row.cache_read_tokens, 300)
 })
+
+test('Gemini scheduler populates lastEnvironments metadata, raw request_attempts.account_id, live updatePhase, and lifecycleTracker.recordAttemptError', async (t) => {
+  const store = tmpLogStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const phases = []
+  const attemptErrors = []
+  const fakeAttempts = []
+  const fakeSlotRegistry = {
+    resolveSlotIdentity(id) {
+      if (id === 'env-phase-a' || id === 'gemini:env-phase-a') {
+        return { slot_code: 'g-01', email: 'a@gmail.com', display_name: 'Gem A' }
+      }
+      if (id === 'env-phase-b' || id === 'gemini:env-phase-b') {
+        return { slot_code: 'g-02', email: 'b@gmail.com', display_name: 'Gem B' }
+      }
+      return null
+    },
+  }
+  const fakeRequestLog = {
+    updatePhase(reqId, patch) {
+      phases.push({ reqId, ...patch })
+    },
+  }
+  const envs = [
+    {
+      id: 'env-phase-a',
+      name: 'Gem A',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh'],
+      account: { email: 'a@gmail.com', state: 'ok' },
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+    {
+      id: 'env-phase-b',
+      name: 'Gem B',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-neon-xhigh'],
+      account: { email: 'b@gmail.com', state: 'ok' },
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime(),
+    attemptsRepo: {
+      begin(entry) {
+        fakeAttempts.push(entry)
+      },
+      complete() {},
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      if (payload.id === 'env-phase-a') {
+        return delayedSseResponse(
+          [{ delayMs: 1, data: JSON.stringify({ code: 'gemini_inference_failed', message: 'hop fail' }) }],
+          {
+            statusCode: 502,
+            contentType: 'application/json',
+          },
+        )
+      }
+      return delayedSseResponse([
+        {
+          delayMs: 2,
+          data: `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok-b' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        },
+      ])
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+  scheduler.setSlotRegistry(fakeSlotRegistry)
+  scheduler.setRequestLog(fakeRequestLog)
+  scheduler.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+
+  const turn = await scheduler.stream({
+    requestId: 'req-gem-live-phase',
+    model: 'gemini-4-neon-xhigh',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+  })
+  assert.equal(turn.account_id, 'env-phase-b')
+  // lastEnvironments includes name, email, and slot_code.
+  const listed = scheduler.listEnvironments()
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.slot_code, 'g-01')
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.email, 'a@gmail.com')
+  assert.equal(listed.find((e) => e.id === 'env-phase-a')?.name, 'Gem A')
+  // request_attempts.account_id stores raw env ID (no double gemini: prefix).
+  assert.equal(fakeAttempts[0].vmId, 'gemini:env-phase-a')
+  assert.equal(fakeAttempts[0].accountId, 'env-phase-a')
+  assert.equal(fakeAttempts[1].vmId, 'gemini:env-phase-b')
+  assert.equal(fakeAttempts[1].accountId, 'env-phase-b')
+  // Live phases emitted upstream -> retrying -> streaming with canonical active_provider.
+  assert.ok(
+    phases.some((p) => p.phase === 'upstream' && p.vm_id === 'gemini:env-phase-a' && p.active_provider === 'g-01'),
+  )
+  assert.ok(
+    phases.some((p) => p.phase === 'retrying' && p.vm_id === 'gemini:env-phase-b' && p.active_provider === 'g-02'),
+  )
+  assert.ok(
+    phases.some((p) => p.phase === 'streaming' && p.vm_id === 'gemini:env-phase-b' && Number.isFinite(p.ttft_ms)),
+  )
+  // Failed hop before failover recorded attempt error on env-phase-a only.
+  assert.deepEqual(attemptErrors, [{ slotId: 'gemini:env-phase-a', provider: 'gemini', statusCode: 502 }])
+})

@@ -1225,3 +1225,102 @@ test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch wi
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('pool member projection exposes slot_code & email and /api/panel/credentials/lifecycles lists tracked lifecycles', async (t) => {
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-slot-code-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+  t.after(() => apiKeyStore.db.close())
+  const slotRegistry = createSlotIdentityRegistry({ db: apiKeyStore.db })
+  const lifecycleTracker = createCredentialLifecycleTracker({ db: apiKeyStore.db, slotRegistry, flushIntervalMs: 0 })
+
+  slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'claude@example.test' })
+  slotRegistry.ensureSlot({ rawId: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa', provider: 'gemini', email: 'gem@example.test' })
+  lifecycleTracker.onCredentialLoaded({
+    slotId: 'vm-01',
+    provider: 'anthropic',
+    credentialKey: 'claude:acc-1',
+    email: 'claude@example.test',
+  })
+  await lifecycleTracker.flush()
+
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    getVms: () => [
+      { id: 'vm-01', name: 'Claude 1', status: 'running', schedulable: true, claude: { email: 'claude@example.test' } },
+    ],
+    geminiScheduler: {
+      listEnvironments: () => [
+        {
+          id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa',
+          name: 'Gem 1',
+          account: { email: 'gem@example.test' },
+          schedulable: true,
+        },
+      ],
+    },
+    slotRegistry,
+    cfg: { paths: { project: dir, data: dir } },
+    apiKeyStore,
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const createdRes = await handler(
+    makeRequest('POST', '/api/panel/pools', {
+      name: 'Mixed Pool',
+      provider_scope: 'mixed',
+      system_prompt_mode: 'passthrough',
+      members: [
+        { node_type: 'claude_vm', node_id: 'vm-01', member_role: 'active', enabled: true },
+        { node_type: 'gemini_env', node_id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa', member_role: 'active', enabled: true },
+      ],
+    }),
+    {},
+    '/api/panel/pools',
+    new URL('http://localhost/api/panel/pools'),
+  )
+  assert.equal(createdRes.status, 201)
+  const poolId = createdRes.body.data.pool.id
+  const poolRes = await handler(
+    makeRequest('GET', `/api/panel/pools/${poolId}`),
+    {},
+    `/api/panel/pools/${poolId}`,
+    new URL(`http://localhost/api/panel/pools/${poolId}`),
+  )
+  assert.equal(poolRes.status, 200)
+  const members = poolRes.body.data.pool.members
+  const claudeMember = members.find((m) => m.node_id === 'vm-01')
+  const gemMember = members.find((m) => m.node_id === 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa')
+  assert.equal(claudeMember.slot_code, 'vm-a-01')
+  assert.equal(claudeMember.email, 'claude@example.test')
+  assert.equal(gemMember.slot_code, 'g-01')
+  assert.equal(gemMember.email, 'gem@example.test')
+
+  // Verify GET /api/panel/credentials/lifecycles through createPanelHandler
+  const lcResObj = {}
+  const panelHandler = createPanelHandler({
+    cfg: { paths: { project: dir, data: dir } },
+    apiKeyStore,
+    slotRegistry,
+    lifecycleTracker,
+    json: (res, status, payload) => {
+      res.status = status
+      res.body = payload
+      return res
+    },
+    readBody,
+    requireAuth: () => true,
+  })
+  const lcReq = makeRequest('GET', '/api/panel/credentials/lifecycles?provider=anthropic&status=active')
+  lcReq.apiKeyKind = 'master'
+  const lcUrl = new URL('http://localhost/api/panel/credentials/lifecycles?provider=anthropic&status=active')
+  await panelHandler(lcReq, lcResObj, lcUrl)
+  assert.equal(lcResObj.status, 200)
+  assert.equal(lcResObj.body.ok, true)
+  assert.equal(lcResObj.body.data.lifecycles.length, 1)
+  assert.equal(lcResObj.body.data.lifecycles[0].slot_code, 'vm-a-01')
+  assert.equal(lcResObj.body.data.lifecycles[0].email, 'claude@example.test')
+})
