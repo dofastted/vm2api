@@ -157,7 +157,7 @@ export function validateGeminiRoutingPatch(body = {}) {
     validateIntRange(pool, 'accounts_per_daemon', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateBoolean(pool, 'daemon_fault_isolation', 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'max_concurrency_per_account', 1, 64, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'max_sessions_per_account', 1, 64, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'max_sessions_per_account', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'min_warm_slots', 0, 16, 'gemini.pool', 'invalid_gemini_pool')
     if (
       Object.hasOwn(pool, 'min_warm_slots') &&
@@ -305,7 +305,7 @@ export function normalizeGeminiRouting(raw = {}) {
   const rawPool = asObject(src.pool) || {}
   const defPool = DEFAULT_GEMINI_ROUTING.pool
   const maxConc = clampInt(rawPool.max_concurrency_per_account, 1, 64, defPool.max_concurrency_per_account)
-  const maxSessions = clampInt(rawPool.max_sessions_per_account, 1, 64, defPool.max_sessions_per_account)
+  const maxSessions = clampInt(rawPool.max_sessions_per_account, 1, 256, defPool.max_sessions_per_account)
   const minWarm = Math.min(maxConc, clampInt(rawPool.min_warm_slots, 0, 16, defPool.min_warm_slots))
   const rawTtl = rawPool.session_idle_ttl_secs
   const idleTtl = rawTtl === 0 ? 0 : clampInt(rawTtl, 10, 86_400, defPool.session_idle_ttl_secs)
