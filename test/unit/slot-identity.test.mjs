@@ -146,3 +146,314 @@ test('detectHostCpuVendor reads vendor_id from cpuinfo cleanly', () => {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('SSOT slot machine profile: default omitted osFamily locks to linux; opt-in enables 3-OS spread and telemetry platform vs platform_raw', async () => {
+  const {
+    buildTelemetryIdentityFromProfile,
+    deriveSlotMachineProfile,
+    is3OsDistributionOptInEnabled,
+    isSlotPersonaRewriteEnabled,
+    shouldEnable3OsMachineProfile,
+  } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+
+  // Default omitted osFamily locks to linux unless opted in
+  assert.equal(is3OsDistributionOptInEnabled({}), false)
+  assert.equal(is3OsDistributionOptInEnabled({ enable3Os: true }), true)
+  assert.equal(is3OsDistributionOptInEnabled({ capabilities: ['slot_machine_profile_v1'] }), true)
+  for (let i = 0; i < 12; i += 1) {
+    const p = deriveSlotMachineProfile({
+      accountUuid: `acct-default-linux-${i}`,
+      email: `user${i}@example.com`,
+      pepper: 'test-pepper-linux',
+    })
+    assert.equal(p.os_family, 'linux')
+  }
+
+  // With opt-in, 60 accounts span all 3 OS families with zero cross-account seed reuse
+  const families = new Set()
+  const deviceIds = new Set()
+  const toolSeeds = new Set()
+  const sessionSeeds = new Set()
+  for (let i = 0; i < 60; i += 1) {
+    const p = deriveSlotMachineProfile({
+      accountUuid: `acct-3os-spread-${i}`,
+      email: `spread${i}@example.com`,
+      enable3Os: true,
+      pepper: 'test-pepper-3os',
+    })
+    families.add(p.os_family)
+    deviceIds.add(p.device_id)
+    toolSeeds.add(p.tool_id_seed)
+    sessionSeeds.add(p.session_id_seed)
+  }
+  assert.deepEqual([...families].sort(), ['darwin', 'linux', 'win32'])
+  assert.equal(deviceIds.size, 60)
+  assert.equal(toolSeeds.size, 60)
+  assert.equal(sessionSeeds.size, 60)
+
+  // Telemetry platform ('macos'|'windows'|'linux') vs platform_raw ('darwin'|'win32'|'linux')
+  for (const [osFamily, expectedPlatform, expectedDep] of [
+    ['darwin', 'macos', 'unknown-darwin'],
+    ['win32', 'windows', 'unknown-win32'],
+    ['linux', 'linux', 'unknown-linux'],
+  ]) {
+    const p = deriveSlotMachineProfile({
+      accountUuid: `acct-telem-${osFamily}`,
+      email: `t-${osFamily}@example.com`,
+      osFamily,
+      pepper: 'test-pepper-telem',
+    })
+    const telem = buildTelemetryIdentityFromProfile(p)
+    assert.equal(telem.platform, expectedPlatform)
+    assert.equal(telem.platform_raw, osFamily)
+    assert.equal(telem.deployment_environment, expectedDep)
+  }
+
+  // Legacy guard & personaRewrite default OFF
+  assert.equal(shouldEnable3OsMachineProfile({ fingerprint: { device_id: 'a'.repeat(64) } }), false)
+  assert.equal(
+    shouldEnable3OsMachineProfile({ fingerprint: { device_id: 'a'.repeat(64) }, machine_profile_opt_in: true }),
+    true,
+  )
+  assert.equal(isSlotPersonaRewriteEnabled({}), false)
+  assert.equal(isSlotPersonaRewriteEnabled({ routing: { compatibility: { slot_persona_rewrite: true } } }), true)
+})
+
+test('SSOT CWD mapping, Git SHA (40-hex & 7..11 short prefix), 8-round Feistel tool-id mapping, and stateless session-switch-purify', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const { createCwdMapper } = await import('../../src/lib/identity/cwd-mapping.mjs')
+  const { createGitPersonaRewriter } = await import('../../src/lib/identity/git-persona.mjs')
+  const {
+    createToolIdOwnerTracker,
+    decodeToolIdFromAccount,
+    deriveAccountSlotSessionId,
+    deriveAccountToolIdKey,
+    encodeToolIdForAccount,
+    mapToolUseIdForAccount,
+    restoreToolIdsInMessage,
+    restoreToolIdsInSSELine,
+    rewriteSafeguardToolIds,
+    unmapToolUseIdFromAccount,
+  } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { purifySessionPayloadForSlot } = await import('../../src/lib/identity/session-switch-purify.mjs')
+
+  const profile = deriveSlotMachineProfile({
+    accountUuid: 'acct-ssot-pipeline-1',
+    email: 'pipeline@example.com',
+    osFamily: 'darwin',
+    pepper: 'test-pepper-pipe',
+  })
+
+  // 1. CWD mapping: personaRewrite defaults OFF (keeps Platform: untouched), bidirectional path + mcp_tool_use
+  const cwdOff = createCwdMapper(profile, { callerCwd: '/Users/realuser/repo/app' })
+  const reqBody = {
+    system: [
+      {
+        type: 'text',
+        text: '# Environment\n- Primary working directory: /Users/realuser/repo/app\n- Platform: linux\n',
+      },
+    ],
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'mcp_tool_use',
+            id: 'mcptoolu_01AbCdEfGhIjKlMnOpQrStUv',
+            name: 'read_file',
+            input: { path: '/Users/realuser/repo/app/src/main.js' },
+          },
+        ],
+      },
+    ],
+  }
+  cwdOff.rewriteRequestBody(reqBody)
+  assert.equal(reqBody.system[0].text.includes('/Users/realuser/repo/app'), false)
+  assert.equal(reqBody.system[0].text.includes('- Platform: linux'), true, 'personaRewrite=false must keep Platform:')
+  assert.equal(reqBody.messages[0].content[0].input.path.includes('/Users/realuser/repo/app'), false)
+  const respObj = {
+    role: 'assistant',
+    content: [
+      {
+        type: 'mcp_tool_use',
+        id: 'mcptoolu_01AbCdEfGhIjKlMnOpQrStUv',
+        input: { path: reqBody.messages[0].content[0].input.path },
+      },
+    ],
+  }
+  cwdOff.rewriteResponseObject(respObj)
+  assert.equal(respObj.content[0].input.path, '/Users/realuser/repo/app/src/main.js')
+
+  // 2. Git SHA: full 40-hex & 7..11 short prefix roundtrip + mcp_tool_use
+  const gitRw = createGitPersonaRewriter(profile)
+  const realFull = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const mappedFull = gitRw.mapCommitSha(realFull)
+  assert.notEqual(mappedFull, realFull)
+  assert.equal(gitRw.rewriteResponseText(mappedFull), realFull)
+  for (const len of [7, 8, 9, 10, 11]) {
+    const gitBody = {
+      messages: [{ role: 'user', content: `# gitStatus\nRecent commits:\n${realFull.slice(0, len)} fix bug` }],
+    }
+    gitRw.rewriteRequestBody(gitBody)
+    const shortMapped = gitBody.messages[0].content
+    assert.notEqual(shortMapped, `# gitStatus\nRecent commits:\n${realFull.slice(0, len)} fix bug`)
+    const shortRestored = gitRw.rewriteResponseText(shortMapped)
+    assert.equal(
+      shortRestored,
+      `# gitStatus\nRecent commits:\n${realFull.slice(0, len)} fix bug`,
+      `short prefix len=${len} must roundtrip`,
+    )
+  }
+
+  // 3. Unified 8-round Feistel tool-id mapping across all prefixes + cycle-walk + safeguards + SSE/Message restore
+  const keyA = deriveAccountToolIdKey('acct-A', 'secret')
+  const keyB = deriveAccountToolIdKey('acct-B', 'secret')
+  const samples = [
+    'toolu_01AbCdEfGhIjKlMnOpQrStUv',
+    'srvtoolu_01ZyXwVuTsRqPoNmLkJiHgFe',
+    'mcptoolu_01AaBbCcDdEeFfGgHhIiJjKk',
+    'toolu_bdrk_0123456789abcdef0123',
+    'toolu_vrtx_AbCdEfGhIjKlMnOp123',
+    'toolu_plugin_abc-def_12345678',
+    'toolu_patch_99887766554433',
+    'toolu_99customFallback12345678',
+    'call_AbCdEfGh123456789',
+  ]
+  for (const id of samples) {
+    const encA = mapToolUseIdForAccount(keyA, id)
+    const encB = mapToolUseIdForAccount(keyB, id)
+    assert.notEqual(encA, id, `must permute ${id}`)
+    assert.notEqual(encA, encB, `cross-account keys must diverge for ${id}`)
+    assert.equal(unmapToolUseIdFromAccount(keyA, encA), id, `must invert ${id}`)
+    assert.equal(encodeToolIdForAccount(decodeToolIdFromAccount(id, keyA), keyA), id, `encode(decode(x))===x for ${id}`)
+  }
+  // Short synthetic IDs (< 8 alnum) stay untouched
+  assert.equal(mapToolUseIdForAccount(keyA, 'toolu_short1'), 'toolu_short1')
+  // Safeguards rewrite both guard.tool_use_ids and prior_turn_context[].tool_use_ids
+  const sgBody = {
+    safeguards: [
+      {
+        tool_use_ids: [samples[0]],
+        classifier_context: { prior_turn_context: [{ tool_use_ids: [samples[1]] }] },
+      },
+    ],
+  }
+  rewriteSafeguardToolIds(sgBody, keyA, 'encode', { mutate: true })
+  assert.notEqual(sgBody.safeguards[0].tool_use_ids[0], samples[0])
+  assert.notEqual(sgBody.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids[0], samples[1])
+  rewriteSafeguardToolIds(sgBody, keyA, 'decode', { mutate: true })
+  assert.equal(sgBody.safeguards[0].tool_use_ids[0], samples[0])
+  assert.equal(sgBody.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids[0], samples[1])
+
+  // SSE + Message restore incl. parent_tool_use_id
+  const encParent = mapToolUseIdForAccount(keyA, samples[0])
+  const encChild = mapToolUseIdForAccount(keyA, samples[1])
+  const sseLine = `data: ${JSON.stringify({
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'tool_use', id: encChild, parent_tool_use_id: encParent, name: 'Read', input: {} },
+  })}`
+  const restoredSse = JSON.parse(restoreToolIdsInSSELine(sseLine, keyA).slice(5).trim())
+  assert.equal(restoredSse.content_block.id, samples[1])
+  assert.equal(restoredSse.content_block.parent_tool_use_id, samples[0])
+  const restoredMsg = restoreToolIdsInMessage(
+    { content: [{ type: 'tool_use', id: encChild, parent_tool_use_id: encParent }] },
+    keyA,
+  )
+  assert.equal(restoredMsg.content[0].id, samples[1])
+  assert.equal(restoredMsg.content[0].parent_tool_use_id, samples[0])
+
+  // Owner tracker detects foreign tool IDs
+  const tracker = createToolIdOwnerTracker()
+  tracker.recordMessage({ content: [{ type: 'tool_use', id: samples[0] }] }, 'acct-A')
+  assert.equal(
+    tracker.hasForeignToolIds(
+      { messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: samples[0] }] }] },
+      'acct-B',
+    ),
+    true,
+  )
+  assert.equal(
+    tracker.hasForeignToolIds(
+      { messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: samples[0] }] }] },
+      'acct-A',
+    ),
+    false,
+  )
+
+  // Session ID derivation isolates across vmId & slotEpoch
+  const s1 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: 'c1',
+    vmId: 'vm-1',
+    slotEpoch: 0,
+  })
+  const s2 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: 'c1',
+    vmId: 'vm-2',
+    slotEpoch: 0,
+  })
+  const s3 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: 'c1',
+    vmId: 'vm-1',
+    slotEpoch: 1,
+  })
+  assert.notEqual(s1, s2)
+  assert.notEqual(s1, s3)
+
+  // 4. Stateless session-switch-purify: strips thread/diagnostics/extension/# userEmail/internal paths, keeps prose untouched
+  const dirty = {
+    thread: { id: 'old-thread' },
+    diagnostics: { trace: 'old' },
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '<system-reminder>\n# userEmail\nold-slot@example.com\n# other\nkeep me\n</system-reminder>\nSee /shm-w1-deadbeef/tmp and /home/kincli/.crag-sessions/sessions/abc/log',
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: samples[0],
+            name: 'Read',
+            input: {},
+            extension: { oldSlot: true },
+            _kinAccountId: 'acct-A',
+          },
+          { type: 'text', text: `Summary mentions ${samples[0]} verbatim prose.` },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: samples[0], content: 'ok' }] },
+    ],
+  }
+  const purified = purifySessionPayloadForSlot(dirty, {
+    toolKey: keyB,
+    purifyTools: true,
+    slotSwitched: true,
+    sessionPurified: true,
+    targetAccountId: 'acct-B',
+  })
+  assert.equal(purified.thread, undefined)
+  assert.equal(purified.diagnostics, undefined)
+  assert.equal(purified.messages[0].content[0].text.includes('old-slot@example.com'), false)
+  assert.equal(purified.messages[0].content[0].text.includes('/shm-w1-deadbeef'), false)
+  assert.equal(purified.messages[0].content[0].text.includes('.crag-sessions/sessions/'), false)
+  const expectedEncB = mapToolUseIdForAccount(keyB, samples[0])
+  assert.equal(purified.messages[1].content[0].extension, undefined)
+  assert.equal(purified.messages[1].content[0]._kinAccountId, undefined)
+  assert.equal(purified.messages[1].content[0].id, expectedEncB)
+  assert.equal(purified.messages[2].content[0].tool_use_id, expectedEncB)
+  assert.equal(
+    purified.messages[1].content[1].text,
+    `Summary mentions ${samples[0]} verbatim prose.`,
+    'stateless purify must not perform one-way summary text rewrite',
+  )
+})

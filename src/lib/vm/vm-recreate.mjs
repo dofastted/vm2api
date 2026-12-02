@@ -238,6 +238,7 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
           email: '',
           reseedNonce: nextReseedNonce,
           fallbackSeed: `${prev.id}:${nextReseedNonce}`,
+          enable3Os: prev?.machine_profile_mode === '3os' || prev?.machine_profile_opt_in === true || undefined,
           timezoneHint: timezone || undefined,
           locale: locale || undefined,
         })

@@ -23,7 +23,6 @@ import {
   KERNEL_FAILURE_STATUS,
 } from '../core/errors.mjs'
 import { extractProviderCorrelation } from '../protocol/log-fields.mjs'
-import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
@@ -832,14 +831,17 @@ export class FailoverRunner {
 
   retireOutboundSession(selected, sessionOrKeys) {
     if (!selected?.vmId) return
-    const sessionKey = Array.isArray(sessionOrKeys) ? sessionOrKeys[0] : sessionOrKeys
-    if (!sessionKey) return
-    const key = `${String(sessionKey)}:${selected.vmId}`
-    const nextGen = (this.outboundSessionRetireGen.get(key) || 0) + 1
-    if (!this.outboundSessionRetireGen.has(key) && this.outboundSessionRetireGen.size >= 4096) {
-      this.outboundSessionRetireGen.delete(this.outboundSessionRetireGen.keys().next().value)
+    const list = Array.isArray(sessionOrKeys) ? sessionOrKeys : [sessionOrKeys]
+    for (const raw of list) {
+      const sessionKey = String(raw || '').trim()
+      if (!sessionKey) continue
+      const key = `${sessionKey}:${String(selected.vmId)}`
+      const nextGen = (this.outboundSessionRetireGen.get(key) || 0) + 1
+      if (!this.outboundSessionRetireGen.has(key) && this.outboundSessionRetireGen.size >= 4096) {
+        this.outboundSessionRetireGen.delete(this.outboundSessionRetireGen.keys().next().value)
+      }
+      this.outboundSessionRetireGen.set(key, nextGen)
     }
-    this.outboundSessionRetireGen.set(key, nextGen)
   }
 
   async recoverCredential(selected, policy) {
@@ -905,6 +907,12 @@ export class FailoverRunner {
         leaseTtlMs: acquired.lease_ttl_ms,
         stoodIn: acquired.stood_in,
         preserveMachineHome: acquired.preserve_machine_home,
+        priorNodeKey: acquired.prior_node_key || null,
+        priorGeneration: Number(acquired.prior_generation) || 0,
+        keepSessionPin: acquired.keep_session_pin === true,
+        parentNodeKey: acquired.parent_node_key || null,
+        resetGeneration: Number(acquired.reset_generation) || 0,
+        stickyGeneration: Number(acquired.sticky_generation) || 0,
         sessionGateWaitMs: acquired.session_gate_wait_ms,
         explain: acquired.explain,
         quotaRequest,
@@ -927,6 +935,12 @@ export class FailoverRunner {
       promptPolicy: acquired?.prompt_policy || null,
       stoodIn: acquired?.stood_in === true,
       preserveMachineHome: acquired?.preserve_machine_home === true,
+      priorNodeKey: acquired?.prior_node_key || null,
+      priorGeneration: Number(acquired?.prior_generation) || 0,
+      keepSessionPin: acquired?.keep_session_pin === true,
+      parentNodeKey: acquired?.parent_node_key || null,
+      resetGeneration: Number(acquired?.reset_generation) || 0,
+      stickyGeneration: Number(acquired?.sticky_generation) || 0,
       explain: acquired?.explain || null,
       selectionReason: acquired?.explain?.affinity?.why || 'rust-scheduler',
       waitMs: Number(acquired?.session_gate_wait_ms) || 0,
@@ -1445,6 +1459,7 @@ export class FailoverRunner {
         let attemptStarted
         let result
         let policy
+        let attemptMeta = null
         let committed = false
         let hopNoted = false
         const noteHop = (value) => {
@@ -1475,14 +1490,9 @@ export class FailoverRunner {
           const knownSearchRepair = hint && hint.expiresAt > Date.now() && hint.fingerprint === fingerprint()
           const attemptBody = knownSearchRepair ? flattenSearchResultHistory(requestBody) : requestBody
 
-          const purifySessionKey = resolvedSessionId || stickyKey || ''
-          const slotPurifySnap =
-            purifySessionKey && selected?.stickyBorrowed !== true
-              ? outboundSlotPurifyLedger.inspectBeforeHop(purifySessionKey)
-              : { explicitReset: false, prior: null }
-          const effectiveFreshSlot = freshSlot || slotPurifySnap.explicitReset
-          const retireKey = `${stickyKey || resolvedSessionId || ''}:${selected.vmId || ''}`
-          const retireGen = this.outboundSessionRetireGen.get(retireKey) || 0
+          const retireScopeKey = String(stickyKey || resolvedSessionId || '').trim()
+          const retireKey = retireScopeKey && selected?.vmId ? `${retireScopeKey}:${String(selected.vmId)}` : ''
+          const retireGen = retireKey ? this.outboundSessionRetireGen.get(retireKey) || 0 : 0
           const baseEpoch = `${selected?.stoodIn ? 'standin' : 'vm'}:${selected.vmId || attemptNo}`
           const outboundEpoch = retireGen > 0 ? `${baseEpoch}:r${retireGen}` : baseEpoch
 
@@ -1496,9 +1506,15 @@ export class FailoverRunner {
                     ...(repairPolicy ? [repairPolicy] : []),
                   ],
                   attemptStartedAt: attemptStarted,
-                  freshSlot: effectiveFreshSlot,
-                  priorSlot: slotPurifySnap.prior,
+                  freshSlot,
                   outboundEpoch,
+                  attemptRetireGen: retireGen,
+                  priorNodeKey: selected?.priorNodeKey || null,
+                  priorGeneration: Number(selected?.priorGeneration) || 0,
+                  keepSessionPin: selected?.keepSessionPin === true,
+                  parentNodeKey: selected?.parentNodeKey || null,
+                  resetGeneration: Number(selected?.resetGeneration) || 0,
+                  stickyGeneration: Number(selected?.stickyGeneration) || 0,
                 })
               : clone(attemptBody)
 
@@ -1513,17 +1529,7 @@ export class FailoverRunner {
             Object.prototype.hasOwnProperty.call(prepared, 'body') &&
             Object.prototype.hasOwnProperty.call(prepared, 'meta')
           const body = wrappedAttempt ? prepared.body : prepared
-          const attemptMeta = wrappedAttempt ? prepared.meta : null
-
-          if (purifySessionKey && selected?.stickyBorrowed !== true && attemptMeta?.sessionId) {
-            outboundSlotPurifyLedger.commitSlotHop(purifySessionKey, {
-              vmId: selected.vmId,
-              accountId: selected.accountId,
-              sessionId: String(attemptMeta.sessionId),
-              slotSwitched: attemptMeta.slotSwitched === true,
-              sessionPurified: attemptMeta.sessionPurified === true,
-            })
-          }
+          attemptMeta = wrappedAttempt ? prepared.meta : null
 
           result = await callAttempt({
             candidate: selected,
@@ -1842,8 +1848,30 @@ export class FailoverRunner {
             continue
           }
 
+          if (
+            attemptMeta?.strictPassthrough === true &&
+            !policy.retrySameAccount &&
+            (policy.action === 'continue' || policy.action === 'continue-and-cooldown')
+          ) {
+            commitLocalFailureSideEffects({ selected, policy, result })
+            policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
+            const failureReport = buildRustFailureReport(result, policy)
+            await releaseActiveLeaseNow({
+              outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+              http_status: failureReport.http_status || undefined,
+              error_class: failureReport.error_class,
+              error_signature: failureReport.error_signature,
+              error_message: failureReport.error_message,
+              retry_after_sec: failureReport.retry_after_sec,
+            })
+            return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
+          }
+
           const kernelCapabilityHop =
-            !shouldContinue(policy) && !kernelMismatchRetried && isKernelCapabilityRejection(result)
+            !shouldContinue(policy) &&
+            attemptMeta?.strictPassthrough !== true &&
+            !kernelMismatchRetried &&
+            isKernelCapabilityRejection(result)
           if (kernelCapabilityHop) {
             kernelMismatchRetried = true
             if (typeof rt.deleteSticky === 'function') {
@@ -1999,6 +2027,7 @@ export class FailoverRunner {
               repaired,
               oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
               signatureRepair: signatureRepairEnabled(this.config),
+              disableRequestRepair: attemptMeta?.strictPassthrough === true,
             },
             this.scheduler?.accountQuota,
           )
@@ -2017,6 +2046,15 @@ export class FailoverRunner {
             latencyMs: Date.now() - attemptStarted,
             ...attemptDiagnostics(result, { policy }),
           })
+
+          if (
+            attemptMeta?.strictPassthrough === true &&
+            !policy.retrySameAccount &&
+            (policy.action === 'continue' || policy.action === 'continue-and-cooldown')
+          ) {
+            commitLocalFailureSideEffects({ selected, policy, result })
+            policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
+          }
 
           const initialFailureReport = buildRustFailureReport(result, policy, error)
           if (committed || !shouldContinue(policy)) {
