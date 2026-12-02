@@ -1169,6 +1169,17 @@ function nativeToolContract(body, protocol) {
 // evidence-only state private so it cannot leak through returned result spreads.
 const nativeProtocolCompletion = new WeakMap()
 
+function isLocalCancelEcho(err) {
+  if (!err || typeof err !== 'object') return false
+  const status = Number(err.status)
+  return (
+    status === 409 ||
+    status === 499 ||
+    /cancel/i.test(String(err.code || '')) ||
+    /\bcancell?ed\b/i.test(String(err.message || ''))
+  )
+}
+
 async function consumePassthroughStreamResponse(
   response,
   {
@@ -2708,7 +2719,13 @@ async function consumePassthroughStreamResponse(
   }
 
   const splitter = createSseFrameSplitter((rawFrame) => {
+    const stoppedBefore = contentTruncated
+    const errBefore = streamError
     handleFrame(rawFrame)
+    // After a local max_tokens / stop_sequence stop we cancel the upstream turn ourselves (cancelActiveInferEarly);
+    // CRAGGemini answers that cancel with an error frame (409 `cancelled` / "native turn cancelled"). That echo is
+    // not an upstream failure: the truncated result stands (#2572).
+    if (stoppedBefore && !errBefore && isLocalCancelEcho(streamError)) streamError = null
     if (streamError || sawFinish) clearThinkingFlushTimer()
   })
   const onAbort = () => {
@@ -2767,7 +2784,14 @@ async function consumePassthroughStreamResponse(
         : wireProtocol === 'openai-responses'
           ? responsesTerminal
           : sawFinish
-  assertStreamCompleted({ protocolEnded, protocolInvalid, providerResult, localStop: contentTruncated, timing, usage })
+  assertStreamCompleted({
+    protocolEnded,
+    protocolInvalid,
+    providerResult: contentTruncated && providerResult?.provider_complete === false ? null : providerResult,
+    localStop: contentTruncated,
+    timing,
+    usage,
+  })
 
   const effectiveFinish = String(providerResult?.finish_reason || finishReason || '').toUpperCase()
   if (!protocolEnded && !contentTruncated && providerResult?.provider_complete === true) {
@@ -2787,7 +2811,8 @@ async function consumePassthroughStreamResponse(
     toolCalls.length > 0 ||
     sawImage ||
     providerResult?.visible_output === true
-  const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
+  const providerIncomplete =
+    !contentTruncated && (providerResult?.provider_complete === false || providerResult?.visible_output === false)
   const abnormalReason = wireAbnormalFinish || (ABNORMAL_FINISH_REASONS.has(effectiveFinish) ? effectiveFinish : null)
   const abnormalFinish = Boolean(abnormalReason) && toolCalls.length === 0
   if (
