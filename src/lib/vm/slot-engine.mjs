@@ -96,6 +96,25 @@ export function supportsSlotMachineProfileKernel({ manifest = null, capabilities
 }
 
 /**
+ * SSOT slot-level M6 capability gate shared by `vm-registry.mjs`, `panel-routes.mjs`,
+ * `vm-package.mjs`, and `import-commit.mjs` so `credentials.json` and `run/kernel.json`
+ * never diverge on `crag-v2 <= 5.0.0`.
+ */
+export function slotSupportsMachineProfileKernel(
+  projectRoot,
+  vm,
+  { homeDir = '', manifest = undefined, capabilities = null, version = null } = {},
+) {
+  const resolvedManifest =
+    manifest !== undefined ? manifest : projectRoot && vm ? activeCragManifestForSlot(projectRoot, vm, homeDir) : null
+  return supportsSlotMachineProfileKernel({
+    manifest: resolvedManifest,
+    capabilities: capabilities || vm?.workerStatus?.capabilities || null,
+    version,
+  })
+}
+
+/**
  * Native CRAG v3+ kernel where the official Claude CLI / Headless Bridge owns
  * outbound beta & header assembly. Recognizes both legacy 3.1.24 TUI queue
  * (`linux_tui_native_queue`) and Phase B Option 2A (`headless_claude_bridge_v1`).

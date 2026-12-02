@@ -49,6 +49,7 @@ import {
   normalizeSlotPersonaPreset,
   parseCragKernelVersionPatch,
   parseKernelDataplanePatch,
+  slotSupportsMachineProfileKernel,
 } from './slot-engine.mjs'
 export const VM_PACKAGE_TYPE = 'vm2api-vm-package'
 export const VM_PACKAGE_VERSION = 1
@@ -561,7 +562,9 @@ function writeCredential(projectRoot, id, spec) {
     vmRecord = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   } catch {}
   let oauthToWrite = oauth
+  let includeMachineProfile = false
   if (vmRecord && !isCodexVm(vmRecord)) {
+    const hadOptIn = vmRecord.machine_profile_opt_in === true
     const ensured = ensureVmSlotMachineProfile(vmRecord, {
       accountUuid: oauth.account_uuid || null,
       email: oauth.email || null,
@@ -569,17 +572,28 @@ function writeCredential(projectRoot, id, spec) {
       timezoneHint: vmRecord.proxy?.geo?.timezone || vmRecord.timezone || undefined,
     })
     if (ensured.profile) {
-      oauthToWrite = {
-        ...oauth,
-        machineProfile: toPublicSlotMachineProfile(ensured.profile),
+      vmRecord.machine_profile_opt_in = true
+      includeMachineProfile = slotSupportsMachineProfileKernel(projectRoot, vmRecord, { homeDir: home })
+      if (includeMachineProfile) {
+        oauthToWrite = {
+          ...oauth,
+          machineProfile: toPublicSlotMachineProfile(ensured.profile),
+        }
+      } else if (oauth && typeof oauth === 'object' && ('machineProfile' in oauth || 'machine_profile' in oauth)) {
+        const { machineProfile: _mp1, machine_profile: _mp2, ...restOauth } = oauth
+        oauthToWrite = restOauth
       }
-      if (ensured.changed) {
+      if (ensured.changed || !hadOptIn) {
         vmRecord.updated_at = new Date().toISOString()
         atomicWriteJson(vmPath, vmRecord, { mode: 0o600 })
       }
     }
   }
-  const file = writeWorkerCredentialFile(home, oauthToWrite)
+  const file = writeWorkerCredentialFile(
+    home,
+    oauthToWrite,
+    includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false },
+  )
   if (!file) return fail('credential_required', 'Claude 包需要 access_token、refresh_token 或 api_key')
   persistOauthToVm(vmPath, oauthToWrite, { acceptLiveGrant: true, operatorImport: true })
   try {
@@ -749,6 +763,7 @@ export async function commitVmPackage({
       seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
       runtime: { type: 'docker' },
       machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
+      ...(!spec.codex ? { machine_profile_opt_in: true } : {}),
       owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
       origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
     }

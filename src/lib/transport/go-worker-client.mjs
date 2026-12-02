@@ -2784,10 +2784,15 @@ export function credentialSummary(credential, now = Date.now()) {
   }
 }
 
-export async function importWorkerCredential(exec, credential, { timeoutMs = 60000, signal } = {}) {
+export async function importWorkerCredential(
+  exec,
+  credential,
+  { timeoutMs = 60000, signal, includeMachineProfile } = {},
+) {
   return withCredentialRefreshLock(String(exec.homeDir || exec.vm?.id || 'credential'), async () => {
     try {
-      if (!writeWorkerCredentialFile(exec.homeDir, credential)) throw new Error('credential_required')
+      const writeOpts = includeMachineProfile === undefined ? undefined : { includeMachineProfile }
+      if (!writeWorkerCredentialFile(exec.homeDir, credential, writeOpts)) throw new Error('credential_required')
       // Panel SSOT: one-way project the imported credential down to the slot.
       const host = slotHost(exec.vm)
       const push = host.syncCredentials || host.onImport
