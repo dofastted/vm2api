@@ -776,3 +776,102 @@ test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) acr
   assert.equal(repo.vmOwnerOf(gemActiveSlot), 'u1')
   assert.equal(repo.vmOwnerOf(gemActiveRaw), 'u1')
 })
+
+test('toolContinuations hydration queries only craggemini rows with tool_continuations in SQL', async (t) => {
+  const db = freshDb()
+  t.after(() => db.close())
+
+  const [claudeToolRow, gemPlainRow, gemFoldedRow] = seed(db, [
+    {
+      request_id: 'req-claude-tools',
+      via: 'crag',
+      has_tools: 1,
+      model: 'claude-sonnet-4',
+    },
+    {
+      request_id: 'req-gem-plain',
+      via: 'craggemini',
+      has_tools: 1,
+      protocol: 'google.gemini',
+      model: 'gemini-2.5-pro',
+      vm_id: 'gemini:env-1',
+    },
+    {
+      request_id: 'req-gem-folded',
+      via: 'craggemini',
+      has_tools: 1,
+      protocol: 'google.gemini',
+      model: 'gemini-2.5-pro',
+      vm_id: 'gemini:env-1',
+    },
+  ])
+
+  const contPayload = JSON.stringify({
+    hop_meta: {
+      tool_continuations: [
+        {
+          request_id: 'req-drain-1',
+          ts: '2026-01-01T00:00:05.000Z',
+          duration_ms: 42,
+          conversation_id: 'cs_0123456789abcdef01234567',
+          tools: ['Read'],
+        },
+      ],
+    },
+  })
+  const plainPayload = JSON.stringify({ request: { body: { large: 'x'.repeat(2048) } } })
+  const ins = db.prepare('INSERT INTO request_log_debug (request_id, ts, record_json) VALUES (?, ?, ?)')
+  ins.run(claudeToolRow.request_id, claudeToolRow.created_at, contPayload)
+  ins.run(gemPlainRow.request_id, gemPlainRow.created_at, plainPayload)
+  ins.run(gemFoldedRow.request_id, gemFoldedRow.created_at, contPayload)
+
+  const debugQueries = []
+  const origPrepare = db.prepare.bind(db)
+  db.prepare = (sql) => {
+    const stmt = origPrepare(sql)
+    if (!sql.includes('FROM request_log_debug')) return stmt
+    return new Proxy(stmt, {
+      get(target, prop, receiver) {
+        if (prop === 'all') {
+          return (...args) => {
+            const rows = target.all(...args)
+            debugQueries.push({ sql, args, returnedIds: rows.map((r) => r.request_id) })
+            return rows
+          }
+        }
+        const val = Reflect.get(target, prop, receiver)
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+  }
+
+  const view = new UsageLogsView(db)
+  for (const page of [view.listBatch({ limit: 10 }), await view.listBatchAsync({ limit: 10 })]) {
+    const byId = new Map(page.logs.map((r) => [r.requestId, r]))
+    assert.equal(byId.get('req-claude-tools')?.toolContinuations, undefined)
+    assert.equal(byId.get('req-gem-plain')?.toolContinuations, undefined)
+    assert.deepEqual(byId.get('req-gem-folded')?.toolContinuations, [
+      {
+        requestId: 'req-drain-1',
+        ts: '2026-01-01T00:00:05.000Z',
+        durationMs: 42,
+        conversationId: 'cs_0123456789abcdef01234567',
+        tools: ['Read'],
+      },
+    ])
+  }
+
+  assert.equal(debugQueries.length, 2)
+  for (const q of debugQueries) {
+    assert.match(q.sql, /record_json LIKE \?/)
+    // Non-craggemini has_tools rows are never queried, and plain craggemini debug rows stay in SQLite.
+    assert.deepEqual(q.args, ['req-gem-folded', 'req-gem-plain', '%"tool_continuations"%'])
+    assert.deepEqual(q.returnedIds, ['req-gem-folded'])
+  }
+
+  // Pages with only non-craggemini tool rows issue zero request_log_debug queries.
+  debugQueries.length = 0
+  const claudeOnly = view.listBatch({ limit: 10, model: 'claude-sonnet-4' })
+  assert.equal(claudeOnly.logs.length, 1)
+  assert.equal(debugQueries.length, 0)
+})
