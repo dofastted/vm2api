@@ -266,6 +266,7 @@ import {
   resolveKernelDataplane,
   SESSION_SLOT_MAX,
   SESSION_SLOT_MIN,
+  slotSupportsMachineProfileKernel,
   validateInferenceRoutingPatch,
 } from '../vm/slot-engine.mjs'
 import {
@@ -1004,7 +1005,6 @@ export function createPanelHandler(ctx) {
     geminiSlotPrefs: ctx.geminiSlotPrefs || null,
     geminiOwnersRepo: ctx.geminiOwnersRepo || null,
     schedulerRuntime: resolveSchedulerRuntime,
-    stickyRouter: () => ctx.stickyRouter,
     writeSSEHeaders: ctx.writeSSEHeaders || null,
     json,
     readBody,
@@ -6427,7 +6427,19 @@ export function createPanelHandler(ctx) {
               record.expires_at = null
               record.codex = {}
               record.claude = {}
+              const hadMachineProfile = Boolean(
+                (record.machine_profile && typeof record.machine_profile === 'object') ||
+                  record.machine_profile_opt_in === true ||
+                  record.machine_profile_mode === '3os',
+              )
               delete record.machine_profile
+              if (hadMachineProfile) {
+                record.machine_profile_opt_in = true
+                if (record.fingerprint && typeof record.fingerprint === 'object') {
+                  delete record.fingerprint.device_id
+                  delete record.fingerprint.os_family
+                }
+              }
               record.slot_epoch = (Number(record.slot_epoch) || 0) + 1
               record.worker_credential = null
               record.refresh_status = null
@@ -6537,6 +6549,9 @@ export function createPanelHandler(ctx) {
               },
               { forceReseed: true },
             )
+            if (ensured.profile) {
+              vm.machine_profile_opt_in = true
+            }
             if (ensured.profile?.reseed_nonce) {
               vm.profile_reseed_nonce = ensured.profile.reseed_nonce
             }
@@ -6553,10 +6568,16 @@ export function createPanelHandler(ctx) {
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
               if (liveCred && ensured.profile) {
-                writeWorkerCredentialFile(homeDir, {
-                  ...liveCred,
-                  machineProfile: toPublicSlotMachineProfile(ensured.profile),
-                })
+                const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
+                if (kernelSupportsMp) {
+                  writeWorkerCredentialFile(homeDir, {
+                    ...liveCred,
+                    machineProfile: toPublicSlotMachineProfile(ensured.profile),
+                  })
+                } else {
+                  const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                  writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+                }
               }
             } catch {}
             resetSlotSessionState({
@@ -6806,9 +6827,10 @@ export function createPanelHandler(ctx) {
           if ((timezone || locale) && !isCodexVm(vm) && vm.machine_profile && typeof vm.machine_profile === 'object') {
             const slotDir = path.join(cfg.paths.project, 'vms', id)
             const homeDir = path.join(slotDir, 'cli-home')
+            const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred) {
+              if (liveCred && kernelSupportsMp) {
                 writeWorkerCredentialFile(homeDir, {
                   ...liveCred,
                   machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
@@ -7582,8 +7604,9 @@ export function createPanelHandler(ctx) {
             try {
               const slotDir = path.join(cfg.paths.project, 'vms', id)
               const homeDir = path.join(slotDir, 'cli-home')
+              const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred) {
+              if (liveCred && kernelSupportsMp) {
                 writeWorkerCredentialFile(homeDir, {
                   ...liveCred,
                   machineProfile: toPublicSlotMachineProfile(vm.machine_profile),

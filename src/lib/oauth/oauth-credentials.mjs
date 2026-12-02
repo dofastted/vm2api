@@ -656,8 +656,31 @@ function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {})
   }
   const identity = flattenOauthIdentity(cred)
   const nextUuid = String(identity.account_uuid || cred?.account_uuid || cred?.accountUuid || '').trim()
+  let slotVmDoc = null
+  let slotManifest = null
+  if (homeDir) {
+    try {
+      const slotDir = path.dirname(path.resolve(homeDir))
+      const vmsDir = path.dirname(slotDir)
+      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
+        const projectRoot = path.dirname(vmsDir)
+        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
+        if (fs.existsSync(vmPath)) {
+          slotVmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          slotManifest = activeCragManifestForSlot(projectRoot, slotVmDoc, homeDir)
+        }
+      }
+    } catch {}
+  }
+  const slotExplicitlyUnsupported =
+    slotManifest != null &&
+    !supportsSlotMachineProfileKernel({
+      manifest: slotManifest,
+      capabilities: options?.capabilities || slotVmDoc?.workerStatus?.capabilities || null,
+      version: options?.cragVersion || null,
+    })
   const file = slotWorkerCredentialPath(homeDir)
-  if (file) {
+  if (file && !slotExplicitlyUnsupported) {
     try {
       const prevDoc = JSON.parse(fs.readFileSync(file, 'utf8'))
       const prevUuid = String(prevDoc?.claudeAiOauth?.accountUuid || prevDoc?.claudeAiOauth?.account_uuid || '').trim()
@@ -667,31 +690,18 @@ function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {})
       }
     } catch {}
   }
-  if (homeDir) {
-    try {
-      const slotDir = path.dirname(path.resolve(homeDir))
-      const vmsDir = path.dirname(slotDir)
-      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
-        const projectRoot = path.dirname(vmsDir)
-        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
-        if (fs.existsSync(vmPath)) {
-          const vmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-          const vmUuid = String(vmDoc?.claude?.account_uuid || vmDoc?.account_uuid || '').trim()
-          if (vmDoc?.machine_profile && (!nextUuid || !vmUuid || vmUuid === nextUuid)) {
-            const manifest = activeCragManifestForSlot(projectRoot, vmDoc, homeDir)
-            if (
-              supportsSlotMachineProfileKernel({
-                manifest,
-                capabilities: options?.capabilities || vmDoc?.workerStatus?.capabilities || null,
-                version: options?.cragVersion || null,
-              })
-            ) {
-              return toPublicSlotMachineProfile(vmDoc.machine_profile)
-            }
-          }
-        }
-      }
-    } catch {}
+  if (slotVmDoc?.machine_profile) {
+    const vmUuid = String(slotVmDoc?.claude?.account_uuid || slotVmDoc?.account_uuid || '').trim()
+    if (
+      (!nextUuid || !vmUuid || vmUuid === nextUuid) &&
+      supportsSlotMachineProfileKernel({
+        manifest: slotManifest,
+        capabilities: options?.capabilities || slotVmDoc?.workerStatus?.capabilities || null,
+        version: options?.cragVersion || null,
+      })
+    ) {
+      return toPublicSlotMachineProfile(slotVmDoc.machine_profile)
+    }
   }
   return null
 }

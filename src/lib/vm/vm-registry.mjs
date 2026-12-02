@@ -42,6 +42,7 @@ import { normalizeOwnerId, vmOriginOf, vmOwnerId, VM_ORIGIN } from '../admin/res
 import { fingerprintDir, syncSlotIdentityTimezoneAndPreset } from '../identity/slot-computer.mjs'
 import { toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { isCodexVm, normalizeVmKind } from './vm-kind.mjs'
+import { slotSupportsMachineProfileKernel } from './slot-engine.mjs'
 import { canClaudeResetCredits } from '../oauth/credential-mode.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from '../oauth/oauth-identity.mjs'
@@ -1059,6 +1060,7 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
   }
   const slotDir = path.join(projectRoot, 'vms', id)
   const homeDir = path.join(slotDir, 'cli-home')
+  const kernelSupportsMp = !isCodexVm(vm) && slotSupportsMachineProfileKernel(projectRoot, vm, { homeDir })
   const credPath = path.join(homeDir, '.claude', 'credentials.json')
   if (fs.existsSync(credPath)) {
     try {
@@ -1069,10 +1071,10 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
       const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
       if (cred && typeof cred === 'object' && !Array.isArray(cred)) {
         let credChanged = false
-        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
           cred.machineProfile = toPublicSlotMachineProfile(vm.machine_profile)
           credChanged = true
-        } else if (cred.machineProfile && typeof cred.machineProfile === 'object') {
+        } else if (kernelSupportsMp && cred.machineProfile && typeof cred.machineProfile === 'object') {
           cred.machineProfile = {
             ...cred.machineProfile,
             timezone: zone,
@@ -1104,9 +1106,9 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
       if (kcfg && typeof kcfg === 'object' && !Array.isArray(kcfg)) {
         kcfg.timezone = zone
         if (vm.locale) kcfg.locale = vm.locale
-        if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+        if (kernelSupportsMp && vm.machine_profile && typeof vm.machine_profile === 'object') {
           kcfg.machine_profile = toPublicSlotMachineProfile(vm.machine_profile)
-        } else if (kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
+        } else if (kernelSupportsMp && kcfg.machine_profile && typeof kcfg.machine_profile === 'object') {
           kcfg.machine_profile = {
             ...kcfg.machine_profile,
             timezone: zone,
