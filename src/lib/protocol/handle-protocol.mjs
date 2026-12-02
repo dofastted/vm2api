@@ -2840,22 +2840,31 @@ export function createHandleProtocol(deps) {
       )
     }
     const isProbe = isParentSessionCompanion(inbound) || isParentSessionCompanion(ctx.body)
+    // Summary forks retain parent affinity without sharing or joining the parent session queue.
+    const stickyEnabled = stickyRouter?.config?.enabled !== false
+    const canonicalSession =
+      !summarySession && stickyEnabled ? stickyRouter?.canonicalSessionKey?.(inboundIdentity.sessionId) || null : null
     // One-shot account and channel tests keep their sticky identity without
     // holding a session seat the main conversation needs. Session side-calls
     // (title/compaction/heartbeat hops fired on the main thread while the
     // previous turn is still generating) queue behind that turn while sharing
     // its session key although their context is unrelated — see #2541.
-    const seatless = isProbe || isShortProbeRequest(inbound) || isSessionSideCall(inbound)
+    // Mid-conversation evidence required: only a session that already has a
+    // live sticky binding may go seatless. A CC first turn matches the same
+    // single-short-user shape, so the cap is tightened to 120 and a first-turn
+    // misjudge is accepted with a bounded cost: an ephemeral first turn skips
+    // the Rust pin write, turn 2 lands TierRanked and re-establishes the pin
+    // on commit — affinity is restored from hop 2, only the hop-1 cache
+    // continuation is lost. Reading live pin state from StickyRouter is
+    // forbidden here (M3 Piece 6B state-SSOT gate).
+    const sideCallSeatless = isSessionSideCall(inbound) || isSessionSideCall(ctx.body)
+    const seatless = isProbe || isShortProbeRequest(inbound) || sideCallSeatless
     // Seat = this client session. Same device, other session = other slot.
     let seatKey = seatless
       ? null
       : summarySession
         ? `seat:sess:${summarySession}`
         : resolveSeatIdentity({ inbound, body: ctx.body, headers: req.headers, clientIp: clientIp(req) }).key
-    // Summary forks retain parent affinity without sharing or joining the parent session queue.
-    const stickyEnabled = stickyRouter?.config?.enabled !== false
-    const canonicalSession =
-      !summarySession && stickyEnabled ? stickyRouter?.canonicalSessionKey?.(inboundIdentity.sessionId) || null : null
     const sessionKeys =
       summarySession || !stickyEnabled
         ? { stickyKey: null, stickyKeys: [] }
@@ -3742,7 +3751,9 @@ export function createHandleProtocol(deps) {
           : ctx.inboundIdentity,
         deviceKey,
         skipSessionSeat: seatless,
-        familyKey: summarySession ? null : familyKey,
+        // A side-call may spill onto a node the conversation never pinned;
+        // its failures must not bookkeep against the conversation family (#2541).
+        familyKey: summarySession || sideCallSeatless ? null : familyKey,
         summarySession,
         rootSessionId: seatless && !summarySession ? null : subagentRootSession(inbound, req.headers, !!summarySession),
         seatKey,
