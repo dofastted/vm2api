@@ -3925,3 +3925,73 @@ test('issue #2316: request_attempts.upstreamStatus prefers providerResult.http_s
   })
   assert.equal(real502.completedAttempts[0].data.upstreamStatus, 502)
 })
+
+test('FailoverRunner records lifecycleTracker.recordAttemptError on pre-failover hops without double-counting terminal errors', async () => {
+  const attemptErrors = []
+  const nodes = [
+    { vmId: 'vm-a', accountId: 'acc-a', nodeKey: 'claude_vm:vm-a' },
+    { vmId: 'vm-b', accountId: 'acc-b', nodeKey: 'claude_vm:vm-b' },
+  ]
+  const rt = {
+    acquireNode: async () => ({
+      lease_id: 'l-1',
+      selected_node: { node_id: 'vm-a', node_key: 'claude_vm:vm-a', account_id: 'acc-a' },
+    }),
+    switchNode: async () => ({
+      lease_id: 'l-2',
+      selected_node: { node_id: 'vm-b', node_key: 'claude_vm:vm-b', account_id: 'acc-b' },
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
+  }
+  const scheduler = {
+    resolveCandidateForNode: (node) => nodes.find((n) => n.vmId === node?.node_id) || null,
+    markSuccess() {},
+    markCooldown() {},
+  }
+  const runner = new FailoverRunner({
+    scheduler,
+    schedulerRuntime: rt,
+    config: { max_account_switches: 2, max_total_attempts: 4 },
+  })
+  runner.setLifecycleTracker({
+    recordAttemptError(ev) {
+      attemptErrors.push(ev)
+    },
+  })
+  let hop = 0
+  const res = await runner.run({
+    requestId: 'req-fr-attempt-err',
+    canonicalBody: { model: 'claude-sonnet-4', messages: [{ role: 'user', content: 'hi' }] },
+    model: 'claude-sonnet-4',
+    callAttempt: async ({ selected }) => {
+      hop += 1
+      if (hop === 1) {
+        return {
+          ok: false,
+          status: 429,
+          committed: false,
+          terminalState: 'rejected',
+          body: { type: 'error', error: { type: 'rate_limit_error', message: 'rate limited' } },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        committed: true,
+        terminalState: 'verified',
+        body: {
+          id: 'msg_ok',
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 5, output_tokens: 3 },
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.vmId, 'vm-b')
+  assert.deepEqual(attemptErrors, [{ slotId: 'vm-a', provider: 'anthropic', statusCode: 429 }])
+})

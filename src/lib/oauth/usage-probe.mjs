@@ -3,7 +3,7 @@
  * Gateway process never calls Anthropic.
  */
 import { probeVmUsage } from './crs-usage-probe.mjs'
-import { oauthSubscriptionFromProfile } from './oauth-identity.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import { runSlotOauth } from '../transport/slot-oauth.mjs'
 
 export async function probeAccount(opts = {}) {
@@ -24,12 +24,16 @@ export async function probeAccount(opts = {}) {
     if (result.usage_scope_missing || 'subscription_profile' in result) return result
     const profileStartedAt = Date.now()
     const profile = await (opts.slotOauth || runSlotOauth)(exec, 'profile', { timeoutMs: opts.timeoutMs || 20000 })
+    const identity = profile?.ok ? flattenOauthIdentity(profile.body) : null
     const subscription = profile?.ok ? oauthSubscriptionFromProfile(profile.body, profileStartedAt) : null
     return {
       ...result,
       subscription_type: subscription?.subscription_type || null,
       rate_limit_tier: subscription?.rate_limit_tier || null,
       subscription_profile: subscription,
+      email: identity?.email || null,
+      account_uuid: identity?.account_uuid || null,
+      org_uuid: identity?.org_uuid || null,
       subscription_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     }
   }

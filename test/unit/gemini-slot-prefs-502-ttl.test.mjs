@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import {
+  createGeminiSlotPrefs,
+  mergeGeminiSlotPrefsIntoEnvs,
+  syncGeminiSlotPrefsFromRegistry,
+} from '../../src/lib/gemini/slot-prefs.mjs'
 
 function makePrefs(start = Date.parse('2026-11-28T06:24:57.670Z')) {
   const clock = { t: start }
@@ -94,4 +98,63 @@ test('manual clearUnschedulable still works before expiry', () => {
   prefs.markUnschedulable('gem-7', 'upstream_502', 'x')
   prefs.clearUnschedulable('gem-7')
   assert.equal(prefs.resolved('gem-7').unschedulable, null)
+})
+
+test('slot_code and slot_seq persist in gemini_slot_prefs, sync idempotently, and are honored on rebuild', async (t) => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-slot-prefs-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  let writes = 0
+  const backed = {}
+  const settingsRepo = {
+    get: () => ({ ...backed }),
+    set: (_k, v) => {
+      writes += 1
+      for (const k of Object.keys(backed)) delete backed[k]
+      Object.assign(backed, v)
+    },
+  }
+  const prefs = createGeminiSlotPrefs({ settingsRepo })
+  prefs.patch('gemini-bbbbbbbbbbbbbbbbbbbbbbbb', { slot_code: 'g-03', slot_seq: 3 })
+  assert.equal(prefs.get('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_code, 'g-03')
+  assert.equal(prefs.get('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_seq, 3)
+  assert.equal(prefs.resolved('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_code, 'g-03')
+  assert.equal(prefs.resolved('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_seq, 3)
+
+  // Rebuild slot_identities from scratch: Pass 1 must preserve g-03 for env B and assign g-04 to env A.
+  const db = createDatabase({ dbPath: path.join(root, 'rebuild.sqlite') })
+  t.after(() => db.close())
+  const slotRegistry = createSlotIdentityRegistry({ db })
+  const hostEnvs = [
+    { id: 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa', name: 'Env A', slot: 1 },
+    { id: 'gemini-bbbbbbbbbbbbbbbbbbbbbbbb', name: 'Env B', slot: 2 },
+  ]
+  const enriched = mergeGeminiSlotPrefsIntoEnvs(hostEnvs, prefs)
+  assert.equal(enriched[1].slot_code, 'g-03')
+  assert.equal(enriched[1].slot_seq, 3)
+
+  slotRegistry.backfillSlots({ geminiEnvs: enriched })
+  assert.equal(slotRegistry.resolveSlotIdentity('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_code, 'g-03')
+  assert.equal(slotRegistry.resolveSlotIdentity('gemini-bbbbbbbbbbbbbbbbbbbbbbbb').slot_seq, 3)
+  assert.equal(slotRegistry.resolveSlotIdentity('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').slot_code, 'g-04')
+  assert.equal(slotRegistry.resolveSlotIdentity('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').slot_seq, 4)
+
+  writes = 0
+  const sync1 = syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, prefs)
+  assert.deepEqual(sync1, { checked: 2, updated: 1 })
+  assert.equal(writes, 1)
+  assert.equal(prefs.get('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').slot_code, 'g-04')
+  assert.equal(prefs.get('gemini-aaaaaaaaaaaaaaaaaaaaaaaa').slot_seq, 4)
+
+  // Second sync is 100% idempotent (0 writes).
+  writes = 0
+  const sync2 = syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, prefs)
+  assert.deepEqual(sync2, { checked: 2, updated: 0 })
+  assert.equal(writes, 0)
 })

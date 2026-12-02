@@ -1,16 +1,70 @@
-/** 从 `vm-07` / `07` / `7` 里解析出序号，解析不出返回 null。对齐 index.html `parseVmNum`。 */
+export type ParsedSlotCode = {
+  prefix: 'vm-a' | 'vm-c' | 'g' | 'vm'
+  providerRank: number
+  seq: number
+  code: string
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+/** 解析槽位编号：`vm-a-01` / `vm-c-01` / `g-01` / 旧 `vm-01` / `vm-codex-01` / `gemini-01`。 */
+export function parseSlotCode(
+  s: string | null | undefined
+): ParsedSlotCode | null {
+  const x = String(s || '').trim()
+  if (!x) return null
+  const ma = x.match(/^vm-a-0*(\d+)$/i)
+  if (ma) {
+    const seq = Number(ma[1])
+    return seq > 0
+      ? { prefix: 'vm-a', providerRank: 0, seq, code: `vm-a-${pad2(seq)}` }
+      : null
+  }
+  const mc = x.match(/^vm-(?:c|codex)-0*(\d+)$/i)
+  if (mc) {
+    const seq = Number(mc[1])
+    return seq > 0
+      ? { prefix: 'vm-c', providerRank: 1, seq, code: `vm-c-${pad2(seq)}` }
+      : null
+  }
+  const mg = x.match(/^(?:gemini:)?(?:g|gemini)-0*(\d+)$/i)
+  if (mg) {
+    const seq = Number(mg[1])
+    return seq > 0
+      ? { prefix: 'g', providerRank: 2, seq, code: `g-${pad2(seq)}` }
+      : null
+  }
+  const mv = x.match(/^vm-0*(\d+)$/i)
+  if (mv) {
+    const seq = Number(mv[1])
+    return seq > 0
+      ? { prefix: 'vm', providerRank: 3, seq, code: `vm-${pad2(seq)}` }
+      : null
+  }
+  return null
+}
+
+/** 从 `vm-a-07` / `vm-c-07` / `g-07` / `vm-07` / `07` / `7` 里解析出序号，解析不出返回 null。 */
 export function parseVmNum(s: string | null | undefined): number | null {
-  const x = String(s || '')
-  const m = x.match(/^vm-(\d+)$/i) || x.match(/^0*(\d+)$/)
+  const parsed = parseSlotCode(s)
+  if (parsed) return parsed.seq
+  const x = String(s || '').trim()
+  const m = x.match(/^0*(\d+)$/)
   return m ? Number(m[1]) : null
 }
 
 /**
- * 由名称派生槽位 id：纯数字名走 `vm-NN`，否则清洗掉非法字符。
- * 对齐 index.html `vmIdOf`。
+ * 由名称派生槽位 id：纯数字名或旧 `vm-NN` 走 `vm-NN`，
+ * 规范编号 `vm-a-NN` / `vm-c-NN` / `g-NN` 保持原样，其余清洗掉非法字符。
  */
 export function vmIdOf(name: string): string {
-  const n = parseVmNum(name)
-  if (n) return 'vm-' + String(n).padStart(2, '0')
-  return String(name || '').replace(/[^a-zA-Z0-9_-]/g, '')
+  const x = String(name || '').trim()
+  const legacy = x.match(/^vm-0*(\d+)$/i) || x.match(/^0*(\d+)$/)
+  if (legacy) {
+    const n = Number(legacy[1])
+    if (n > 0) return `vm-${pad2(n)}`
+  }
+  return x.replace(/[^a-zA-Z0-9_-]/g, '')
 }

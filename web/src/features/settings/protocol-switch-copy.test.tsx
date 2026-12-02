@@ -41,6 +41,20 @@ describe('blocked client wording', () => {
   })
 })
 
+describe('T3 Code blocking switch', () => {
+  it('defaults off and describes body markers and rejection before scheduling', () => {
+    const off = render({})
+    expect(off).toContain('aria-label="拦截 T3 Code"')
+    expect(off).toMatch(/data-state="unchecked"[^>]*aria-label="拦截 T3 Code"/)
+    expect(off).toContain('T3 Code 按普通请求放行')
+    const on = render({ blocked_clients: { t3_code: true, openclaw: false } })
+    expect(on).toMatch(/data-state="checked"[^>]*aria-label="拦截 T3 Code"/)
+    expect(on).toMatch(/data-state="unchecked"[^>]*aria-label="拦截 OpenClaw"/)
+    expect(on).toContain('system 带 T3 Code 运行标记或带 mcp__t3-code__ 工具')
+    expect(on).toContain('的 Claude 请求在选号之前一律 403')
+  })
+})
+
 describe('strict official CC verification scope wording', () => {
   it('explains that multi-signal verification applies to official traffic/passthrough as well as claude_code_only', () => {
     const off = render({ claude_code_only: false })

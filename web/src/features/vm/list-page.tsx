@@ -7,6 +7,7 @@ import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   CheckSquare,
+  Hash,
   LayoutGrid,
   List,
 } from 'lucide-react'
@@ -91,8 +92,9 @@ import {
 import { resetNotice } from './reset-start-copy'
 
 const SORT_CHIPS = [
+  ['slot', '编号顺序'],
   ['status', '状态'],
-  ['name', '名称'],
+  ['name', '邮箱 / 名称'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
   ['cost7', '7 天窗口费用'],
@@ -109,8 +111,19 @@ const SIZES: [RackSize, string, string][] = [
 const LS_VIEW = 'vm-list-view'
 const LS_SIZE = 'vm-rack-size'
 const LS_ZOOM = 'vm-list-zoom'
+export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const ZOOM_MIN = 100
 const ZOOM_MAX = 200
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw == null) return fallback
+    return raw !== '0'
+  } catch {
+    return fallback
+  }
+}
 
 function readZoom(): number {
   try {
@@ -168,6 +181,13 @@ export function VmListPage() {
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
   )
   const [zoom, setZoomState] = useState(readZoom)
+  const [showSlotCode, setShowSlotCodeState] = useState(() =>
+    readBoolPref(SHOW_SLOT_CODE_STORAGE_KEY, true)
+  )
+  const setShowSlotCode = (next: boolean) => {
+    setShowSlotCodeState(next)
+    writePref(SHOW_SLOT_CODE_STORAGE_KEY, next ? '1' : '0')
+  }
   const setView = (next: 'grid' | 'list') => {
     setViewState(next)
     writePref(LS_VIEW, next)
@@ -185,7 +205,7 @@ export function VmListPage() {
       // 写不进去只影响下次打开。
     }
   }
-  const [sort, setSort] = useState<VmSortKey>('status')
+  const [sort, setSort] = useState<VmSortKey>('slot')
   const [dir, setDir] = useState<'asc' | 'desc'>('asc')
   const [resetTarget, setResetTarget] = useState<Vm | null>(null)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -463,7 +483,7 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
-            placeholder='搜索名称 / 邮箱 / 供应商 / 代理'
+            placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -493,12 +513,33 @@ export function VmListPage() {
                 <Separator orientation='vertical' className='mx-0.5 h-5' />
               </>
             ) : null}
+            <Button
+              type='button'
+              size='sm'
+              variant={showSlotCode ? 'default' : 'outline'}
+              aria-pressed={showSlotCode}
+              title={
+                showSlotCode
+                  ? '已显示槽位编号（如 vm-a-01 / g-01），点击隐藏'
+                  : '已隐藏槽位编号，点击显示'
+              }
+              className='gap-1.5'
+              onClick={() => setShowSlotCode(!showSlotCode)}
+            >
+              <Hash className='size-3.5' />
+              槽位编号
+            </Button>
+            <Separator orientation='vertical' className='mx-0.5 h-5' />
             <span className='text-xs text-muted-foreground'>排序</span>
             <Select
               value={sort}
               onValueChange={(next) => {
                 setSort(next as VmSortKey)
-                setDir(next === 'name' ? 'asc' : 'desc')
+                setDir(
+                  next === 'slot' || next === 'name' || next === 'status'
+                    ? 'asc'
+                    : 'desc'
+                )
               }}
             >
               <SelectTrigger size='sm' className='w-28' aria-label='排序字段'>
@@ -644,11 +685,17 @@ export function VmListPage() {
                 vms={list}
                 filter={filter}
                 size={size}
+                showSlotCode={showSlotCode}
                 selection={batchSelection}
                 onCreate={canCreate ? () => setCreateOpen(true) : undefined}
               />
             ) : (
-              <VmTable vms={list} zoom={zoom} selection={batchSelection} />
+              <VmTable
+                vms={list}
+                zoom={zoom}
+                showSlotCode={showSlotCode}
+                selection={batchSelection}
+              />
             )
           ) : (
             <EmptyState
@@ -672,7 +719,11 @@ export function VmListPage() {
           resetTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={resetTarget} compact />
+                <SlotIdentity
+                  vm={resetTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {resetTarget.id}
                 </span>
@@ -747,7 +798,11 @@ export function VmListPage() {
           deleteTarget ? (
             <>
               <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity vm={deleteTarget} compact />
+                <SlotIdentity
+                  vm={deleteTarget}
+                  compact
+                  showSlotCode={showSlotCode}
+                />
                 <span className='shrink-0 text-muted-foreground'>
                   · {deleteTarget.id}
                 </span>

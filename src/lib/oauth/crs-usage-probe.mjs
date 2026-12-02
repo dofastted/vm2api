@@ -5,7 +5,7 @@
 import { isCrsMock } from '../transport/crs-mock.mjs'
 import { callGoWorker, callWorkerGet } from '../transport/go-worker-client.mjs'
 import { runSlotOauth } from '../transport/slot-oauth.mjs'
-import { oauthSubscriptionFromProfile } from './oauth-identity.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import {
   compareUsageInterpretations,
   fableScopeText,
@@ -405,6 +405,7 @@ export async function probeVmUsage({
     usageGet(exec, '/internal/oauth/usage', { timeoutMs }),
     slotOauth(exec, 'profile', { timeoutMs }),
   ])
+  const profileIdentity = profileRes?.ok ? flattenOauthIdentity(profileRes.body) : null
   const subscription = profileRes?.ok ? oauthSubscriptionFromProfile(profileRes.body, profileStartedAt) : null
   const profileTier = subscription?.subscription_type || null
   const usageRateLimited =
@@ -471,6 +472,9 @@ export async function probeVmUsage({
     subscription_type: profileTier,
     rate_limit_tier: subscription?.rate_limit_tier || null,
     subscription_profile: subscription,
+    email: profileIdentity?.email || null,
+    account_uuid: profileIdentity?.account_uuid || null,
+    org_uuid: profileIdentity?.org_uuid || null,
     subscription_error: profileRes?.ok ? null : profileRes?.body?.error?.code || `http_${profileRes?.status || 0}`,
     profile_error: profileRes?.ok ? null : profileRes?.body?.error?.code || 'profile_unavailable',
     limits_present: usageRes.ok ? isCompleteOAuthUsage(rawBody, parsed) : false,

@@ -73,12 +73,14 @@ export const VmUnit = memo(function VmUnit({
   vm,
   accounts,
   now,
+  showSlotCode = true,
   selected = false,
   onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
+  showSlotCode?: boolean
   selected?: boolean
   onToggleSelect?: (shiftKey: boolean) => void
 }) {
@@ -134,7 +136,7 @@ export const VmUnit = memo(function VmUnit({
       <div
         className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
       >
-        <VmAccountIdentity vm={vm} />
+        <VmAccountIdentity vm={vm} showSlotCode={showSlotCode} />
       </div>
       {onToggleSelect ? (
         <span

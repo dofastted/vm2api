@@ -746,6 +746,7 @@ test('OAuth account import redacts credentials and preserves the authorization b
   assert.equal(bareRtResp.status, 200)
   assert.deepEqual(forwarded.at(-1).payload.oauth_account, {
     refresh_token: '1//06FixtureRtOnly_abc123',
+    principal_email: 'rt@example.test',
   })
   assert.doesNotMatch(JSON.stringify(bareRtResp.body), /1\/\/06FixtureRtOnly_abc123/)
 

@@ -30,7 +30,7 @@ import { needsRefresh, readWorkerCredentialFile, ensureOfficialCredentialLink } 
 import { canOfficialCc, credentialModeOfVm } from './credential-mode.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
 import { inferTierFromOfficialStats, parseOfficialCcStats } from './official-cc-stats.mjs'
-import { oauthSubscriptionFromProfile } from './oauth-identity.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import { defaultSeedPolicy } from '../protocol/seed-policy.mjs'
 import { applyOfficialFingerprintToVm, readOfficialCcIdentity } from '../identity/official-fingerprint.mjs'
 import { writeSlotSeedFiles, inferProjectRootFromCliHome } from '../vm/slot-seed.mjs'
@@ -1192,6 +1192,7 @@ export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
     call(exec, 'profile', { timeoutMs: 30_000 }),
     call(exec, 'models', { timeoutMs: 30_000 }),
   ])
+  const identity = profile?.ok ? flattenOauthIdentity(profile.body) : null
   const subscription = profile?.ok ? oauthSubscriptionFromProfile(profile.body, profileStartedAt) : null
   const tier = subscription?.subscription_type || null
   const list = Array.isArray(models?.body?.data) ? models.body.data : []
@@ -1200,6 +1201,9 @@ export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
     subscription_type: tier,
     rate_limit_tier: subscription?.rate_limit_tier || null,
     subscription_profile: subscription,
+    email: identity?.email || null,
+    account_uuid: identity?.account_uuid || null,
+    org_uuid: identity?.org_uuid || null,
     profile_ok: !!profile?.ok,
     profile_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     available_models: models?.ok ? list.map((m) => String(m?.id || '')).filter(Boolean) : null,
@@ -1431,12 +1435,19 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       step: 'profile',
     })
     const account = await collectOfficialCcAccount({ vmId, homeDir, vm }, { slotOauth })
-    if (account.subscription_type) {
+    if (account.subscription_type || account.email || account.account_uuid || account.org_uuid) {
       stats = {
         ...stats,
-        subscription_type: account.subscription_type,
-        rate_limit_tier: account.rate_limit_tier,
-        subscription_profile: account.subscription_profile,
+        ...(account.subscription_type
+          ? {
+              subscription_type: account.subscription_type,
+              rate_limit_tier: account.rate_limit_tier,
+              subscription_profile: account.subscription_profile,
+            }
+          : {}),
+        ...(account.email ? { email: account.email } : {}),
+        ...(account.account_uuid ? { account_uuid: account.account_uuid } : {}),
+        ...(account.org_uuid ? { org_uuid: account.org_uuid } : {}),
       }
     }
     let tierSource = null
