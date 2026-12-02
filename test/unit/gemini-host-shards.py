@@ -1143,6 +1143,43 @@ with tempfile.TemporaryDirectory(prefix="gemini-cap-gate-4paths-") as cap_tmp:
             assert cfg_v2["accounts"][0]["rules_mode"] == "official"
             assert cfg_v2["accounts"][0]["rules_text"] == "Always answer concisely in Markdown."
 
+            # High-concurrency regression: max_sessions / max_live_acp_sessions decouple up to 256
+            # (matching CRAGGemini 1..=256), while NativeAgy max_queue stays <= 64 even when max_concurrency=64.
+            hi_pol = impl.normalize_runtime_policy(
+                {
+                    "pool": {
+                        "max_concurrency_per_account": 64,
+                        "max_sessions_per_account": 256,
+                        "max_live_acp_sessions_per_account": 300,
+                        "max_queue": 64,
+                    }
+                }
+            )
+            assert hi_pol["max_concurrency_per_account"] == 64
+            assert hi_pol["max_sessions_per_account"] == 256
+            assert hi_pol["max_live_acp_sessions_per_account"] == 256
+            assert hi_pol["max_queue"] == 64
+            cap_host.runtime_policy = dict(hi_pol)
+            na_hi = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_hi.host = cap_host
+            na_hi.environment = dict(cap_env)
+            na_hi.proxy_url = PROXY
+            na_hi.model = "gemini-3.8-flash-medium"
+            na_hi.max_concurrency = 64
+            na_hi.pool_mode = True
+            na_hi.uid = os.getuid()
+            na_hi.slot = 2
+            na_hi.attempt = "attempthiq64"
+            na_hi.directory = cap_root / "na-hi64"
+            na_hi.directory.mkdir(parents=True)
+            na_hi.launch_cli([], None)
+            cfg_hi = json.loads((na_hi.native_dir / "kernel.json").read_text(encoding="utf-8"))
+            assert cfg_hi["max_queue"] == 64, f"max_queue must stay <= 64, got {cfg_hi['max_queue']}"
+            assert cfg_hi["max_live_acp_sessions_per_account"] == 256
+            unit_example = (ROOT / "deploy" / "gemini-host.service.example").read_text(encoding="utf-8")
+            assert "LimitNOFILE=65535:524288" in unit_example
+            cap_host.runtime_policy = dict(cap_policy)
+
             # Path 2 (V2): CragDaemonShard._start preserves top-level & account capability keys.
             sh_v2 = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
             sh_v2._lock = _th.RLock()

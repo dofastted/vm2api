@@ -18,6 +18,7 @@ RestartSec=5
 TimeoutStopSec=35
 KillMode=mixed
 UMask=0077
+LimitNOFILE=65535:524288
 
 [Install]
 WantedBy=multi-user.target
