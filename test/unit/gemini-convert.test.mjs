@@ -1,3 +1,4 @@
+import { normalizeResponsesReplay } from '../../src/lib/protocol/responses-replay.mjs'
 import { buildDirectEnvelope } from '../../src/lib/gemini/direct-client.mjs'
 import {
   MAX_INLINE_TEXT_DECODE_BYTES,
@@ -2089,6 +2090,8 @@ test('gemini-4-carbon-high effort propagation, default CRAGGemini thinkingConfig
     model: 'gemini-4-carbon-high',
     restoreContext: respIr.restoreContext,
   })
+  assert.match(encJson.output[0].id, /^rs_gemini_[a-f0-9]{24}$/)
+  assert.match(encSse, /rs_gemini_[a-f0-9]{20}/)
   assert.equal(encJson.output[0].type, 'reasoning')
   assert.equal(encJson.output[0].encrypted_content, 'sig_out_999')
 
@@ -3681,4 +3684,50 @@ test('IR inbound ID locking: id-less Gemini omits synthetic IDs on antigravity b
     () => validateAntigravityTargetAdmission('anthropic', {}, { ir: hijackedIr }),
     (err) => err?.status === 400 && err?.details?.reason === 'unmatched_tool_result',
   )
+})
+
+test('Responses replay separates provider state without rewriting ambiguous IDs in GPT history', () => {
+  const gpt = { type: 'reasoning', id: 'rs_' + 'e'.repeat(50), encrypted_content: 'provider-only' }
+  const gemini = { type: 'reasoning', id: 'rs_gemini_' + 'a'.repeat(20), encrypted_content: 'native-signature' }
+  const legacy = { ...gemini, id: 'rs_' + 'b'.repeat(24) }
+  const anonymous = { type: 'reasoning', encrypted_content: 'uncertain' }
+  const tool = {
+    type: 'function_call',
+    call_id: signedToolCallId('call_fixture', 'abc'),
+    name: 'lookup',
+    arguments: '{}',
+  }
+  const output = { type: 'function_call_output', call_id: tool.call_id, output: 'fixture-value' }
+  const original = { input: [gpt, legacy, anonymous, gemini, tool, output] }
+  const googleView = normalizeResponsesReplay(original, 'gemini')
+  assert.deepEqual(googleView.input, [legacy, anonymous, gemini, tool, output])
+  assert.deepEqual(normalizeResponsesReplay(original, 'gpt').input, [
+    gpt,
+    legacy,
+    anonymous,
+    { ...tool, call_id: 'call_fixture' },
+    { ...output, call_id: 'call_fixture' },
+  ])
+  assert.equal(original.input[0], gpt)
+  assert.equal(normalizeResponsesReplay(googleView, 'gemini'), googleView)
+})
+
+test('Responses replay preserves visible context and never turns opaque-only tool output into success', () => {
+  const encrypted = { type: 'encrypted_content', encrypted_content: 'opaque' }
+  const visible = { type: 'input_text', text: 'value' }
+  const agent = { type: 'agent_message', role: 'system', author: 'worker', content: [encrypted, visible] }
+  const output = { type: 'function_call_output', call_id: 'c', output: [encrypted, visible] }
+  const opaque = { ...output, call_id: 'c2', output: [encrypted] }
+  const unknown = { ...agent, content: [{ type: 'unsupported_fixture' }] }
+  const b = { input: [agent, output, opaque, unknown] }
+  for (const target of ['gpt', 'gemini']) {
+    const view = normalizeResponsesReplay(b, target)
+    assert.deepEqual(view.input, [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'value' }] },
+      { ...output, output: [visible] },
+      opaque,
+      unknown,
+    ])
+    assert.equal(b.input[0].content.length, 2)
+  }
 })

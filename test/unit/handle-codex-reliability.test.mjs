@@ -948,3 +948,30 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
     )
   })
 }
+
+test('Codex receives portable assistant history when a Gemini Responses turn is replayed', async (t) => {
+  const agent = { type: 'agent_message', author: 'worker', content: [{ type: 'input_text', text: 'fixture result' }] }
+  const native = { type: 'reasoning', id: 'rs_' + 'f'.repeat(50), encrypted_content: 'codex-state' }
+  const history = [
+    native,
+    { type: 'reasoning', id: 'rs_gemini_' + 'a'.repeat(24), encrypted_content: 'gemini-state' },
+    agent,
+    { role: 'user', content: 'repeat the fixture result' },
+  ]
+  let received
+  const fx = fixture(t, {
+    body: { input: history },
+    hop: async ({ body }) => {
+      received = body.input
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(received, [
+    native,
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'fixture result' }] },
+    history.at(-1),
+  ])
+  assert.equal(history[2], agent)
+})
