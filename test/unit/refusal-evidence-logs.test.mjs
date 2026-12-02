@@ -388,3 +388,45 @@ test('UsageLogsView archived fallback enforces all SQL-backed filters alongside 
     )
   })
 })
+
+test('archiveReferencedRefusalEvidence merges live attempts into archived chain without dropping pruned earlier attempts', async () => {
+  await withTempDb(({ db }) => {
+    const repo = new UsageLogsRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const oldTs = new Date(Date.now() - 10 * 86400_000).toISOString()
+    const recentTs = new Date(Date.now() - 2 * 86400_000).toISOString()
+
+    insertOldRequest(db, repo, { requestId: 'req_partial_chain', ts: oldTs, sessionId: 'sess-partial' })
+    db.prepare(
+      `INSERT INTO request_attempts (request_id, attempt_no, vm_id, account_id, started_at, upstream_status, terminal_state, latency_ms)
+       VALUES (?, 2, 'vm-02', 'acc-2', ?, NULL, NULL, 50)`,
+    ).run('req_partial_chain', recentTs)
+    sessions.block({ sessionId: 'sess-partial', requestId: 'req_partial_chain', reason: 'policy_refusal' })
+
+    // First archive captures both attempts [1, 2].
+    assert.equal(archiveReferencedRefusalEvidence(db), 1)
+    assert.deepEqual(
+      getRefusalEvidenceAttempts(db, 'req_partial_chain').map((r) => r.attempt_no),
+      [1, 2],
+    )
+
+    // Attempt 1 ages out while attempt 2 finalizes in live request_attempts.
+    db.prepare('DELETE FROM request_attempts WHERE request_id = ? AND attempt_no = 1').run('req_partial_chain')
+    db.prepare(
+      `UPDATE request_attempts
+       SET upstream_status = 400, terminal_state = 'upstream_refusal'
+       WHERE request_id = ? AND attempt_no = 2`,
+    ).run('req_partial_chain')
+
+    // Next archive refreshes attempt 2 while preserving archived-only attempt 1.
+    assert.equal(archiveReferencedRefusalEvidence(db), 1)
+    const merged = getRefusalEvidenceAttempts(db, 'req_partial_chain')
+    assert.deepEqual(
+      merged.map((r) => r.attempt_no),
+      [1, 2],
+    )
+    assert.equal(merged[0].vm_id, 'vm-01')
+    assert.equal(merged[1].upstream_status, 400)
+    assert.equal(merged[1].terminal_state, 'upstream_refusal')
+  })
+})

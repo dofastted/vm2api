@@ -50,12 +50,43 @@ debugs AS (
   LEFT JOIN refusal_evidence_logs e ON e.request_id = d.request_id
   WHERE e.debug_json IS NULL
 ),
-attempts AS (
+live_attempts AS (
   SELECT ra.request_id,
-         json_agg(ra ORDER BY ra.attempt_no)::text AS attempts_json
+         ra.attempt_no::bigint AS attempt_no,
+         COALESCE(ra.id::bigint, 0) AS sort_id,
+         to_jsonb(ra) AS row_json,
+         1 AS prio
   FROM request_attempts ra
   JOIN active_ids a ON a.request_id = ra.request_id
-  GROUP BY ra.request_id
+),
+archived_attempts AS (
+  SELECT e.request_id,
+         COALESCE((elem->>'attempt_no')::bigint, 0) AS attempt_no,
+         COALESCE((elem->>'id')::bigint, 0) AS sort_id,
+         elem AS row_json,
+         2 AS prio
+  FROM refusal_evidence_logs e
+  JOIN active_ids a ON a.request_id = e.request_id
+  CROSS JOIN LATERAL jsonb_array_elements(e.attempts_json::jsonb) AS elem
+  WHERE e.attempts_json IS NOT NULL
+    AND e.attempts_json <> ''
+    AND EXISTS (SELECT 1 FROM live_attempts la WHERE la.request_id = e.request_id)
+),
+dedup_attempts AS (
+  SELECT DISTINCT ON (request_id, attempt_no)
+    request_id, attempt_no, sort_id, row_json
+  FROM (
+    SELECT * FROM live_attempts
+    UNION ALL
+    SELECT * FROM archived_attempts
+  ) combined
+  ORDER BY request_id, attempt_no, prio ASC, sort_id ASC
+),
+attempts AS (
+  SELECT request_id,
+         json_agg(row_json ORDER BY attempt_no ASC, sort_id ASC)::text AS attempts_json
+  FROM dedup_attempts
+  GROUP BY request_id
 ),
 attempts_changed AS (
   SELECT at.request_id, at.attempts_json
@@ -117,6 +148,34 @@ function safeJsonParse(raw) {
   } catch {
     return null
   }
+}
+
+function attemptMergeKey(row, idx) {
+  if (row && row.attempt_no != null) return `no:${row.attempt_no}`
+  if (row && row.id != null) return `id:${row.id}`
+  return `idx:${idx}`
+}
+
+function mergeAttemptRows(archivedRows, liveRows) {
+  const byKey = new Map()
+  if (Array.isArray(archivedRows)) {
+    for (let i = 0; i < archivedRows.length; i += 1) {
+      const row = archivedRows[i]
+      if (row && typeof row === 'object') byKey.set(attemptMergeKey(row, i), row)
+    }
+  }
+  if (Array.isArray(liveRows)) {
+    for (let i = 0; i < liveRows.length; i += 1) {
+      const row = liveRows[i]
+      if (row && typeof row === 'object') byKey.set(attemptMergeKey(row, i), row)
+    }
+  }
+  return [...byKey.values()].sort((a, b) => {
+    const na = Number(a?.attempt_no ?? 0)
+    const nb = Number(b?.attempt_no ?? 0)
+    if (na !== nb) return na - nb
+    return Number(a?.id ?? 0) - Number(b?.id ?? 0)
+  })
 }
 
 /**
@@ -201,7 +260,9 @@ export function archiveReferencedRefusalEvidence(db = getDb(), { nowIso = new Da
     if (getAttempts) {
       const rows = getAttempts.all(requestId)
       if (rows && rows.length > 0) {
-        const serialized = JSON.stringify(rows)
+        const prev = safeJsonParse(existing?.attempts_json)
+        const merged = mergeAttemptRows(Array.isArray(prev) ? prev : [], rows)
+        const serialized = JSON.stringify(merged)
         if (serialized !== existing?.attempts_json) attemptsJson = serialized
       }
     }
