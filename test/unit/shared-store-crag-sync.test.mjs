@@ -7,10 +7,11 @@ import test from 'node:test'
 import { stageBundledAuthClaude } from '../../src/lib/oauth/claude-auth-login.mjs'
 import { activateCragLicense } from '../../src/lib/vm/crag-license.mjs'
 import { installKernelTargets } from '../../src/lib/vm/kernel-install.mjs'
-import { buildKvmRunArgs } from '../../src/lib/vm/vm-runtime.mjs'
+import { buildKvmRunArgs, cragCustomOsDockerMountArgs } from '../../src/lib/vm/vm-runtime.mjs'
 import {
   inspectKernelChanges,
   materializeCragV2,
+  resolveSharedStoreClaudeCurrentBin,
   resolveSharedStoreCragCurrentDir,
   sharedStoreCragWouldChange,
   syncSharedStoreCrag,
@@ -109,6 +110,7 @@ function seedVersionedCragPackage(
     const extDir = path.join(storeRoot, 'claude', 'versions', claudeVersion)
     fs.mkdirSync(extDir, { recursive: true })
     const extBin = path.join(extDir, 'claude')
+    fs.rmSync(extBin, { force: true })
     fs.writeFileSync(extBin, claudeElf, { mode: 0o555 })
     if (process.platform !== 'win32') fs.chmodSync(extBin, 0o555)
   }
@@ -601,5 +603,162 @@ unixTest(
     assert.equal(coldFallback.ok, true, JSON.stringify(coldFallback))
     assert.equal(coldRecreateOpts?.recreate, true)
     assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/3.1.28')
+  },
+)
+
+unixTest(
+  'crag-debian13 dynamically tracks both CRAG kernel and paired Claude Code versions across upgrades, self-healing, auto-created store, Docker/KVM parity, and rollback',
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-crag-cc-dynamic-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const storeDir = path.join(root, 'store')
+
+    // createIfMissing must NOT leave an empty store dir behind when no CRAG package exists yet.
+    const noPkg = syncSharedStoreCrag(root, { arch: 'amd64', createIfMissing: true })
+    assert.equal(noPkg.ok, false)
+    assert.equal(noPkg.code, 'crag_v2_package_missing')
+    assert.equal(fs.existsSync(storeDir), false)
+
+    // Seed CRAG 5.0.3 paired with Claude Code 2.1.321 on a fresh host with no pre-existing store/.
+    seedVersionedCragPackage(root, { softwareVersion: '5.0.3', claudeVersion: '2.1.321', arch: 'amd64' })
+    const kvmVm = {
+      id: 'vm-51',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      timezone: 'UTC',
+      locale: 'en_US.UTF-8',
+      runtime: { type: 'kvm', arch: 'amd64' },
+      fingerprint: { hostname: 'ws-51', guest_machine_id: '0123456789abcdef0123456789abcdef' },
+      seed_policy: { telemetry: false },
+      claude: { account_uuid: 'acct-51', has_access: true },
+    }
+    const dockerVm = {
+      id: 'vm-52',
+      status: 'running',
+      kernel: 'crag-debian13',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      timezone: 'UTC',
+      locale: 'en_US.UTF-8',
+      runtime: { type: 'docker', arch: 'amd64' },
+      fingerprint: { hostname: 'ws-52' },
+    }
+
+    // First materializeCragV2 auto-creates store/ and syncs both CRAG 5.0.3 and CC 2.1.321.
+    const mat1 = materializeCragV2(root, kvmVm, { select: true })
+    assert.equal(mat1.ok, true, mat1.error)
+    assert.equal(mat1.shared_store_crag_changed, true)
+    assert.equal(mat1.shared_store_claude_changed, true)
+    assert.equal(mat1.shared_store_claude_version, '2.1.321')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.3')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.321/claude')
+    assert.equal(
+      resolveSharedStoreClaudeCurrentBin(storeDir),
+      path.join(storeDir, 'claude', 'versions', '2.1.321', 'claude'),
+    )
+    const claude321Bin = path.join(storeDir, 'claude', 'versions', '2.1.321', 'claude')
+    const claude321Inode = fs.statSync(claude321Bin).ino
+    assert.equal(fs.statSync(claude321Bin).mode & 0o777, 0o555)
+    // Auth login verification succeeds immediately with zero manual store seeding.
+    assert.doesNotThrow(() => stageBundledAuthClaude(root, kvmVm))
+
+    // Upgrade to CRAG 5.0.4 carrying a newer official Claude Code 2.1.322.
+    seedVersionedCragPackage(root, { softwareVersion: '5.0.4', claudeVersion: '2.1.322', arch: 'amd64' })
+    const mat2 = materializeCragV2(root, kvmVm, { select: true })
+    assert.equal(mat2.ok, true, mat2.error)
+    assert.equal(mat2.shared_store_crag_changed, true)
+    assert.equal(mat2.shared_store_claude_changed, true)
+    assert.equal(mat2.shared_store_claude_version, '2.1.322')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.4')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'previous')), 'versions/5.0.3')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.322/claude')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'previous')), 'versions/2.1.321/claude')
+    // Previous CC version stays immutable with its original inode intact for live slots.
+    assert.equal(fs.statSync(claude321Bin).ino, claude321Inode)
+
+    // Materialize Docker crag-debian13 slot on 5.0.4 + 2.1.322; inspectKernelChanges sees zero drift.
+    assert.equal(materializeCragV2(root, dockerVm, { select: true }).ok, true)
+    assert.equal(inspectKernelChanges(root, [dockerVm]).items[0].kernel_changed, false)
+
+    // If store/claude/current drifts back to 2.1.321 while store/crag/current is still 5.0.4,
+    // sharedStoreCragWouldChange + inspectKernelChanges (Docker & KVM) detect drift and syncSharedStoreCrag self-heals it.
+    fs.rmSync(path.join(storeDir, 'claude', 'current'), { force: true })
+    fs.symlinkSync('versions/2.1.321/claude', path.join(storeDir, 'claude', 'current'))
+    assert.equal(sharedStoreCragWouldChange(path.join(root, 'share/crag/kernels/v2/amd64'), storeDir, 'amd64'), true)
+    assert.equal(inspectKernelChanges(root, [dockerVm]).items[0].kernel_changed, true)
+    const healed = syncSharedStoreCrag(root, { sharedStoreHostDir: storeDir, arch: 'amd64' })
+    assert.equal(healed.ok, true, healed.error)
+    assert.equal(healed.changed, true)
+    assert.equal(healed.crag_changed, false)
+    assert.equal(healed.claude_changed, true)
+    assert.equal(healed.claude_version, '2.1.322')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.322/claude')
+    assert.equal(inspectKernelChanges(root, [dockerVm]).items[0].kernel_changed, false)
+
+    // cragCustomOsDockerMountArgs keeps store/crag/current and store/claude/current synced to newest CRAG + CC.
+    seedVersionedCragPackage(root, { softwareVersion: '5.0.5', claudeVersion: '2.1.323', arch: 'amd64' })
+    const dockerMounts = cragCustomOsDockerMountArgs(dockerVm, {
+      routing: { inference: { dataplane: 'crag' } },
+      projectRoot: root,
+      headlessBridge: true,
+    })
+    assert.ok(dockerMounts.includes(`type=bind,source=${storeDir},target=/opt/kin/store,readonly`))
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.5')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.323/claude')
+
+    // installKernelTargets rollback reverts BOTH store/crag/current AND store/claude/current atomically.
+    const runDir = path.join(root, 'linux-private-run', kvmVm.id)
+    fs.mkdirSync(runDir, { recursive: true })
+    kvmVm.runtime.worker_run_dir = runDir
+    fs.mkdirSync(path.join(root, 'vms', kvmVm.id, 'cli-home', '.claude'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'vms', `${kvmVm.id}.json`), JSON.stringify(kvmVm))
+    fs.writeFileSync(path.join(root, 'vms', kvmVm.id, 'cli-home', '.claude', 'credentials.json'), 'cred-51')
+    assert.equal(activateCragLicense(root, kvmVm, issueUniversalCode(root).code).license.valid, true)
+    assert.equal(materializeCragV2(root, kvmVm, { select: true }).ok, true)
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.5')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.323/claude')
+
+    seedVersionedCragPackage(root, { softwareVersion: '5.0.6', claudeVersion: '2.1.324', arch: 'amd64' })
+    const observedPairs = []
+    let attempt = 0
+    const rollbackRes = await installKernelTargets({
+      projectRoot: root,
+      targets: [{ id: kvmVm.id, kernel: 'crag' }],
+      ops: {
+        stopSlot: async () => ({ ok: true, runtime: { stopped: true } }),
+        suspendVmRuntimeRestart: async () => ({ ok: true }),
+        initializeSlotSeedFiles: async () => ({ ok: true }),
+        writeKernelConfig: () => ({ configPath: path.join(runDir, 'kernel.json'), runDir }),
+        startSlotReady: async () => {
+          attempt += 1
+          observedPairs.push([
+            fs.readlinkSync(path.join(storeDir, 'crag', 'current')),
+            fs.readlinkSync(path.join(storeDir, 'claude', 'current')),
+          ])
+          if (attempt === 1) {
+            return { ok: false, code: 'kernel_health_timeout', error: 'simulated 5.0.6 boot failure' }
+          }
+          return { ok: true, rust_ok: true, rust: { ok: true }, runtime: { stopped: false } }
+        },
+        rustKernelHealth: async () => ({
+          ok: true,
+          healthy: true,
+          internalTokenAuthenticated: true,
+          runtime_variant: 'crag-v2',
+          execution_mode: 'v2_process_pool',
+          cli_pid: 6161,
+        }),
+      },
+    })
+    assert.equal(rollbackRes.ok, false)
+    assert.equal(rollbackRes.items[0].rolled_back, true, JSON.stringify(rollbackRes.items[0]))
+    assert.deepEqual(observedPairs, [
+      ['versions/5.0.6', 'versions/2.1.324/claude'],
+      ['versions/5.0.5', 'versions/2.1.323/claude'],
+    ])
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'crag', 'current')), 'versions/5.0.5')
+    assert.equal(fs.readlinkSync(path.join(storeDir, 'claude', 'current')), 'versions/2.1.323/claude')
   },
 )
