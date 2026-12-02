@@ -1729,4 +1729,19 @@ describe('VM list secondary info columns', () => {
     expect(html).not.toContain('不适用')
     expect(html).toContain('title="这个档位没有这项额度"')
   })
+
+  it('renders subscription expiry badge only when known and never shows 订阅 未知', () => {
+    const absent = render({ id: 'vm-no-sub', has_token: true })
+    expect(absent).not.toContain('订阅 未知')
+    expect(absent).not.toContain('data-subscription-expiry')
+
+    const present = render({
+      id: 'vm-with-sub',
+      has_token: true,
+      subscription_expires_at: '2099-12-31',
+      subscription_expires_source: 'manual',
+    })
+    expect(present).toContain('data-subscription-expiry')
+    expect(present).toContain('99-12-31 ·')
+  })
 })

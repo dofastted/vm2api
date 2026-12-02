@@ -19,6 +19,7 @@ import {
   credTypeOf,
 } from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { isCodexVm, slotNameLabel, slotRawEmail } from '@/lib/vm-kind'
 import {
@@ -32,6 +33,7 @@ import {
   vmRequestingCount,
 } from '@/lib/vm-status'
 import { fmtHitPct, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -90,9 +92,11 @@ function Section({
 
 function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const actions = useVmActions()
+  const now = useNow(60_000)
   const me = useQuery(meQueryOptions())
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const users = useQuery({
     ...usersQueryOptions(),
     enabled: admin,
@@ -215,6 +219,40 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               <StatusMark tone={credExpiry(vm)} variant='pill' />{' '}
               <span className='text-xs text-muted-foreground'>
                 {fmtExpiresAt(vm.expires_at)}
+              </span>
+            </Field>
+            <Field label='订阅到期' compact>
+              <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                <span
+                  className={cn(
+                    subExpiry?.tone === 'bad' &&
+                      'text-[color:var(--status-bad)]',
+                    subExpiry?.tone === 'warn' &&
+                      'text-[color:var(--status-warn)]',
+                    subExpiry?.tone === 'caution' &&
+                      'text-[color:var(--status-caution)]',
+                    !subExpiry && 'text-muted-foreground'
+                  )}
+                  title={subExpiry?.title}
+                >
+                  {subExpiry ? subExpiry.detailText : '—'}
+                </span>
+                {subExpiry ? (
+                  <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                    {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                  </span>
+                ) : null}
+                {admin && actions.openSubscriptionExpiry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-5 px-1.5 text-[11px] text-primary'
+                    onClick={() => actions.openSubscriptionExpiry?.(vm)}
+                  >
+                    {subExpiry ? '修改' : '设置'}
+                  </Button>
+                ) : null}
               </span>
             </Field>
             <Field label='令牌' compact>

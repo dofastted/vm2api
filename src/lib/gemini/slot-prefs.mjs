@@ -10,6 +10,8 @@
  * without schema migrations). Falls back to an in-memory store when no repo is supplied.
  */
 
+import { normalizeSubscriptionAccountKey, parseSubscriptionExpiresAt } from '../vm/subscription-expiry.mjs'
+
 export const GEMINI_SLOT_PREFS_KEY = 'gemini_slot_prefs'
 export const GEMINI_CONFIG_KEY = 'gemini_config'
 export const DEFAULT_GEMINI_SCHEDULE_LEVEL = 5
@@ -103,6 +105,12 @@ function sanitizeEntry(raw) {
   if (typeof raw.telemetry_enabled === 'boolean') out.telemetry_enabled = raw.telemetry_enabled
   const unsched = sanitizeUnschedulable(raw.unschedulable)
   if (unsched) out.unschedulable = unsched
+  const subExpiry = parseSubscriptionExpiresAt(raw.subscription_expires_at)
+  if (subExpiry.ok && subExpiry.value != null) {
+    out.subscription_expires_at = subExpiry.value
+    const subAcct = normalizeSubscriptionAccountKey(raw.subscription_expires_account)
+    if (subAcct) out.subscription_expires_account = subAcct
+  }
   return out
 }
 
@@ -184,6 +192,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         display_name: null,
         telemetry_enabled: null,
         unschedulable: null,
+        subscription_expires_at: null,
+        subscription_expires_account: null,
       }
     }
     const raw = pruneExpired(envId)
@@ -193,6 +203,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       display_name: raw.display_name ?? null,
       telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
       unschedulable: raw.unschedulable ?? null,
+      subscription_expires_at: raw.subscription_expires_at ?? null,
+      subscription_expires_account: raw.subscription_expires_account ?? null,
     }
   }
 
@@ -210,6 +222,8 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,
       unschedulable_at: raw.unschedulable?.at ?? null,
+      subscription_expires_at: raw.subscription_expires_at,
+      subscription_expires_account: raw.subscription_expires_account,
     }
   }
 
@@ -270,6 +284,26 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       }
       if (typeof parsed.value === 'boolean') current.telemetry_enabled = parsed.value
       else delete current.telemetry_enabled
+    }
+    if (Object.hasOwn(update, 'subscription_expires_at')) {
+      const parsed = parseSubscriptionExpiresAt(update.subscription_expires_at)
+      if (!parsed.ok) {
+        const err = new Error(parsed.error)
+        err.code = 'invalid_subscription_expires_at'
+        err.status = 400
+        throw err
+      }
+      if (parsed.value != null) {
+        current.subscription_expires_at = parsed.value
+        if (Object.hasOwn(update, 'subscription_expires_account')) {
+          const acct = normalizeSubscriptionAccountKey(update.subscription_expires_account)
+          if (acct) current.subscription_expires_account = acct
+          else delete current.subscription_expires_account
+        }
+      } else {
+        delete current.subscription_expires_at
+        delete current.subscription_expires_account
+      }
     }
     if (Object.keys(current).length > 0) store[envId] = current
     else delete store[envId]

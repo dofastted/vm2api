@@ -77,6 +77,11 @@ import {
   syncUnifiedIdentityNetwork,
 } from '../identity/unified-identity.mjs'
 import { proxyGeoOf } from '../vm/proxy-pool.mjs'
+import {
+  normalizeSubscriptionAccountKey,
+  parseSubscriptionExpiresAt,
+  resolveEffectiveSubscriptionExpiry,
+} from '../vm/subscription-expiry.mjs'
 import { resolveCragGeminiPromptPolicy } from './system-prompt.mjs'
 import {
   previewGeminiToolDescriptionRules,
@@ -893,6 +898,14 @@ function indexGeminiBillingAccounts(requestLog) {
   return byEnvId
 }
 
+function geminiSubscriptionAccountKey(env) {
+  return (
+    normalizeSubscriptionAccountKey(env?.account?.email) ||
+    normalizeSubscriptionAccountKey(env?.account?.principal_email) ||
+    normalizeSubscriptionAccountKey(env?.computer_profile?.account?.principal_email)
+  )
+}
+
 function environmentView(
   value,
   {
@@ -1050,11 +1063,18 @@ function environmentView(
           permanent: true,
         }
       : null)
+  const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
+    manualAt: slotPref?.subscription_expires_at ?? null,
+    manualAccount: slotPref?.subscription_expires_account ?? null,
+    currentAccount: geminiSubscriptionAccountKey(value),
+    oauthAt: null,
+  })
   return {
     id: value.id,
     proxy_id: value.proxy_id,
     ...(normalizedOwner ? { owner_user_id: normalizedOwner } : {}),
     ...(supplierTag !== undefined ? attachSupplierFields({}, supplierTag) : {}),
+    ...(effectiveSubscription.subscription_expires_at ? effectiveSubscription : {}),
     ...(withProxyReady && proxyPool && { proxy_ready: Boolean(proxyUrl) }),
     name: (slotPref?.display_name && text(slotPref.display_name, 80)) || text(value.name, 80) || '',
     auth_state: value.auth_state,
@@ -2605,6 +2625,14 @@ export function createGeminiPanelHandler({
           nextTelemetryOverride = parsedTelemetry.value
           prefPatch.telemetry_enabled = parsedTelemetry.value
         }
+        const hasSubscriptionExpiresAt = Object.hasOwn(body, 'subscription_expires_at')
+        if (hasSubscriptionExpiresAt) {
+          const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
+          if (!parsedSub.ok) {
+            return fail(400, 'invalid_subscription_expires_at', parsedSub.error)
+          }
+          prefPatch.subscription_expires_at = parsedSub.value
+        }
         let maxConcurrency = null
         if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
           maxConcurrency = parseConcurrency(body.max_concurrency)
@@ -2641,6 +2669,11 @@ export function createGeminiPanelHandler({
           if (!validId(nextProxyId)) return fail(400, 'gemini_invalid_proxy_id')
         }
         const currentEnv = await callHost('get', { id })
+        if (hasSubscriptionExpiresAt) {
+          prefPatch.subscription_expires_account = prefPatch.subscription_expires_at
+            ? geminiSubscriptionAccountKey(currentEnv)
+            : null
+        }
         const previousOwner = envOwnerOf(id)
         const previousPrefs = slotPrefs.get(id)
         const previousTag = supplierTagStore?.get?.('gemini', id) || null
@@ -3045,6 +3078,14 @@ export function createGeminiPanelHandler({
           nextTelemetryOverride = parsedTelemetry.value
           prefPatch.telemetry_enabled = parsedTelemetry.value
         }
+        const hasSubscriptionExpiresAt = Object.hasOwn(body, 'subscription_expires_at')
+        if (hasSubscriptionExpiresAt) {
+          const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
+          if (!parsedSub.ok) {
+            return fail(400, 'invalid_subscription_expires_at', parsedSub.error)
+          }
+          prefPatch.subscription_expires_at = parsedSub.value
+        }
         let maxConcurrency = null
         if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
           maxConcurrency = parseConcurrency(body.max_concurrency)
@@ -3064,11 +3105,16 @@ export function createGeminiPanelHandler({
             telemetry_mode: telemetryModeOf(nextTelemetryOverride),
           })
         }
-        if (Object.keys(prefPatch).length > 0) {
-          slotPrefs.patch(id, prefPatch)
-        }
         if (!hostEnv) {
           hostEnv = await callHost('get', { id })
+        }
+        if (hasSubscriptionExpiresAt) {
+          prefPatch.subscription_expires_account = prefPatch.subscription_expires_at
+            ? geminiSubscriptionAccountKey(hostEnv)
+            : null
+        }
+        if (Object.keys(prefPatch).length > 0) {
+          slotPrefs.patch(id, prefPatch)
         }
         return ok(toEnvView(hostEnv, { id }))
       }

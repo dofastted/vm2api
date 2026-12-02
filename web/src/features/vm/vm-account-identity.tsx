@@ -13,8 +13,10 @@ import {
   slotRawEmail,
 } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { VmRentedMark } from '@/features/vm/vm-owner-line'
 
 export function PlatformMark({ vm }: { vm: Vm }) {
@@ -34,6 +36,7 @@ export function PlatformMark({ vm }: { vm: Vm }) {
 }
 
 export function VmAccountIdentity({ vm }: { vm: Vm }) {
+  const now = useNow(60_000)
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
   const crag =
@@ -74,6 +77,7 @@ export function VmAccountIdentity({ vm }: { vm: Vm }) {
         </span>
         <span aria-hidden='true'>|</span>
         <span>{registration === 'none' ? '无凭证' : registration}</span>
+        <SubscriptionExpiryBadge vm={vm} now={now} compact />
         <VmRentedMark vm={vm} />
       </div>
       <div className='flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground'>

@@ -232,7 +232,9 @@ import {
   persistVmActiveHours,
   persistVmScheduleLevel,
   persistVmOwner,
+  persistVmSubscriptionExpiresAt,
   persistVmTimezone,
+  parseSubscriptionExpiresAt,
 } from '../vm/vm-registry.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -5349,6 +5351,7 @@ export function createPanelHandler(ctx) {
           const hasTimezone = body && Object.prototype.hasOwnProperty.call(body, 'timezone')
           const hasWeight = body && Object.prototype.hasOwnProperty.call(body, 'weight')
           const hasName = body && Object.prototype.hasOwnProperty.call(body, 'name')
+          const hasSubscriptionExpiresAt = body && Object.prototype.hasOwnProperty.call(body, 'subscription_expires_at')
           const hasMemory =
             body &&
             (Object.prototype.hasOwnProperty.call(body, 'memory') ||
@@ -5398,6 +5401,7 @@ export function createPanelHandler(ctx) {
             !hasTimezone &&
             !hasWeight &&
             !hasName &&
+            !hasSubscriptionExpiresAt &&
             !hasMemory &&
             !followProxyTz &&
             !afoPatch.any
@@ -5425,6 +5429,20 @@ export function createPanelHandler(ctx) {
               })
             }
             nextName = parsedName.value
+          }
+          const parsedSubscriptionExpiresAt = hasSubscriptionExpiresAt
+            ? parseSubscriptionExpiresAt(body.subscription_expires_at)
+            : null
+          if (parsedSubscriptionExpiresAt && !parsedSubscriptionExpiresAt.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_subscription_expires_at',
+                message: parsedSubscriptionExpiresAt.error,
+                param: 'subscription_expires_at',
+              },
+            })
           }
           try {
             if (hasConcurrency && next !== null) strictInteger(next, 1, 256, 'max_concurrency')
@@ -5688,6 +5706,10 @@ export function createPanelHandler(ctx) {
             const vm = patchVmRecord(cfg.paths.project, id, (record) => ({
               policy: { ...(record.policy || {}), weight: nextWeight },
             }))
+            if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          if (parsedSubscriptionExpiresAt) {
+            const vm = persistVmSubscriptionExpiresAt(cfg.paths.project, id, parsedSubscriptionExpiresAt.value)
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
           }
           let memoryRaiseResult = null

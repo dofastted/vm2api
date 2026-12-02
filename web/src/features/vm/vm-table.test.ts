@@ -1,6 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
-import { filterVms } from './vm-table'
+import { filterVms, sortVms } from './vm-table'
 
 function vm(over: Partial<Vm> = {}): Vm {
   return {
@@ -129,6 +129,45 @@ describe('filterVms fleet chips', () => {
       'leftover',
       'warn',
       'claude',
+    ])
+  })
+
+  it('sorts by subscription expiry and keeps slots without expiry or dead credentials at the bottom', () => {
+    const soon = vm({
+      id: 'soon',
+      subscription_expires_at: '2026-12-05',
+      subscription_expires_source: 'manual',
+    })
+    const later = vm({
+      id: 'later',
+      subscription_expires_at: '2026-12-25',
+      subscription_expires_source: 'manual',
+    })
+    const unknown = vm({ id: 'unknown' })
+    const dead = vm({
+      id: 'dead',
+      subscription_expires_at: '2026-12-02',
+      subscription_expires_source: 'manual',
+      refresh_error: 'oauth_revoked',
+      availability: {
+        key: 'bad',
+        usable: false,
+        text: '无效凭证',
+        reason: 'oauth_revoked',
+      },
+    })
+    const items = [unknown, later, dead, soon]
+    expect(sortVms(items, 'expiry', 'asc').map((row) => row.id)).toEqual([
+      'soon',
+      'later',
+      'unknown',
+      'dead',
+    ])
+    expect(sortVms(items, 'expiry', 'desc').map((row) => row.id)).toEqual([
+      'later',
+      'soon',
+      'unknown',
+      'dead',
     ])
   })
 })

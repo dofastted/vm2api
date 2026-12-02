@@ -15,6 +15,11 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { normalizeOwnerId } from '../admin/resource-owner.mjs'
 import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
 import { parseGeminiDisplayName, parseGeminiScheduleLevel } from '../gemini/slot-prefs.mjs'
+import {
+  normalizeSubscriptionAccountKey,
+  parseSubscriptionExpiresAt,
+  resolveEffectiveSubscriptionExpiry,
+} from '../vm/subscription-expiry.mjs'
 import { attachSupplierFields } from './supplier-tags.mjs'
 
 export const AFO_MOCK_GEMINI_ENVS_KEY = 'afo_mock_gemini_envs'
@@ -239,11 +244,18 @@ export function createGeminiMockPanelHandler({
   const envView = (raw) => {
     const ownerUserId = geminiOwnersRepo?.getOwner?.(raw.id) ?? raw.owner_user_id ?? null
     const tag = supplierTagStore?.get?.('gemini', raw.id) || null
+    const effectiveSubscription = resolveEffectiveSubscriptionExpiry({
+      manualAt: raw.subscription_expires_at ?? null,
+      manualAccount: raw.subscription_expires_account ?? null,
+      currentAccount: normalizeSubscriptionAccountKey(raw.account?.email),
+      oauthAt: null,
+    })
     return attachSupplierFields(
       {
         id: raw.id,
         proxy_id: raw.proxy_id || 'px-mock',
         ...(ownerUserId ? { owner_user_id: ownerUserId } : {}),
+        ...(effectiveSubscription.subscription_expires_at ? effectiveSubscription : {}),
         proxy_ready: true,
         name: raw.name || raw.id,
         auth_state: raw.auth_state || 'unverified',
@@ -443,6 +455,21 @@ export function createGeminiMockPanelHandler({
       if (Object.hasOwn(body, 'schedulable')) {
         if (typeof body.schedulable !== 'boolean') return fail(400, 'invalid_request', 'schedulable 必须为布尔值')
         next.schedulable = body.schedulable
+      }
+      if (Object.hasOwn(body, 'subscription_expires_at')) {
+        const parsedSub = parseSubscriptionExpiresAt(body.subscription_expires_at)
+        if (!parsedSub.ok) {
+          return fail(400, 'invalid_subscription_expires_at', parsedSub.error)
+        }
+        if (parsedSub.value != null) {
+          next.subscription_expires_at = parsedSub.value
+          const acct = normalizeSubscriptionAccountKey(next.account?.email)
+          if (acct) next.subscription_expires_account = acct
+          else delete next.subscription_expires_account
+        } else {
+          delete next.subscription_expires_at
+          delete next.subscription_expires_account
+        }
       }
       if (Object.hasOwn(body, 'max_concurrency') && body.max_concurrency !== undefined) {
         const c = parseConcurrency(body.max_concurrency)

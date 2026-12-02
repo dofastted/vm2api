@@ -93,6 +93,7 @@ import { resetNotice } from './reset-start-copy'
 const SORT_CHIPS = [
   ['status', '状态'],
   ['name', '名称'],
+  ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
   ['cost7', '7 天窗口费用'],
@@ -498,7 +499,7 @@ export function VmListPage() {
               value={sort}
               onValueChange={(next) => {
                 setSort(next as VmSortKey)
-                setDir(next === 'name' ? 'asc' : 'desc')
+                setDir(next === 'name' || next === 'expiry' ? 'asc' : 'desc')
               }}
             >
               <SelectTrigger size='sm' className='w-28' aria-label='排序字段'>

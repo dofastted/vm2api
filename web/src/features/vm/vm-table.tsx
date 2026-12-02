@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
 import { usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
+import { subscriptionSortKey } from '@/lib/subscription-expiry'
 import { isCodexVm, platformLabel } from '@/lib/vm-kind'
 import { claudeTier, fleetGroup, vmCredDead, vmFailedAt } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost, vmWindowCosts } from '@/lib/vm-usage'
@@ -13,7 +14,14 @@ import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 export { VmTable } from './vm-list-table'
 
 export type VmSortKey =
-  'name' | 'today' | 'cache' | 'remain' | 'status' | 'cost7' | 'total'
+  | 'name'
+  | 'expiry'
+  | 'today'
+  | 'cache'
+  | 'remain'
+  | 'status'
+  | 'cost7'
+  | 'total'
 
 /**
  * 状态优先级：在池 → 受限 → 关闭调用 → 未使用 → 无效凭证 → revoke。
@@ -86,6 +94,14 @@ export function sortVms(
     const db = vmCredDead(b)
     if (da !== db) return da ? 1 : -1
     if (da && db) return deadCmp(a, b)
+    if (key === 'expiry') {
+      const ea = subscriptionSortKey(a)
+      const eb = subscriptionSortKey(b)
+      if ((ea == null) !== (eb == null)) return ea == null ? 1 : -1
+      if (ea == null && eb == null) return deadCmp(a, b)
+      if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
+      return deadCmp(a, b)
+    }
     if (key === 'remain') {
       const ua = Boolean(a.gemini && !windowProbed(a, '5h'))
       const ub = Boolean(b.gemini && !windowProbed(b, '5h'))
@@ -184,6 +200,8 @@ export function filterVms(
       vm.supplier_name,
       vm.supplier?.supplier_email,
       vm.supplier?.supplier_tier,
+      vm.subscription_expires_at,
+      vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
       vm.gemini ? 'Gemini Google craganti' : platformLabel(vm),
       credTypeLabel(credTypeOf(vm)),
