@@ -105,6 +105,7 @@ import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   emptyZoneCounts,
@@ -674,13 +675,29 @@ function HealthCell({ vm }: { vm: Vm }) {
 
 function QuotaCell({
   vm,
+  windowKey,
   w,
   now,
+  theme = 'default',
 }: {
   vm: Vm
+  windowKey: WindowKey
   w: WindowReadout | undefined
   now: number
+  theme?: VmPageTheme
 }) {
+  if (theme === 'ops') {
+    return (
+      <HeatQuotaTile
+        vm={vm}
+        windowKey={windowKey}
+        w={w}
+        now={now}
+        showLabel={false}
+        compact
+      />
+    )
+  }
   if (!w) {
     if (vm.gemini?.auth_method === 'api_key') {
       return (
@@ -962,12 +979,28 @@ const COLS: Col[] = [
   {
     label: '5H',
     sort: '5h',
-    cell: (r, now) => <QuotaCell vm={r.vm} w={r.win['5h']} now={now} />,
+    cell: (r, now, ctx) => (
+      <QuotaCell
+        vm={r.vm}
+        windowKey='5h'
+        w={r.win['5h']}
+        now={now}
+        theme={ctx.theme}
+      />
+    ),
   },
   {
     label: '7D',
     sort: '7d',
-    cell: (r, now) => <QuotaCell vm={r.vm} w={r.win['7d']} now={now} />,
+    cell: (r, now, ctx) => (
+      <QuotaCell
+        vm={r.vm}
+        windowKey='7d'
+        w={r.win['7d']}
+        now={now}
+        theme={ctx.theme}
+      />
+    ),
   },
   {
     label: 'Fable',
@@ -981,7 +1014,13 @@ const COLS: Col[] = [
           theme={ctx.theme}
         />
       ) : (
-        <QuotaCell vm={r.vm} w={r.win.fable} now={now} />
+        <QuotaCell
+          vm={r.vm}
+          windowKey='fable'
+          w={r.win.fable}
+          now={now}
+          theme={ctx.theme}
+        />
       ),
   },
   {
@@ -2406,7 +2445,8 @@ export function VmTable({
                                 : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
                             }
                             className={cn(
-                              'group relative col-span-full grid h-[38px] cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              isOps ? 'h-[32px]' : 'h-[38px]',
                               isOps
                                 ? 'hover:[--row-bg:var(--ops-row-hover)]'
                                 : 'hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))]',

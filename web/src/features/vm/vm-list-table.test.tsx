@@ -16,6 +16,7 @@ import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
 import { VmDetailCard } from './vm-detail-card'
+import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import {
   buildVmTableGridTemplate,
   buildVmTableMinWidth,
@@ -2078,7 +2079,7 @@ describe('VM list secondary info columns', () => {
   })
 })
 
-describe('VM page Style-2 (ops) theme and Google Antigravity UI', () => {
+describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () => {
   it('persists VM page theme preference under kin.vm.page-theme and defaults invalid values to default', () => {
     const store = new Map<string, string>()
     const mem = {
@@ -2095,7 +2096,7 @@ describe('VM page Style-2 (ops) theme and Google Antigravity UI', () => {
     expect(readVmPageTheme(mem)).toBe('default')
   })
 
-  it('renders VmThemeSwitch, Style-2 ops summary strip, ops table controls, and ops rack cards cleanly', () => {
+  it('renders VmThemeSwitch, Style-3 heatmap matrix cards/sortbar/legend, and compact ops heatmap table cleanly', () => {
     const switchHtml = renderToStaticMarkup(
       <VmThemeSwitch theme='ops' onChange={() => undefined} />
     )
@@ -2106,43 +2107,92 @@ describe('VM page Style-2 (ops) theme and Google Antigravity UI', () => {
       /aria-pressed="true"[^>]*data-vm-theme-option="ops"/
     )
     expect(switchHtml).toContain('>标准</button>')
-    expect(switchHtml).toContain('>运维台</button>')
+    expect(switchHtml).toContain('>热力矩阵</button>')
 
-    const sampleVm: Vm = {
+    const healthyVm: Vm = {
       id: 'vm-ops-1',
       email: 'ops@example.com',
       has_token: true,
       utilization_5h: 0.42,
-      utilization_7d: 0.61,
+      utilization_7d: 0.92,
       seats_used: 2,
       seats_max: 8,
+      schedulable: true,
     }
+    const restrictedVm: Vm = {
+      id: 'vm-ops-2',
+      email: 'limit@example.com',
+      has_token: true,
+      utilization_5h: 1,
+      utilization_7d: 0.78,
+      schedulable: true,
+      schedule_state: 'restricted',
+      restriction_text: '5H 额度满',
+    }
+    const disabledVm: Vm = {
+      id: 'vm-ops-3',
+      email: 'off@example.com',
+      has_token: true,
+      schedulable: false,
+      schedule_state: 'off',
+    }
+    const unschedulableVm: Vm = {
+      id: 'vm-ops-4',
+      email: 'dead@example.com',
+      has_token: false,
+      schedule_state: 'unschedulable',
+      unschedulable_text: '凭证吊销',
+    }
+
     const stripHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
-        <VmOpsSummaryStrip vms={[sampleVm]} />
+        <VmOpsSummaryStrip vms={[healthyVm]} />
       </QueryClientProvider>
     )
     expect(stripHtml).toContain('data-ops-summary="true"')
     expect(stripHtml).toContain('aria-label="全局汇总"')
     expect(stripHtml.replace(/<[^>]*>/g, '')).toContain('2/8')
 
+    // Style-3 Heatmap Card Matrix view
+    const matrixHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmHeatmapMatrix
+          vms={[healthyVm, restrictedVm, disabledVm, unschedulableVm]}
+        />
+      </QueryClientProvider>
+    )
+    expect(matrixHtml).toContain('data-vm-heatmap-matrix')
+    expect(matrixHtml).toContain('data-vm-heat-sortbar')
+    expect(matrixHtml).toContain('vm-heat-legend-bar')
+    expect(matrixHtml).toContain('额度用量 低 → 满')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-1"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-2"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-3"')
+    expect(matrixHtml).toContain('data-vm-heat-card="vm-ops-4"')
+    expect(matrixHtml).toContain('vm-heat-card-restricted')
+    expect(matrixHtml).toContain('vm-heat-card-off')
+    expect(matrixHtml).toContain('vm-heat-card-bad')
+    expect(matrixHtml).toContain('data-heat-quota="5h"')
+    expect(matrixHtml).toContain('vm-heat-q-bad')
+    expect(matrixHtml).toContain('vm-heat-q-warn')
+    expect(matrixHtml).toContain('vm-heat-q-un')
+    expect(matrixHtml).toContain('全部展开')
+    expect(matrixHtml).toContain('全部收起')
+
+    // Style-3 compact table view uses heatmap quota tiles and 32px rows
     const opsTableHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
-        <VmTable vms={[sampleVm]} theme='ops' hideSummary />
+        <VmTable vms={[healthyVm]} theme='ops' hideSummary />
       </QueryClientProvider>
     )
     expect(opsTableHtml).toContain('data-vm-theme="ops"')
+    expect(opsTableHtml).toContain('h-[32px]')
+    expect(opsTableHtml).toContain('data-heat-quota="5h"')
+    expect(opsTableHtml).toContain('vm-heat-q')
     expect(opsTableHtml).not.toContain('aria-label="全局汇总"')
     expect(opsTableHtml).toContain('全部展开')
     expect(opsTableHtml).toContain('全部收起')
     expect(opsTableHtml).toContain('操作提示：')
-
-    const opsRackHtml = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <VmRack vms={[sampleVm]} filter='all' size='l' theme='ops' />
-      </QueryClientProvider>
-    )
-    expect(opsRackHtml).toContain('rounded-[8px]')
   })
 
   it('classifies Google models into Claude / Gemini / Banana / other and summarizes remaining quotas and credits honestly', () => {
@@ -2277,12 +2327,34 @@ describe('VM page Style-2 (ops) theme and Google Antigravity UI', () => {
     expect(rackLOps).toContain('data-ui-style="ops"')
     expect(rackLOps).toContain('--ops-drawer-bg')
 
+    // Style-3 Heatmap Matrix renders Google model-family heatmap tiles + credits + project ID
+    const agHeatMatrix = renderNode(<VmHeatmapMatrix vms={[agVm]} />)
+    expect(agHeatMatrix).toContain('data-gemini-heat-quota')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="claude"')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="gemini"')
+    expect(agHeatMatrix).toContain('data-gemini-heat-family="banana"')
+    expect(agHeatMatrix).toContain('data-gemini-credits="1,000"')
+    expect(agHeatMatrix).toContain('ag-proj-001')
+    expect(agHeatMatrix).toContain('>85%</span>')
+    expect(agHeatMatrix).toContain('>35%</span>')
+    expect(agHeatMatrix).toContain('>15%</span>')
+    expect(agHeatMatrix).toContain('vm-heat-q-bad')
+    expect(agHeatMatrix).toContain('vm-heat-q-warn')
+
+    // Unknown quota snapshot renders honest hatched unprobed tile in Style-3 matrix
+    const unknownHeatMatrix = renderNode(
+      <VmHeatmapMatrix vms={[geminiSlot(unknownEnv)]} />
+    )
+    expect(unknownHeatMatrix).toContain('vm-heat-q-un')
+    expect(unknownHeatMatrix).toContain('配额未探测')
+
     const table = renderNode(<VmTable vms={[agVm]} />)
     expect(table).toContain('data-gemini-credits="1,000"')
     expect(table).toContain('data-gemini-family-strip')
 
     const tableOps = renderNode(<VmTable vms={[agVm]} theme='ops' />)
     expect(tableOps).toContain('data-ui-style="ops"')
+    expect(tableOps).toContain('vm-heat-q')
 
     const detail = renderNode(
       <VmRowDetail
@@ -2321,5 +2393,8 @@ describe('VM page Style-2 (ops) theme and Google Antigravity UI', () => {
       <VmRack vms={[apiKeyVm]} filter='all' size='l' />
     )
     expect(apiKeyRack).not.toContain('data-gemini-inline-quota')
+    const apiKeyHeat = renderNode(<VmHeatmapMatrix vms={[apiKeyVm]} />)
+    expect(apiKeyHeat).toContain('API Key · 按量计费')
+    expect(apiKeyHeat).not.toContain('data-gemini-heat-family')
   })
 })
