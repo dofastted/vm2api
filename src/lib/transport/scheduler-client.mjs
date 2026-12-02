@@ -1394,7 +1394,12 @@ export class SchedulerClient {
   }
 
   async deleteSticky(filter = {}, { timeoutMs = DEFAULT_TIMEOUTS.sticky, signal } = {}) {
-    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', filter || {}, {
+    const payload = filter && typeof filter === 'object' ? { ...filter } : {}
+    if (payload.record_reset === undefined && payload.recordReset !== undefined) {
+      payload.record_reset = Boolean(payload.recordReset)
+    }
+    delete payload.recordReset
+    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', payload, {
       timeoutMs,
       signal,
       allowRetry: true,

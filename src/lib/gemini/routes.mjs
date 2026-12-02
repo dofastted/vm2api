@@ -8,7 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { filterModelCatalogForKey, keyModelError } from '../admin/key-models.mjs'
 import { formatHealthSse, synthesizeProtocolResponse } from '../admin/health-probe.mjs'
-import { summarizeBody } from '../admin/request-log.mjs'
+import { bindResponseLogPersistence, summarizeBody } from '../admin/request-log.mjs'
 import { filterModelsForPoolAccess, keyTierPolicyFromRecord, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { requestedPoolIdFromHeaders } from '../protocol/pool-prompt-policy.mjs'
@@ -4380,7 +4380,7 @@ export function createGeminiPublicHandler({
       : [...poolEnvIds]
     return { ...scope, allowedEnvIds }
   }
-  return async function handleGeminiPublic(
+  async function runGeminiPublic(
     req,
     res,
     {
@@ -4388,6 +4388,7 @@ export function createGeminiPublicHandler({
       logCtx: externalLogCtx = null,
       catalogSnapshot = null,
       preDispatchDecision = null,
+      logExit = null,
     } = {},
   ) {
     res.setHeader('Cache-Control', 'no-store')
@@ -4516,28 +4517,35 @@ export function createGeminiPublicHandler({
       // Register tapResponse before our finish listener so ctx.response has final status/headers/body.
       requestLog?.tapResponse?.(ownLogCtx, res)
     }
-    let ownLogFlushed = false
     let ownLogStatusOverride = null
+    const ownLogPersister = ownLogCtx
+      ? bindResponseLogPersistence(
+          res,
+          (statusCode) => {
+            try {
+              const groupId = req.apiKeyRecord?.group_id ?? 1
+              requestLog.finish(ownLogCtx, {
+                status: statusCode ?? ownLogStatusOverride ?? (res.statusCode || 0),
+                api_key_kind: req.apiKeyKind || null,
+                api_key_id: req.apiKeyRecord?.id || null,
+                user_id: req.apiKeyRecord?.user_id ?? null,
+                group_id: groupId,
+                rate_multiplier: groupsRepo?.rateMultiplier?.(groupId) ?? 1,
+                ...logBag,
+              })
+            } catch {
+              requestLog?.abort?.(ownLogCtx)
+            }
+          },
+          { requestLog, logCtx: ownLogCtx },
+        )
+      : null
+    if (logExit) logExit.persister = ownLogPersister
     const finishOwnLog = (statusCode) => {
-      if (!ownLogCtx || ownLogFlushed) return
-      ownLogFlushed = true
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(ownLogCtx, {
-          status: statusCode ?? ownLogStatusOverride ?? (res.statusCode || 0),
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: groupsRepo?.rateMultiplier?.(groupId) ?? 1,
-          ...logBag,
-        })
-      } catch {}
+      if (!ownLogCtx) return
+      ownLogPersister?.persist(statusCode)
     }
-    const hasFinishHook = typeof res?.once === 'function'
-    if (ownLogCtx && hasFinishHook) {
-      res.once('finish', () => finishOwnLog(ownLogStatusOverride ?? (res.statusCode || 0)))
-    }
+    const hasFinishHook = Boolean(ownLogPersister?.hasFinishHook)
     const respondJson = (statusCode, payload) => {
       const out = json(res, statusCode, payload)
       if (ownLogCtx && !hasFinishHook) finishOwnLog(statusCode)
@@ -5527,7 +5535,13 @@ export function createGeminiPublicHandler({
           : null,
       })
       downstreamKeepalive?.stop()
-      if (controller.signal.aborted) {
+      const turnCompleted = Boolean(
+        turn &&
+          (turn.sawFinish === true ||
+            turn.providerResult?.provider_complete === true ||
+            (turn.passthroughHandled === true && turn.sawFinish !== false)),
+      )
+      if (controller.signal.aborted && !turnCompleted) {
         applyTurnLog(turn)
         delete logBag.merge_into_request_id
         delete logBag.tool_continuation
@@ -5540,13 +5554,20 @@ export function createGeminiPublicHandler({
       }
       applyTurnLog(turn)
       if (wantStream) {
-        if (!turn.passthroughHandled) {
+        const closed = Boolean(res.destroyed || res.closed || res.writableEnded)
+        if (!turn.passthroughHandled && !closed) {
           flushPendingChunks()
           writeChunk(encoder.finish())
         }
-        if (!headersSent) beginSse(res)
-        res.end()
-        if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
+        if (!closed) {
+          if (!headersSent && !res.headersSent) beginSse(res)
+          res.end()
+        }
+        if (ownLogCtx && (!hasFinishHook || res.destroyed || res.closed)) finishOwnLog(200)
+        return
+      }
+      if (res.destroyed || res.closed || res.writableEnded) {
+        if (ownLogCtx) finishOwnLog(200)
         return
       }
       if (turn.passthroughJson) {
@@ -5650,6 +5671,19 @@ export function createGeminiPublicHandler({
         controller.signal.removeEventListener('abort', clearThinkingFlushTimer)
       }
       downstreamKeepalive?.stop()
+    }
+  }
+
+  return async function handleGeminiPublic(req, res, opts = {}) {
+    const logExit = { persister: null }
+    let threw = false
+    try {
+      return await runGeminiPublic(req, res, { ...opts, logExit })
+    } catch (err) {
+      threw = true
+      throw err
+    } finally {
+      logExit.persister?.settleOnExit({ threw })
     }
   }
 }

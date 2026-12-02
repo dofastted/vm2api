@@ -5,6 +5,7 @@
  * Each `response.create` goes through handleProtocol (auth, scope, schedule,
  * billing, logs). Downstream sees JSON frames, never SSE.
  */
+import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { Readable } from 'node:stream'
@@ -283,10 +284,15 @@ export function createConnectionReplay({
       forget(id)
       const sessionFields =
         snapshot.sessionFields && typeof snapshot.sessionFields === 'object' ? cloneJson(snapshot.sessionFields) : null
+      const wsChainSessionId =
+        typeof snapshot.wsChainSessionId === 'string' && snapshot.wsChainSessionId.trim()
+          ? snapshot.wsChainSessionId.trim()
+          : ''
       const stored = {
         input: cloneJson(snapshot.input),
         output: Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : [],
         sessionFields,
+        ...(wsChainSessionId ? { wsChainSessionId } : {}),
         bytes: 0,
       }
       stored.bytes = Buffer.byteLength(
@@ -295,6 +301,7 @@ export function createConnectionReplay({
           input: stored.input,
           output: stored.output,
           ...(stored.sessionFields ? { sessionFields: stored.sessionFields } : {}),
+          ...(stored.wsChainSessionId ? { wsChainSessionId: stored.wsChainSessionId } : {}),
         }),
       )
       items.set(id, stored)
@@ -322,6 +329,7 @@ export function createConnectionReplay({
           input: stored.input,
           output: stored.output,
           ...(stored.sessionFields ? { sessionFields: cloneJson(stored.sessionFields) } : {}),
+          ...(stored.wsChainSessionId ? { wsChainSessionId: stored.wsChainSessionId } : {}),
         },
       }
     },
@@ -716,6 +724,7 @@ export function createResponsesWsHandler({
             continue
           }
           let hopBody = { ...decoded.body, stream: true }
+          let wsChainSessionId = ''
           const previousId = typeof hopBody.previous_response_id === 'string' ? hopBody.previous_response_id.trim() : ''
           if (previousId) {
             const resolved = replay.resolve(previousId)
@@ -723,13 +732,18 @@ export function createResponsesWsHandler({
               sendFrame(ws, resolved.error)
               continue
             }
+            wsChainSessionId = resolved.snapshot?.wsChainSessionId || ''
             hopBody = expandPreviousResponse(hopBody, resolved.snapshot)
+          }
+          if (!wsChainSessionId && !frameBodySessionId(hopBody) && !upgradeHeaderSessionId(upgradeReq.headers)) {
+            wsChainSessionId = crypto.randomUUID()
           }
           activeResponseId = null
           activeHopCompleted = false
           liveInterrupt = null
           const req = createProtocolReq(upgradeReq, hopBody)
           req._responsesWsReplay = previousId ? { previous_response_id: previousId } : {}
+          if (wsChainSessionId) req._responsesWsChainSessionId = wsChainSessionId
           req._onCodexInterruptReady = (info) => {
             if (currentReq === req && !activeHopCompleted) liveInterrupt = info
           }
@@ -950,6 +964,7 @@ export function createResponsesWsHandler({
                 input: hopBody.input,
                 output: snap.output,
                 ...(sessionFields ? { sessionFields } : {}),
+                ...(wsChainSessionId ? { wsChainSessionId } : {}),
               })
             }
             continue

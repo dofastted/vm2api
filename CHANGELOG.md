@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.015 — 2026-12-02 · 调度器粘性重置水位线、跨槽会话净化与槽位边界 SSOT 收敛（#2483）
+
+这一版只含 1 个合并（#2483），是对 v1.5.014 里 #2472 / #2479 的整改：把控制面进程内存里的跨槽净化账本换成 Rust 调度器持久化的重置水位线，并把工具 ID 密码机、槽位边界、`strictPassthrough` 收口成各一处。49 个文件 +4338 / -2936，含 Rust 调度器改动。**我评审并合并了它；覆盖有明确缺口（见“已知边界”），没有真实流量、真实账号、`ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **调度器 IPC 加字段**（向后兼容，只加不删）：`AcquireResponse` 新增 `sticky_rebound`、`prior_node_key`、`prior_generation`、`reset_generation`、`sticky_generation`、`parent_node_key`；`DELETE /internal/v1/sticky` 支持 `record_reset`。重置水位线由 Rust 推进，Node 落到 `settings` 表键 `scheduler_sticky_reset_watermarks`（最多 4096 条、保留 7 天，SQLite 与 PG 都写）。**无新增数据库迁移。控制面与 `kin-scheduler` 必须一起升级**（镜像内同发）。
+- **`outboundSlotPurifyLedger`（进程内存里的净化账本）已删除**：是否发生过跨槽重置现在以 Rust 返回的 `reset_generation` / `sticky_rebound` 为准，控制面重启不再丢这份状态（前提是水位线已落库，见已知边界）。
+- **工具 ID 映射的升级窗口**：官方标准形态 `toolu_01`+22 位与 `srvtoolu_01`+22 位两版映射完全相同（各 5000/5000 随机样本、2 个种子，我用两棵树的真实函数对比）；`toolu_bdrk_`、`toolu_vrtx_`、`mcptoolu_`、24 位回退形、`call_` 形态的映射变了，各自往返都正确，但新版还原不了 `v1.5.014` 镜像发出的这些形态的 ID。`ph24` 现役是 `v1.5.006`，没有跑过 `v1.5.014` 的映射，所以对它不构成影响；若有人已经部署了 `v1.5.014` 并且会话在升级时正处于这些形态的工具调用中途，该会话的 `tool_result` 会对不上。
+- **以下是 PR 自述，我没有逐条核对代码**：`strictPassthrough` 全链路零改写（跳过静默 failover、槽画像改写、thinking 剥离、净化与头改写）；未显式指定 `osFamily` 时默认锁定 `linux`，需显式 opt-in 才启用 3-OS 分布；`resetSessionState`（只清会话 / 续写 / 遥测缓存、保留凭据）与 `wipeSlotCredentials`（换号 / 清凭据）拆开，涉及 KVM Guest Agent `kin-slot-agent`、`slot-host`、`import-commit`、`panel-routes`、`server`。
+
+- **粘性重置水位线与跨槽净化收敛（#2483）**：
+  - **做了什么**（读 PR 正文与 diff）：Rust `engine.rs` 在重绑 / 删除粘性时推进 `reset_generation` 并记入 delta 队列，drain 时由 Node 持久化；`handle-protocol.mjs` / `handle-codex.mjs` / `failover-runner.mjs` 统一用它判定“这次请求是不是换了槽”；`tool-id-mapping.mjs` 成为唯一的工具 ID 密码机（8 轮），`session-switch-purify.mjs` 瘦身为无状态模块；新增 `slot-boundary.mjs` 让 `/v1/messages` 与 `/v1/messages/count_tokens` 共用同一条前向 / 反向槽边界管线。
+  - **验证**：Rust 1.86.0 的 `cargo fmt --check`、`clippy --workspace --all-targets -D warnings`、`cargo test --workspace --locked` 通过；用合并树编译的真实 `kin-scheduler` 在 Node 22 容器跑：`test:ci` 254/254，关联 198 个文件里 12 个在容器内失败，本机复跑后只剩 `egress`（13 例，`v1.5.013` 上同样 28 过 / 13 败）与 `issue-1776-active-usage-reconcile`（`dev` 基线红）。手破 9 处：被拦下 2 处（Rust 不写入 delta 队列、重绑后代数不 +1）。
+  - **已知边界**：手破存活 7 处，都是**测试缺口**，不是我发现了代码错误：Rust 同 scope 合并 `max` 改 `min`（两次重置落在同一个 1 秒 drain 窗口时，后一次更高的代数不会被持久化）、Node 水位线合并 `Math.max` 改 `Math.min`、去掉 7 天 TTL、`handle-protocol.mjs` 里 foreign-tool 判定不看 `strictPassthrough`、切槽判定去掉 `stickyRebound`、thinking 剥离不看 `strictPassthrough`、`no_db` 兜底不看 `strictPassthrough`。对照实验：把 `slotSwitched` 强制成 `false`，10 个关联文件里只有 `agent-summary-routing` 红 1 例，即切槽净化行为现在只被这一个端到端用例守着。PR 正文说的 “HB-2 破坏 `strictPassthrough` 门禁转红” 指的是 `go-worker-client` / `user-count-tokens` / `thinking-owner-crag` 里的门禁，不是 `handle-protocol.mjs` 的这几处。水位线落 PG 是“读整行 JSON → 合并 → 写回”，没有事务也没有行锁：我用一次性 `postgres:18` 复现，两个调用方同时写时 200 次里 200 次丢一条；实际影响有限，因为同一条水位线也在 Rust 的 delta 队列里，drain 稍后会再写（这一句是读代码得出，没有复现）。CI 的 `pg-redis-integration` 对这个 PR 是 SKIPPED，我把水位线的 PG 读写函数单独对真 PG18 跑过（表结构 `TEXT` 三列，`ON CONFLICT (key)` 合法，顺序合并正确），没有跑全应用的 PG 端到端。没有真实 CRAG 内核、真实账号、真实 failover 流量、KVM 虚机里的 Guest Agent（`kin-slot-agent` 的 12 个 Python 用例我采信作者数字，没有单独运行）。
+- 部署说明：控制面（Node）、Rust `kin-scheduler`、KVM Guest Agent 脚本与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.014 — 2026-12-02 · Gemini 模型分档折叠与能力真源、ACP 规范 SSOT 与 CRAGGemini 0.6.4；调度状态收敛到 Rust；0注入计费字段可配置；CRAG 5.0.2 / kin-oauth-auth / cli-node 钉选；PG 核心与前端轮询加固；账号读写镜像统一、每日新会话闸门（默认关）、3-OS 机器画像与会话切换净化
 
 这一版含 31 个合并（#2449、#2452、#2454、#2446、#2447、#2450、#2451、#2455、#2461、#2469、#2470、#2471、#2474、#2476、#2477、#2473、#2466、#2465、#2456、#2467、#2459、#2478、#2475、#2464、#2462、#2458、#2457、#2460、#2441、#2472、#2479），自 v1.5.013 起累积，按“不要积压 PR”的要求合成一版发出。其中 #2446、#2447、#2450、#2451、#2455、#2461、#2475 由另一个会话合入、#2457、#2460、#2441、#2472、#2479 在我的验证出结果之前就由另一个会话合入，我没有在合并前逐个验收，只在合并后用 `dev` 头做了体检（逐条写在对应条目里）；其余在合并前都有含 head SHA 的验收评论。**没有真实流量、没有 `ph24`、没有真实 Antigravity / Codex / Claude 账号的验证**，逐条写在“已知边界”里。

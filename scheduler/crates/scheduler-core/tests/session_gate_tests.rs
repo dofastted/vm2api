@@ -76,6 +76,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     engine
 }
