@@ -7,7 +7,11 @@
  * and stamps the shared `FailureDecision` contract via `attachFailureDecision`.
  */
 
-import { LOCAL_WORKER_VALIDATION_CODES } from './direct-client.mjs'
+import {
+  GEMINI_CONTEXT_OVERFLOW_REASON,
+  LOCAL_WORKER_VALIDATION_CODES,
+  isGeminiContextOverflowMessage,
+} from './direct-client.mjs'
 import { attachFailureDecision } from '../pool/unit-decision.mjs'
 import { shouldContinue } from '../pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
@@ -223,6 +227,15 @@ export function isLocalGeminiFailure(
   )
 }
 
+/**
+ * Context-window overflow of the request itself (CRAGGemini agy "maxMessageTokens must be
+ * positive"): the same history fails on every slot, so it is a request fault, not slot health.
+ */
+export function isGeminiContextOverflowFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false
+  return failure.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON || isGeminiContextOverflowMessage(failure.message)
+}
+
 export function isAccountWideGeminiQuota(failure) {
   const hay = `${failure?.upstreamReason || ''} ${failure?.message || ''}`
   return ACCOUNT_WIDE_QUOTA_RE.test(hay)
@@ -279,6 +292,19 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       retrySameAccount: false,
       circuit: false,
       schedulerErrorClass: 'client4xx',
+    }
+  }
+
+  // 1b. Context-window overflow: request-side, no failover, no circuit, no node penalty
+  if (isGeminiContextOverflowFailure(failure)) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: GEMINI_CONTEXT_OVERFLOW_REASON,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'context_too_long',
     }
   }
 
@@ -641,6 +667,7 @@ export function shouldTripGeminiCircuit(
   const code = String(failure.code || 'gemini_inference_failed')
   if (
     isLocalToolContractFailure(failure) ||
+    isGeminiContextOverflowFailure(failure) ||
     failure.tripCircuit === false ||
     failure.failoverable === false ||
     failure.workerCode === 'acp_builtin_tool_denied' ||

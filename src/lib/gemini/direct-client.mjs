@@ -889,6 +889,28 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
 }
 
 /**
+ * CRAGGemini's agy CLI budgets the replayed trajectory against the model input window before it
+ * calls Google. When the history alone no longer fits, the budget left for messages drops to zero
+ * and agy aborts the turn with
+ *   "agent executor error: generating and executing: serializing trajectory:
+ *    maxMessageTokens must be positive, got 0"
+ * which reaches us as a generic 502. It is a context-window overflow of this request, identical on
+ * every slot, so it must not fail over, trip circuits or count toward the scheduler poison guard.
+ */
+const GEMINI_CONTEXT_OVERFLOW_RE = /maxMessageTokens must be positive/i
+
+/** Google-native wording so downstream gateways and clients recognize context overflow. */
+export const GEMINI_CONTEXT_OVERFLOW_MESSAGE =
+  'The input token count exceeds the maximum number of tokens allowed for this model. ' +
+  'Compact or truncate the conversation history and retry.'
+
+export const GEMINI_CONTEXT_OVERFLOW_REASON = 'context_length_exceeded'
+
+export function isGeminiContextOverflowMessage(message) {
+  return typeof message === 'string' && GEMINI_CONTEXT_OVERFLOW_RE.test(message)
+}
+
+/**
  * CRAGGemini reports the `prompt_part_too_long` byte bounds as top-level `limit` / `actual`
  * (raw envelope) or inside a nested `error` object. Only a safe-integer pair is trusted.
  */
@@ -962,6 +984,17 @@ export function mapCragWorkerError(httpStatus, payload) {
     return markLocalError(makeErr(code === 'gemini_host_unavailable' ? 503 : 502, code, message))
   }
   const effectiveStatus = upstream ?? httpStatus
+  if (isGeminiContextOverflowMessage(message)) {
+    // Local agy rejection before any Google call; worker retry/failover hints do not apply.
+    const err = makeErr(400, 'gemini_invalid_request', GEMINI_CONTEXT_OVERFLOW_MESSAGE)
+    err.upstreamStatus = 400
+    err.details = { reason: GEMINI_CONTEXT_OVERFLOW_REASON }
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    err.localError = true
+    return err
+  }
   if (code === 'unsupported_turn' || code === 'gemini_unsupported_turn') {
     return markLocalError(markNonRetryableRequestError(makeErr(400, 'gemini_unsupported_turn', message)))
   }

@@ -69,6 +69,7 @@ import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
 import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
+import { GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -6686,15 +6687,18 @@ export function createGeminiPublicHandler({
         if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
         return
       }
+      const promptPartOverflow =
+        mapped.details?.reason === 'prompt_part_too_long' &&
+        Number.isSafeInteger(mapped.details.limit) &&
+        Number.isSafeInteger(mapped.details.actual) &&
+        mapped.details.actual > mapped.details.limit
+      const contextOverflow = mapped.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON
       if (
         protocol === 'openai-responses' &&
         wantStream &&
         mapped.status === 400 &&
         mapped.body.error.code === 'gemini_invalid_request' &&
-        mapped.details?.reason === 'prompt_part_too_long' &&
-        Number.isSafeInteger(mapped.details.limit) &&
-        Number.isSafeInteger(mapped.details.actual) &&
-        mapped.details.actual > mapped.details.limit
+        (promptPartOverflow || contextOverflow)
       ) {
         // Codex compacts history on response.failed, but treats HTTP 400 as a terminal invalid request.
         ownLogStatusOverride = 200
@@ -6710,8 +6714,7 @@ export function createGeminiPublicHandler({
             error: {
               code: 'context_length_exceeded',
               message: mapped.body.error.message,
-              limit: mapped.details.limit,
-              actual: mapped.details.actual,
+              ...(promptPartOverflow ? { limit: mapped.details.limit, actual: mapped.details.actual } : {}),
             },
           },
         }

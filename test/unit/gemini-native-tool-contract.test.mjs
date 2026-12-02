@@ -3458,6 +3458,71 @@ test('worker prompt_part_too_long envelope keeps its byte bounds through the sch
   }
 })
 
+test('agy maxMessageTokens context overflow returns a non-failover 400 instead of 502 → poison 422', async () => {
+  // Production 12-02: a 715-message Codex history replayed after a host restart. agy fails before
+  // calling Google; the Python host flattens it to gemini_inference_failed 502 with failover hints.
+  const agyMessage =
+    'Agent execution terminated due to error. agent executor error: generating and executing: ' +
+    'serializing trajectory: maxMessageTokens must be positive, got 0'
+  const envelopes = [
+    [
+      'python host flattened 502',
+      {
+        code: 'gemini_inference_failed',
+        message: agyMessage,
+        worker_code: 'acp_executor_error',
+        upstream_status: 502,
+        retryable: true,
+        failoverable: true,
+      },
+    ],
+    ['raw worker executor error', { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+  ]
+  for (const [name, body] of envelopes) {
+    for (const native of [false, true]) {
+      const label = `${name} native=${native}`
+      const runtime = createMockSchedulerRuntime()
+      const opts = {
+        native,
+        runtime,
+        envIds: ['env-a', 'env-b'],
+        responseStatus: 502,
+        responseHeaders: { 'content-type': 'application/json' },
+        directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(502, body) }),
+        responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+      }
+      const f = fixture(opts)
+      const out = await f.call(
+        { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        { path: `/v1beta/models/${model}:generateContent` },
+      )
+      assert.equal(out.status, 400, label)
+      const err = JSON.parse(out.text).error
+      assert.equal(err.code, 400, label)
+      assert.equal(err.status, 'INVALID_ARGUMENT', label)
+      assert.match(err.message, /input token count exceeds the maximum number of tokens allowed/i, label)
+      assert.doesNotMatch(err.message, /maxMessageTokens/, label)
+      assert.equal(native ? f.directCalls.length : f.calls, 1, `${label}: no failover to the second slot`)
+      assert.equal(f.logs.at(-1)?.error_code, 'gemini_invalid_request', label)
+      // Released as a request fault: 4xx, never a 5xx signature the poison guard could match.
+      assert.equal(runtime.failures.length, 1, label)
+      assert.equal(runtime.failures[0].failure.http_status, 400, label)
+      assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', label)
+
+      // Codex on the Responses stream gets the response.failed terminal it compacts on.
+      const g = fixture({ ...opts, runtime: createMockSchedulerRuntime() })
+      const streamed = await g.call({ model, input: 'hello', stream: true })
+      assert.equal(streamed.status, 200, label)
+      const [event, data] = streamed.text.trim().split('\n')
+      assert.equal(event, 'event: response.failed', label)
+      const failed = JSON.parse(data.slice('data: '.length)).response
+      assert.equal(failed.error.code, 'context_length_exceeded', label)
+      assert.equal(failed.error.limit, undefined, label)
+      assert.equal(native ? g.directCalls.length : g.calls, 1, label)
+    }
+  }
+})
+
 test('passthrough undeclared tool call includes diagnostic rawName and cleanName across all 4 protocols (#2289)', async () => {
   const specs = [
     {

@@ -50,6 +50,10 @@ const CODE_MAP = {
   convert_failed: 'request',
   vm_workspace_removed: 'request',
   upstream_invalid_request: 'request',
+  // Scheduler poison guard: the same error reproduced on several healthy slots, so the
+  // request itself is what fails. Its message says "identical error signature (<hash>)",
+  // which is a hash of status:code, not a thinking signature.
+  poison_abort: 'request',
   gateway_rate_limit: 'rate_limit',
   api_key_rate_limit: 'rate_limit',
   upstream_rate_limit: 'rate_limit',
@@ -268,6 +272,15 @@ export function excludeErrorClassSql(classes) {
   return parts.length ? `(${parts.join(' AND ')})` : ''
 }
 
+/**
+ * Thinking / thought signature failures only (Anthropic thinking blocks, Gemini
+ * thought_signature). Must not match unrelated "signature" wording such as the
+ * scheduler's "identical error signature (<hash>)" or payload package signatures.
+ * Matched against lowercased text.
+ */
+const THINKING_SIGNATURE_RE =
+  /thought[._\s-]?signature|thinking[._\s-]?signature|signature[`'"]?\s+(?:in|for|of)\s+[`'"]?(?:redacted_)?thinking|thinking[`'"]?\s+block|must contain thinking/
+
 function hay(row) {
   return `${row?.error_code || ''} ${row?.error_message || ''}`.toLowerCase()
 }
@@ -323,7 +336,7 @@ export function classifyRequestError(row = {}) {
   let id = isLocalOrLicense ? 'other' : CODE_MAP[code] || CODE_MAP[subCode] || null
 
   if (!isLocalOrLicense) {
-    if (/signature|thinking block|skip_thought_signature|must contain thinking/.test(text)) id = 'signature'
+    if (THINKING_SIGNATURE_RE.test(text)) id = 'signature'
     else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
     else if (!id && /负载过高/.test(text)) id = 'overloaded'
     else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
@@ -363,7 +376,9 @@ export function classifyRequestError(row = {}) {
       id = 'credential'
     }
     if (!id) {
-      if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text))) id = 'quota'
+      if (/poison request aborted/.test(text)) id = 'request'
+      else if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text)))
+        id = 'quota'
       else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'
       else if (/timeout|aborted|incomplete|deadline/.test(text) || status === 408 || status === 504) id = 'timeout'
       else if (
