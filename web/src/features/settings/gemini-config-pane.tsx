@@ -927,10 +927,10 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-sessions'
               label='单账号默认会话上限'
-              desc='单账号可并发粘性绑定的 Session 上限（默认 20）。'
+              desc='单账号可并发粘性绑定的 Session 上限（默认 20，最高 256，与并发解耦以容纳工具挂起会话）。'
               value={maxSessions}
               min={1}
-              max={64}
+              max={256}
               unit='会话'
               fallback={GEMINI_DEFAULTS.pool.max_sessions_per_account}
               onChange={(max_sessions_per_account) =>

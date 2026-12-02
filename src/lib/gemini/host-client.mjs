@@ -11,9 +11,12 @@
 
 import http from 'node:http'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 export const DEFAULT_GEMINI_HOST_SOCKET = '/run/vm2api-gemini/control.sock'
 export const GEMINI_HOST_USAGE_PROBE_OP = 'usage-probe'
+export const TRANSIENT_HOST_CONNECT_CODES = new Set(['ENOENT', 'ECONNREFUSED'])
+export const DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS = Object.freeze([150, 350, 700, 1000])
 
 const MAX_RESPONSE_BYTES = 512 * 1024
 const SOCKET_ERRORS = new Map([
@@ -23,6 +26,38 @@ const SOCKET_ERRORS = new Map([
   ['EPERM', 'gemini_host_denied'],
   ['ABORT_ERR', 'gemini_inference_timeout'],
 ])
+
+/**
+ * Retry strictly pre-connect Unix socket errors (ENOENT/ECONNREFUSED, zero bytes sent)
+ * across the 2-3s `vm2api-gemini.service` restart window while honoring abort/deadline signals.
+ */
+export async function withHostConnectRetry(
+  attemptFn,
+  { signal = null, deadline = null, retryDelaysMs = DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS } = {},
+) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn()
+    } catch (error) {
+      const rawCode = error?.rawSocketCode ?? error?.code
+      const canRetry =
+        attempt < delays.length && TRANSIENT_HOST_CONNECT_CODES.has(rawCode) && !signal?.aborted && !deadline?.aborted
+      if (!canRetry) throw error
+      const delayMs = Math.max(0, Math.round(Number(delays[attempt]) || 0))
+      const waitSignal = signal && deadline ? AbortSignal.any([signal, deadline]) : signal || deadline || undefined
+      if (delayMs > 0) {
+        try {
+          await sleep(delayMs, undefined, waitSignal ? { signal: waitSignal } : undefined)
+        } catch (sleepErr) {
+          if (signal?.aborted) throw sleepErr
+          if (deadline?.aborted) throw error
+          throw sleepErr
+        }
+      }
+    }
+  }
+}
 
 function hostError(code, status = 503, extra = null) {
   const err = new Error(code)
@@ -72,60 +107,70 @@ export function callGeminiHostOp(operation, payload = {}, options = {}) {
   const deadline = AbortSignal.timeout(timeoutMs)
   const reqSignal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
 
-  return new Promise((resolve, reject) => {
-    const request = http.request(
-      {
-        socketPath,
-        method: 'POST',
-        path: `/${op}`,
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
-        },
-        signal: reqSignal,
-      },
-      async (response) => {
-        try {
-          const chunks = []
-          let total = 0
-          for await (const chunk of response) {
-            total += chunk.length
-            if (total > MAX_RESPONSE_BYTES) throw hostError('gemini_host_protocol_error', 502)
-            chunks.push(chunk)
-          }
-          const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-          if (response.statusCode !== 200) {
-            const code = sanitizeCode(data?.code)
-            if (code) {
-              throw hostError(code, response.statusCode, {
-                ...(typeof data?.stage === 'string' ? { stage: data.stage } : {}),
-                ...(typeof data?.message === 'string' ? { detail: data.message } : {}),
-              })
+  return withHostConnectRetry(
+    () =>
+      new Promise((resolve, reject) => {
+        const request = http.request(
+          {
+            socketPath,
+            method: 'POST',
+            path: `/${op}`,
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(body),
+            },
+            signal: reqSignal,
+          },
+          async (response) => {
+            try {
+              const chunks = []
+              let total = 0
+              for await (const chunk of response) {
+                total += chunk.length
+                if (total > MAX_RESPONSE_BYTES) throw hostError('gemini_host_protocol_error', 502)
+                chunks.push(chunk)
+              }
+              const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+              if (response.statusCode !== 200) {
+                const code = sanitizeCode(data?.code)
+                if (code) {
+                  throw hostError(code, response.statusCode, {
+                    ...(typeof data?.stage === 'string' ? { stage: data.stage } : {}),
+                    ...(typeof data?.message === 'string' ? { detail: data.message } : {}),
+                  })
+                }
+                if (response.statusCode === 401) throw hostError('gemini_oauth_required', 401)
+                if (response.statusCode === 403) throw hostError('gemini_account_ineligible', 403)
+                if (response.statusCode === 404) throw hostError('gemini_environment_not_found', 404)
+                if (response.statusCode === 409) throw hostError('gemini_environment_conflict', 409)
+                if (response.statusCode === 429) throw hostError('gemini_quota_exhausted', 429)
+                if (response.statusCode === 504) throw hostError('gemini_inference_timeout', 504)
+                throw hostError('gemini_host_failed', response.statusCode || 503)
+              }
+              resolve(data)
+            } catch (error) {
+              response.destroy()
+              reject(error instanceof SyntaxError ? hostError('gemini_host_protocol_error', 502) : error)
             }
-            if (response.statusCode === 401) throw hostError('gemini_oauth_required', 401)
-            if (response.statusCode === 403) throw hostError('gemini_account_ineligible', 403)
-            if (response.statusCode === 404) throw hostError('gemini_environment_not_found', 404)
-            if (response.statusCode === 409) throw hostError('gemini_environment_conflict', 409)
-            if (response.statusCode === 429) throw hostError('gemini_quota_exhausted', 429)
-            if (response.statusCode === 504) throw hostError('gemini_inference_timeout', 504)
-            throw hostError('gemini_host_failed', response.statusCode || 503)
+          },
+        )
+        request.once('error', (error) => {
+          if (options.signal?.aborted) return reject(error)
+          if (deadline.aborted || error?.code === 'ABORT_ERR') {
+            return reject(hostError('gemini_inference_timeout', 504))
           }
-          resolve(data)
-        } catch (error) {
-          response.destroy()
-          reject(error instanceof SyntaxError ? hostError('gemini_host_protocol_error', 502) : error)
-        }
-      },
-    )
-    request.once('error', (error) => {
-      if (options.signal?.aborted) return reject(error)
-      if (deadline.aborted || error?.code === 'ABORT_ERR') {
-        return reject(hostError('gemini_inference_timeout', 504))
-      }
-      reject(hostError(SOCKET_ERRORS.get(error?.code) || 'gemini_host_failed', 503))
-    })
-    request.end(body)
-  })
+          reject(
+            hostError(
+              SOCKET_ERRORS.get(error?.code) || 'gemini_host_failed',
+              503,
+              TRANSIENT_HOST_CONNECT_CODES.has(error?.code) ? { rawSocketCode: error.code } : null,
+            ),
+          )
+        })
+        request.end(body)
+      }),
+    { signal: options.signal ?? null, deadline, retryDelaysMs: options.connectRetryDelaysMs },
+  )
 }
 
 function buildEnvPayload(id, { proxyUrl, egressOptions, timeoutMs } = {}) {

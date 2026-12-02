@@ -2972,3 +2972,85 @@ test('#2567: the panel /usage probe monitor resolves the env owner through getOw
   assert.equal(probe.payload.id, env.id)
   assert.equal(probe.payload.proxy_url, 'socks5h://u:p@192.0.2.21:1080')
 })
+
+test('slot_busy (gemini_operation_busy) emits short retry_after_sec to prevent 30s-600s node cooldown ladder', async () => {
+  const { buildGeminiFailureReport, classifyGeminiFailure } = await import('../../src/lib/gemini/error-policy.mjs')
+  const err = Object.assign(
+    new Error('account reached max_live_acp_sessions_per_account (20) with no idle sessions to evict'),
+    { code: 'gemini_operation_busy', status: 503 },
+  )
+  const policy = classifyGeminiFailure(err, { attemptUpstreamStatus: 503 })
+  assert.equal(policy.reason, 'slot_busy')
+  assert.equal(policy.schedulerErrorClass, 'server5xx')
+  const report = buildGeminiFailureReport(err, 503, policy)
+  assert.equal(report.error_class, 'server5xx')
+  assert.equal(report.retry_after_sec, 2)
+
+  // Explicit upstream retry-after still takes precedence over the 2s slot_busy default.
+  const explicitErr = Object.assign(new Error('busy'), {
+    code: 'gemini_operation_busy',
+    status: 503,
+    retryAfter: 7,
+  })
+  const explicitReport = buildGeminiFailureReport(explicitErr, 503, policy)
+  assert.equal(explicitReport.retry_after_sec, 7)
+})
+
+test('Gemini control socket recovers across transient ENOENT restart window without retrying HTTP 500', async () => {
+  const { callGeminiHost } = await import('../../src/lib/gemini/routes.mjs')
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-retry-'))
+  const socketPath = path.join(directory, 'control.sock')
+  let hits = 0
+  let nextStatus = 200
+  const server = http.createServer((_req, res) => {
+    hits += 1
+    res.writeHead(nextStatus, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(nextStatus === 200 ? { ok: true, recovered: true } : { code: 'gemini_host_failed' }))
+  })
+  const previous = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+  try {
+    // Socket does not exist yet (simulating vm2api-gemini.service restart); starts listening after 60ms.
+    const delayedListen = setTimeout(() => {
+      server.listen(socketPath)
+    }, 60)
+    try {
+      const data = await callGeminiHost('list', {}, { connectRetryDelaysMs: [30, 60, 120] })
+      assert.deepEqual(data, { ok: true, recovered: true })
+      assert.equal(hits, 1)
+    } finally {
+      clearTimeout(delayedListen)
+    }
+
+    // Same recovery for standalone callGeminiHostOp when socket briefly disappears.
+    await new Promise((resolve) => server.close(resolve))
+    await rm(socketPath, { force: true })
+    const delayedListen2 = setTimeout(() => {
+      server.listen(socketPath)
+    }, 60)
+    try {
+      const data2 = await callGeminiHostOp(
+        'usage-probe',
+        { id: 'gem-1' },
+        { socketPath, connectRetryDelaysMs: [30, 60, 120] },
+      )
+      assert.deepEqual(data2, { ok: true, recovered: true })
+      assert.equal(hits, 2)
+    } finally {
+      clearTimeout(delayedListen2)
+    }
+
+    // Once connected, HTTP 500 must NOT be retried (only pre-connect ENOENT/ECONNREFUSED retries).
+    nextStatus = 500
+    await assert.rejects(
+      callGeminiHostOp('usage-probe', { id: 'gem-1' }, { socketPath, connectRetryDelaysMs: [30, 60] }),
+      { code: 'gemini_host_failed', status: 500 },
+    )
+    assert.equal(hits, 3)
+  } finally {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = previous
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  }
+})
