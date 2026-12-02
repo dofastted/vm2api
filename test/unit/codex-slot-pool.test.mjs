@@ -123,6 +123,14 @@ test('429 and usage_limit_reached fail over; committed hops do not', () => {
     true,
   )
   assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 400,
+      body: { message: 'The usage limit has been reached' },
+    }),
+    true,
+  )
+  assert.equal(
     isCodexFailoverError({ ok: false, status: 503, committed: false, body: { error: { code: 'server_error' } } }),
     true,
   )
@@ -470,4 +478,29 @@ test('classifyCodexFailure unifies grant revocation, org disablement, proxy 403,
   assert.equal(refusal.refusal, true)
   assert.equal(refusal.failoverable, false)
   assert.equal(refusal.decision.origin, 'client')
+
+  // Usage exhaustion as a 400 with only a message (no error.code) still parks
+  // and fails over: the slot's quota is spent regardless of the code field.
+  for (const usageLimit400 of [
+    { ok: false, status: 400, body: { message: 'The usage limit has been reached' } },
+    { ok: false, status: 400, body: { error: { message: 'The usage limit has been reached' } } },
+    { ok: false, status: 400, body: { error: { type: 'api_error', message: 'usage limit reached' } } },
+  ]) {
+    const cls = classifyCodexFailure(usageLimit400, { now })
+    assert.equal(cls.reason, 'usage_limit_reached')
+    assert.equal(cls.errorClass, 'quota_exhausted')
+    assert.equal(cls.failoverable, true)
+    assert.equal(cls.scope, 'account')
+  }
+  // The same message on a refusal-shaped code stays a refusal (usage_policy outranks).
+  const refusalWithLimitText = classifyCodexFailure(
+    {
+      ok: false,
+      status: 403,
+      body: { error: { code: 'content_policy_violation', message: 'The usage limit has been reached' } },
+    },
+    { now },
+  )
+  assert.equal(refusalWithLimitText.refusal, true)
+  assert.equal(refusalWithLimitText.reason, 'content_policy_refusal')
 })

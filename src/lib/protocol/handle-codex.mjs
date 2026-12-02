@@ -70,7 +70,7 @@ import {
   makeProxyFetch,
   refreshCodexAccessToken,
 } from './codex-models.mjs'
-import { classifyCodexFailure, codexSlotAllowsModel, isCodexFailoverError } from '../pool/codex-slot-pool.mjs'
+import { classifyCodexFailure, codexSlotAllowsModel } from '../pool/codex-slot-pool.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
@@ -296,13 +296,16 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
   let quotaExceeded = false
-  if (
-    isCodexFailoverError(result) &&
-    (Number(result?.status) === 429 || /usage_limit_reached/.test(String(result?.body?.error?.code || '')))
-  ) {
+  // Exhaustion arrives either as 429 / error.code usage_limit_reached, or as a
+  // 400 carrying only the message "The usage limit has been reached" (no code).
+  // Both must park the slot: a pinned top-priority slot otherwise keeps 400-ing
+  // until an external probe refreshes the stale snapshot. The classifier is the
+  // single source for this verdict (it also reads the top-level body.message).
+  const cls = classifyCodexFailure(result)
+  if (cls?.reason === 'usage_limit_reached') {
     const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
     limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
-    quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
+    quotaExceeded = true
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })

@@ -858,7 +858,15 @@ const USAGE_ACTIVE_WINDOW_MS = 5 * 3600_000
 
 /** Serving traffic within one 5h window, or still holding pinned conversations (#163). */
 function usageProbeActive(vm, account) {
-  if (isCodexVm(vm)) return false
+  // Codex slots get the same staleness coverage as claude slots: their quota
+  // windows burn down under real traffic without any header/headerless
+  // boundary firing, so a pinned or recently-serving codex slot must also
+  // refresh its /usage sample within stale_sec (the elapsed-window hop only
+  // fires after a reset has already passed, which is too late for a slot that
+  // exhausts mid-window and then 400s on every request).
+  if (isCodexVm(vm)) {
+    return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('codex_vm', vm?.id)))
+  }
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
   const lastUsed = Number(poolScheduler?.lastUsed?.get?.(id) || runtimeRepo?.get?.(id)?.last_used_at || 0)
   if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true

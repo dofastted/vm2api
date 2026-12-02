@@ -175,6 +175,12 @@ const CODEX_TOKEN_EXPIRED_RE = /token is expired|authentication token is expired
 const CODEX_GRANT_REVOKED_RE = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 const CODEX_PROXY_FAILURE_RE =
   /proxy|socks|dial|dns|tls|connect|splice_rst|reset by peer|econnrefused|ehostunreach|enetunreach/i
+// Usage exhaustion may arrive as a 400 with only a message ("The usage limit
+// has been reached", upstream_type api_error) — no error.code at all. Without
+// this the hop is classified as a client request error: no failover, no park,
+// and a pinned top-priority slot keeps 400-ing until an external probe
+// refreshes the stale snapshot.
+export const CODEX_USAGE_LIMIT_MESSAGE_RE = /\busage limit (?:has been )?reached\b/i
 
 function codexPolicyBase({ status, code, message }) {
   return {
@@ -208,7 +214,11 @@ export function classifyCodexFailure(
     bodyErr?.code || result.error_code || (typeof result.error === 'string' ? result.error : '') || '',
   ).trim()
   const message = String(
-    bodyErr?.message || (typeof result.error === 'string' ? result.error : '') || result.message || '',
+    bodyErr?.message ||
+      result.body?.message ||
+      (typeof result.error === 'string' ? result.error : '') ||
+      result.message ||
+      '',
   ).trim()
   const hay = `${code} ${message}`.trim()
   const base = codexPolicyBase({ status, code, message })
@@ -325,16 +335,16 @@ export function classifyCodexFailure(
     })
   }
 
-  if (status === 429 || /usage_limit_reached/.test(code)) {
-    const isUsageLimit = code === 'usage_limit_reached'
+  const isUsageLimitCode = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
+  if (status === 429 || isUsageLimitCode) {
     return attachFailureDecision({
       ...base,
       scope: 'account',
       action: 'continue-and-cooldown',
-      reason: isUsageLimit ? 'usage_limit_reached' : 'rate_limited',
+      reason: isUsageLimitCode ? 'usage_limit_reached' : 'rate_limited',
       cooldownUntil: now + 60_000,
       failoverable: !sentUnknown,
-      errorClass: isUsageLimit
+      errorClass: isUsageLimitCode
         ? 'quota_exhausted'
         : classifyErrorClass({ status: status || 429, errorCode: code, reason: message }),
     })
@@ -348,7 +358,9 @@ export function classifyCodexFailure(
   const is5xxFailover =
     (status === 500 || status === 502 || status === 504) &&
     (code === '' || /server_error|provider_error|upstream_error|overloaded_error|internal_error/i.test(code))
-  const isTokenCodeFailover = /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code)
+  const isTokenCodeFailover =
+    /usage_limit_reached|upstream_auth|no_credential|sticky_unavailable/.test(code) ||
+    CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
   const isServer503Same =
     status === 503 &&
     (code === '' ||

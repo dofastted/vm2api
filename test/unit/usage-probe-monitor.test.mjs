@@ -6,7 +6,11 @@ import {
   normalizeUsageProbeConfig,
   createUsageProbeMonitor,
 } from '../../src/lib/oauth/usage-probe-monitor.mjs'
-import { codexUnifiedForUsageProbe, buildCodexUsageView, extraToCodexSnapshot } from '../../src/lib/protocol/codex-usage.mjs'
+import {
+  codexUnifiedForUsageProbe,
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+} from '../../src/lib/protocol/codex-usage.mjs'
 
 const live = {
   id: 'vm-13',
@@ -336,5 +340,30 @@ test('codex extra: a summarized slot without codex_usage stays never-sampled', (
   assert.deepEqual(isUsageProbeDue({ unified: codexUnifiedForUsageProbe(null) }, { now: 0 }), {
     due: true,
     reason: 'never_sampled_official',
+  })
+})
+
+test('codex extra: an active codex slot with a stale sample hops before any reset elapses', () => {
+  // The vm-23 outage shape: the 5h window is still live (reset in the future)
+  // but the newest sample is older than stale_sec. The elapsed-window hop
+  // alone would never fire; `isActive` covering codex slots makes this
+  // `sample_stale` hop refresh the snapshot before every request 400s.
+  const now = Date.parse('2026-12-02T06:20:00.000Z')
+  const unified = codexUnifiedForUsageProbe({
+    codex_5h_used_percent: 0,
+    codex_5h_window_minutes: 300,
+    codex_5h_reset_at: '2026-12-02T10:33:53.000Z',
+    codex_7d_used_percent: 16,
+    codex_7d_window_minutes: 10080,
+    codex_7d_reset_at: '2026-12-09T05:33:53.000Z',
+    codex_usage_updated_at: '2026-12-02T02:15:29.484Z',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: true }), {
+    due: true,
+    reason: 'sample_stale',
+  })
+  assert.deepEqual(isUsageProbeDue({ unified }, { now, staleMs: 300_000, active: false }), {
+    due: false,
+    reason: 'list_passive_only',
   })
 })

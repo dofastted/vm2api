@@ -446,6 +446,82 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
+test('a 400 usage-limit message with no error.code still hops the next GPT slot and parks the spent one', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-hop-400-'))
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  const seen = []
+  const res = {
+    headersSent: false,
+    statusCode: 0,
+    body: null,
+    ended: false,
+    write() {},
+    end() {
+      this.ended = true
+    },
+  }
+  const logBag = {}
+  const out = await handleCodexProtocol({
+    req: { headers: {}, apiKeyKind: 'user' },
+    res,
+    protocol: 'openai.responses',
+    ctx: { body: { model: 'gpt-5.4', input: 'hi', stream: false } },
+    inbound: { stream: false },
+    logBag,
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return body
+    },
+    writeSSEHeaders() {
+      res.headersSent = true
+    },
+    routing: {},
+    projectRoot: root,
+    ops: {
+      writeCodexKernelConfig() {},
+      ensureCodexKernel: async () => ({ ok: true }),
+      streamCodexKernel: async ({ exec }) => {
+        seen.push(exec.vmId)
+        if (exec.vmId === 'vm-gpt-a') {
+          // Real production shape (usage_logs 2026-12-02): a 400 whose only
+          // signal is the message; no error.code, no x-codex quota headers.
+          return {
+            ok: false,
+            status: 400,
+            committed: false,
+            headers: {},
+            body: { error: { type: 'api_error', message: 'The usage limit has been reached' } },
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          headers: {
+            'x-codex-primary-used-percent': '8',
+            'x-codex-primary-window-minutes': '300',
+            'x-codex-secondary-used-percent': '3',
+            'x-codex-secondary-window-minutes': '10080',
+          },
+          body: { id: 'resp_ok_400' },
+        }
+      },
+    },
+  })
+  assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-b'])
+  assert.equal(res.statusCode, 200)
+  assert.equal(out.id, 'resp_ok_400')
+  assert.equal(logBag.codex_failed_over, true)
+  assert.equal(logBag.vm_id, 'vm-gpt-b')
+  const spent = getVm(root, 'vm-gpt-a')
+  assert.ok(spent.codex.extra.codex_limited_until, 'spent slot is parked')
+  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, 'quota_5h_header')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
 test('persistCodexUsage writes cluster 5h/7d quota', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-persist-'))
   writeGptVm(root, 'vm-gpt-a')
