@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { GoogleThirdPartyToggleCard } from './index'
 import { ModelRow } from './model-row'
+import { hydratePolicy } from './policy'
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
@@ -172,5 +174,70 @@ describe('Google Gemini model row', () => {
     expect(imageHtml).toContain('关闭')
     expect(imageHtml).toContain('该模型不支持思考等级（effort），已固定关闭。')
     expect(imageHtml).toMatch(/disabled=""[^>]*>/)
+  })
+
+  it('renders Antigravity 3P badge on ag-claude-* rows and Google 3P toggle card state', () => {
+    const agClaudeHtml = renderToStaticMarkup(
+      <ModelRow
+        model={{
+          id: 'ag-claude-opus-4-6',
+          display_name: 'Claude Opus 4.6',
+          family: 'claude',
+          enabled: true,
+          aliases: [],
+          capabilities: {
+            context_window: 200_000,
+            supports_1m: false,
+            supports_thinking: true,
+            supports_effort: true,
+            supported_efforts: ['low', 'medium', 'high', 'xhigh'],
+            min_effort: 'low',
+          },
+          params: {
+            max_tokens_default: 16384,
+            max_tokens_cap: 65536,
+            default_effort: 'low',
+          },
+        }}
+        live
+        pol={{ allow_third_party_models: true, defaults: {} }}
+        pricing={null}
+        open
+        platform='google'
+        onToggleOpen={() => {}}
+        onToggleEnabled={() => {}}
+        onModel={() => {}}
+        onParam={() => {}}
+        onPass1m={() => {}}
+      />
+    )
+    expect(agClaudeHtml).toContain('Claude Opus 4.6')
+    expect(agClaudeHtml).toContain('Antigravity 3P')
+    expect(agClaudeHtml).toContain(
+      'Antigravity 第三方模型（ag- 前缀与原生 Claude / GPT 池隔离）'
+    )
+
+    const enabledToggleHtml = renderToStaticMarkup(
+      <GoogleThirdPartyToggleCard checked={true} onCheckedChange={() => {}} />
+    )
+    expect(enabledToggleHtml).toContain('id="gemini-allow-third-party"')
+    expect(enabledToggleHtml).toContain('aria-checked="true"')
+    expect(enabledToggleHtml).toContain(
+      '允许 Antigravity 第三方模型（ag-claude-* / ag-gpt-*）'
+    )
+
+    const disabledToggleHtml = renderToStaticMarkup(
+      <GoogleThirdPartyToggleCard checked={false} onCheckedChange={() => {}} />
+    )
+    expect(disabledToggleHtml).toContain('aria-checked="false"')
+
+    expect(
+      hydratePolicy({ allow_third_party_models: false, models: {} })
+        .allow_third_party_models
+    ).toBe(false)
+    expect(
+      hydratePolicy({ allow_third_party_models: true, models: {} })
+        .allow_third_party_models
+    ).toBe(true)
   })
 })

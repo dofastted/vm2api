@@ -1,5 +1,66 @@
 # Changelog
 
+
+## 1.5.038 — 2026-12-03 · `/vm` 双主题风格与 Antigravity Google 账号配额 UI、Gemini 默认模型目录对齐 `agy /model` 并改用原生 `agy models` 拉取（#2581、#2594、#2596）
+
+这一版含 3 个合并（#2581、#2594、#2596）。
+
+**这一版会改变的行为（升级前请读）**：
+- **`/vm` 页面新增页内主题切换（默认风格 / Style-2 运维台风格）与 Antigravity 风格 Google 账号配额 UI（#2594）**：可在 `/vm` 顶部直接切换主题（持久化于 `localStorage` 键 `kin.vm.page-theme`，默认保持既有风格）；Google/Gemini 账号卡片与明细统一按 Claude / Gemini / Banana / Other 模型族聚合剩余配额百分比、重置倒计时、AI Credits 徽标与 Project ID，并同时适配默认与运维台两套视觉风格。
+- **Gemini 默认模型策略升级至 Policy v4 并默认允许 Antigravity 第三方模型（#2581）**：预置并默认启用 `agy /model` 清单（`gemini-4-{neon,argon,hydrogen,carbon}`、`gemini-3.{8,7,6}-flash`、`gemini-3.1-pro`、`gemini-3.1-flash-image`/`nano-banana-2`）及 `ag-claude-{opus-4-6,sonnet-4-6,haiku-4-5}`、`ag-gpt-oss-120b-medium`，并在 Web 控制台「Google / Antigravity 模型矩阵」暴露第三方模型显式开关；v3→v4 升级保留管理员已保存的开关、思考档与显式 `allow_third_party_models: false` 设置，仅补齐缺失种子行，同时补齐 `gemini-3.{6,7}-flash` 内置费率。
+- **OAuth 槽位拉取模型清单改走原生 `agy models` CLI（#2596）**：移除 OAuth 的 `fetchAvailableModels` 旁路，统一在沙箱隔离下调用 `agy models` 并标记 `models_source = "agy_models"`；后续账号刷新不再用 `fetchAvailableModels` 覆盖该权威清单（API Key 环境路径不变）。
+
+- **`/vm` 双主题风格与 Google 账号模型族配额 UI（#2594）**：
+  - **做了什么**：13 个前端文件（新增 `vm-page-theme.ts`、`gemini-quota-groups.ts`、`gemini-account-quota.tsx`，更新 `styles/index.css`、`/vm` 列表/机架/明细组件；用例并入既有 `vm-list-table.test.tsx`，0 新建测试文件），+1888 / −82。
+  - **验证**：rebase 到 `ccc06cb87` 后实跑 `pnpm -C web test:ci`（9/9 文件 101/101）、`vitest run src/features/vm/ src/lib/gemini-account-status.test.ts`（53/53 文件 372/372）、`tsc -b`、`vite build`、改动文件 `prettier --check` 与 `eslint`（0 errors）；手破 2 处均被单测拦下。
+  - **已知边界**：未在 `ph24` 生产实例执行真机页面点击回归；全库 `eslint .` 存在未改动文件的既有 `no-restricted-imports` 基线错误。
+- **Gemini Policy v4 与 `ag-claude-*` 默认目录对齐（#2581）**：
+  - **做了什么**：17 个文件（`gemini-model-policy.mjs`、`model-catalog.mjs`、`catalog-monitor.mjs`、`routes.mjs`、`scheduler.mjs`、`builtin-rates.mjs`、面板模型页及 `gemini-account-status.ts`，测试并入既有文件），+1339 / −305。
+  - **验证**：`node --check`、`biome check`、`npm run test:ci`（13/13）、Gemini 相关单测 154/154、Web 相关单测 41/41、`web test:ci`（101/101）、`tsc -b` 与 `vite build` 均通过；手破 4 处迁移/重开/发现/费率逻辑均拦下。
+- **OAuth 槽位原生 `agy models` 拉取（#2596）**：
+  - **做了什么**：4 个文件（`scripts/gemini-host.py`、`scripts/gemini_host_inference.py` 及 2 个 Python 单测，0 新建测试文件），+224 / −96。
+  - **验证**：`py_compile`、6 个 Gemini Python 单测、`node --check`、Node 关联单测与 `npm run test:ci`（13/13）通过；手破 2 处均拦下；本机使用真实 `agy 1.5.22 models` 验证 20 个模型解析与折叠。
+  - **已知边界**：`test/unit/gemini-reauth-worker.py` 在基线上因既有 `slow_refresh` 缺少 `periodic` 参数而红（由 #2591 独立跟踪）。
+- 部署说明：含前端面板（`web/`）、控制面（Node）与 Gemini 宿主脚本（`scripts/gemini-host*.py`）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.037 — 2026-12-03 · 不带 ID 的 Gemini 工具续接也能折叠进父请求（#2577）
+
+这一版只含 1 个合并（#2577）。
+
+**这一版会改变的行为（升级前请读）**：
+- **标准 Gemini SDK 发来的工具续接（`functionCall.id` / `functionResponse.id` 为空）现在也会折叠**：此前续接绑定只按工具调用 ID 查，SDK 省略 ID 时必然查不到，每次 0 token 的本地工具排空轮都在请求日志里单独成行。现在按 CRAGGemini 会话 ID（`cs_…`）兜底：同一账号的会话记忆指向的会话正在等待工具结果时，这一轮折叠进发起工具调用的父请求。会话以非“等待工具结果”的状态结束或请求失败时，兜底绑定被清除。
+- 只影响请求日志的归并，不改变调度到哪个账号；#2571 的折叠判定（上游真实报告了模型版本就不折）保持不变。
+
+- **无 ID 工具续接折叠（#2577）**：
+  - **做了什么**：`src/lib/gemini/scheduler.mjs` +71 / −18；用例并入既有的 `gemini-request-log`（+312 行，0 个新测试文件）。
+  - **验证**：合入 v1.5.036 之前的 `dev`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联测试 2716 个用例，本机复跑后只有已知基线红 `native-handoff`。手破 10 处拦下 3 处。
+  - **已知边界**：存活 7 处——兜底绑定的 30 分钟过期、同账号校验、终态与失败时清除绑定、结算阶段按上游会话 ID 兜底，这些防误折的守卫都没有用例；PR 里的“`stop` 后不误折”用例在去掉清除逻辑后仍通过。没有用真实 Gemini SDK 流量回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
+## 1.5.036 — 2026-12-02 · Gemini 会话上限与并发解耦、`max_queue` 夹紧、`slot_busy` 短冷却、控制 socket 重启窗口内重试（#2585）
+
+这一版只含 1 个合并（#2585），由共用身份以 squash 合入 `dev`；合并前作者在 PR 上发了验收评论，我在合并后的 `dev` 上补做了独立复核。
+
+**这一版会改变的行为（升级前请读）**：
+- **单账号会话上限（`max_sessions_per_account`）与 live ACP 会话上限的可设范围从 1–64 放开到 1–256**，与并发上限解耦，用来容纳等待工具结果而挂起的会话；默认值仍是 20，已保存的配置不变。
+- **下发给 CRAGGemini 的 `max_queue` 一律夹紧到 ≤ 64**：此前单账号并发设到 33 以上时，算出的 `max_queue` 超过 64，CRAGGemini 启动校验失败（`exit_code=1`）。
+- **`slot_busy`（本地 worker 会话/并发暂时占满）在没有显式 `retryAfter` 时带 `retry_after_sec: 2`**，调度器短暂避开该节点，不再套用 30s–600s 的节点冷却阶梯；错误类别仍是 `server5xx`。
+- **控制面访问 Gemini 控制 socket 时，连接前的 `ENOENT` / `ECONNREFUSED` 会按 150 / 350 / 700 / 1000ms 有界重试**，覆盖 `vm2api-gemini.service` 重启的 2–3 秒窗口；已连上后的 HTTP 错误不重试。
+- **服务单元模板加了 `LimitNOFILE=65535:524288`**。
+
+- **Gemini 会话上限、队列与 socket 重试（#2585）**：
+  - **做了什么**：10 个文件（`gemini-host.py`、`routing-config.mjs`、`error-policy.mjs`、`host-client.mjs`、`routes.mjs`、面板设置页、服务单元模板，测试并入既有的 `gemini-host`、`gemini-routing-config`、`gemini-host-shards.py`），+354 / −141。
+  - **验证**：合并后的 `dev`（`36ede1dcc`），Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261；关联 42 个文件 1048 个用例，本机复跑后只有已知基线红 `native-handoff`；`gemini-host-shards.py` 与授权对齐脚本通过；`tsc -b` 通过。手破 9 处拦下 6 处。
+  - **已知边界**：
+    - **已部署的宿主升级后 `LimitNOFILE` 不会自动生效**：`gemini-maintenance.py` 只在宿主上还没有服务单元时才用模板，升级沿用现有单元文件。需要的话手动 `systemctl edit vm2api-gemini.service` 在 `[Service]` 下加 `LimitNOFILE=65535:524288` 后重启该服务。
+    - 存活 3 处手破：流式推理请求（`hostStreamRequest`）的重试、重试时尊重外部取消信号、重试次数上限，这三条没有用例。
+    - 没有在真实宿主上验证重启窗口内的重试；作者在测试宿主上验证了 `max_queue` 与 `LimitNOFILE`（新装路径）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：控制面（Node）与 Gemini 宿主脚本（`gemini-host.py`）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.035 — 2026-12-02 · 会话侧请求（side-call）不再泄漏主会话的粘性键，判定收紧并支持 Responses 形状（#2579，#2545 的评审追补）
 
 这一版只含 1 个合并（#2579，外部贡献者 @grain-lu）。#2545（v1.5.028）合并时，作者按评审写的修复提交恰好在合并前后被 force-push，没有进入合并快照；本 PR 把它补上。

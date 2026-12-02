@@ -435,3 +435,54 @@
     opacity: 1;
   }
 }
+
+/* ── VM 槽位页 · 主题 2（现代 SaaS 运维台，参考 style-2）───────────────
+   仅在 .vm-theme-ops 作用域内覆盖表面、边框、圆角与交互 token，
+   默认控制台主题与其他页面完全不受影响。 */
+.vm-theme-ops {
+  --radius: 0.375rem;
+  --background: oklch(0.985 0.002 258);
+  --card: oklch(1 0 0);
+  --muted: oklch(0.955 0.004 258);
+  --secondary: oklch(0.955 0.004 258);
+  --foreground: oklch(0.21 0.008 258);
+  --muted-foreground: oklch(0.47 0.014 258);
+  --text-tertiary: oklch(0.53 0.013 258);
+  --border: oklch(0.905 0.005 258);
+  --input: oklch(0.905 0.005 258);
+  --hairline: oklch(0 0 0 / 8%);
+  --track: oklch(0.925 0.004 258);
+  --ring: oklch(0.55 0.19 262);
+  --ops-row-hover: oklch(0.975 0.003 258);
+  --ops-row-open: oklch(0.966 0.004 258);
+  --ops-head-bg: oklch(0.985 0.002 258);
+  --ops-group-bg: oklch(0.972 0.003 258);
+  --ops-drawer-bg: oklch(0.972 0.003 258);
+  --ops-link: oklch(0.48 0.19 262);
+  --ops-pro: oklch(0.45 0.17 255);
+  --ops-crag: oklch(0.62 0.17 330);
+  --ops-crag-fg: oklch(0.45 0.16 330);
+}
+.dark .vm-theme-ops {
+  --background: oklch(0.155 0.006 258);
+  --card: oklch(0.175 0.006 258);
+  --muted: oklch(0.235 0.007 258);
+  --secondary: oklch(0.235 0.007 258);
+  --foreground: oklch(0.955 0.004 258);
+  --muted-foreground: oklch(0.72 0.012 258);
+  --text-tertiary: oklch(0.63 0.012 258);
+  --border: oklch(1 0 0 / 12%);
+  --input: oklch(1 0 0 / 15%);
+  --hairline: oklch(1 0 0 / 8%);
+  --track: oklch(1 0 0 / 11%);
+  --ring: oklch(0.72 0.15 262);
+  --ops-row-hover: oklch(0.2 0.007 258);
+  --ops-row-open: oklch(0.215 0.008 258);
+  --ops-head-bg: oklch(0.155 0.006 258);
+  --ops-group-bg: oklch(0.195 0.007 258);
+  --ops-drawer-bg: oklch(0.14 0.006 258);
+  --ops-link: oklch(0.78 0.12 262);
+  --ops-pro: oklch(0.74 0.14 252);
+  --ops-crag: oklch(0.7 0.15 330);
+  --ops-crag-fg: oklch(0.82 0.11 330);
+}

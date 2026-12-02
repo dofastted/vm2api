@@ -26,15 +26,19 @@ import {
 import {
   DEFAULT_GEMINI_EFFORT,
   buildGeminiPublicModelEntry,
+  canonicalGeminiPolicyId,
   extractImpliedModelEffort,
   getGeminiModelPolicy,
   getGeminiPolicyAliasMap,
+  isAntigravityPolicyModelId,
   isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
   isGeminiSeriesId,
+  isSyncableGeminiCatalogId,
   resolveCanonicalGeminiModelId,
   resolveGeminiDefaultEffort,
   resolveGeminiPolicyEntry,
+  syncGeminiIdsIntoPolicy,
 } from '../protocol/gemini-model-policy.mjs'
 import {
   THIRD_PARTY_CLIENT_SESSION_ID,
@@ -1123,18 +1127,19 @@ function environmentView(
     const modelEfforts = {}
     for (const entry of collapsed) {
       if (!isGeminiCatalogModelEnabled(activeModelPolicy, entry.publicId)) continue
-      const isGoogle = entry.provider === 'google' || isGeminiSeriesId(entry.publicId)
-      const displayId = isGoogle ? entry.publicId : entry.raw_models?.[0] || entry.publicId
+      const isPolicyModel = isAntigravityPolicyModelId(entry.publicId)
+      const displayId = isPolicyModel ? entry.publicId : entry.raw_models?.[0] || entry.publicId
       if (!displayId || seen.has(displayId)) continue
       seen.add(displayId)
       visible.push(displayId)
-      if (isGoogle) {
+      if (isPolicyModel) {
         const policyRow = resolveGeminiPolicyEntry(entry.publicId)
         const supportsThinking = policyRow
           ? policyRow.capabilities?.supports_thinking !== false && policyRow.capabilities?.thinking_mode !== 'none'
           : resolveGeminiDefaultEffort(entry.publicId, { policy: activeModelPolicy }) !== 'off'
+        const supportsEffort = supportsThinking && policyRow?.capabilities?.supports_effort !== false
         const discovered = sortEfforts(entry.supported_efforts || [])
-        if (!supportsThinking) {
+        if (!supportsThinking || !supportsEffort) {
           modelEfforts[entry.publicId] = { supported_efforts: [], default_effort: 'off' }
         } else if (entry.has_bare) {
           const policyEfforts = sortEfforts(policyRow?.capabilities?.supported_efforts || [])
@@ -2159,7 +2164,7 @@ export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = n
       { defaultEffort: cleanEffort },
     )
     if (tc) payload.generationConfig = { thinkingConfig: tc }
-  } else if (isGeminiSeriesId(model)) {
+  } else if (isAntigravityPolicyModelId(model)) {
     const fallbackDefault = resolveGeminiDefaultEffort(model)
     if (fallbackDefault && fallbackDefault !== 'off') {
       const tc = buildThinkingConfig({ model, requestedModel: model, thinking: null }, model, {
@@ -2620,6 +2625,26 @@ export function createGeminiPanelHandler({
       return geminiScheduler.environmentRestriction(envId)
     }
     return { restriction: null, circuit: null }
+  }
+  const syncDiscoveredAgySlotModels = (env) => {
+    if (!env || env.auth_method !== 'oauth' || !Array.isArray(env.models) || !env.models.length) return
+    try {
+      const catalogIndex = indexAccountModelCatalog(env.account)
+      const collapsed = collapseAntigravityModels(env.models, {
+        catalogIndex,
+        allowThirdParty: true,
+      })
+      const discovered = collapsed
+        .filter((item) => !isBlockedUpstreamGeminiModel(item.id) && isSyncableGeminiCatalogId(item.id))
+        .map((item) => ({
+          id: item.id,
+          supported_efforts: item.supported_efforts,
+          default_enabled: true,
+        }))
+      if (discovered.length) syncGeminiIdsIntoPolicy(discovered, { source: 'google' })
+    } catch (err) {
+      console.warn(`[gemini] syncDiscoveredAgySlotModels failed env=${env?.id || 'unknown'}:`, err?.message || err)
+    }
   }
   const syncGeminiSlotAndLifecycle = (env, { loaded = false, fallbackEmail = null, secretMaterial = null } = {}) => {
     if (!env?.id) return null
@@ -4188,6 +4213,7 @@ export function createGeminiPanelHandler({
           }
         }
         syncGeminiSlotAndLifecycle(result, { loaded: false })
+        syncDiscoveredAgySlotModels(result)
         const view = toEnvView(result, { id, proxyId: environment.proxy_id })
         geminiScheduler?.invalidateCatalogCache?.()
         if (!view.models.length) throw hostError('gemini_models_empty')
@@ -4224,9 +4250,11 @@ export function createGeminiPanelHandler({
         )
         const envCatalogIdx = indexAccountModelCatalog(rawEnv?.account)
         const activeModelPolicy = getGeminiModelPolicy()
-        const modelBaseId = isGeminiSeriesId(model) ? abstractGeminiModelId(model, 'google').baseId : model
+        const canonicalModelId = canonicalGeminiPolicyId(model)
+        const usePolicyModel = Boolean(canonicalModelId && isAntigravityPolicyModelId(canonicalModelId))
+        const modelBaseId = usePolicyModel ? canonicalModelId : model
         const modelEffortInfo = environment.model_efforts?.[modelBaseId] || null
-        const defaultEffort = isGeminiSeriesId(model)
+        const defaultEffort = usePolicyModel
           ? modelEffortInfo?.default_effort ||
             resolveGeminiDefaultEffort(modelBaseId, {
               policy: activeModelPolicy,
@@ -4358,6 +4386,7 @@ export function createGeminiPanelHandler({
           })
         } catch {}
         syncGeminiSlotAndLifecycle(refreshed, { loaded: refreshOk })
+        syncDiscoveredAgySlotModels(refreshed)
         geminiScheduler?.invalidateCatalogCache?.()
         return ok(toEnvView(refreshed))
       }
@@ -5087,7 +5116,7 @@ export function googleModelEntry(model) {
   )
   const defaultThinkingLevel = !thinkingSupported
     ? 'off'
-    : isGeminiSeriesId(id)
+    : isAntigravityPolicyModelId(id)
       ? resolveGeminiDefaultEffort(id, {
           availableTiers: supportedThinkingLevels.length ? supportedThinkingLevels : null,
         }) || DEFAULT_GEMINI_EFFORT
@@ -5883,13 +5912,15 @@ export function createGeminiPublicHandler({
           : Array.isArray(turn?.searches) && turn.searches.length > 0
             ? turn.searches.length
             : 0
-      const baseTargetModel = isGeminiSeriesId(targetModel)
-        ? abstractGeminiModelId(targetModel.replace(/^models\//i, ''), 'google').baseId
-        : targetModel
+      const normalizeLoggedModel = (rawName) => {
+        const clean = String(rawName || '').replace(/^models\//i, '')
+        if (isGeminiSeriesId(clean)) return abstractGeminiModelId(clean, 'google').baseId
+        if (isAntigravityPolicyModelId(clean)) return canonicalGeminiPolicyId(clean) || clean
+        return rawName
+      }
+      const baseTargetModel = normalizeLoggedModel(targetModel)
       const turnModel = turn?.model || baseTargetModel
-      logBag.model = isGeminiSeriesId(turnModel)
-        ? abstractGeminiModelId(turnModel.replace(/^models\//i, ''), 'google').baseId
-        : turnModel
+      logBag.model = normalizeLoggedModel(turnModel)
       logBag.requested_model = targetModel
       logBag.upstream_model = turn?.response_model || turn?.upstream_model || turn?.model || targetModel
       logBag.account_id = turn?.account_id || null
