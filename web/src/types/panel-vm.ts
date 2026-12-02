@@ -492,6 +492,9 @@ export type Vm = {
   plan_type?: string | null
   /** ChatGPT subscription end from OAuth `id_token` (`chatgpt_subscription_active_until`). */
   chatgpt_subscription_active_until?: string | null
+  /** Effective subscription expiry across platforms (manual override or OAuth claim). */
+  subscription_expires_at?: string | null
+  subscription_expires_source?: 'manual' | 'oauth' | null
   /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
   chatgpt_plan_type?: string | null
   reset_credits?: {
@@ -529,6 +532,11 @@ export type Vm = {
   weekly_split?: Record<string, unknown>
   account_tier?: string
   /** Official OAuth subscription metadata, independent of model availability. */
+  verified_subscription?: {
+    subscription_type: string
+    rate_limit_tier?: string | null
+    seat_tier?: string | null
+  } | null
   subscription_type?: string | null
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */

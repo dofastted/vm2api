@@ -126,6 +126,22 @@ export function flattenOauthIdentity(raw = {}) {
   }
 }
 
+/** These fields come from an authenticated GET /api/oauth/profile. */
+export function oauthSubscriptionFromProfile(profile, observedAt = Date.now()) {
+  const identity = flattenOauthIdentity(profile)
+  const seatTier = String(profile?.organization?.seat_tier || '')
+    .trim()
+    .toLowerCase()
+  return {
+    account_uuid: identity.account_uuid,
+    org_uuid: identity.org_uuid,
+    subscription_type: identity.subscription_type,
+    rate_limit_tier: identity.rate_limit_tier,
+    seat_tier: /^[a-z0-9_]{1,96}$/.test(seatTier) ? seatTier : null,
+    observed_at: observedAt,
+  }
+}
+
 export function oauthIdentityComplete(identity = {}) {
   return !!(identity.email && identity.account_uuid && identity.org_uuid)
 }

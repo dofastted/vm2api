@@ -255,6 +255,17 @@ export type JevEndpoint = {
   keys: JevEndpointKey[]
 }
 
+export interface JevPrescreenConfig {
+  enabled: boolean
+  base_url: string
+  api_key?: string
+  api_key_set?: boolean
+  clear_api_key?: boolean
+  model: string
+  system_prompt: string
+  timeout_ms: number
+}
+
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
 export type JevInterceptConfig = {
   enabled: boolean
@@ -286,6 +297,13 @@ export type JevInterceptConfig = {
     strip_reminders: boolean
     openai_platform_enabled: boolean
     timeout_ms: number
+    prescreen?: {
+      enabled: boolean
+      base_url: string
+      model: string
+      system_prompt: string
+      timeout_ms: number
+    }
   }
   base_url: string
   model: string
@@ -309,6 +327,7 @@ export type JevInterceptConfig = {
   rules?: PolicyRule[]
   rules_customized?: boolean
   patterns: string[]
+  prescreen?: JevPrescreenConfig
 }
 
 export type NotifyEvents = {

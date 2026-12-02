@@ -43,6 +43,7 @@ import {
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
+  jevPrescreenDocument,
   jevScopeConfigured,
   jevScopeWaits,
   matchHardPolicy,
@@ -1514,7 +1515,9 @@ export async function evaluateProtocolIntercept({
 
   if (jev?.enabled) {
     const scan = getScanPair()
-    const modelDocument = jevModelDocument(scan.inbound, scan.body, scan.opts)
+    const modelDocument = jev?.prescreen?.enabled
+      ? jevPrescreenDocument(scan.inbound, scan.body, scan.opts)
+      : jevModelDocument(scan.inbound, scan.body, scan.opts)
     const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'

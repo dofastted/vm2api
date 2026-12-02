@@ -965,6 +965,213 @@ def test_tier_id_keeps_only_well_formed_google_tier_ids():
         assert account_mod.tier_id(bad) is None, bad
 
 
+def test_read_account_timeout_and_periodic_transient_tolerance():
+    import subprocess as _sub
+
+    # 1. read_account preserves structured timeout error_code / error_message / http_status
+    # instead of swallowing TimeoutExpired into a bare {"state": "error"}.
+    with patch.object(
+        host_mod.subprocess,
+        "run",
+        side_effect=_sub.TimeoutExpired(cmd=["python3"], timeout=35),
+    ):
+        timed_out = host_mod.read_account(
+            1000, PROXY, "oauth", profile=Path("/tmp/p"), timeout=host_mod.OAUTH_ACCOUNT_READ_TIMEOUT
+        )
+    assert timed_out["state"] == "error"
+    assert timed_out["error_code"] == "gemini_inference_timeout"
+    assert timed_out["http_status"] == 504
+    assert "35s" in timed_out["error_message"]
+
+    # 2. probe_oauth_token uses FETCH_MODELS_TIMEOUT (>= 15s) and caps loadCodeAssist fallbacks
+    # by wall-clock budget so an unreachable proxy exits cleanly before subprocess timeout.
+    seen_model_timeouts = []
+
+    def fake_models_timeout_probe(_proxy, url, _headers=None, _body=None, *, timeout=10):
+        if url.endswith("/userinfo"):
+            return 200, {"email": "slow-models@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {
+                "cloudaicompanionProject": "proj-slow-1",
+                "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+            }
+        if url.endswith("fetchAvailableModels"):
+            seen_model_timeouts.append(timeout)
+            return 200, {"models": {"gemini-4-neon": {}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            return 200, {"groups": []}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_models_timeout_probe):
+        ok_res = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.fixture-slow-models", "expiry": "2030-01-01T00:00:00Z"}},
+        )
+    assert ok_res["state"] == "ok"
+    assert seen_model_timeouts == [account_mod.FETCH_MODELS_TIMEOUT]
+    assert account_mod.FETCH_MODELS_TIMEOUT >= 15
+
+    fallback_attempts = []
+    mono_clock = {"t": 1000.0}
+
+    def fake_monotonic():
+        return mono_clock["t"]
+
+    def fake_always_transport_timeout(_proxy, url, _headers=None, _body=None, *, timeout=10):
+        if url.endswith("loadCodeAssist"):
+            fallback_attempts.append(timeout)
+            # First fallback consumes almost the entire fallback budget.
+            if len(fallback_attempts) >= 2:
+                mono_clock["t"] += account_mod.LOAD_ASSIST_FALLBACK_BUDGET_SECS
+        return 0, {"_transport_error": "curl: (28) Operation timed out"}
+
+    with (
+        patch.object(account_mod.time, "monotonic", side_effect=fake_monotonic),
+        patch.object(account_mod, "get_json", side_effect=fake_always_transport_timeout),
+    ):
+        bounded = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.fixture-bounded", "expiry": "2030-01-01T00:00:00Z"}},
+        )
+    assert bounded["state"] == "error"
+    assert bounded["error_code"] == "gemini_proxy_error"
+    assert "Operation timed out" in bounded["error_message"]
+    assert len(fallback_attempts) == 2, f"expected fallback loop to stop when budget exhausted, got {fallback_attempts}"
+
+    # 3. Host.refresh_account uses OAUTH_ACCOUNT_READ_TIMEOUT (>= 35s), tolerates a single
+    # transient periodic timeout on a healthy account, transitions on consecutive failure,
+    # resets streak on recovery, and surfaces errors immediately on manual refresh.
+    class FixtureHost(host_mod.Host):
+        def ensure_payload(self, legacy_install=False):
+            return {"state": "installed", "mode": "legacy"}
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-periodic-timeout-") as temporary:
+        directory = Path(temporary)
+        env_id = "gemini-" + "b" * 24
+        profile_id = "3" * 32
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=1000,
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=directory / "kin-egress",
+        )
+        records = {
+            env_id: {
+                "id": env_id,
+                "name": "gemini-5x-test",
+                "proxy_id": "px-1",
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "profile": profile_id,
+                "call_models": ["gemini-4-neon"],
+                "account": {
+                    "state": "ok",
+                    "checked_at": "2030-01-01T00:00:00+00:00",
+                    "email": "ok@example.test",
+                    "plan": "Google AI Ultra",
+                    "plan_id": "g1-ultra-tier",
+                },
+                "updated_at": "2030-01-01T00:00:00+00:00",
+                "slot": 0,
+            }
+        }
+        (directory / "environments.json").write_text(json.dumps(records))
+        (directory / env_id / profile_id).mkdir(parents=True)
+
+        observed_timeouts = []
+        responses = iter(
+            [
+                # 1st periodic transient timeout -> tolerated, keeps state="ok"
+                {
+                    "state": "error",
+                    "checked_at": "2030-01-01T00:05:00+00:00",
+                    "error_code": "gemini_inference_timeout",
+                    "error_message": "账号状态检查超时 (35s)，代理或 Google 上游响应缓慢",
+                    "http_status": 504,
+                },
+                # 2nd consecutive periodic transient timeout -> transitions to error with details
+                {
+                    "state": "error",
+                    "checked_at": "2030-01-01T00:10:00+00:00",
+                    "error_code": "gemini_inference_timeout",
+                    "error_message": "账号状态检查超时 (35s)，代理或 Google 上游响应缓慢",
+                    "http_status": 504,
+                },
+                # Recovery -> resets streak and restores state="ok"
+                {
+                    "state": "ok",
+                    "checked_at": "2030-01-01T00:15:00+00:00",
+                    "email": "ok@example.test",
+                    "plan": "Google AI Ultra",
+                    "plan_id": "g1-ultra-tier",
+                },
+                # Another single periodic transient timeout -> tolerated again after streak reset
+                {
+                    "state": "error",
+                    "checked_at": "2030-01-01T00:20:00+00:00",
+                    "error_code": "gemini_inference_timeout",
+                    "error_message": "账号状态检查超时 (35s)，代理或 Google 上游响应缓慢",
+                    "http_status": 504,
+                },
+                # Manual refresh (periodic=False) -> surfaces error immediately
+                {
+                    "state": "error",
+                    "checked_at": "2030-01-01T00:21:00+00:00",
+                    "error_code": "gemini_inference_timeout",
+                    "error_message": "账号状态检查超时 (35s)，代理或 Google 上游响应缓慢",
+                    "http_status": 504,
+                },
+            ]
+        )
+
+        def fake_read(uid, proxy_url, method, **kwargs):
+            observed_timeouts.append(kwargs.get("timeout"))
+            return next(responses)
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(FixtureHost, "_profile_token_state", return_value=(True, False)),
+            patch.object(host_mod, "read_account", side_effect=fake_read),
+        ):
+            host = FixtureHost(args)
+            env = host.environments[env_id]
+
+            r1 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+            assert r1["account"]["state"] == "ok", "1st transient periodic timeout must not flip healthy account to error"
+            assert r1["account"]["data_at"] == "2030-01-01T00:00:00+00:00"
+            assert r1["account"]["checked_at"] == "2030-01-01T00:05:00+00:00"
+
+            r2 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+            assert r2["account"]["state"] == "error", "2nd consecutive periodic timeout must transition to error"
+            assert r2["account"]["error_code"] == "gemini_inference_timeout"
+            assert r2["account"]["http_status"] == 504
+            assert "35s" in r2["account"]["error_message"]
+
+            r3 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+            assert r3["account"]["state"] == "ok"
+
+            r4 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=True)
+            assert r4["account"]["state"] == "ok", "streak must have reset after recovery"
+
+            r5 = host.refresh_account(env, PROXY, auto_pull_models=False, periodic=False)
+            assert r5["account"]["state"] == "error", "manual refresh must surface timeout immediately"
+            assert r5["account"]["error_code"] == "gemini_inference_timeout"
+
+        assert all(t == host_mod.OAUTH_ACCOUNT_READ_TIMEOUT for t in observed_timeouts), observed_timeouts
+        assert host_mod.OAUTH_ACCOUNT_READ_TIMEOUT >= 35
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -975,4 +1182,5 @@ if __name__ == "__main__":
     test_default_oauth_elf64_extraction_env_override_and_transport_redaction()
     test_real_account_identity_metadata_and_firebase_redaction()
     test_tier_id_keeps_only_well_formed_google_tier_ids()
+    test_read_account_timeout_and_periodic_transient_tolerance()
     print("OK")

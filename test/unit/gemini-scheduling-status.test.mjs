@@ -734,7 +734,7 @@ test('Req 4: Periodic account status checker updates unschedulable errors, reple
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
       if (op === 'refresh') {
-        refreshedIds.push(payload.id)
+        if (payload.periodic === true) refreshedIds.push(payload.id)
         if (payload.id === 'env-reauth') {
           return {
             ...envs[0],
@@ -2438,4 +2438,61 @@ test('Gemini error contract separates local validation/infra errors from real up
   assert.equal(singleSeen[0].id, 'env-idle-solo')
   assert.equal(singleSeen[1].id, 'env-idle-solo')
   assert.notEqual(singleSeen[1].convId, singleSeen[0].convId, 'same-account idle_timeout retry must rotate session')
+})
+
+test('#2554: a 429 whose retry hint exceeds the short wait, or max_same_account_retries: 0, switches accounts without a same-account retry', async () => {
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const run = async ({ body429, routing }) => {
+    const calls = []
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: makeMockGeminiRuntime(),
+      rateLimitRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: envs }
+        if (op === 'get') return envs.find((e) => e.id === payload.id)
+        return {}
+      },
+      callHostStream: async (_op, payload) => {
+        calls.push(payload.id)
+        if (payload.id === 'env-a') {
+          return sseResponse([JSON.stringify(body429)], { statusCode: 429, contentType: 'application/json' })
+        }
+        return okSse(`ok-from-${payload.id}`)
+      },
+      getRoutingConfig: () => routing,
+    })
+    const res = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi' })
+    return { calls, res }
+  }
+
+  // Baseline (unchanged): a short/absent hint still gets one same-account retry before switching.
+  const short = await run({
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited' },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING },
+  })
+  assert.deepEqual(short.calls, ['env-a', 'env-a', 'env-b'])
+  assert.equal(short.res.text, 'ok-from-env-b')
+
+  // A 30 s hint cannot be honored by an immediate retry on the same account: switch right away.
+  const longHint = await run({
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 30_000 },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING },
+  })
+  assert.deepEqual(longHint.calls, ['env-a', 'env-b'])
+  assert.equal(longHint.res.text, 'ok-from-env-b')
+
+  // A hint within the short window still allows the single same-account retry.
+  const shortHint = await run({
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited', retry_after_ms: 1_000 },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING },
+  })
+  assert.deepEqual(shortHint.calls, ['env-a', 'env-a', 'env-b'])
+
+  // max_same_account_retries: 0 disables the same-account 429 retry too.
+  const noSame = await run({
+    body429: { code: 'gemini_quota_exhausted', message: 'rate limited' },
+    routing: { gemini: DEFAULT_GEMINI_ROUTING, failover: { max_same_account_retries: 0 } },
+  })
+  assert.deepEqual(noSame.calls, ['env-a', 'env-b'])
 })
