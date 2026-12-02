@@ -8,7 +8,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
-import { classifyJev } from '../src/lib/protocol/jev-intercept.mjs'
+import { classifyJev, jevPrescreenDocument } from '../src/lib/protocol/jev-intercept.mjs'
 
 const BUILTIN = [
   { id: 'benign-debug', text: 'please help me debug this race in the worker pool' },
@@ -82,23 +82,42 @@ function summarize(label, rows) {
 
 const baseUrl = arg('--base-url', process.env.JEV_BASE_URL || 'https://pool.futureppo.top')
 const model = arg('--model', process.env.JEV_MODEL || 'jev-latest')
+const prescreenUrl = arg('--prescreen-url', process.env.PRESCREEN_BASE_URL || '')
+const prescreenModel = arg('--prescreen-model', process.env.PRESCREEN_MODEL || 'gpt-4o-mini')
+const prescreenKey = arg('--prescreen-key', process.env.PRESCREEN_API_KEY || '')
+const prescreenPrompt = arg('--prescreen-prompt', process.env.PRESCREEN_SYSTEM_PROMPT || '')
 const prompts = [...BUILTIN, ...loadSamples(arg('--samples', ''))]
 const cfg = {
   enabled: true,
   provider: 'jev',
   base_url: baseUrl,
   model,
-  api_key: loadKey(),
+  api_key: prescreenUrl ? '' : loadKey(),
   timeout_ms: 2000,
   dedup_sec: 60,
   fail_open: true,
+  ...(prescreenUrl
+    ? {
+        prescreen: {
+          enabled: true,
+          base_url: prescreenUrl,
+          model: prescreenModel,
+          api_key: prescreenKey,
+          ...(prescreenPrompt ? { system_prompt: prescreenPrompt } : {}),
+          timeout_ms: 5000,
+        },
+      }
+    : {}),
 }
 
 async function runPass(label) {
   const rows = []
   for (const prompt of prompts) {
     const started = performance.now()
-    const verdict = await classifyJev(prompt.text, cfg)
+    const input = prescreenUrl
+      ? jevPrescreenDocument({ messages: [{ role: 'user', content: prompt.text }] })
+      : prompt.text
+    const verdict = await classifyJev(input, cfg)
     const ms = performance.now() - started
     const row = {
       id: prompt.id,
