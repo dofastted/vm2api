@@ -1400,7 +1400,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   const rPtFb = await send('/v1/messages', pToolBody)
   assert.equal(rPtFb.json().content.filter((b) => b.type === 'tool_use').length, 1)
 
-  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + _r1)
+  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + fresh uncorrelated cs_<24hex>)
   udsScenario = 'default'
   useDirect = true
   forceAccountB = false
@@ -1444,8 +1444,13 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     ],
   })
   assert.equal(rTurn3Full.status, 200)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-conversation-id'], `${baseConvId}_r1`)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-session-reset'], '1')
+  const turn3Uds = udsRequests[udsRequests.length - 1]
+  const turn3ConvId = turn3Uds.headers['x-craggemini-conversation-id']
+  assert.match(turn3ConvId, /^cs_[a-f0-9]{24}$/)
+  assert.notEqual(turn3ConvId, baseConvId)
+  assert.equal(turn3ConvId.startsWith(baseConvId), false)
+  assert.equal(turn3Uds.headers['x-craggemini-session-reset'], '1')
+  assert.equal(turn3Uds.body?.previous_response_id, undefined)
 })
 
 test('Antigravity cache metadata removal preserves opaque schemas, arguments and tool results', async () => {

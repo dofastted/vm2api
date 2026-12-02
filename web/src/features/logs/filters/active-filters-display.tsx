@@ -39,12 +39,14 @@ export function ActiveFiltersDisplay({
       label: 'API 密钥',
       value: nameOf(options?.keys, filters.keyId),
     })
-  if (isAdmin && filters.vmId)
+  if (isAdmin && filters.vmId) {
+    const matchedVm = options?.vms?.find((item) => item.id === filters.vmId)
     chips.push({
       key: 'vmId',
       label: '虚拟机',
-      value: nameOf(options?.vms, filters.vmId),
+      value: matchedVm?.code || matchedVm?.name || filters.vmId,
     })
+  }
   if (filters.sessionId)
     chips.push({
       key: 'sessionId',
@@ -121,6 +123,8 @@ export function ActiveFiltersDisplay({
     })
   if (filters.debugOnly)
     chips.push({ key: 'debugOnly', label: 'Debug 采样', value: '已开启' })
+  if (filters.q?.trim())
+    chips.push({ key: 'q', label: '关键词', value: filters.q.trim() })
 
   if (!chips.length) return null
 

@@ -2142,3 +2142,49 @@ test('bindResponseLogPersistence detaches bindLifecycle before close fallback so
     [{ request_id: ctx1.request_id, status: 200, final_state: 'verified', input_tokens: 41, output_tokens: 13 }],
   )
 })
+
+test('RequestLogStore.finish invokes lifecycleTracker.recordRequest with committed-200 failure detection and gemini_environment_owners resolution', () => {
+  const store = tmpStore('normal')
+  const gemRaw = 'gemini-5566778899aabbccddeeff00'
+  const gemSlot = `gemini:${gemRaw}`
+  store.db
+    .prepare('INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES (?, ?, ?)')
+    .run(gemRaw, 'tenant-gem', new Date().toISOString())
+
+  const recorded = []
+  store.setLifecycleTracker({
+    recordRequest(entry) {
+      recorded.push(entry)
+    },
+  })
+  store.setSlotRegistry({ resolveSlotIdentity: () => ({ slot_code: 'g-01' }) })
+
+  const ctxOk = store.start({ method: 'POST', headers: {} }, { protocol: 'google.gemini', pathName: '/v1beta/models' })
+  const sumOk = store.finish(ctxOk, {
+    status: 200,
+    vm_id: gemSlot,
+    account_id: gemRaw,
+    final_state: 'verified',
+    usage: { input_tokens: 100, output_tokens: 40 },
+    total_cost: 0.12,
+  })
+  assert.equal(sumOk.vm_owner_user_id, 'tenant-gem')
+
+  const ctxBroken200 = store.start(
+    { method: 'POST', headers: {} },
+    { protocol: 'google.gemini', pathName: '/v1beta/models' },
+  )
+  store.finish(ctxBroken200, {
+    status: 200,
+    vm_id: gemSlot,
+    account_id: gemRaw,
+    final_state: 'incomplete',
+    usage: { input_tokens: 20, output_tokens: 5 },
+  })
+
+  assert.equal(recorded.length, 2)
+  assert.equal(recorded[0].vm_id, gemSlot)
+  assert.equal(recorded[0].ok, true)
+  assert.equal(recorded[0].vm_owner_user_id, 'tenant-gem')
+  assert.equal(recorded[1].ok, false, 'committed HTTP 200 with final_state=incomplete must record ok=false')
+})

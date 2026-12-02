@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -477,6 +478,28 @@ def _oauth_client_order(auth_method=None, wif_provider=None, oauth_client_key=No
     return preferred
 
 
+def _email_from_id_token(id_token):
+    if not isinstance(id_token, str):
+        return None
+    parts = id_token.split(".")
+    if len(parts) < 2 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    email = claims.get("email")
+    if not isinstance(email, str):
+        return None
+    cleaned = email.strip()
+    if not cleaned or len(cleaned) > 254 or "@" not in cleaned:
+        return None
+    return cleaned
+
+
 def refresh_oauth_token(
     proxy_url,
     refresh_token,
@@ -562,6 +585,11 @@ def refresh_oauth_token(
             if provider:
                 token_doc["wif_provider"] = provider
                 token_doc["saved_wif_provider"] = provider
+            id_token_email = _email_from_id_token(data.get("id_token"))
+            if id_token_email:
+                token_doc["id_token_email"] = id_token_email
+                if not token_doc.get("principal_email"):
+                    token_doc["principal_email"] = id_token_email
             return {"state": "ok", "token_doc": token_doc}
 
         err_code = data.get("error") if isinstance(data.get("error"), str) else ""
@@ -634,7 +662,7 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None):
             probe_doc["principal_email"] = email_hint
         account = probe_oauth_token(proxy_url, probe_doc, imported=False)
         if account.get("state") in ("ok", "partial"):
-            email = account.get("principal_email") or account.get("email") or email_hint
+            email = account.get("principal_email") or account.get("email") or token_doc.get("id_token_email") or email_hint
             if isinstance(email, str) and email:
                 token_doc["principal_email"] = email
                 if token_doc.get("auth_method") == "gcp":

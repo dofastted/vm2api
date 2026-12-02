@@ -50,7 +50,7 @@ export function UsageLogsFilters({
 
   return (
     <div className='space-y-4'>
-      <QuickFiltersBar filters={draft} onChange={setDraft} />
+      <QuickFiltersBar filters={draft} onChange={setDraft} onSubmit={onApply} />
       <ActiveFiltersDisplay
         isAdmin={isAdmin}
         filters={draft}

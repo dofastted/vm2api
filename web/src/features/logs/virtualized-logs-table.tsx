@@ -37,6 +37,7 @@ import {
   copyText,
   dedupeUsageLogs,
   hasFastMode,
+  isCommittedFailure,
   isInFlightLog,
   logRowKey,
   resolveLiveMeta,
@@ -51,6 +52,18 @@ import { RelativeTime } from './relative-time'
 
 const ROW_HEIGHT = 52
 const SCROLL_TOP_THRESHOLD = 500
+const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
+
+function readTimeMode(): 'relative' | 'absolute' {
+  try {
+    return typeof localStorage !== 'undefined' &&
+      localStorage.getItem(TIME_MODE_STORAGE_KEY) === 'absolute'
+      ? 'absolute'
+      : 'relative'
+  } catch {
+    return 'relative'
+  }
+}
 
 type LiveTickListener = () => void
 const liveTickListeners = new Set<LiveTickListener>()
@@ -174,10 +187,12 @@ function CostBadges({ row }: { row: UsageLogRow }) {
 function LogRow({
   row,
   hidden,
+  timeMode,
   onOpenDetail,
 }: {
   row: UsageLogRow
   hidden: (column: LogsTableColumn) => boolean
+  timeMode: 'relative' | 'absolute'
   onOpenDetail: OpenDetail
 }) {
   const inFlight = isInFlightLog(row)
@@ -195,11 +210,16 @@ function LogRow({
   const hidePendingTokens = inFlight && !row.inputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
+  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
+  const isErrorRow =
+    !inFlight &&
+    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
+  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
 
   return (
     <>
-      <div className='min-w-[56px] flex-[0.6] truncate pr-1.5 pl-3 font-mono text-xs'>
-        <RelativeTime date={row.createdAt} fallback='-' />
+      <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3 font-mono text-xs'>
+        <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
       </div>
       {hidden('user') ? null : (
         <div
@@ -298,15 +318,21 @@ function LogRow({
         </div>
       )}
       {hidden('tokens') ? null : (
-        <div className='min-w-[70px] flex-[0.7] px-1.5 text-right font-mono text-xs'>
+        <div className='min-w-[74px] flex-[0.7] px-1.5 text-right font-mono text-xs'>
           {hidePendingTokens ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
             <Tooltip delayDuration={250}>
               <TooltipTrigger asChild>
                 <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                  <span>{formatTokenAmount(row.inputTokens)}</span>
+                  <span>
+                    <span className='mr-0.5 text-[10px] text-muted-foreground/75'>
+                      ↑
+                    </span>
+                    {formatTokenAmount(row.inputTokens)}
+                  </span>
                   <span className='text-muted-foreground'>
+                    <span className='mr-0.5 text-[10px] opacity-75'>↓</span>
                     {formatTokenAmount(row.outputTokens)}
                   </span>
                 </div>
@@ -320,7 +346,7 @@ function LogRow({
         </div>
       )}
       {hidden('cache') ? null : (
-        <div className='min-w-[70px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
+        <div className='min-w-[78px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
           {hidePendingCache ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
@@ -334,10 +360,16 @@ function LogRow({
                       </Badge>
                     ) : null}
                     <span className='ml-auto'>
+                      <span className='mr-0.5 font-sans text-[10px] text-muted-foreground/75'>
+                        写
+                      </span>
                       {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
                     </span>
                   </div>
                   <span className='text-muted-foreground'>
+                    <span className='mr-0.5 font-sans text-[10px] opacity-75'>
+                      读
+                    </span>
                     {formatTokenAmount(row.cacheReadInputTokens)}
                   </span>
                 </div>
@@ -375,10 +407,10 @@ function LogRow({
         </div>
       )}
       {hidden('performance') ? null : (
-        <div className='min-w-[80px] flex-[0.8] px-1.5 text-right font-mono text-xs'>
+        <div className='min-w-[92px] flex-[0.85] px-1.5 text-right font-mono text-xs'>
           <Tooltip delayDuration={250}>
             <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end'>
+              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
                 {inFlight && live?.startedAtMs != null ? (
                   <LiveElapsedDuration
                     startedAtMs={live.startedAtMs}
@@ -387,14 +419,17 @@ function LogRow({
                 ) : (
                   <span>{formatDuration(row.durationMs)}</span>
                 )}
-                {effectiveTtftMs != null && effectiveTtftMs > 0 ? (
-                  <span className='text-[10px] text-muted-foreground'>
-                    TTFT {formatDuration(effectiveTtftMs)}
-                  </span>
-                ) : null}
-                {showRate ? (
-                  <span className='text-[10px] text-muted-foreground'>
-                    {rate.toFixed(0)} tok/s
+                {(effectiveTtftMs != null && effectiveTtftMs > 0) ||
+                showRate ? (
+                  <span className='truncate text-[11px] text-muted-foreground'>
+                    {[
+                      effectiveTtftMs != null && effectiveTtftMs > 0
+                        ? `TTFT ${formatDuration(effectiveTtftMs)}`
+                        : null,
+                      showRate ? `${rate.toFixed(0)} t/s` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </span>
                 ) : null}
               </div>
@@ -429,21 +464,32 @@ function LogRow({
           </Tooltip>
         </div>
       )}
-      <div className='min-w-[70px] flex-[0.7] truncate pr-3 pl-1.5'>
+      <div className='min-w-[96px] flex-[0.95] truncate pr-3 pl-1.5'>
         <Button
           type='button'
           variant='ghost'
-          className='h-auto p-0 font-normal hover:bg-transparent'
+          className='h-auto max-w-full p-0 font-normal hover:bg-transparent'
           onClick={() => onOpenDetail(row)}
         >
-          <StatusBadge
-            statusCode={row.statusCode}
-            finalState={row.finalState}
-            errorCode={row.errorCode}
-            inFlight={inFlight}
-            livePhase={live?.phase}
-            attemptCount={live?.attemptCount}
-          />
+          <span className='flex max-w-full items-center gap-1.5'>
+            <StatusBadge
+              statusCode={row.statusCode}
+              finalState={row.finalState}
+              errorCode={row.errorCode}
+              errorLabel={row.errorLabel}
+              inFlight={inFlight}
+              livePhase={live?.phase}
+              attemptCount={live?.attemptCount}
+            />
+            {inlineError ? (
+              <span
+                className='min-w-0 truncate text-[11px] font-medium text-muted-foreground'
+                title={inlineError}
+              >
+                {inlineError}
+              </span>
+            ) : null}
+          </span>
         </Button>
       </div>
     </>
@@ -474,6 +520,20 @@ export function VirtualizedLogsTable({
   onOpenDetail: OpenDetail
 }) {
   const scrolledDownRef = useRef(false)
+  const [timeMode, setTimeMode] = useState<'relative' | 'absolute'>(
+    readTimeMode
+  )
+  const toggleTimeMode = () => {
+    setTimeMode((prev) => {
+      const next = prev === 'relative' ? 'absolute' : 'relative'
+      try {
+        localStorage.setItem(TIME_MODE_STORAGE_KEY, next)
+      } catch {
+        // noop
+      }
+      return next
+    })
+  }
   const queryClient = useContext(QueryClientContext)
   const batchQueryOptions = usageLogsBatchQueryOptions({
     filters,
@@ -654,9 +714,20 @@ export function VirtualizedLogsTable({
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           <div className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b bg-muted/30'>
             <div className='flex h-8 items-center text-[11px] font-medium tracking-wide text-muted-foreground/80'>
-              <HeadCell className='min-w-[56px] flex-[0.6] pr-1.5 pl-3'>
-                时间
-              </HeadCell>
+              <div className='min-w-[68px] flex-[0.65] truncate pr-1.5 pl-3'>
+                <button
+                  type='button'
+                  onClick={toggleTimeMode}
+                  title={
+                    timeMode === 'relative'
+                      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+                      : '当前精确时刻，点击切换为相对时间'
+                  }
+                  className='cursor-pointer hover:text-foreground'
+                >
+                  {timeMode === 'absolute' ? '时刻' : '时间'}
+                </button>
+              </div>
               {isHidden('user') ? null : (
                 <HeadCell className='min-w-[50px] flex-[0.8]'>用户</HeadCell>
               )}
@@ -687,12 +758,12 @@ export function VirtualizedLogsTable({
                 </HeadCell>
               )}
               {isHidden('tokens') ? null : (
-                <HeadCell className='min-w-[70px] flex-[0.7] text-right'>
+                <HeadCell className='min-w-[74px] flex-[0.7] text-right'>
                   Tokens
                 </HeadCell>
               )}
               {isHidden('cache') ? null : (
-                <HeadCell className='min-w-[70px] flex-[0.8] text-right'>
+                <HeadCell className='min-w-[78px] flex-[0.8] text-right'>
                   缓存
                 </HeadCell>
               )}
@@ -702,11 +773,11 @@ export function VirtualizedLogsTable({
                 </HeadCell>
               )}
               {isHidden('performance') ? null : (
-                <HeadCell className='min-w-[80px] flex-[0.8] text-right'>
+                <HeadCell className='min-w-[92px] flex-[0.85] text-right'>
                   性能
                 </HeadCell>
               )}
-              <HeadCell className='min-w-[70px] flex-[0.7] pr-3 pl-1.5'>
+              <HeadCell className='min-w-[96px] flex-[0.95] pr-3 pl-1.5'>
                 状态
               </HeadCell>
             </div>
@@ -749,6 +820,17 @@ export function VirtualizedLogsTable({
                 }
                 const rowKey = logRowKey(row) || `row-${virtualRow.index}`
                 const inFlight = isInFlightLog(row)
+                const committedFail = isCommittedFailure(
+                  row.statusCode,
+                  row.finalState
+                )
+                const isFatalError =
+                  !inFlight && row.statusCode != null && row.statusCode >= 500
+                const isWarnError =
+                  !inFlight &&
+                  !isFatalError &&
+                  ((row.statusCode != null && row.statusCode >= 400) ||
+                    committedFail)
                 return (
                   <div
                     key={rowKey}
@@ -756,10 +838,17 @@ export function VirtualizedLogsTable({
                     role='button'
                     tabIndex={0}
                     data-in-flight={inFlight ? 'true' : undefined}
+                    data-error-row={
+                      isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
+                    }
                     className={cn(
                       'flex cursor-pointer items-center border-b border-border/40 text-sm transition-colors outline-none hover:bg-accent/50 focus-visible:bg-accent/50',
                       inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
+                      isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
+                      isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
                       !inFlight &&
+                        !isFatalError &&
+                        !isWarnError &&
                         isNonBillingEndpoint(row.endpoint) &&
                         'bg-muted/30 text-muted-foreground dark:bg-muted/15'
                     )}
@@ -781,6 +870,7 @@ export function VirtualizedLogsTable({
                     <LogRow
                       row={row}
                       hidden={isHidden}
+                      timeMode={timeMode}
                       onOpenDetail={onOpenDetail}
                     />
                   </div>

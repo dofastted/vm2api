@@ -681,3 +681,66 @@ test('classifyRequestError maps Gemini, Codex, license_*, local_slot_*, and API 
     .map((r) => r.error_code)
   assert.deepEqual(kept.sort(), ['http_401', 'license_invalid'])
 })
+
+test('collectErrors hydrates last_vm_id, last_vm_code, top_vms (top 3), and recent.vm_code from slot_identities', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  db.exec(`
+    CREATE TABLE slot_identities (
+      slot_id TEXT PRIMARY KEY,
+      raw_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      slot_seq INTEGER NOT NULL,
+      slot_code TEXT NOT NULL,
+      email TEXT,
+      display_name TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO slot_identities VALUES
+      ('gemini:gemini-111111111111111111111111', 'gemini-111111111111111111111111', 'gemini', 1, 'g-01', 'a@g', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-01', 'vm-01', 'anthropic', 1, 'vm-a-01', 'b@a', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-31', 'vm-31', 'openai', 1, 'vm-c-01', 'c@o', NULL, 1, '2026-01-01', '2026-01-01'),
+      ('vm-32', 'vm-32', 'openai', 2, 'vm-c-02', 'd@o', NULL, 1, '2026-01-01', '2026-01-01');
+  `)
+  const rows = [
+    {
+      ts: '2026-08-20T01:05:00Z',
+      request_id: 'r1',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:04:00Z',
+      request_id: 'r2',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    {
+      ts: '2026-08-20T01:03:00Z',
+      request_id: 'r3',
+      status: 429,
+      error_code: 'upstream_rate_limit',
+      vm_id: 'gemini:gemini-111111111111111111111111',
+    },
+    { ts: '2026-08-20T01:02:00Z', request_id: 'r4', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:30Z', request_id: 'r5', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-01' },
+    { ts: '2026-08-20T01:01:00Z', request_id: 'r6', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-31' },
+    { ts: '2026-08-20T01:00:00Z', request_id: 'r7', status: 429, error_code: 'upstream_rate_limit', vm_id: 'vm-32' },
+  ]
+  const bag = collectErrors(rows, { db })
+  assert.equal(bag.by_code.length, 1)
+  const entry = bag.by_code[0]
+  assert.equal(entry.last_vm_id, 'gemini:gemini-111111111111111111111111')
+  assert.equal(entry.last_vm_code, 'g-01')
+  assert.deepEqual(entry.top_vms, [
+    { vm_id: 'gemini:gemini-111111111111111111111111', vm_code: 'g-01', count: 3 },
+    { vm_id: 'vm-01', vm_code: 'vm-a-01', count: 2 },
+    { vm_id: 'vm-31', vm_code: 'vm-c-01', count: 1 },
+  ])
+  assert.equal(bag.recent[0].vm_code, 'g-01')
+  db.close()
+})

@@ -27,7 +27,7 @@ import {
   weeklySplitInfo,
 } from '@/lib/fable-status'
 import { usedPctOf } from '@/lib/format'
-import { isCodexVm, slotDisplayTitle } from '@/lib/vm-kind'
+import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -467,11 +467,16 @@ function VmDetailBody({
               <SelectContent>
                 {slotList.map((v) => (
                   <SelectItem key={v.id} value={v.id} className='max-w-[280px]'>
-                    <SlotIdentity vm={v} compact />
+                    <SlotIdentity vm={v} compact showSlotCode />
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+          ) : null}
+          {slotCodeOf(vm) ? (
+            <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums'>
+              {slotCodeOf(vm)}
+            </span>
           ) : null}
           <PlatformChip vm={vm} />
           <ActiveVmBadge vm={vm} className='text-[11px]' />
@@ -601,6 +606,9 @@ function VmDetailBody({
             todayWriteCache={todayWriteCache}
             todayHit={todayHit}
             today={today}
+            lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
+            aggregate={data.credential_aggregate ?? vm.credential_aggregate}
+            history={data.credential_history ?? vm.credential_history}
             canRefresh={canRefresh}
             refreshBlocked={refreshBlocked}
             busy={busy}

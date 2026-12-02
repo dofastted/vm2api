@@ -141,6 +141,7 @@ export function VmRack({
   accounts,
   filter,
   size,
+  showSlotCode = true,
   onCreate,
   selection,
 }: {
@@ -148,6 +149,7 @@ export function VmRack({
   accounts?: UsageAccountRow[]
   filter: VmZoneFilter
   size: RackSize
+  showSlotCode?: boolean
   onCreate?: () => void
   selection?: VmBatchSelection
 }) {
@@ -222,6 +224,7 @@ export function VmRack({
                         vm={vm}
                         accounts={accounts}
                         now={now}
+                        showSlotCode={showSlotCode}
                         selected={selection?.selectedIds.has(vm.id)}
                         onToggleSelect={
                           selection
@@ -236,6 +239,7 @@ export function VmRack({
                         accounts={accounts}
                         size={size}
                         now={now}
+                        showSlotCode={showSlotCode}
                         selected={selection?.selectedIds.has(vm.id)}
                         onToggleSelect={
                           selection

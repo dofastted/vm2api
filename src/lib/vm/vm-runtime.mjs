@@ -44,7 +44,9 @@ import {
   cragV2KernelWrapperScript,
   installedCragV2Root,
   materializeResolvedKernel,
+  resolveSharedStoreClaudeCurrentBin,
   resolveSharedStoreCragCurrentDir,
+  sharedStoreCragWouldChange,
   syncSharedStoreCrag,
 } from './wrap-cli-runtime.mjs'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
@@ -606,19 +608,25 @@ export function cragCustomOsDockerMountArgs(
   if (!isV4CustomOsDockerSlot(vm, routing, { runtimeMode, capabilities, headlessBridge })) return []
   const args = ['--tmpfs', `${CUSTOM_OS_BRIDGE_TMPFS_DIR}:${CUSTOM_OS_BRIDGE_TMPFS_OPTS}`]
   const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir))) {
-    if (projectRoot && fs.existsSync(storeDir)) {
-      try {
-        syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
-      } catch {}
+  const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir) || autoCreateStore)) {
+    if (projectRoot && (fs.existsSync(storeDir) || autoCreateStore)) {
       try {
         syncSharedStoreCrag(projectRoot, {
           sharedStoreHostDir: storeDir,
           arch: cragSlotArch(projectRoot, vm),
+          createIfMissing: autoCreateStore,
         })
       } catch {}
+      if (fs.existsSync(storeDir)) {
+        try {
+          syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
+        } catch {}
+      }
     }
-    args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    if (sharedStoreHostDir || fs.existsSync(storeDir)) {
+      args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    }
   }
   const slotManagedDir =
     managedSettingsDir ||
@@ -1691,22 +1699,28 @@ export function buildKvmRunArgs({
       env.push(`KIN_AGENT_TOKEN=${resolvedAgentToken}`)
     }
     const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost))) {
-      if (projectRoot && fs.existsSync(storeHost)) {
-        try {
-          syncSharedStoreGuestBins(projectRoot, {
-            sharedStoreHostDir: storeHost,
-            ...(workerBin ? { workerBin } : {}),
-          })
-        } catch {}
+    const autoCreateStore = Boolean(projectRoot && storeHost && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost) || autoCreateStore)) {
+      if (projectRoot && (fs.existsSync(storeHost) || autoCreateStore)) {
         try {
           syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
             arch: cragSlotArch(projectRoot, vm),
+            createIfMissing: autoCreateStore,
           })
         } catch {}
+        if (fs.existsSync(storeHost)) {
+          try {
+            syncSharedStoreGuestBins(projectRoot, {
+              sharedStoreHostDir: storeHost,
+              ...(workerBin ? { workerBin } : {}),
+            })
+          } catch {}
+        }
       }
-      customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      if (sharedStoreHostDir || fs.existsSync(storeHost)) {
+        customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      }
     }
     const osAssetsHost = resolveHostCragDebian13OsDir(projectRoot, { osAssetsHostDir })
     const explicitOsAssets = Boolean(String(osAssetsHostDir || '').trim())
@@ -1907,19 +1921,32 @@ async function startVmRuntimeAdmitted(
   if (preserveCrag) {
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
-    if (isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+    if (isCustomOsSlot(vm) && !vm.node_id) {
       const storeHost = resolveHostSharedStoreDir(projectRoot)
-      if (storeHost && fs.existsSync(storeHost) && !resolveSharedStoreCragCurrentDir(storeHost)) {
+      const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
+      if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
+        const slotArch = cragSlotArch(projectRoot, vm)
         const installedDir = installedCragV2Root(projectRoot, vm)
-        if (installedDir) {
+        const currentStoreDir = fs.existsSync(storeHost) ? resolveSharedStoreCragCurrentDir(storeHost) : ''
+        const syncSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
+        const needsStoreSync =
+          Boolean(syncSource) &&
+          (!currentStoreDir ||
+            !resolveSharedStoreClaudeCurrentBin(storeHost) ||
+            sharedStoreCragWouldChange(syncSource, storeHost, slotArch, {
+              allowUnbundledStore: true,
+              sharedClaudeStoreRoot: storeHost,
+            }))
+        if (needsStoreSync) {
           const seeded = syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
-            arch: cragSlotArch(projectRoot, vm),
-            srcDir: installedDir,
+            arch: slotArch,
+            srcDir: syncSource,
             allowUnbundledStore: true,
             allowPreviousClaude: true,
+            createIfMissing: autoCreateStore,
           })
-          if (!seeded.ok) return seeded
+          if (!seeded.ok && isKvmRuntime(vm) && isCustomKvmMode({ vm })) return seeded
         }
       }
     }

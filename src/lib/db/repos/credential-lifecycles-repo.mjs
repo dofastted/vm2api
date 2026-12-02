@@ -1,0 +1,942 @@
+/**
+ * Dual-DB repository for credential full-lifecycle statistics (`credential_lifecycles`).
+ *
+ * Each row tracks one credential's full lifecycle starting from normal loading
+ * (`loaded_at`) until swap, revocation, unload, disable, migration, or deletion.
+ *
+ * Concurrency & PG18 design:
+ * - Structural upserts (`upsertStructural` / `upsertCredentialLifecyclesBatchPgAsync`)
+ *   insert all 40 columns on first write and update ONLY structural/lifecycle-state
+ *   columns on conflict so concurrent counter increments are never overwritten.
+ * - Counter updates (`applyDeltas` / `applyCredentialLifecycleDeltasPgAsync`) use
+ *   pure additive SQL increments (`col = col + delta`) and fixed-parameter `UNNEST`
+ *   batches on PostgreSQL 18 (`0 Atomics.wait` on the main thread).
+ */
+import { getDb, withTransaction } from '../database.mjs'
+
+const SELECT_COLS = `lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code,
+  external_account_id, email, status, loaded_at, first_used_at, last_used_at, ended_at,
+  end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count,
+  last_refreshed_at, requests, success_requests, error_requests, status_429_count,
+  status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
+  input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
+  actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at`
+
+const SQLITE_UPSERT_STRUCTURAL_SQL = `INSERT INTO credential_lifecycles (
+  lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code,
+  external_account_id, email, status, loaded_at, first_used_at, last_used_at, ended_at,
+  end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count,
+  last_refreshed_at, requests, success_requests, error_requests, status_429_count,
+  status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
+  input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
+  actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at
+) VALUES (${Array(40).fill('?').join(', ')})
+ON CONFLICT (lifecycle_id) DO UPDATE SET
+  slot_id = excluded.slot_id,
+  slot_code = COALESCE(excluded.slot_code, credential_lifecycles.slot_code),
+  external_account_id = COALESCE(excluded.external_account_id, credential_lifecycles.external_account_id),
+  email = COALESCE(excluded.email, credential_lifecycles.email),
+  auth_method = COALESCE(excluded.auth_method, credential_lifecycles.auth_method),
+  status = excluded.status,
+  ended_at = COALESCE(excluded.ended_at, credential_lifecycles.ended_at),
+  end_reason = COALESCE(excluded.end_reason, credential_lifecycles.end_reason),
+  active_since = excluded.active_since,
+  last_state = COALESCE(excluded.last_state, credential_lifecycles.last_state),
+  updated_at = excluded.updated_at`
+
+const SQLITE_APPLY_DELTA_SQL = `UPDATE credential_lifecycles SET
+  active_ms = active_ms + ?,
+  refresh_count = refresh_count + ?,
+  refresh_fail_count = refresh_fail_count + ?,
+  last_refreshed_at = CASE
+    WHEN NULLIF(?, '') IS NULL THEN last_refreshed_at
+    WHEN last_refreshed_at IS NULL OR ? > last_refreshed_at THEN ?
+    ELSE last_refreshed_at
+  END,
+  first_used_at = CASE
+    WHEN NULLIF(?, '') IS NULL THEN first_used_at
+    WHEN first_used_at IS NULL OR ? < first_used_at THEN ?
+    ELSE first_used_at
+  END,
+  last_used_at = CASE
+    WHEN NULLIF(?, '') IS NULL THEN last_used_at
+    WHEN last_used_at IS NULL OR ? > last_used_at THEN ?
+    ELSE last_used_at
+  END,
+  requests = requests + ?,
+  success_requests = success_requests + ?,
+  error_requests = error_requests + ?,
+  status_429_count = status_429_count + ?,
+  status_401_count = status_401_count + ?,
+  status_403_count = status_403_count + ?,
+  status_5xx_count = status_5xx_count + ?,
+  status_529_count = status_529_count + ?,
+  attempt_errors = attempt_errors + ?,
+  input_tokens = input_tokens + ?,
+  output_tokens = output_tokens + ?,
+  cache_read_tokens = cache_read_tokens + ?,
+  cache_creation_tokens = cache_creation_tokens + ?,
+  total_cost = total_cost + ?,
+  actual_cost = actual_cost + ?,
+  duration_ms_sum = duration_ms_sum + ?,
+  ttft_ms_sum = ttft_ms_sum + ?,
+  ttft_count = ttft_count + ?,
+  updated_at = ?
+WHERE lifecycle_id = ?`
+
+const PG_UNNEST_UPSERT_STRUCTURAL_SQL = `INSERT INTO credential_lifecycles (
+  lifecycle_id, credential_key, provider, auth_method, slot_id, slot_code,
+  external_account_id, email, status, loaded_at, first_used_at, last_used_at, ended_at,
+  end_reason, active_since, active_ms, last_state, refresh_count, refresh_fail_count,
+  last_refreshed_at, requests, success_requests, error_requests, status_429_count,
+  status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
+  input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
+  actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at
+)
+SELECT * FROM UNNEST(
+  $1::text[],
+  $2::text[],
+  $3::text[],
+  $4::text[],
+  $5::text[],
+  $6::text[],
+  $7::text[],
+  $8::text[],
+  $9::text[],
+  $10::text[],
+  $11::text[],
+  $12::text[],
+  $13::text[],
+  $14::text[],
+  $15::text[],
+  $16::bigint[],
+  $17::text[],
+  $18::bigint[],
+  $19::bigint[],
+  $20::text[],
+  $21::bigint[],
+  $22::bigint[],
+  $23::bigint[],
+  $24::bigint[],
+  $25::bigint[],
+  $26::bigint[],
+  $27::bigint[],
+  $28::bigint[],
+  $29::bigint[],
+  $30::bigint[],
+  $31::bigint[],
+  $32::bigint[],
+  $33::bigint[],
+  $34::double precision[],
+  $35::double precision[],
+  $36::bigint[],
+  $37::bigint[],
+  $38::bigint[],
+  $39::text[],
+  $40::text[]
+)
+ON CONFLICT (lifecycle_id) DO UPDATE SET
+  slot_id = EXCLUDED.slot_id,
+  slot_code = COALESCE(EXCLUDED.slot_code, credential_lifecycles.slot_code),
+  external_account_id = COALESCE(EXCLUDED.external_account_id, credential_lifecycles.external_account_id),
+  email = COALESCE(EXCLUDED.email, credential_lifecycles.email),
+  auth_method = COALESCE(EXCLUDED.auth_method, credential_lifecycles.auth_method),
+  status = EXCLUDED.status,
+  ended_at = COALESCE(EXCLUDED.ended_at, credential_lifecycles.ended_at),
+  end_reason = COALESCE(EXCLUDED.end_reason, credential_lifecycles.end_reason),
+  active_since = EXCLUDED.active_since,
+  last_state = COALESCE(EXCLUDED.last_state, credential_lifecycles.last_state),
+  updated_at = EXCLUDED.updated_at`
+
+const PG_UNNEST_APPLY_DELTAS_SQL = `UPDATE credential_lifecycles AS t SET
+  active_ms = t.active_ms + d.active_ms_delta,
+  refresh_count = t.refresh_count + d.refresh_count,
+  refresh_fail_count = t.refresh_fail_count + d.refresh_fail_count,
+  last_refreshed_at = CASE
+    WHEN d.last_refreshed_at IS NULL THEN t.last_refreshed_at
+    WHEN t.last_refreshed_at IS NULL OR d.last_refreshed_at > t.last_refreshed_at THEN d.last_refreshed_at
+    ELSE t.last_refreshed_at
+  END,
+  first_used_at = CASE
+    WHEN d.first_used_at IS NULL THEN t.first_used_at
+    WHEN t.first_used_at IS NULL OR d.first_used_at < t.first_used_at THEN d.first_used_at
+    ELSE t.first_used_at
+  END,
+  last_used_at = CASE
+    WHEN d.last_used_at IS NULL THEN t.last_used_at
+    WHEN t.last_used_at IS NULL OR d.last_used_at > t.last_used_at THEN d.last_used_at
+    ELSE t.last_used_at
+  END,
+  requests = t.requests + d.requests,
+  success_requests = t.success_requests + d.success_requests,
+  error_requests = t.error_requests + d.error_requests,
+  status_429_count = t.status_429_count + d.status_429_count,
+  status_401_count = t.status_401_count + d.status_401_count,
+  status_403_count = t.status_403_count + d.status_403_count,
+  status_5xx_count = t.status_5xx_count + d.status_5xx_count,
+  status_529_count = t.status_529_count + d.status_529_count,
+  attempt_errors = t.attempt_errors + d.attempt_errors,
+  input_tokens = t.input_tokens + d.input_tokens,
+  output_tokens = t.output_tokens + d.output_tokens,
+  cache_read_tokens = t.cache_read_tokens + d.cache_read_tokens,
+  cache_creation_tokens = t.cache_creation_tokens + d.cache_creation_tokens,
+  total_cost = t.total_cost + d.total_cost,
+  actual_cost = t.actual_cost + d.actual_cost,
+  duration_ms_sum = t.duration_ms_sum + d.duration_ms_sum,
+  ttft_ms_sum = t.ttft_ms_sum + d.ttft_ms_sum,
+  ttft_count = t.ttft_count + d.ttft_count,
+  updated_at = d.updated_at
+FROM UNNEST(
+  $1::text[],
+  $2::bigint[],
+  $3::bigint[],
+  $4::bigint[],
+  $5::text[],
+  $6::text[],
+  $7::text[],
+  $8::bigint[],
+  $9::bigint[],
+  $10::bigint[],
+  $11::bigint[],
+  $12::bigint[],
+  $13::bigint[],
+  $14::bigint[],
+  $15::bigint[],
+  $16::bigint[],
+  $17::bigint[],
+  $18::bigint[],
+  $19::bigint[],
+  $20::bigint[],
+  $21::double precision[],
+  $22::double precision[],
+  $23::bigint[],
+  $24::bigint[],
+  $25::bigint[],
+  $26::text[]
+) AS d(
+  lifecycle_id,
+  active_ms_delta,
+  refresh_count,
+  refresh_fail_count,
+  last_refreshed_at,
+  first_used_at,
+  last_used_at,
+  requests,
+  success_requests,
+  error_requests,
+  status_429_count,
+  status_401_count,
+  status_403_count,
+  status_5xx_count,
+  status_529_count,
+  attempt_errors,
+  input_tokens,
+  output_tokens,
+  cache_read_tokens,
+  cache_creation_tokens,
+  total_cost,
+  actual_cost,
+  duration_ms_sum,
+  ttft_ms_sum,
+  ttft_count,
+  updated_at
+)
+WHERE t.lifecycle_id = d.lifecycle_id`
+
+const AGGREGATE_BY_KEY_COLS = `
+  COUNT(*) AS lifecycles_count,
+  MIN(loaded_at) AS first_loaded_at,
+  MAX(loaded_at) AS last_loaded_at,
+  MIN(first_used_at) AS first_used_at,
+  MAX(last_used_at) AS last_used_at,
+  COALESCE(SUM(active_ms), 0) AS active_ms,
+  COALESCE(SUM(refresh_count), 0) AS refresh_count,
+  COALESCE(SUM(refresh_fail_count), 0) AS refresh_fail_count,
+  COALESCE(SUM(requests), 0) AS requests,
+  COALESCE(SUM(success_requests), 0) AS success_requests,
+  COALESCE(SUM(error_requests), 0) AS error_requests,
+  COALESCE(SUM(status_429_count), 0) AS status_429_count,
+  COALESCE(SUM(status_401_count), 0) AS status_401_count,
+  COALESCE(SUM(status_403_count), 0) AS status_403_count,
+  COALESCE(SUM(status_5xx_count), 0) AS status_5xx_count,
+  COALESCE(SUM(status_529_count), 0) AS status_529_count,
+  COALESCE(SUM(attempt_errors), 0) AS attempt_errors,
+  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+  COALESCE(SUM(total_cost), 0) AS total_cost,
+  COALESCE(SUM(actual_cost), 0) AS actual_cost,
+  COALESCE(SUM(duration_ms_sum), 0) AS duration_ms_sum,
+  COALESCE(SUM(ttft_ms_sum), 0) AS ttft_ms_sum,
+  COALESCE(SUM(ttft_count), 0) AS ttft_count`
+
+function cleanStr(val) {
+  if (val == null) return null
+  const s = String(val).trim()
+  return s || null
+}
+
+function cleanNonNegInt(val) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.floor(n)
+}
+
+function cleanNonNegNum(val) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n
+}
+
+function clampLimit(val, fallback = 50, max = 500) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n < 1) return fallback
+  return Math.min(max, Math.floor(n))
+}
+
+function clampOffset(val) {
+  const n = Number(val)
+  if (!Number.isFinite(n) || n < 0) return 0
+  return Math.floor(n)
+}
+
+export function decodeCredentialLifecycleRow(row) {
+  if (!row || !row.lifecycle_id) return null
+  return {
+    lifecycle_id: String(row.lifecycle_id),
+    credential_key: String(row.credential_key || ''),
+    provider: String(row.provider || ''),
+    auth_method: cleanStr(row.auth_method) || 'oauth',
+    slot_id: String(row.slot_id || ''),
+    slot_code: cleanStr(row.slot_code),
+    external_account_id: cleanStr(row.external_account_id),
+    email: cleanStr(row.email),
+    status: cleanStr(row.status) || 'active',
+    loaded_at: String(row.loaded_at || ''),
+    first_used_at: cleanStr(row.first_used_at),
+    last_used_at: cleanStr(row.last_used_at),
+    ended_at: cleanStr(row.ended_at),
+    end_reason: cleanStr(row.end_reason),
+    active_since: cleanStr(row.active_since),
+    active_ms: cleanNonNegInt(row.active_ms),
+    last_state: cleanStr(row.last_state),
+    refresh_count: cleanNonNegInt(row.refresh_count),
+    refresh_fail_count: cleanNonNegInt(row.refresh_fail_count),
+    last_refreshed_at: cleanStr(row.last_refreshed_at),
+    requests: cleanNonNegInt(row.requests),
+    success_requests: cleanNonNegInt(row.success_requests),
+    error_requests: cleanNonNegInt(row.error_requests),
+    status_429_count: cleanNonNegInt(row.status_429_count),
+    status_401_count: cleanNonNegInt(row.status_401_count),
+    status_403_count: cleanNonNegInt(row.status_403_count),
+    status_5xx_count: cleanNonNegInt(row.status_5xx_count),
+    status_529_count: cleanNonNegInt(row.status_529_count),
+    attempt_errors: cleanNonNegInt(row.attempt_errors),
+    input_tokens: cleanNonNegInt(row.input_tokens),
+    output_tokens: cleanNonNegInt(row.output_tokens),
+    cache_read_tokens: cleanNonNegInt(row.cache_read_tokens),
+    cache_creation_tokens: cleanNonNegInt(row.cache_creation_tokens),
+    total_cost: cleanNonNegNum(row.total_cost),
+    actual_cost: cleanNonNegNum(row.actual_cost),
+    duration_ms_sum: cleanNonNegInt(row.duration_ms_sum),
+    ttft_ms_sum: cleanNonNegInt(row.ttft_ms_sum),
+    ttft_count: cleanNonNegInt(row.ttft_count),
+    created_at: cleanStr(row.created_at) || String(row.loaded_at || ''),
+    updated_at: cleanStr(row.updated_at) || String(row.loaded_at || ''),
+  }
+}
+
+export function normalizeCredentialLifecycleRecord(record, nowIso = new Date().toISOString()) {
+  if (!record || typeof record !== 'object') return null
+  const lifecycleId = cleanStr(record.lifecycle_id ?? record.lifecycleId)
+  const credentialKey = cleanStr(record.credential_key ?? record.credentialKey)
+  const provider = cleanStr(record.provider)
+  const slotId = cleanStr(record.slot_id ?? record.slotId)
+  const loadedAt = cleanStr(record.loaded_at ?? record.loadedAt) || nowIso
+  if (!lifecycleId || !credentialKey || !provider || !slotId) return null
+  return {
+    lifecycle_id: lifecycleId,
+    credential_key: credentialKey,
+    provider,
+    auth_method: cleanStr(record.auth_method ?? record.authMethod) || 'oauth',
+    slot_id: slotId,
+    slot_code: cleanStr(record.slot_code ?? record.slotCode),
+    external_account_id: cleanStr(record.external_account_id ?? record.externalAccountId),
+    email: cleanStr(record.email),
+    status: cleanStr(record.status) || 'active',
+    loaded_at: loadedAt,
+    first_used_at: cleanStr(record.first_used_at ?? record.firstUsedAt),
+    last_used_at: cleanStr(record.last_used_at ?? record.lastUsedAt),
+    ended_at: cleanStr(record.ended_at ?? record.endedAt),
+    end_reason: cleanStr(record.end_reason ?? record.endReason),
+    active_since: cleanStr(record.active_since ?? record.activeSince),
+    active_ms: cleanNonNegInt(record.active_ms ?? record.activeMs),
+    last_state: cleanStr(record.last_state ?? record.lastState),
+    refresh_count: cleanNonNegInt(record.refresh_count ?? record.refreshCount),
+    refresh_fail_count: cleanNonNegInt(record.refresh_fail_count ?? record.refreshFailCount),
+    last_refreshed_at: cleanStr(record.last_refreshed_at ?? record.lastRefreshedAt),
+    requests: cleanNonNegInt(record.requests),
+    success_requests: cleanNonNegInt(record.success_requests ?? record.successRequests),
+    error_requests: cleanNonNegInt(record.error_requests ?? record.errorRequests),
+    status_429_count: cleanNonNegInt(record.status_429_count ?? record.status429Count),
+    status_401_count: cleanNonNegInt(record.status_401_count ?? record.status401Count),
+    status_403_count: cleanNonNegInt(record.status_403_count ?? record.status403Count),
+    status_5xx_count: cleanNonNegInt(record.status_5xx_count ?? record.status5xxCount),
+    status_529_count: cleanNonNegInt(record.status_529_count ?? record.status529Count),
+    attempt_errors: cleanNonNegInt(record.attempt_errors ?? record.attemptErrors),
+    input_tokens: cleanNonNegInt(record.input_tokens ?? record.inputTokens),
+    output_tokens: cleanNonNegInt(record.output_tokens ?? record.outputTokens),
+    cache_read_tokens: cleanNonNegInt(record.cache_read_tokens ?? record.cacheReadTokens),
+    cache_creation_tokens: cleanNonNegInt(record.cache_creation_tokens ?? record.cacheCreationTokens),
+    total_cost: cleanNonNegNum(record.total_cost ?? record.totalCost),
+    actual_cost: cleanNonNegNum(record.actual_cost ?? record.actualCost),
+    duration_ms_sum: cleanNonNegInt(record.duration_ms_sum ?? record.durationMsSum),
+    ttft_ms_sum: cleanNonNegInt(record.ttft_ms_sum ?? record.ttftMsSum),
+    ttft_count: cleanNonNegInt(record.ttft_count ?? record.ttftCount),
+    created_at: cleanStr(record.created_at ?? record.createdAt) || loadedAt,
+    updated_at: cleanStr(record.updated_at ?? record.updatedAt) || nowIso,
+  }
+}
+
+export function normalizeCredentialLifecycleDelta(delta, nowIso = new Date().toISOString()) {
+  if (!delta || typeof delta !== 'object') return null
+  const lifecycleId = cleanStr(delta.lifecycle_id ?? delta.lifecycleId)
+  if (!lifecycleId) return null
+  return {
+    lifecycle_id: lifecycleId,
+    active_ms_delta: cleanNonNegInt(delta.active_ms_delta ?? delta.activeMsDelta),
+    refresh_count: cleanNonNegInt(delta.refresh_count ?? delta.refreshCount),
+    refresh_fail_count: cleanNonNegInt(delta.refresh_fail_count ?? delta.refreshFailCount),
+    last_refreshed_at: cleanStr(delta.last_refreshed_at ?? delta.lastRefreshedAt),
+    first_used_at: cleanStr(delta.first_used_at ?? delta.firstUsedAt),
+    last_used_at: cleanStr(delta.last_used_at ?? delta.lastUsedAt),
+    requests: cleanNonNegInt(delta.requests),
+    success_requests: cleanNonNegInt(delta.success_requests ?? delta.successRequests),
+    error_requests: cleanNonNegInt(delta.error_requests ?? delta.errorRequests),
+    status_429_count: cleanNonNegInt(delta.status_429_count ?? delta.status429Count),
+    status_401_count: cleanNonNegInt(delta.status_401_count ?? delta.status401Count),
+    status_403_count: cleanNonNegInt(delta.status_403_count ?? delta.status403Count),
+    status_5xx_count: cleanNonNegInt(delta.status_5xx_count ?? delta.status5xxCount),
+    status_529_count: cleanNonNegInt(delta.status_529_count ?? delta.status529Count),
+    attempt_errors: cleanNonNegInt(delta.attempt_errors ?? delta.attemptErrors),
+    input_tokens: cleanNonNegInt(delta.input_tokens ?? delta.inputTokens),
+    output_tokens: cleanNonNegInt(delta.output_tokens ?? delta.outputTokens),
+    cache_read_tokens: cleanNonNegInt(delta.cache_read_tokens ?? delta.cacheReadTokens),
+    cache_creation_tokens: cleanNonNegInt(delta.cache_creation_tokens ?? delta.cacheCreationTokens),
+    total_cost: cleanNonNegNum(delta.total_cost ?? delta.totalCost),
+    actual_cost: cleanNonNegNum(delta.actual_cost ?? delta.actualCost),
+    duration_ms_sum: cleanNonNegInt(delta.duration_ms_sum ?? delta.durationMsSum),
+    ttft_ms_sum: cleanNonNegInt(delta.ttft_ms_sum ?? delta.ttftMsSum),
+    ttft_count: cleanNonNegInt(delta.ttft_count ?? delta.ttftCount),
+    updated_at: cleanStr(delta.updated_at ?? delta.updatedAt) || nowIso,
+  }
+}
+
+function mergeDeltas(deltas, nowIso = new Date().toISOString()) {
+  const byId = new Map()
+  for (const raw of deltas || []) {
+    const d = normalizeCredentialLifecycleDelta(raw, nowIso)
+    if (!d) continue
+    const prev = byId.get(d.lifecycle_id)
+    if (!prev) {
+      byId.set(d.lifecycle_id, d)
+      continue
+    }
+    prev.active_ms_delta += d.active_ms_delta
+    prev.refresh_count += d.refresh_count
+    prev.refresh_fail_count += d.refresh_fail_count
+    if (d.last_refreshed_at && (!prev.last_refreshed_at || d.last_refreshed_at > prev.last_refreshed_at)) {
+      prev.last_refreshed_at = d.last_refreshed_at
+    }
+    if (d.first_used_at && (!prev.first_used_at || d.first_used_at < prev.first_used_at)) {
+      prev.first_used_at = d.first_used_at
+    }
+    if (d.last_used_at && (!prev.last_used_at || d.last_used_at > prev.last_used_at)) {
+      prev.last_used_at = d.last_used_at
+    }
+    prev.requests += d.requests
+    prev.success_requests += d.success_requests
+    prev.error_requests += d.error_requests
+    prev.status_429_count += d.status_429_count
+    prev.status_401_count += d.status_401_count
+    prev.status_403_count += d.status_403_count
+    prev.status_5xx_count += d.status_5xx_count
+    prev.status_529_count += d.status_529_count
+    prev.attempt_errors += d.attempt_errors
+    prev.input_tokens += d.input_tokens
+    prev.output_tokens += d.output_tokens
+    prev.cache_read_tokens += d.cache_read_tokens
+    prev.cache_creation_tokens += d.cache_creation_tokens
+    prev.total_cost += d.total_cost
+    prev.actual_cost += d.actual_cost
+    prev.duration_ms_sum += d.duration_ms_sum
+    prev.ttft_ms_sum += d.ttft_ms_sum
+    prev.ttft_count += d.ttft_count
+    if (d.updated_at > prev.updated_at) prev.updated_at = d.updated_at
+  }
+  return [...byId.values()]
+}
+
+function recordToOrderedParams(norm) {
+  return [
+    norm.lifecycle_id,
+    norm.credential_key,
+    norm.provider,
+    norm.auth_method,
+    norm.slot_id,
+    norm.slot_code,
+    norm.external_account_id,
+    norm.email,
+    norm.status,
+    norm.loaded_at,
+    norm.first_used_at,
+    norm.last_used_at,
+    norm.ended_at,
+    norm.end_reason,
+    norm.active_since,
+    norm.active_ms,
+    norm.last_state,
+    norm.refresh_count,
+    norm.refresh_fail_count,
+    norm.last_refreshed_at,
+    norm.requests,
+    norm.success_requests,
+    norm.error_requests,
+    norm.status_429_count,
+    norm.status_401_count,
+    norm.status_403_count,
+    norm.status_5xx_count,
+    norm.status_529_count,
+    norm.attempt_errors,
+    norm.input_tokens,
+    norm.output_tokens,
+    norm.cache_read_tokens,
+    norm.cache_creation_tokens,
+    norm.total_cost,
+    norm.actual_cost,
+    norm.duration_ms_sum,
+    norm.ttft_ms_sum,
+    norm.ttft_count,
+    norm.created_at,
+    norm.updated_at,
+  ]
+}
+
+function deltaToSqliteParams(d) {
+  const lr = d.last_refreshed_at || ''
+  const fu = d.first_used_at || ''
+  const lu = d.last_used_at || ''
+  return [
+    d.active_ms_delta,
+    d.refresh_count,
+    d.refresh_fail_count,
+    lr,
+    lr,
+    lr,
+    fu,
+    fu,
+    fu,
+    lu,
+    lu,
+    lu,
+    d.requests,
+    d.success_requests,
+    d.error_requests,
+    d.status_429_count,
+    d.status_401_count,
+    d.status_403_count,
+    d.status_5xx_count,
+    d.status_529_count,
+    d.attempt_errors,
+    d.input_tokens,
+    d.output_tokens,
+    d.cache_read_tokens,
+    d.cache_creation_tokens,
+    d.total_cost,
+    d.actual_cost,
+    d.duration_ms_sum,
+    d.ttft_ms_sum,
+    d.ttft_count,
+    d.updated_at,
+    d.lifecycle_id,
+  ]
+}
+
+function decodeAggregateRow(credentialKey, row) {
+  if (!row || !Number(row.lifecycles_count)) return null
+  const inputTokens = cleanNonNegInt(row.input_tokens)
+  const outputTokens = cleanNonNegInt(row.output_tokens)
+  const cacheReadTokens = cleanNonNegInt(row.cache_read_tokens)
+  const cacheCreationTokens = cleanNonNegInt(row.cache_creation_tokens)
+  const requests = cleanNonNegInt(row.requests)
+  const durationMsSum = cleanNonNegInt(row.duration_ms_sum)
+  const ttftMsSum = cleanNonNegInt(row.ttft_ms_sum)
+  const ttftCount = cleanNonNegInt(row.ttft_count)
+  return {
+    credential_key: credentialKey,
+    lifecycles_count: cleanNonNegInt(row.lifecycles_count),
+    first_loaded_at: cleanStr(row.first_loaded_at),
+    last_loaded_at: cleanStr(row.last_loaded_at),
+    first_used_at: cleanStr(row.first_used_at),
+    last_used_at: cleanStr(row.last_used_at),
+    active_ms: cleanNonNegInt(row.active_ms),
+    refresh_count: cleanNonNegInt(row.refresh_count),
+    refresh_fail_count: cleanNonNegInt(row.refresh_fail_count),
+    requests,
+    success_requests: cleanNonNegInt(row.success_requests),
+    error_requests: cleanNonNegInt(row.error_requests),
+    status_429_count: cleanNonNegInt(row.status_429_count),
+    status_401_count: cleanNonNegInt(row.status_401_count),
+    status_403_count: cleanNonNegInt(row.status_403_count),
+    status_5xx_count: cleanNonNegInt(row.status_5xx_count),
+    status_529_count: cleanNonNegInt(row.status_529_count),
+    attempt_errors: cleanNonNegInt(row.attempt_errors),
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheReadTokens,
+    cache_creation_tokens: cacheCreationTokens,
+    total_tokens: inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens,
+    total_cost: cleanNonNegNum(row.total_cost),
+    actual_cost: cleanNonNegNum(row.actual_cost),
+    duration_ms_sum: durationMsSum,
+    ttft_ms_sum: ttftMsSum,
+    ttft_count: ttftCount,
+    avg_duration_ms: requests > 0 ? Math.round(durationMsSum / requests) : 0,
+    avg_ttft_ms: ttftCount > 0 ? Math.round(ttftMsSum / ttftCount) : 0,
+  }
+}
+
+/**
+ * Fixed-parameter PostgreSQL `UNNEST` batch structural upsert (`0 Atomics.wait`).
+ * Inserts new lifecycles and updates structural metadata/state on existing ones
+ * without touching accumulated counters.
+ * @param {import('pg').Pool|null} pgPool
+ * @param {object[]} records
+ * @returns {Promise<number>}
+ */
+export async function upsertCredentialLifecyclesBatchPgAsync(pgPool, records = []) {
+  if (!pgPool || typeof pgPool.query !== 'function') return 0
+  const byId = new Map()
+  const nowIso = new Date().toISOString()
+  for (const rec of records || []) {
+    const norm = normalizeCredentialLifecycleRecord(rec, nowIso)
+    if (norm) byId.set(norm.lifecycle_id, norm)
+  }
+  if (!byId.size) return 0
+  const cols = Array.from({ length: 40 }, () => [])
+  for (const norm of byId.values()) {
+    const ordered = recordToOrderedParams(norm)
+    for (let i = 0; i < 40; i += 1) cols[i].push(ordered[i])
+  }
+  await pgPool.query(PG_UNNEST_UPSERT_STRUCTURAL_SQL, cols)
+  return byId.size
+}
+
+/**
+ * Fixed-parameter PostgreSQL `UNNEST` batch additive delta flush (`0 Atomics.wait`).
+ * Merges duplicate `lifecycle_id` entries before issuing a single batched UPDATE.
+ * @param {import('pg').Pool|null} pgPool
+ * @param {object[]} deltas
+ * @returns {Promise<number>}
+ */
+export async function applyCredentialLifecycleDeltasPgAsync(pgPool, deltas = []) {
+  if (!pgPool || typeof pgPool.query !== 'function') return 0
+  const merged = mergeDeltas(deltas)
+  if (!merged.length) return 0
+  const cols = Array.from({ length: 26 }, () => [])
+  for (const d of merged) {
+    cols[0].push(d.lifecycle_id)
+    cols[1].push(d.active_ms_delta)
+    cols[2].push(d.refresh_count)
+    cols[3].push(d.refresh_fail_count)
+    cols[4].push(d.last_refreshed_at)
+    cols[5].push(d.first_used_at)
+    cols[6].push(d.last_used_at)
+    cols[7].push(d.requests)
+    cols[8].push(d.success_requests)
+    cols[9].push(d.error_requests)
+    cols[10].push(d.status_429_count)
+    cols[11].push(d.status_401_count)
+    cols[12].push(d.status_403_count)
+    cols[13].push(d.status_5xx_count)
+    cols[14].push(d.status_529_count)
+    cols[15].push(d.attempt_errors)
+    cols[16].push(d.input_tokens)
+    cols[17].push(d.output_tokens)
+    cols[18].push(d.cache_read_tokens)
+    cols[19].push(d.cache_creation_tokens)
+    cols[20].push(d.total_cost)
+    cols[21].push(d.actual_cost)
+    cols[22].push(d.duration_ms_sum)
+    cols[23].push(d.ttft_ms_sum)
+    cols[24].push(d.ttft_count)
+    cols[25].push(d.updated_at)
+  }
+  await pgPool.query(PG_UNNEST_APPLY_DELTAS_SQL, cols)
+  return merged.length
+}
+
+/**
+ * Async PostgreSQL loader for all active credential lifecycles (`0 Atomics.wait`).
+ */
+export async function listActiveCredentialLifecyclesPgAsync(pgPool, { provider = null } = {}) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const params = []
+  let where = "status = 'active'"
+  const p = cleanStr(provider)
+  if (p) {
+    params.push(p.toLowerCase())
+    where += ` AND provider = $${params.length}`
+  }
+  const res = await pgPool.query(
+    `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE ${where} ORDER BY loaded_at DESC, created_at DESC`,
+    params,
+  )
+  return (res?.rows || []).map(decodeCredentialLifecycleRow).filter(Boolean)
+}
+
+export async function listSlotCredentialLifecyclesPgAsync(
+  pgPool,
+  slotId,
+  { includeActive = true, limit = 50, offset = 0 } = {},
+) {
+  if (!pgPool || typeof pgPool.query !== 'function' || !slotId) return []
+  const lim = clampLimit(limit)
+  const off = clampOffset(offset)
+  const sql = includeActive
+    ? `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1 ORDER BY loaded_at DESC, created_at DESC LIMIT $2 OFFSET $3`
+    : `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE slot_id = $1 AND status <> 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT $2 OFFSET $3`
+  const res = await pgPool.query(sql, [String(slotId), lim, off])
+  return (res?.rows || []).map(decodeCredentialLifecycleRow).filter(Boolean)
+}
+
+export async function aggregateCredentialKeyPgAsync(pgPool, credentialKey) {
+  if (!pgPool || typeof pgPool.query !== 'function' || !credentialKey) return null
+  const res = await pgPool.query(
+    `SELECT ${AGGREGATE_BY_KEY_COLS} FROM credential_lifecycles WHERE credential_key = $1`,
+    [String(credentialKey)],
+  )
+  return decodeAggregateRow(String(credentialKey), res?.rows?.[0] || null)
+}
+
+export async function listCredentialLifecyclesPgAsync(
+  pgPool,
+  {
+    provider = null,
+    slotId = null,
+    slot_id = null,
+    credentialKey = null,
+    credential_key = null,
+    status = null,
+    limit = 100,
+    offset = 0,
+  } = {},
+) {
+  if (!pgPool || typeof pgPool.query !== 'function') return { items: [], total: 0 }
+  const where = []
+  const params = []
+  const p = cleanStr(provider)
+  if (p) {
+    params.push(p.toLowerCase())
+    where.push(`provider = $${params.length}`)
+  }
+  const sId = cleanStr(slotId ?? slot_id)
+  if (sId) {
+    params.push(sId)
+    where.push(`slot_id = $${params.length}`)
+  }
+  const cKey = cleanStr(credentialKey ?? credential_key)
+  if (cKey) {
+    params.push(cKey)
+    where.push(`credential_key = $${params.length}`)
+  }
+  const st = cleanStr(status)
+  if (st) {
+    params.push(st.toLowerCase())
+    where.push(`status = $${params.length}`)
+  }
+  const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
+  const countRes = await pgPool.query(`SELECT COUNT(*) AS c FROM credential_lifecycles${whereSql}`, params)
+  const total = Number(countRes?.rows?.[0]?.c) || 0
+  const lim = clampLimit(limit, 100, 500)
+  const off = clampOffset(offset)
+  const listRes = await pgPool.query(
+    `SELECT ${SELECT_COLS} FROM credential_lifecycles${whereSql} ORDER BY loaded_at DESC, created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, lim, off],
+  )
+  return {
+    items: (listRes?.rows || []).map(decodeCredentialLifecycleRow).filter(Boolean),
+    total,
+  }
+}
+
+export class CredentialLifecyclesRepo {
+  constructor(db = getDb()) {
+    this.db = db
+    this._get = db.prepare(`SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE lifecycle_id = ?`)
+    this._activeBySlot = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE slot_id = ? AND status = 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT 1`,
+    )
+    this._listActiveAll = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE status = 'active' ORDER BY loaded_at DESC, created_at DESC`,
+    )
+    this._listActiveProvider = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE status = 'active' AND provider = ? ORDER BY loaded_at DESC, created_at DESC`,
+    )
+    this._listBySlotAll = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE slot_id = ? ORDER BY loaded_at DESC, created_at DESC LIMIT ? OFFSET ?`,
+    )
+    this._listBySlotHistory = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE slot_id = ? AND status <> 'active' ORDER BY loaded_at DESC, created_at DESC LIMIT ? OFFSET ?`,
+    )
+    this._listByKey = db.prepare(
+      `SELECT ${SELECT_COLS} FROM credential_lifecycles WHERE credential_key = ? ORDER BY loaded_at DESC, created_at DESC LIMIT ? OFFSET ?`,
+    )
+    this._aggByKey = db.prepare(`SELECT ${AGGREGATE_BY_KEY_COLS} FROM credential_lifecycles WHERE credential_key = ?`)
+    this._upsertStructural = db.prepare(SQLITE_UPSERT_STRUCTURAL_SQL)
+    this._applyDelta = db.prepare(SQLITE_APPLY_DELTA_SQL)
+  }
+
+  get(lifecycleId) {
+    if (!lifecycleId) return null
+    return decodeCredentialLifecycleRow(this._get.get(String(lifecycleId)))
+  }
+
+  getActiveBySlot(slotId) {
+    if (!slotId) return null
+    return decodeCredentialLifecycleRow(this._activeBySlot.get(String(slotId)))
+  }
+
+  listActive({ provider = null } = {}) {
+    const p = cleanStr(provider)
+    const rows = p ? this._listActiveProvider.all(p.toLowerCase()) : this._listActiveAll.all()
+    return rows.map(decodeCredentialLifecycleRow).filter(Boolean)
+  }
+
+  listBySlot(slotId, { includeActive = true, limit = 50, offset = 0 } = {}) {
+    if (!slotId) return []
+    const stmt = includeActive ? this._listBySlotAll : this._listBySlotHistory
+    return stmt
+      .all(String(slotId), clampLimit(limit), clampOffset(offset))
+      .map(decodeCredentialLifecycleRow)
+      .filter(Boolean)
+  }
+
+  listByCredentialKey(credentialKey, { limit = 50, offset = 0 } = {}) {
+    if (!credentialKey) return []
+    return this._listByKey
+      .all(String(credentialKey), clampLimit(limit), clampOffset(offset))
+      .map(decodeCredentialLifecycleRow)
+      .filter(Boolean)
+  }
+
+  aggregateByCredentialKey(credentialKey) {
+    if (!credentialKey) return null
+    return decodeAggregateRow(String(credentialKey), this._aggByKey.get(String(credentialKey)))
+  }
+
+  list({
+    provider = null,
+    slotId = null,
+    slot_id = null,
+    credentialKey = null,
+    credential_key = null,
+    status = null,
+    limit = 100,
+    offset = 0,
+  } = {}) {
+    const where = []
+    const params = []
+    const p = cleanStr(provider)
+    if (p) {
+      where.push('provider = ?')
+      params.push(p.toLowerCase())
+    }
+    const sId = cleanStr(slotId ?? slot_id)
+    if (sId) {
+      where.push('slot_id = ?')
+      params.push(sId)
+    }
+    const cKey = cleanStr(credentialKey ?? credential_key)
+    if (cKey) {
+      where.push('credential_key = ?')
+      params.push(cKey)
+    }
+    const st = cleanStr(status)
+    if (st) {
+      where.push('status = ?')
+      params.push(st.toLowerCase())
+    }
+    const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : ''
+    const total =
+      Number(this.db.prepare(`SELECT COUNT(*) AS c FROM credential_lifecycles${whereSql}`).get(...params)?.c) || 0
+    const lim = clampLimit(limit, 100, 500)
+    const off = clampOffset(offset)
+    const items = this.db
+      .prepare(
+        `SELECT ${SELECT_COLS} FROM credential_lifecycles${whereSql} ORDER BY loaded_at DESC, created_at DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, lim, off)
+      .map(decodeCredentialLifecycleRow)
+      .filter(Boolean)
+    return { items, total }
+  }
+
+  upsertStructural(record) {
+    const norm = normalizeCredentialLifecycleRecord(record)
+    if (!norm) return null
+    this._upsertStructural.run(...recordToOrderedParams(norm))
+    return this.get(norm.lifecycle_id)
+  }
+
+  upsertStructuralBatch(records = []) {
+    const nowIso = new Date().toISOString()
+    const list = []
+    for (const rec of records || []) {
+      const norm = normalizeCredentialLifecycleRecord(rec, nowIso)
+      if (norm) list.push(norm)
+    }
+    if (!list.length) return 0
+    withTransaction(this.db, () => {
+      for (const norm of list) {
+        this._upsertStructural.run(...recordToOrderedParams(norm))
+      }
+    })
+    return list.length
+  }
+
+  applyDelta(delta) {
+    const d = normalizeCredentialLifecycleDelta(delta)
+    if (!d) return false
+    const res = this._applyDelta.run(...deltaToSqliteParams(d))
+    return Number(res?.changes || 0) > 0
+  }
+
+  applyDeltas(deltas = []) {
+    const merged = mergeDeltas(deltas)
+    if (!merged.length) return 0
+    let applied = 0
+    withTransaction(this.db, () => {
+      for (const d of merged) {
+        const res = this._applyDelta.run(...deltaToSqliteParams(d))
+        if (Number(res?.changes || 0) > 0) applied += 1
+      }
+    })
+    return applied
+  }
+
+  retargetSlotId(fromSlotId, toSlotId, { slotCode = null, nowIso = new Date().toISOString() } = {}) {
+    if (!fromSlotId || !toSlotId || fromSlotId === toSlotId) return 0
+    if (slotCode) {
+      const res = this.db
+        .prepare('UPDATE credential_lifecycles SET slot_id = ?, slot_code = ?, updated_at = ? WHERE slot_id = ?')
+        .run(String(toSlotId), cleanStr(slotCode), nowIso, String(fromSlotId))
+      return Number(res?.changes || 0)
+    }
+    const res = this.db
+      .prepare('UPDATE credential_lifecycles SET slot_id = ?, updated_at = ? WHERE slot_id = ?')
+      .run(String(toSlotId), nowIso, String(fromSlotId))
+    return Number(res?.changes || 0)
+  }
+}

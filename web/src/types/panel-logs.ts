@@ -144,6 +144,13 @@ export type ErrorCodeBucket = {
   last_message?: string | null
   last_status?: number | null
   last_model?: string | null
+  last_vm_id?: string | null
+  last_vm_code?: string | null
+  top_vms?: Array<{
+    vm_id: string
+    vm_code?: string | null
+    count: number
+  }>
 }
 
 /** 入站鉴权失败按 (key, ip) 分组的汇总。不受屏蔽影响，直接查 DB。 */

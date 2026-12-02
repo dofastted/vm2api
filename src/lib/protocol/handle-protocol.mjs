@@ -27,6 +27,7 @@ import {
 } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
+import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
   invalidateRiskBanCache,
@@ -2442,6 +2443,9 @@ export function createHandleProtocol(deps) {
         isAdminDiagnostic: panelDiagnostics,
         allowQueue: queueAllowedByHeaders(req.headers),
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
       }
       // Pre-dispatch JEV has already run before slot admission (zero Phase-3 inversion).
       if (protocol === 'anthropic.messages') {
@@ -3709,6 +3713,7 @@ export function createHandleProtocol(deps) {
       result = await getFailoverRunner().run({
         requestId: logCtx.request_id,
         requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
         canonicalBody,
         model: canonicalBody.model,
         stickyKey: isProbe ? null : stickyKey,
@@ -4998,6 +5003,28 @@ export function createHandleProtocol(deps) {
     logBag.vm_id = result?.vmId || null
     logBag.account_id = result?.accountId || null
     logBag.final_account_id = result?.accountId || null
+    if (result?.vmId || result?.accountId) {
+      const vmRec = result?.vmId && cfg?.paths?.project ? getVm(cfg.paths.project, result.vmId) : null
+      const vmEmail = vmRec?.claude?.email || vmRec?.email || null
+      const authMethod = vmRec?.claude?.mode || 'oauth'
+      const rawUuid =
+        vmRec?.claude?.account_uuid ||
+        (result?.accountId && result.accountId !== result.vmId ? result.accountId : null) ||
+        null
+      if (vmEmail && !logBag.email) logBag.email = vmEmail
+      if (authMethod && !logBag.auth_method) logBag.auth_method = authMethod
+      if (!logBag.usage_account_id && !rawUuid) {
+        const secretMat = vmRec?.claude?.api_key || vmRec?.claude?.access_token || vmRec?.claude?.refresh_token || null
+        logBag.usage_account_id =
+          deriveCredentialKey({
+            provider: 'anthropic',
+            accountUuid: null,
+            email: vmEmail,
+            secretMaterial: secretMat,
+            authMethod,
+          }) || null
+      }
+    }
     if (result?.threadBetas) logBag.hop_meta = { ...logBag.hop_meta, thread_betas: result.threadBetas }
     const correlation = extractProviderCorrelation(result)
     if (correlation.hop_request_id) {
@@ -5432,6 +5459,9 @@ export function createHandleProtocol(deps) {
         poolAccess: searchPoolAccess,
         originPoolId: searchPoolAccess.originPool?.id || searchPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
         recordFinal400: (result) =>
           recordUpstream400SessionBlock({
             ...searchRiskState,
@@ -5524,6 +5554,9 @@ export function createHandleProtocol(deps) {
           poolAccess: req._poolAccess || null,
           originPoolId: req._poolAccess?.originPool?.id || req._poolAccess?.effectivePool?.id || null,
           schedulerRuntime: getSchedulerRuntime(req),
+          requestLog,
+          lifecycleTracker: deps.lifecycleTracker || null,
+          slotRegistry: deps.slotRegistry || null,
           recordFinal400,
           ops: deps.codexOps || {},
           ...(keyScope ? { keyScope } : {}),
@@ -5752,6 +5785,9 @@ export function createHandleProtocol(deps) {
         poolAccess: imagesPoolAccess,
         originPoolId: imagesPoolAccess.originPool?.id || imagesPoolAccess.effectivePool?.id || null,
         schedulerRuntime: getSchedulerRuntime(req),
+        requestLog,
+        lifecycleTracker: deps.lifecycleTracker || null,
+        slotRegistry: deps.slotRegistry || null,
         recordFinal400: (result) =>
           recordUpstream400SessionBlock({
             ...imagesRiskState,

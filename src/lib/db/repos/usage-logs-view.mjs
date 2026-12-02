@@ -26,6 +26,8 @@ import {
   ownerPred,
   totalTokens as rowTotalTokens,
 } from './usage-log-preds.mjs'
+import { decodeSlotIdentityRow, listSlotIdentitiesByIdsPgAsync } from './slot-identities-repo.mjs'
+import { rawIdFromSlotId } from '../../vm/slot-code.mjs'
 
 const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
@@ -173,6 +175,176 @@ async function dbLoadEntityNamesAsync(db, table, ids) {
   return dbLoadEntityNames(db, table, list)
 }
 
+const PROVIDER_SORT_ORDER = { anthropic: 0, openai: 1, gemini: 2 }
+
+function isGeminiRawId(val) {
+  if (val == null) return false
+  const s = String(val).trim()
+  return s.startsWith('gemini:') || s.startsWith('gemini-') || s.startsWith('gmock-')
+}
+
+function expandSlotLookupIds(ids = []) {
+  const out = []
+  const seen = new Set()
+  const add = (val) => {
+    if (val == null) return
+    const s = String(val).trim()
+    if (!s || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  for (const id of ids || []) {
+    if (id == null) continue
+    const s = String(id).trim()
+    if (!s) continue
+    add(s)
+    if (s.startsWith('gemini:')) {
+      add(rawIdFromSlotId(s))
+    } else if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
+      add(`gemini:${s}`)
+    }
+  }
+  return out
+}
+
+export function loadSlotIdentitiesMap(db, ids = []) {
+  const map = new Map()
+  const list = expandSlotLookupIds(ids)
+  if (!list.length || !db?.prepare) return map
+  try {
+    const ph = placeholders(list)
+    const rows = db
+      .prepare(
+        `SELECT slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at FROM slot_identities WHERE slot_id IN (${ph}) OR raw_id IN (${ph}) ORDER BY active DESC, updated_at DESC`,
+      )
+      .all(...list, ...list)
+    for (const raw of rows) {
+      const decoded = decodeSlotIdentityRow(raw)
+      if (!decoded) continue
+      if (!map.has(decoded.slot_id)) map.set(decoded.slot_id, decoded)
+      if (!map.has(decoded.raw_id)) map.set(decoded.raw_id, decoded)
+    }
+  } catch {}
+  return map
+}
+
+export async function loadSlotIdentitiesMapAsync(db, ids = []) {
+  const list = expandSlotLookupIds(ids)
+  if (!list.length) return new Map()
+  if (db?.engine === 'postgres') {
+    const pgPool = getPgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      try {
+        return await listSlotIdentitiesByIdsPgAsync(pgPool, list)
+      } catch {
+        return new Map()
+      }
+    }
+  }
+  return loadSlotIdentitiesMap(db, list)
+}
+
+export function lookupSlotFromMap(slotsMap, vmId, accountId = null) {
+  if (!(slotsMap instanceof Map) || !slotsMap.size) return null
+  const tryKey = (val) => {
+    if (val == null) return null
+    const s = String(val).trim()
+    if (!s) return null
+    const direct = slotsMap.get(s)
+    if (direct) return direct
+    if (s.startsWith('gemini:')) {
+      return slotsMap.get(rawIdFromSlotId(s)) || null
+    }
+    if (s.startsWith('gemini-') || s.startsWith('gmock-')) {
+      return slotsMap.get(`gemini:${s}`) || null
+    }
+    return null
+  }
+  const fromVm = tryKey(vmId)
+  if (fromVm) return fromVm
+  if (accountId != null && isGeminiRawId(accountId)) {
+    return tryKey(accountId)
+  }
+  return null
+}
+
+function resolveLogSlotView(vmId, accountId, names) {
+  const slot = lookupSlotFromMap(names?.slots, vmId, accountId)
+  const vmCode = slot?.slot_code || null
+  const rawVmName = vmId ? (names?.vms?.get(String(vmId)) ?? null) : null
+  const rawAccountName = accountId ? (names?.accounts?.get(String(accountId)) ?? null) : null
+  const vmDisplayName = slot?.display_name || (rawVmName && !isGeminiRawId(rawVmName) ? rawVmName : null)
+  const vmEmail =
+    slot?.email || (rawAccountName && String(rawAccountName).includes('@') ? String(rawAccountName) : null) || null
+  const vmName = vmId ? (vmCode ?? rawVmName ?? String(vmId)) : vmCode
+  let providerName = null
+  if (accountId) {
+    if (rawAccountName) {
+      providerName = rawAccountName
+    } else if (slot?.email) {
+      providerName = slot.email
+    } else if (isGeminiRawId(accountId) && vmCode) {
+      providerName = vmCode
+    } else {
+      providerName = String(accountId)
+    }
+  } else if (slot?.email) {
+    providerName = slot.email
+  }
+  return { vmCode, vmEmail, vmDisplayName, vmName, providerName }
+}
+
+function buildVmFilterOptions(vmIds, names) {
+  const items = (vmIds || []).map((rawId) => {
+    const id = String(rawId)
+    const slot = lookupSlotFromMap(names?.slots, id)
+    const rawVmName = names?.vms?.get(id) ?? null
+    const code = slot?.slot_code || null
+    const email = slot?.email || null
+    const provider = slot?.provider || (isGeminiRawId(id) ? 'gemini' : null)
+    const name = code || rawVmName || id
+    return {
+      id,
+      name,
+      code,
+      email,
+      provider,
+      _seq: slot?.slot_seq ?? null,
+    }
+  })
+  items.sort((a, b) => {
+    const pa = a.provider && a.provider in PROVIDER_SORT_ORDER ? PROVIDER_SORT_ORDER[a.provider] : 99
+    const pb = b.provider && b.provider in PROVIDER_SORT_ORDER ? PROVIDER_SORT_ORDER[b.provider] : 99
+    if (pa !== pb) return pa - pb
+    const sa = Number.isFinite(a._seq) ? a._seq : Number.POSITIVE_INFINITY
+    const sb = Number.isFinite(b._seq) ? b._seq : Number.POSITIVE_INFINITY
+    if (sa !== sb) return sa - sb
+    return a.id.localeCompare(b.id)
+  })
+  return items.map(({ _seq, ...rest }) => rest)
+}
+
+export function enrichExportRows(db, items = [], { cache = null } = {}) {
+  if (!Array.isArray(items) || !items.length) return items || []
+  const names = lookupNames(
+    db,
+    {
+      vmIds: items.map((r) => r?.vm_id),
+      accountIds: items.map((r) => r?.final_account_id || r?.account_id),
+    },
+    { cache },
+  )
+  return items.map((row) => {
+    const accountId = row?.final_account_id || row?.account_id || null
+    const slotView = resolveLogSlotView(row?.vm_id, accountId, names)
+    return {
+      ...row,
+      vm_code: slotView.vmCode,
+      account_email: slotView.vmEmail,
+    }
+  })
+}
+
 /**
  * Batched display names for one page / one aggregate. Uses `EntityCache` L1
  * (60s TTL, auto-invalidated on table mutations) when backed by the shared DB
@@ -195,11 +367,13 @@ export function lookupNames(
     }
     return dbLoadEntityNames(db, table, list)
   }
+  const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
   return {
     users: resolve('users', userIds),
     keys: resolve('api_keys', keyIds),
     vms: resolve('vms', vmIds),
     accounts: resolve('accounts', accountIds),
+    slots: loadSlotIdentitiesMap(db, slotQueryIds),
   }
 }
 
@@ -224,13 +398,15 @@ export async function lookupNamesAsync(
     }
     return dbLoadEntityNamesAsync(db, table, list)
   }
-  const [users, keys, vms, accounts] = await Promise.all([
+  const slotQueryIds = [...(vmIds || []), ...(accountIds || []).filter(isGeminiRawId)]
+  const [users, keys, vms, accounts, slots] = await Promise.all([
     resolve('users', userIds),
     resolve('api_keys', keyIds),
     resolve('vms', vmIds),
     resolve('accounts', accountIds),
+    loadSlotIdentitiesMapAsync(db, slotQueryIds),
   ])
-  return { users, keys, vms, accounts }
+  return { users, keys, vms, accounts, slots }
 }
 
 function cacheTtlApplied(row) {
@@ -315,6 +491,7 @@ export function toUsageLogRow(row, names, chain = []) {
   const cacheRead = num(row.cache_read_tokens)
   const blocked = blockedBy(row)
   const errorDetails = parseErrorDetails(row.error_details)
+  const slotView = resolveLogSlotView(row.vm_id, accountId, names)
   return {
     id: row.id,
     requestId: row.request_id ?? null,
@@ -326,10 +503,13 @@ export function toUsageLogRow(row, names, chain = []) {
     sessionId: row.outbound_session_id ?? null,
     /** What the caller sent; differs from sessionId whenever the gateway rebuilt it. */
     clientSessionId: row.session_id ?? null,
-    providerName: accountId ? (names.accounts.get(accountId) ?? accountId) : null,
+    providerName: slotView.providerName,
     accountId,
     vmId: row.vm_id ?? null,
-    vmName: row.vm_id ? (names.vms.get(row.vm_id) ?? row.vm_id) : null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
     model: row.model ?? null,
     originalModel: row.requested_model ?? null,
     actualResponseModel: row.upstream_model ?? null,
@@ -409,12 +589,16 @@ function attemptWithinRow(attempt, row) {
 
 function toProviderChainItem(r, names) {
   const errorDetails = parseErrorDetails(r.error_details_json)
+  const slotView = resolveLogSlotView(r.vm_id, r.account_id, names)
   return {
     attemptNumber: num(r.attempt_no),
     vmId: r.vm_id ?? null,
-    vmName: r.vm_id ? (names.vms.get(r.vm_id) ?? r.vm_id) : null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
     accountId: r.account_id ?? null,
-    providerName: r.account_id ? (names.accounts.get(r.account_id) ?? r.account_id) : null,
+    providerName: slotView.providerName,
     model: r.model ?? null,
     selectionReason: r.selection_reason ?? null,
     upstreamStatus: nullableNum(r.upstream_status),
@@ -870,12 +1054,17 @@ function liveEntryToUsageLogRow(rawEntry, names, now = Date.now(), normalizedRow
       (Number.isFinite(Date.parse(viewRow.createdAt)) ? Date.parse(viewRow.createdAt) : now)
     const liveVmId = live.vm_id ?? viewRow.vmId ?? null
     const liveAccountId = live.account_id ?? viewRow.accountId ?? null
+    const liveSlotView = resolveLogSlotView(liveVmId, liveAccountId, names)
     const resolvedSlotOrAccount =
+      liveSlotView.vmCode ||
       (liveVmId ? (names.vms.get(liveVmId) ?? null) : null) ||
+      liveSlotView.vmEmail ||
       (liveAccountId ? (names.accounts.get(liveAccountId) ?? null) : null) ||
       null
     const rawActiveProvider = live.active_provider != null ? String(live.active_provider).trim() : ''
-    const isGenericProvider = rawActiveProvider !== '' && GENERIC_LIVE_PROVIDERS.has(rawActiveProvider.toLowerCase())
+    const isGenericProvider =
+      rawActiveProvider !== '' &&
+      (GENERIC_LIVE_PROVIDERS.has(rawActiveProvider.toLowerCase()) || isGeminiRawId(rawActiveProvider))
     const activeProvider =
       (rawActiveProvider && !isGenericProvider ? rawActiveProvider : null) ||
       resolvedSlotOrAccount ||
@@ -888,9 +1077,12 @@ function liveEntryToUsageLogRow(rawEntry, names, now = Date.now(), normalizedRow
     viewRow.attemptCount = attemptCount
     viewRow.ttftMs = ttftMs
     viewRow.vmId = liveVmId
-    viewRow.vmName = liveVmId ? (names.vms.get(liveVmId) ?? liveVmId) : null
+    viewRow.vmName = liveSlotView.vmName
+    viewRow.vmCode = liveSlotView.vmCode
+    viewRow.vmEmail = liveSlotView.vmEmail
+    viewRow.vmDisplayName = liveSlotView.vmDisplayName
     viewRow.accountId = liveAccountId
-    viewRow.providerName = liveAccountId ? (names.accounts.get(liveAccountId) ?? liveAccountId) : null
+    viewRow.providerName = liveSlotView.providerName
     viewRow.in_flight = true
     viewRow.inFlight = true
     viewRow._live = {
@@ -910,15 +1102,19 @@ function liveEntryToUsageLogRow(rawEntry, names, now = Date.now(), normalizedRow
 }
 
 function mapRawActiveSessionRow(r, names) {
+  const slotView = resolveLogSlotView(r.vm_id, r.account, names)
   return {
     sessionId: r.sid,
     oneOff: r.one_off === 1,
     clientSessionId: r.client_session_id ?? null,
     userName: r.user_id ? (names.users.get(r.user_id) ?? null) : null,
     keyName: r.api_key_id ? (names.keys.get(r.api_key_id) ?? null) : null,
-    providerName: r.account ? (names.accounts.get(r.account) ?? r.account) : null,
+    providerName: slotView.providerName,
     vmId: r.vm_id ?? null,
-    vmName: r.vm_id ? (names.vms.get(r.vm_id) ?? r.vm_id) : null,
+    vmName: slotView.vmName,
+    vmCode: slotView.vmCode,
+    vmEmail: slotView.vmEmail,
+    vmDisplayName: slotView.vmDisplayName,
     model: r.model ?? null,
     firstAt: r.first_at,
     lastAt: r.last_at,
@@ -1417,11 +1613,12 @@ export class UsageLogsView {
     const select = `SELECT * FROM usage_logs ${cond} ORDER BY created_at DESC, id DESC LIMIT ?`
     if (!keep || sqlOnlySummary) {
       const total = this.db.prepare(`SELECT COUNT(*) AS c FROM usage_logs ${cond}`).get(...params).c
+      const rawItems = this.db
+        .prepare(select)
+        .all(...params, limit)
+        .map(exportRow)
       return {
-        items: this.db
-          .prepare(select)
-          .all(...params, limit)
-          .map(exportRow),
+        items: enrichExportRows(this.db, rawItems, { cache: this._cache }),
         total,
         capped: false,
       }
@@ -1429,7 +1626,7 @@ export class UsageLogsView {
     const scanned = this.db.prepare(select).all(...params, EXPORT_SCAN_CAP)
     const matched = scanned.map(exportRow).filter(keep)
     return {
-      items: matched.slice(0, limit),
+      items: enrichExportRows(this.db, matched.slice(0, limit), { cache: this._cache }),
       total: matched.length,
       capped: scanned.length >= EXPORT_SCAN_CAP,
     }
@@ -1458,22 +1655,44 @@ export class UsageLogsView {
       keys = this.db
         .prepare('SELECT id, name, user_id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL ORDER BY name')
         .all(String(owner_user_id))
+      let ownedGeminiIds = []
+      try {
+        ownedGeminiIds = this.db
+          .prepare('SELECT env_id FROM gemini_environment_owners WHERE owner_user_id = ?')
+          .all(String(owner_user_id))
+          .map((r) => (r?.env_id ? `gemini:${r.env_id}` : null))
+          .filter(Boolean)
+      } catch {}
       // Pool slots that served this tenant appear in its rows even when not owned.
       vmIds = uniq([
         ...this.db
           .prepare('SELECT id FROM vms WHERE owner_user_id = ?')
           .all(String(owner_user_id))
           .map((r) => r.id),
+        ...ownedGeminiIds,
         ...distinct('vm_id'),
       ])
       accountIds = uniq([...distinct('final_account_id'), ...distinct('account_id')])
     } else {
       users = this.db.prepare('SELECT id, username, email FROM users WHERE deleted_at IS NULL ORDER BY username').all()
       keys = this.db.prepare('SELECT id, name, user_id FROM api_keys WHERE deleted_at IS NULL ORDER BY name').all()
-      vmIds = this.db
+      let activeSlotIds = []
+      const inactiveSlotIds = new Set()
+      try {
+        for (const r of this.db
+          .prepare('SELECT slot_id, active FROM slot_identities ORDER BY provider ASC, slot_seq ASC')
+          .all()) {
+          if (!r?.slot_id) continue
+          if (Number(r.active) === 1 || r.active === true) activeSlotIds.push(r.slot_id)
+          else inactiveSlotIds.add(String(r.slot_id))
+        }
+      } catch {}
+      const tableVmIds = this.db
         .prepare('SELECT id FROM vms ORDER BY id')
         .all()
         .map((r) => r.id)
+      const recentGeminiVmIds = distinct('vm_id').filter((id) => isGeminiRawId(id) && !inactiveSlotIds.has(String(id)))
+      vmIds = uniq([...activeSlotIds, ...tableVmIds, ...recentGeminiVmIds])
       accountIds = this.db
         .prepare('SELECT id FROM accounts WHERE deleted_at IS NULL ORDER BY id')
         .all()
@@ -1495,7 +1714,7 @@ export class UsageLogsView {
     const names = lookupNames(this.db, { vmIds, accountIds }, { cache: this._cache })
     return {
       ...base,
-      vms: named(vmIds, names.vms),
+      vms: buildVmFilterOptions(vmIds, names),
       accounts: named(accountIds, names.accounts),
     }
   }
@@ -1526,7 +1745,7 @@ export class UsageLogsView {
         return {
           users: raw.users,
           keys: raw.keys,
-          vms: named(raw.vmIds, names.vms),
+          vms: buildVmFilterOptions(raw.vmIds, names),
           accounts: named(raw.accountIds, names.accounts),
           models: raw.models,
           protocols: raw.protocols,
@@ -1918,15 +2137,19 @@ export class UsageLogsView {
         const vmId = newest._live?.vm_id ?? newest.vm_id ?? null
         const accountId = newest._live?.account_id ?? newest.final_account_id ?? newest.account_id ?? null
         const count = group.length
+        const slotView = resolveLogSlotView(vmId, accountId, liveNames)
         overlaid.push({
           sessionId: sid,
           oneOff: false,
           clientSessionId: newest.session_id ?? null,
           userName: newest.user_id ? (liveNames.users.get(String(newest.user_id)) ?? null) : null,
           keyName: newest.api_key_id ? (liveNames.keys.get(String(newest.api_key_id)) ?? null) : null,
-          providerName: accountId ? (liveNames.accounts.get(String(accountId)) ?? String(accountId)) : null,
+          providerName: slotView.providerName,
           vmId,
-          vmName: vmId ? (liveNames.vms.get(String(vmId)) ?? String(vmId)) : null,
+          vmName: slotView.vmName,
+          vmCode: slotView.vmCode,
+          vmEmail: slotView.vmEmail,
+          vmDisplayName: slotView.vmDisplayName,
           model: newest.model ?? newest.requested_model ?? null,
           firstAt: new Date(Number.isFinite(earliestMs) ? earliestMs : now).toISOString(),
           lastAt: new Date(latestMs > 0 ? latestMs : now).toISOString(),

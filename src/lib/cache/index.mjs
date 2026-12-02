@@ -146,6 +146,16 @@ function createRuntime({ redisConfig, cacheConfig, pgPool = null } = {}) {
       panelNamespaces.add('filter-options')
     }
 
+    if (set.has('slot_identities')) {
+      entity.invalidateNames('vms').catch(() => {})
+      panelNamespaces.add('panel')
+      panelNamespaces.add('filter-options')
+    }
+
+    if (set.has('credential_lifecycles')) {
+      panelNamespaces.add('panel')
+    }
+
     // Structural ban/guard mutations invalidate their exact risk cache prefixes.
     // Routine hit_count / last_seen_at increments emit `<table>:hit` and deliberately
     // skip cluster-wide `risk:bans:*` / `risk:guards:*` L1+L2 eviction storms.
