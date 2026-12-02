@@ -82,7 +82,7 @@ describe('Gemini quota window freshness', () => {
     }
   )
 
-  it('retains known windows when other models make the aggregate unknown', () => {
+  it('does not borrow third-party windows when Gemini windows have reset', () => {
     const env = environment()
     env.models.push('claude-sonnet-4-6')
     env.quota_status!.model_count = 2
@@ -123,8 +123,8 @@ describe('Gemini quota window freshness', () => {
       },
     ]
     expect(geminiQuotaWindows(env)).toEqual({
-      fiveHour: { utilization: 0.75, resetAt: future },
-      weekly: { utilization: 0.5, resetAt: future },
+      fiveHour: { utilization: null, resetAt: null },
+      weekly: { utilization: null, resetAt: null },
     })
   })
 
@@ -132,7 +132,7 @@ describe('Gemini quota window freshness', () => {
     { remaining_fraction: 0, reset_at: past },
     { remaining_fraction: null, reset_at: future },
   ])(
-    'uses a current model fallback when a group reading is unavailable: %j',
+    'does not present a periodless model reading as a five-hour window: %j',
     (reading) => {
       const env = environment()
       env.account!.quota_groups = [
@@ -151,8 +151,8 @@ describe('Gemini quota window freshness', () => {
         { model: env.models[0], remaining_fraction: 0.5, reset_at: future },
       ]
       expect(geminiQuotaWindows(env).fiveHour).toEqual({
-        utilization: 0.5,
-        resetAt: future,
+        utilization: null,
+        resetAt: reading.reset_at === future ? future : null,
       })
     }
   )
@@ -191,8 +191,18 @@ describe('Gemini quota window freshness', () => {
       const env = environment()
       if (hasProjection) delete env.quota_status!.snapshot_state
       else delete env.quota_status
-      env.account!.quotas = [
-        { model: env.models[0], remaining_fraction: 0.25, reset_at: null },
+      env.account!.quota_groups = [
+        {
+          name: 'Gemini',
+          windows: [
+            {
+              id: 'gemini-5h',
+              period: '5h',
+              remaining_fraction: 0.25,
+              reset_at: null,
+            },
+          ],
+        },
       ]
       expect(geminiQuotaWindows(env).fiveHour).toEqual({
         utilization: 0.75,

@@ -688,7 +688,7 @@ describe('Gemini VM page full UI alignment', () => {
                 reset_at: '2030-01-01T05:00:00Z',
               },
               {
-                id: 'gemini-7d',
+                id: 'gemini-weekly',
                 period: 'weekly',
                 remaining_fraction: 0.6,
                 reset_at: '2030-01-07T00:00:00Z',
@@ -696,12 +696,29 @@ describe('Gemini VM page full UI alignment', () => {
             ],
           },
           {
+            name: 'Gemini Argon',
+            windows: [
+              {
+                id: 'gemini-argon-wtu-weekly',
+                period: 'weekly',
+                remaining_fraction: 0,
+                reset_at: '2031-01-07T00:00:00Z',
+              },
+            ],
+          },
+          {
             name: 'Claude / 3P',
             windows: [
               {
+                id: '3p-weekly',
+                period: 'weekly',
+                remaining_fraction: 0,
+                reset_at: '2031-01-07T00:00:00Z',
+              },
+              {
                 id: '3p-5h',
                 period: '5h',
-                remaining_fraction: 0.5,
+                remaining_fraction: 0,
                 reset_at: '2030-01-01T05:00:00Z',
               },
             ],
@@ -782,6 +799,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(detail).toContain('用量窗口')
     expect(detail).toContain('共享额度分组明细')
     expect(detail).toContain('Claude / 3P')
+    expect(detail).toContain('Gemini Argon')
     expect(detail).toContain('成本')
     expect(detail).toContain('$3.45')
 
@@ -1158,13 +1176,13 @@ describe('VM table first-column resize and Gemini presentation', () => {
             name: 'Gemini',
             windows: [
               {
-                id: 'g-5h',
+                id: 'gemini-5h',
                 period: '5h',
                 remaining_fraction: 0.8,
                 reset_at: '2030-01-01T05:00:00Z',
               },
               {
-                id: 'g-7d',
+                id: 'gemini-weekly',
                 period: 'weekly',
                 remaining_fraction: 0.7,
                 reset_at: '2030-01-07T00:00:00Z',

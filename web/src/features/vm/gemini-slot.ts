@@ -25,45 +25,6 @@ type GeminiWindowPick = {
   resetAt: string | null
 }
 
-function pickTightestWindow(
-  entries: ReadonlyArray<{
-    remaining_fraction: number | null
-    reset_at?: string | null
-  }>,
-  now: number
-): GeminiWindowPick {
-  // Reset windows no longer describe current capacity. Missing reset times
-  // retain their existing meaning, matching the scheduler's quota admission.
-  const currentEntries = entries.filter((entry) => {
-    const reset = Date.parse(entry.reset_at ?? '')
-    return !Number.isFinite(reset) || reset > now
-  })
-  let minRemaining: number | null = null
-  let resetAt: string | null = null
-  for (const entry of currentEntries) {
-    if (!isValidFraction(entry.remaining_fraction)) continue
-    if (minRemaining == null || entry.remaining_fraction < minRemaining) {
-      minRemaining = entry.remaining_fraction
-      resetAt = entry.reset_at ?? null
-    } else if (
-      entry.remaining_fraction === minRemaining &&
-      !resetAt &&
-      entry.reset_at
-    ) {
-      resetAt = entry.reset_at
-    }
-  }
-  if (minRemaining == null) {
-    const fallbackReset =
-      currentEntries.find((entry) => entry.reset_at)?.reset_at ?? null
-    return { utilization: null, resetAt: fallbackReset }
-  }
-  return {
-    utilization: Math.max(0, Math.min(1, 1 - minRemaining)),
-    resetAt,
-  }
-}
-
 export function geminiQuotaWindows(environment: GeminiEnvironment): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
@@ -79,20 +40,24 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
     }
   }
   const now = Date.now()
-  const groups = environment.account?.quota_groups ?? []
-  const fiveHourEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === '5h')
-  )
-  const weeklyEntries = groups.flatMap((group) =>
-    group.windows.filter((window) => window.period === 'weekly')
-  )
-  const fiveHourFromGroups = pickTightestWindow(fiveHourEntries, now)
-  const fiveHour =
-    fiveHourFromGroups.utilization != null
-      ? fiveHourFromGroups
-      : pickTightestWindow(environment.account?.quotas ?? [], now)
-  const weekly = pickTightestWindow(weeklyEntries, now)
-  return { fiveHour, weekly }
+  // The VM summary represents the common Gemini bucket. Third-party and
+  // Argon-only buckets have their own detail rows; model readings lack a period.
+  const windows = environment.account?.quota_groups?.flatMap((g) => g.windows)
+  const read = (period: '5h' | 'weekly'): GeminiWindowPick => {
+    const window = windows?.find(
+      (w) => w.id === `gemini-${period}` && w.period === period
+    )
+    if (!window || Date.parse(window.reset_at ?? '') <= now) {
+      return { utilization: null, resetAt: null }
+    }
+    return {
+      utilization: isValidFraction(window.remaining_fraction)
+        ? 1 - window.remaining_fraction
+        : null,
+      resetAt: window.reset_at ?? null,
+    }
+  }
+  return { fiveHour: read('5h'), weekly: read('weekly') }
 }
 
 export function geminiSlot(
