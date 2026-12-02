@@ -4,7 +4,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { persistOauthToVm, normalizeOauth } from '../../src/lib/oauth/oauth-credentials.mjs'
-import { persistVmSubscription, summarizeVm, getVm } from '../../src/lib/vm/vm-registry.mjs'
+import {
+  persistVmSubscription,
+  persistVmSubscriptionProfile,
+  summarizeVm,
+  getVm,
+} from '../../src/lib/vm/vm-registry.mjs'
+import { oauthSubscriptionFromProfile } from '../../src/lib/oauth/oauth-identity.mjs'
+import { createActiveUsageQuery } from '../../src/lib/oauth/active-usage-query.mjs'
+import { probeVmUsage } from '../../src/lib/oauth/crs-usage-probe.mjs'
 import { probeAccount } from '../../src/lib/oauth/usage-probe.mjs'
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { collectOfficialCcAccount, writeOfficialCcStatus } from '../../src/lib/oauth/official-cc-bootstrap.mjs'
@@ -139,4 +147,120 @@ test('panel list and detail expose authoritative subscription separately from sc
     assert.equal(vm.rate_limit_tier, 'default_claude_max_20x')
     assert.equal(vm.account_tier, 'pro')
   }
+})
+
+const teamProfile = {
+  account: { uuid: 'team-account', has_claude_pro: false, has_claude_max: false },
+  organization: {
+    uuid: 'team-org',
+    organization_type: 'claude_team',
+    rate_limit_tier: 'default_claude_max_5x',
+    seat_tier: 'team_program_premium',
+  },
+}
+
+test('official usage reads the profile once and preserves Team Premium without a Fable window', async () => {
+  let profileCalls = 0
+  const result = await probeAccount({
+    exec: { vmId: 'vm-01' },
+    includeFable: false,
+    probeUsage: (opts) =>
+      probeVmUsage({
+        ...opts,
+        usageGet: async () => ({
+          ok: true,
+          status: 200,
+          body: {
+            five_hour: { utilization: 13 },
+            seven_day: { utilization: 26 },
+          },
+        }),
+      }),
+    slotOauth: async (_exec, op) => {
+      assert.equal(op, 'profile')
+      profileCalls += 1
+      return { ok: true, status: 200, body: teamProfile }
+    },
+  })
+  assert.equal(profileCalls, 1)
+  assert.equal(result.subscription_type, 'team')
+  assert.equal(result.subscription_profile.seat_tier, 'team_program_premium')
+  assert.equal(result.seven_day_oi, null)
+})
+
+test('verified seat survives usage and credential mirrors and rejects other organizations and older profiles', async (t) => {
+  const root = project(t)
+  const file = path.join(root, 'vms', 'vm-01.json')
+  persistOauthToVm(
+    file,
+    {
+      access_token: 'fixture',
+      account_uuid: 'team-account',
+      org_uuid: 'team-org',
+      subscription_type: 'pro',
+    },
+    { operatorImport: true },
+  )
+  const profile = oauthSubscriptionFromProfile(teamProfile, 200)
+  const staleStandard = { ...profile, seat_tier: 'team_standard', observed_at: 100 }
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', { ...profile, org_uuid: 'wrong-org' }), null)
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', { ...profile, account_uuid: 'wrong-account' }), null)
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', null), null)
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', profile).seat_tier, 'team_program_premium')
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', staleStandard), null)
+  persistOauthToVm(file, { access_token: 'refreshed', subscription_type: 'pro' })
+
+  const cfg = { paths: { project: root }, rewrite: { enabled: false } }
+  const accountQuota = { config: {}, snapshot: () => ({ accounts: [] }) }
+  const listing = await buildVmList({ cfg, accountQuota, routingConfig: {} })
+  const detail = await buildVmDetail({ cfg, accountQuota, id: 'vm-01' })
+  for (const vm of [listing.data.items[0], detail.data.vm]) {
+    assert.equal(vm.subscription_type, 'team')
+    assert.equal(vm.rate_limit_tier, 'default_claude_max_5x')
+    assert.equal(vm.account_tier, 'pro')
+    assert.deepEqual(vm.verified_subscription, {
+      subscription_type: 'team',
+      rate_limit_tier: 'default_claude_max_5x',
+      seat_tier: 'team_program_premium',
+    })
+  }
+
+  assert.equal(
+    persistVmSubscriptionProfile(root, 'vm-01', { ...staleStandard, observed_at: 300 }).seat_tier,
+    'team_standard',
+  )
+  const changed = persistOauthToVm(
+    file,
+    {
+      access_token: 'replacement',
+      account_uuid: 'team-account',
+      org_uuid: 'new-org',
+    },
+    { operatorImport: true },
+  )
+  assert.equal(summarizeVm(changed).verified_subscription, null)
+  assert.equal(persistVmSubscriptionProfile(root, 'vm-01', { ...profile, observed_at: 400 }), null)
+})
+
+test('explicit quota refresh saves a matched profile when the usage portion fails', async (t) => {
+  const root = project(t)
+  const vm = persistOauthToVm(
+    path.join(root, 'vms', 'vm-01.json'),
+    {
+      access_token: 'fixture',
+      account_uuid: 'team-account',
+      org_uuid: 'team-org',
+    },
+    { operatorImport: true },
+  )
+  const query = createActiveUsageQuery({
+    probe: async () => ({
+      ok: false,
+      usage_status: 503,
+      subscription_profile: oauthSubscriptionFromProfile(teamProfile),
+    }),
+  })
+  const result = await query({ projectRoot: root, vm, accountQuota: { ensure: () => ({ unified: {} }) } })
+  assert.equal(result.status, 502)
+  assert.equal(summarizeVm(getVm(root, vm.id)).verified_subscription.seat_tier, 'team_program_premium')
 })

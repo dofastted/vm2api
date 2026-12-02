@@ -13,6 +13,7 @@ import {
   getVm,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   patchVmRecord,
 } from '../vm/vm-registry.mjs'
@@ -147,6 +148,7 @@ export function createImportCommit(ctx) {
     const initialAccountId = accountUuid || getVm(ctx.cfg.paths.project, vmId)?.claude?.account_uuid || vmId
     const resetGenerations = ctx.accountQuota?.resetGenerations?.(initialAccountId) || null
     return (stats) => {
+      persistVmSubscriptionProfile(ctx.cfg.paths.project, vmId, stats?.subscription_profile)
       if (stats?.subscription_type) persistVmSubscription(ctx.cfg.paths.project, vmId, stats, { accountUuid })
       const accountId = accountUuid || getVm(ctx.cfg.paths.project, vmId)?.claude?.account_uuid || vmId
       if (stats?.five_hour || stats?.seven_day || stats?.seven_day_oi || stats?.extra_usage) {

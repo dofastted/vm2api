@@ -28,6 +28,7 @@ import {
   vmHasClaudeCredential,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   migrateVmSchedule,
   markUnschedulable,
@@ -1647,7 +1648,10 @@ export async function buildProbeOne({
       ...(fetchMeta?.resetGenerations ? { resetGenerations: fetchMeta.resetGenerations } : {}),
     })
   }
-  if (result.subscription_type) {
+  const subscription = result.subscription_profile
+  const savedSubscription = persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+  const profileHasBinding = subscription?.account_uuid && subscription?.org_uuid
+  if (result.subscription_type && (!profileHasBinding || savedSubscription)) {
     persistVmSubscription(cfg.paths.project, id, result, {
       accountUuid: vm.claude?.account_uuid,
       orgUuid: vm.claude?.org_uuid,
@@ -2720,8 +2724,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         : v.account_tier_source === 'usage' || q.account_tier_source === 'usage'
           ? 'usage'
           : null,
-    subscription_type: isCodex ? null : v.subscription_type || null,
-    rate_limit_tier: isCodex ? null : v.rate_limit_tier || null,
+    verified_subscription: isCodex ? null : v.verified_subscription || null,
+    subscription_type: isCodex ? null : v.verified_subscription?.subscription_type || v.subscription_type || null,
+    rate_limit_tier: isCodex ? null : v.verified_subscription?.rate_limit_tier || v.rate_limit_tier || null,
     usage_has_fable: isCodex ? null : q.usage_has_fable,
     fable_credits_required: isCodex ? null : q.fable_credits_required || null,
     // pool.fable_requires_max: this slot never gets Fable because it is not Max.

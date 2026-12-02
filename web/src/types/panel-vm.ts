@@ -470,6 +470,11 @@ export type Vm = {
   weekly_split?: Record<string, unknown>
   account_tier?: string
   /** Official OAuth subscription metadata, independent of model availability. */
+  verified_subscription?: {
+    subscription_type: string
+    rate_limit_tier?: string | null
+    seat_tier?: string | null
+  } | null
   subscription_type?: string | null
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */

@@ -29,8 +29,8 @@ import { reloadSlotReady } from '../vm/slot-runtime.mjs'
 import { needsRefresh, readWorkerCredentialFile, ensureOfficialCredentialLink } from './oauth-credentials.mjs'
 import { canOfficialCc, credentialModeOfVm } from './credential-mode.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { inferTierFromOfficialStats, parseOfficialCcStats, tierFromOauthProfile } from './official-cc-stats.mjs'
-import { flattenOauthIdentity } from './oauth-identity.mjs'
+import { inferTierFromOfficialStats, parseOfficialCcStats } from './official-cc-stats.mjs'
+import { oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import { defaultSeedPolicy } from '../protocol/seed-policy.mjs'
 import { applyOfficialFingerprintToVm, readOfficialCcIdentity } from '../identity/official-fingerprint.mjs'
 import { writeSlotSeedFiles, inferProjectRootFromCliHome } from '../vm/slot-seed.mjs'
@@ -1187,16 +1187,19 @@ export async function runOfficialCcUsage({
 /** Tier (from /api/oauth/profile) and model ids (from /v1/models) via the slot worker. */
 export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
   const call = slotOauth || (await import('../transport/slot-oauth.mjs')).runSlotOauth
+  const profileStartedAt = Date.now()
   const [profile, models] = await Promise.all([
     call(exec, 'profile', { timeoutMs: 30_000 }),
     call(exec, 'models', { timeoutMs: 30_000 }),
   ])
-  const tier = profile?.ok ? tierFromOauthProfile(profile.body) : null
+  const subscription = profile?.ok ? oauthSubscriptionFromProfile(profile.body, profileStartedAt) : null
+  const tier = subscription?.subscription_type || null
   const list = Array.isArray(models?.body?.data) ? models.body.data : []
   return {
     account_tier: tier,
     subscription_type: tier,
-    rate_limit_tier: profile?.ok ? flattenOauthIdentity(profile.body).rate_limit_tier : null,
+    rate_limit_tier: subscription?.rate_limit_tier || null,
+    subscription_profile: subscription,
     profile_ok: !!profile?.ok,
     profile_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     available_models: models?.ok ? list.map((m) => String(m?.id || '')).filter(Boolean) : null,
@@ -1429,7 +1432,12 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
     })
     const account = await collectOfficialCcAccount({ vmId, homeDir, vm }, { slotOauth })
     if (account.subscription_type) {
-      stats = { ...stats, subscription_type: account.subscription_type, rate_limit_tier: account.rate_limit_tier }
+      stats = {
+        ...stats,
+        subscription_type: account.subscription_type,
+        rate_limit_tier: account.rate_limit_tier,
+        subscription_profile: account.subscription_profile,
+      }
     }
     let tierSource = null
     if (account.account_tier) {

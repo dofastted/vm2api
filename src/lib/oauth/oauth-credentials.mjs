@@ -1097,6 +1097,7 @@ export function persistOauthToVm(
   ) {
     delete vm.claude.subscription_type
     delete vm.claude.rate_limit_tier
+    delete vm.claude.subscription_profile
   }
   if (n.subscription_type) vm.claude.subscription_type = n.subscription_type
   if (n.rate_limit_tier) vm.claude.rate_limit_tier = n.rate_limit_tier
