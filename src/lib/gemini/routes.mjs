@@ -1,4 +1,5 @@
 import { summarizeGeminiQuota } from './quota-admission.mjs'
+import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -5218,7 +5219,18 @@ export function createGeminiPublicHandler({
       : null
     let pendingEncodedChunks = []
     let firstThinkingAt = 0
-    const THINKING_COMMIT_GRACE_MS = 15_000
+    const effectiveThinkingCommitGraceMs = resolveThinkingCommitGraceMs()
+    let thinkingFlushTimer = null
+    let notifyCommitted = null
+    const clearThinkingFlushTimer = () => {
+      if (thinkingFlushTimer !== null) {
+        clearTimeout(thinkingFlushTimer)
+        thinkingFlushTimer = null
+      }
+    }
+    if (wantStream) {
+      controller.signal.addEventListener('abort', clearThinkingFlushTimer, { once: true })
+    }
     const keepaliveIntervalMs = Number(
       (typeof getRoutingConfig === 'function' ? getRoutingConfig()?.failover?.stream_keepalive_ms : null) ??
         cfg?.limits?.stream_keepalive_ms ??
@@ -5261,15 +5273,37 @@ export function createGeminiPublicHandler({
       }
     }
     const flushPendingChunks = () => {
+      clearThinkingFlushTimer()
       if (!pendingEncodedChunks.length) return
       const joined = pendingEncodedChunks.join('')
       pendingEncodedChunks = []
       writeChunk(joined)
+      if (headersSent) notifyCommitted?.()
+    }
+    const armThinkingFlushTimer = (delayMs) => {
+      if (
+        thinkingFlushTimer !== null ||
+        headersSent ||
+        controller.signal.aborted ||
+        res.writableEnded ||
+        res.destroyed
+      ) {
+        return
+      }
+      // Keep ref-ed (never .unref()) so Node 22 never drops an active thinking flush wait;
+      // deterministically cleared on commit, reset, abort, completion, and error.
+      thinkingFlushTimer = setTimeout(() => {
+        thinkingFlushTimer = null
+        if (headersSent || controller.signal.aborted || res.writableEnded || res.destroyed) return
+        flushPendingChunks()
+      }, delayMs)
     }
     const resetStreamBuffer = () => {
+      clearThinkingFlushTimer()
       if (headersSent) return
       pendingEncodedChunks = []
       firstThinkingAt = 0
+      notifyCommitted = null
       if (wantStream) {
         encoder = createGeminiProtocolStreamEncoder(protocol, {
           model: parsed.model,
@@ -5461,11 +5495,14 @@ export function createGeminiPublicHandler({
             }
           : null,
         onEvent: wantStream
-          ? (event) => {
+          ? (event, onCommit = null) => {
+              if (typeof onCommit === 'function') notifyCommitted = onCommit
               if (!event || event.kind === 'error' || event.kind === 'provider_result' || event.kind === 'meta') {
+                if (event?.kind === 'error') clearThinkingFlushTimer()
                 return headersSent
               }
               const encoded = encoder.push(event)
+              if (event.kind === 'stop') clearThinkingFlushTimer()
               if (headersSent) {
                 if (encoded) writeChunk(encoded)
                 return true
@@ -5480,11 +5517,17 @@ export function createGeminiPublicHandler({
                 flushPendingChunks()
                 return headersSent
               }
-              if (event.kind === 'thinking' || event.kind === 'thinking_signature') {
+              if (
+                (event.kind === 'thinking' || event.kind === 'thinking_signature') &&
+                effectiveThinkingCommitGraceMs >= 0
+              ) {
                 const nowTs = Date.now()
                 if (!firstThinkingAt) firstThinkingAt = nowTs
-                if (nowTs - firstThinkingAt >= THINKING_COMMIT_GRACE_MS) {
+                const elapsed = Math.max(0, nowTs - firstThinkingAt)
+                if (elapsed >= effectiveThinkingCommitGraceMs) {
                   flushPendingChunks()
+                } else {
+                  armThinkingFlushTimer(effectiveThinkingCommitGraceMs - elapsed)
                 }
               }
               return headersSent
@@ -5623,6 +5666,10 @@ export function createGeminiPublicHandler({
         protocolErrorBody(protocol, mapped.status, mapped.body.error.code, mapped.body.error.message, mapped.details),
       )
     } finally {
+      clearThinkingFlushTimer()
+      if (wantStream) {
+        controller.signal.removeEventListener('abort', clearThinkingFlushTimer)
+      }
       downstreamKeepalive?.stop()
     }
   }
