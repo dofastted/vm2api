@@ -22,6 +22,7 @@ import {
   isBlockedUpstreamGeminiModel,
   isGoogleGeminiBase,
   sortEfforts,
+  stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { fetchUpstreamModels } from './api-endpoints.mjs'
 import { listModelsDevModels, modelsDevMeta, syncModelsDev } from './price-catalog.mjs'
@@ -106,16 +107,27 @@ export async function syncGptCatalog({ projectRoot, vmId = '', catalogClientVers
   return result
 }
 
-function mergeDiscoveredGeminiEntry(out, { id, display_name = '', context = null, supported_efforts = [] }) {
+function modelsDevProviderForPolicyId(id) {
+  const core = stripAntigravityPrefix(String(id || '').trim()).toLowerCase()
+  if (core.startsWith('claude-')) return 'anthropic'
+  if (/^(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))/.test(core)) return 'openai'
+  return 'google'
+}
+
+function mergeDiscoveredGeminiEntry(
+  out,
+  { id, display_name = '', context = null, supported_efforts = [], default_enabled = false },
+) {
   const key = id.toLowerCase()
   const existing = out.get(key)
-  const meta = modelsDevMeta('google', id)
+  const meta = modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))
   const mergedEfforts = sortEfforts([...(existing?.supported_efforts || []), ...(supported_efforts || [])])
   out.set(key, {
     id: existing?.id || id,
     display_name: existing?.display_name || display_name || meta?.name || '',
     context: existing?.context || context || meta?.context || null,
     supported_efforts: mergedEfforts,
+    default_enabled: Boolean(existing?.default_enabled || default_enabled),
   })
 }
 
@@ -124,14 +136,14 @@ function collectGeminiSlotModels(env, out) {
   const catalogIndex = indexAccountModelCatalog(env.account)
   const collapsed = collapseAntigravityModels(Array.isArray(env.models) ? env.models : [], {
     catalogIndex,
-    allowThirdParty: false,
+    allowThirdParty: true,
   })
   for (const item of collapsed) {
-    if (item.provider !== 'google') continue
     if (isBlockedUpstreamGeminiModel(item.id) || !isSyncableGeminiCatalogId(item.id)) continue
     mergeDiscoveredGeminiEntry(out, {
       id: item.id,
       supported_efforts: item.supported_efforts,
+      default_enabled: env.auth_method !== 'api_key',
     })
   }
 }
@@ -286,8 +298,8 @@ export async function syncGeminiCatalog({
   }
 
   const synced = syncGeminiIdsIntoPolicy([...discovered.values()], {
-    displayNameOf: (id) => modelsDevMeta('google', id)?.name,
-    contextOf: (id) => modelsDevMeta('google', id)?.context,
+    displayNameOf: (id) => modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))?.name,
+    contextOf: (id) => modelsDevMeta(modelsDevProviderForPolicyId(id), stripAntigravityPrefix(id))?.context,
     source: 'google',
   })
   const status = writeCatalogSync('gemini', syncStatus('ok', { added: synced.added || [] }), settingsRepo)

@@ -1707,3 +1707,441 @@ with tempfile.TemporaryDirectory(prefix="gemini-symlink-sec-") as sec_tmp:
         _assert_sentinels_untouched()
 
 print("UNIFIED_IDENTITY_HOST_OK")
+
+# ---------------------------------------------------------------------------
+# 11. PostgreSQL 18 CRAGGEMINI_PG_URL pass-through, host AF_UNIX relay,
+#     credential isolation from bwrap argv / agy, redaction & unit upgrade
+# ---------------------------------------------------------------------------
+import socket as _sock
+
+with patch.object(impl, "check_root_owned", lambda _p: None):
+    real_native_mod = impl.native_module()
+
+# 11a. Single-rule validation counterexamples on parse_pg_target (each violates ONE rule)
+assert real_native_mod.parse_pg_target(None) is None
+assert real_native_mod.parse_pg_target("") is None
+assert real_native_mod.parse_pg_target("   ") is None
+assert real_native_mod.parse_pg_target("http://u:p@127.0.0.1:5432/db") is None  # bad scheme only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/db\nEVIL=1") is None  # control char only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/db#frag") is None  # fragment only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:70000/db") is None  # port > 65535 only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:0/db") is None  # port 0 only
+assert real_native_mod.parse_pg_target("postgresql://u:p@/db?host=/var/run/../etc") is None  # traversal only
+assert real_native_mod.parse_pg_target("postgres://:pass@127.0.0.1:5432/db") is None  # empty user only
+assert real_native_mod.parse_pg_target("postgres://u:p@127.0.0.1:5432/" + "a" * 2048) is None  # >2048 len only
+
+valid_tcp = real_native_mod.parse_pg_target(
+    "postgres://cg_user:S3cr3t!Pass@127.0.0.1:55438/cg_hot?schema=public&application_name=vm2api_cg"
+)
+assert valid_tcp is not None
+assert valid_tcp["kind"] == "tcp"
+assert valid_tcp["host"] == "127.0.0.1"
+assert valid_tcp["port"] == 55438
+assert valid_tcp["dbname"] == "cg_hot"
+assert valid_tcp["params"] == (("application_name", "vm2api_cg"),)
+rewritten_u = real_native_mod.rewrite_pg_url_for_unix_dir(
+    valid_tcp, "/run/kin/crag-pg", sandbox_port=5432
+)
+assert (
+    rewritten_u
+    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432&application_name=vm2api_cg"
+), rewritten_u
+
+valid_unix = real_native_mod.parse_pg_target(
+    "postgresql://cg_user:pw@/cg_hot?host=/var/run/postgresql&port=5433"
+)
+assert valid_unix is not None and valid_unix["kind"] == "unix"
+assert valid_unix["host"] == "/var/run/postgresql" and valid_unix["port"] == 5433
+
+# 11b. Error sanitizer scrubs postgres:// and postgresql:// credentials in both modules
+leaked_err = "connect failed: postgres://cg_user:S3cr3t!Pass@127.0.0.1:55438/cg_hot timeout"
+assert "S3cr3t" not in real_native_mod._sanitize_error_detail(leaked_err)
+assert "[redacted]" in real_native_mod._sanitize_error_detail(leaked_err)
+leaked_err2 = "fatal postgresql://admin:TopSecret99@db.internal:5432/prod?sslmode=disable"
+assert "TopSecret99" not in impl._sanitize_host_error_detail(leaked_err2)
+assert "[redacted]" in impl._sanitize_host_error_detail(leaked_err2)
+
+# 11c. Telemetry sanitizer keeps safe counters & strips target/pg_url
+sanitized_tel = impl._sanitize_pg_accel_telemetry(
+    {
+        "enabled": True,
+        "target": "postgresql://cg_user:***@127.0.0.1:55438/cg_hot",
+        "pg_url": "postgresql://cg_user:S3cr3t@127.0.0.1:55438/cg_hot",
+        "namespace": "ns_deadbeefcafebabe",
+        "server_version_num": 180007,
+        "uuidv7_supported": True,
+        "returning_old_new_supported": True,
+        "io_method": "worker",
+        "io_combine_limit": "256kB",
+        "pool_connections": 4,
+        "enqueued": 120,
+        "flushed_rows": 118,
+        "batches": 5,
+        "pipelined_ops": 32,
+        "invalidation_sent": 2,
+        "invalidation_received": 1,
+        "dropped_overflow": 0,
+        "errors": 0,
+    }
+)
+assert sanitized_tel["enabled"] is True
+assert sanitized_tel["server_version_num"] == 180007
+assert sanitized_tel["uuidv7_supported"] is True
+assert sanitized_tel["flushed_rows"] == 118
+assert "target" not in sanitized_tel and "pg_url" not in sanitized_tel
+
+# 11d. End-to-end no-op fallback, env/file resolution, NativeAgy + CragDaemonShard wiring,
+#      live AF_UNIX -> TCP relay + SO_PEERCRED guard, and real _launch_native child env check
+with tempfile.TemporaryDirectory(prefix="cg-pg18-") as pg_tmp:
+    pg_root = Path(pg_tmp)
+    pg_state = pg_root / "state"
+    pg_payload = pg_root / "payload"
+    pg_payload.mkdir(parents=True)
+    for fname in (
+        "agy",
+        "craggemini",
+        "libagy_bridge.so",
+        "craggemini.payload.enc",
+        "manifest.json",
+        "crag-license-public.pem",
+    ):
+        (pg_payload / fname).write_text("stub", encoding="utf-8")
+
+    # Start a live TCP server simulating host PostgreSQL 18 (e.g. Docker 127.0.0.1:<port>)
+    tcp_received = []
+    tcp_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    tcp_srv.bind(("127.0.0.1", 0))
+    tcp_srv.listen(8)
+    tcp_port = tcp_srv.getsockname()[1]
+    tcp_stop = _th.Event()
+
+    def _tcp_echo_loop():
+        tcp_srv.settimeout(0.2)
+        while not tcp_stop.is_set():
+            try:
+                c, _ = tcp_srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                data = c.recv(4096)
+                if data:
+                    tcp_received.append(data)
+                    c.sendall(b"PG18_ACK:" + data)
+            finally:
+                c.close()
+
+    tcp_thread = _th.Thread(target=_tcp_echo_loop, daemon=True)
+    tcp_thread.start()
+
+    try:
+        spawned_argvs = []
+
+        def _capture_spawn(fn):
+            proc = SimpleNamespace(pid=54321, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+            return proc
+
+        pg_host = impl.Host.__new__(impl.Host)
+        pg_host.directory = pg_state
+        pg_host.payload = pg_payload
+        pg_host.payload_mode = "crag_subscription"
+        pg_host.payload_version = "0.6.8"
+        pg_host.crag_host_dir = None
+        pg_host.socket_path = None
+        pg_host.gateway_gid = None
+        pg_host.runtime_policy = impl.normalize_runtime_policy({})
+        pg_host.installed_agy_sha256 = lambda: "a" * 64
+        pg_host._initial_session_model = lambda _e: "gemini-3.8-flash-medium"
+        pg_host.ensure_env_license_dir = lambda env: (
+            (pg_state / env["id"] / "crag-license").mkdir(parents=True, exist_ok=True)
+            or (pg_state / env["id"] / "crag-license")
+        )
+        pg_host._allocate_native_dir = impl.Host._allocate_native_dir.__get__(pg_host, impl.Host)
+        pg_host.gemini_postgres_env_file = pg_root / "missing-postgres.env"
+        pg_host.spawn = _capture_spawn
+
+        _, pg_env = make_env(41)
+
+        # (i) Unset fallback: 100% no-op
+        clean_environ = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "CRAGGEMINI_PG_URL",
+                "VM2API_GEMINI_PG_URL",
+                "CRAGGEMINI_PG_NAMESPACE",
+                "VM2API_GEMINI_PG_NAMESPACE",
+            )
+        }
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(os.environ, clean_environ, clear=True):
+            assert impl.resolve_host_pg_config(pg_host) is None
+            na_noop = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_noop.host = pg_host
+            na_noop.environment = dict(pg_env)
+            na_noop.proxy_url = PROXY
+            na_noop.model = "gemini-3.8-flash-medium"
+            na_noop.max_concurrency = 2
+            na_noop.pool_mode = True
+            na_noop.uid = os.getuid()
+            na_noop.slot = 0
+            na_noop.attempt = "noopattempt01"
+            na_noop.directory = pg_root / "na-noop"
+            na_noop.directory.mkdir(parents=True)
+            noop_argv = []
+            na_noop.launch_cli(noop_argv, None)
+            try:
+                assert na_noop._pg_relay is None
+                assert impl.SANDBOX_PG_SOCK_DIR not in noop_argv
+                assert not (na_noop.native_dir / real_native_mod.PG_BOOTSTRAP_FILE).exists()
+            finally:
+                if na_noop.native_diagnostic is not None:
+                    na_noop.native_diagnostic.close()
+
+        # (ii) /etc/vm2api/gemini-postgres.env file resolution + permission/symlink guards
+        env_file = pg_root / "gemini-postgres.env"
+        secret_dsn = f"postgres://cg_user:S3cr3t!Pass@127.0.0.1:{tcp_port}/cg_hot?application_name=cg_file"
+        env_file.write_text(
+            f"# Gemini PG18 config\nexport VM2API_GEMINI_PG_URL='{secret_dsn}'\nVM2API_GEMINI_PG_NAMESPACE=\"prod:gemini-01\"\n",
+            encoding="utf-8",
+        )
+        env_file.chmod(0o660)  # group-writable MUST be rejected
+        pg_host.gemini_postgres_env_file = env_file
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(os.environ, clean_environ, clear=True):
+            assert impl.resolve_host_pg_config(pg_host) is None, "group-writable env file must be rejected"
+            env_file.chmod(0o600)
+            symlink_env = pg_root / "symlink-postgres.env"
+            symlink_env.symlink_to(env_file)
+            pg_host.gemini_postgres_env_file = symlink_env
+            assert impl.resolve_host_pg_config(pg_host) is None, "symlink env file must be rejected"
+            pg_host.gemini_postgres_env_file = env_file
+            resolved_from_file = impl.resolve_host_pg_config(pg_host)
+            assert resolved_from_file is not None
+            assert resolved_from_file["target"]["port"] == tcp_port
+            assert resolved_from_file["namespace"] == "prod:gemini-01"
+
+        # (iii) NativeAgy (netns worker) + CragDaemonShard (shard worker) live relay & bootstrap unlink
+        with patch.object(impl, "check_root_owned", lambda _p: None), patch.dict(
+            os.environ,
+            {
+                **clean_environ,
+                "CRAGGEMINI_PG_URL": f"postgres://cg_user:S3cr3t!Pass@127.0.0.1:{tcp_port}/cg_hot?schema=public&application_name=cg_live",
+            },
+            clear=True,
+        ):
+            na_pg = impl.NativeAgy.__new__(impl.NativeAgy)
+            na_pg.host = pg_host
+            na_pg.environment = dict(pg_env)
+            na_pg.proxy_url = PROXY
+            na_pg.model = "gemini-3.8-flash-medium"
+            na_pg.max_concurrency = 2
+            na_pg.pool_mode = True
+            na_pg.uid = os.getuid()
+            na_pg.slot = 1
+            na_pg.attempt = "pgattempt001"
+            na_pg.directory = pg_root / "na-pg"
+            na_pg.directory.mkdir(parents=True)
+            na_argv = []
+            na_pg.launch_cli(na_argv, None)
+
+            sh_captured_argv = []
+
+            def _shard_spawn(fn):
+                return SimpleNamespace(pid=54322, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+
+            pg_host.spawn = _shard_spawn
+            sh_pg = impl.CragDaemonShard.__new__(impl.CragDaemonShard)
+            sh_pg._lock = _th.RLock()
+            sh_pg.host = pg_host
+            sh_pg.shard_id = "shard-0"
+            sh_pg.uid = os.getuid()
+            sh_pg.attempt = "shardpg00001"
+            sh_pg.native_token = "t" * 64
+            sh_pg.policy = dict(pg_host.runtime_policy)
+            sh_pg.directory = pg_root / "_shards" / "shard-0"
+            sh_pg.accounts_root = sh_pg.directory / "accounts"
+            sh_pg.members = {}
+            sh_pg._stage_account_files = lambda *_a, **_kw: None
+            with patch.object(
+                impl.subprocess,
+                "Popen",
+                side_effect=lambda argv, **_kw: (
+                    sh_captured_argv.extend(argv)
+                    or SimpleNamespace(pid=54322, poll=lambda: None, wait=lambda timeout=None: 0, kill=lambda: None)
+                ),
+            ):
+                pg_host.spawn = lambda fn: fn()
+                sh_pg._start([(dict(pg_env), PROXY, (("tok",), b"{}"), "gemini-3.8-flash-medium")])
+
+            try:
+                # Zero credentials in bwrap argv (ps aux / /proc/*/cmdline safe)
+                joined_na_argv = " ".join(na_argv)
+                joined_sh_argv = " ".join(sh_captured_argv)
+                for joined in (joined_na_argv, joined_sh_argv):
+                    assert "S3cr3t" not in joined
+                    assert "cg_user" not in joined
+                    assert "CRAGGEMINI_PG_URL" not in joined
+                    assert impl.SANDBOX_PG_SOCK_DIR in joined
+
+                # Live AF_UNIX (.s.PGSQL.5432) -> host TCP PG18 roundtrip
+                assert na_pg._pg_relay is not None and na_pg._pg_relay.sock_path.exists()
+                with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as cli_sock:
+                    cli_sock.settimeout(3.0)
+                    cli_sock.connect(str(na_pg._pg_relay.sock_path))
+                    cli_sock.sendall(b"SELECT_UUIDV7")
+                    reply = cli_sock.recv(1024)
+                assert reply == b"PG18_ACK:SELECT_UUIDV7", reply
+                assert tcp_received[-1] == b"SELECT_UUIDV7"
+
+                # SO_PEERCRED UID mismatch MUST be rejected without dialing upstream
+                prev_count = len(tcp_received)
+                live_target = {"kind": "tcp", "host": "127.0.0.1", "port": tcp_port}
+                wrong_uid_relay = impl._PgUnixRelay(
+                    live_target, os.getuid() + 1, pg_root / "wrong-uid-native"
+                )
+                try:
+                    bad_reply = b""
+                    try:
+                        with _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM) as bad_cli:
+                            bad_cli.settimeout(2.0)
+                            bad_cli.connect(str(wrong_uid_relay.sock_path))
+                            bad_cli.sendall(b"FORBIDDEN")
+                            bad_reply = bad_cli.recv(64)
+                    except (ConnectionResetError, BrokenPipeError):
+                        bad_reply = b""
+                    assert bad_reply == b"", f"wrong UID peer must be closed immediately, got {bad_reply!r}"
+                    assert len(tcp_received) == prev_count
+                finally:
+                    wrong_uid_relay.close()
+
+                # Bootstrap file exists as 0600 before _launch_native, then is IMMEDIATELY unlinked
+                bs_na = na_pg.native_dir / real_native_mod.PG_BOOTSTRAP_FILE
+                bs_sh = sh_pg.native_dir / real_native_mod.PG_BOOTSTRAP_FILE
+                assert bs_na.is_file() and (bs_na.stat().st_mode & 0o777) == 0o600
+                assert bs_sh.is_file() and (bs_sh.stat().st_mode & 0o777) == 0o600
+
+                w_env_na, t_env_na = real_native_mod.consume_pg_worker_env(
+                    na_pg.native_dir,
+                    {
+                        "PATH": "/usr/bin:/bin",
+                        "CRAGGEMINI_SESSION_ID": "s1",
+                        "VM2API_GEMINI_PG_URL": "postgres://stale:stale@127.0.0.1:5432/stale",
+                    },
+                )
+                assert not bs_na.exists(), "bootstrap file must be unlinked immediately before worker/agy spawn"
+                assert (
+                    w_env_na["CRAGGEMINI_PG_URL"]
+                    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432&application_name=cg_live"
+                )
+                assert "VM2API_GEMINI_PG_URL" not in w_env_na
+                for forbidden in (
+                    "CRAGGEMINI_PG_URL",
+                    "CRAGGEMINI_PG_NAMESPACE",
+                    "VM2API_GEMINI_PG_URL",
+                    "VM2API_GEMINI_PG_NAMESPACE",
+                ):
+                    assert forbidden not in t_env_na, f"agy tui_env leaked {forbidden}"
+
+                w_env_sh, _ = real_native_mod.consume_pg_worker_env(sh_pg.native_dir, {"PATH": "/usr/bin:/bin"})
+                assert not bs_sh.exists()
+                # Both NativeAgy and CragDaemonShard under same host.directory share deterministic namespace
+                assert w_env_na["CRAGGEMINI_PG_NAMESPACE"] == w_env_sh["CRAGGEMINI_PG_NAMESPACE"]
+
+                # Real _launch_native child process test (single-turn mode spawns BOTH worker and agy):
+                # verify worker receives CRAGGEMINI_PG_URL & CRAGGEMINI_PG_NAMESPACE while agy receives NEITHER,
+                # and .pg-env.json is already deleted before worker/agy execute!
+                launch_dir = pg_root / "real-launch"
+                launch_dir.mkdir(mode=0o700)
+                (launch_dir / "kernel.json").write_text('{"max_accounts":0}\n', encoding="utf-8")
+                impl.private_json(
+                    launch_dir / real_native_mod.PG_BOOTSTRAP_FILE,
+                    {
+                        "pg_url": "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432",
+                        "pg_namespace": "ns_real_launch",
+                    },
+                )
+                worker_stub = pg_root / "stub-craggemini.py"
+                worker_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, time\n"
+                    "d = pathlib.Path(sys.argv[sys.argv.index('--config') + 1]).parent\n"
+                    "(d / 'worker-env.json').write_text(json.dumps({\n"
+                    "    'pg_url': os.environ.get('CRAGGEMINI_PG_URL'),\n"
+                    "    'pg_ns': os.environ.get('CRAGGEMINI_PG_NAMESPACE'),\n"
+                    "    'bootstrap_exists': (d / '.pg-env.json').exists(),\n"
+                    "}))\n"
+                    "(d / 'kernel.sock').write_text('s')\n"
+                    "(d / 'native.sock').write_text('s')\n"
+                    "time.sleep(5)\n",
+                    encoding="utf-8",
+                )
+                worker_stub.chmod(0o755)
+                agy_stub = pg_root / "stub-agy.py"
+                agy_stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys\n"
+                    "d = pathlib.Path(sys.argv[1])\n"
+                    "(d / 'agy-env.json').write_text(json.dumps({\n"
+                    "    'pg_url': os.environ.get('CRAGGEMINI_PG_URL'),\n"
+                    "    'pg_ns': os.environ.get('CRAGGEMINI_PG_NAMESPACE'),\n"
+                    "    'bootstrap_exists': (d / '.pg-env.json').exists(),\n"
+                    "}))\n"
+                    "raise SystemExit(0)\n",
+                    encoding="utf-8",
+                )
+                agy_stub.chmod(0o755)
+                with patch.dict(
+                    os.environ,
+                    {**clean_environ, "CRAGGEMINI_SESSION_ID": "sess-real-01"},
+                    clear=True,
+                ):
+                    rc_launch = real_native_mod._launch_native(
+                        [str(agy_stub), str(launch_dir)],
+                        worker_bin=str(worker_stub),
+                        directory=str(launch_dir),
+                        startup_timeout=3,
+                    )
+                assert rc_launch == 0, rc_launch
+                worker_dump = json.loads((launch_dir / "worker-env.json").read_text(encoding="utf-8"))
+                agy_dump = json.loads((launch_dir / "agy-env.json").read_text(encoding="utf-8"))
+                assert (
+                    worker_dump["pg_url"]
+                    == "postgresql://cg_user:S3cr3t%21Pass@/cg_hot?host=/run/kin/crag-pg&port=5432"
+                )
+                assert worker_dump["pg_ns"] == "ns_real_launch"
+                assert worker_dump["bootstrap_exists"] is False
+                assert agy_dump["pg_url"] is None
+                assert agy_dump["pg_ns"] is None
+                assert agy_dump["bootstrap_exists"] is False
+            finally:
+                na_sock_dir = na_pg._pg_relay.sock_dir if na_pg._pg_relay else None
+                sh_sock_dir = sh_pg._pg_relay.sock_dir if sh_pg._pg_relay else None
+                if na_pg.native_diagnostic is not None:
+                    na_pg.native_diagnostic.close()
+                if na_pg._pg_relay is not None:
+                    na_pg._pg_relay.close()
+                sh_pg.close()
+                assert na_sock_dir is not None and not na_sock_dir.exists()
+                assert sh_sock_dir is not None and not sh_sock_dir.exists()
+    finally:
+        tcp_stop.set()
+        tcp_srv.close()
+        tcp_thread.join(timeout=1.0)
+
+# 11e. Systemd unit template & legacy unit upgrade path (Rule 14)
+svc_template = (ROOT / "deploy" / "gemini-host.service.example").read_text(encoding="utf-8")
+assert "EnvironmentFile=-/etc/vm2api/gemini-postgres.env" in svc_template
+maint_spec = spec_from_file_location("gemini_maint_pg_test", ROOT / "scripts/gemini-maintenance.py")
+maint_mod = module_from_spec(maint_spec)
+maint_spec.loader.exec_module(maint_mod)
+maint_obj = maint_mod.Maintenance.__new__(maint_mod.Maintenance)
+legacy_unit = (
+    b"[Unit]\nDescription=legacy\n\n[Service]\nType=notify\nEnvironmentFile=-/etc/vm2api/gemini-oauth.env\nExecStart=/bin/true\n\n[Install]\nWantedBy=multi-user.target\n"
+)
+upgraded_once = maint_obj.attach_unit_oauth_env_file(legacy_unit)
+assert b"EnvironmentFile=-/etc/vm2api/gemini-oauth.env\n" in upgraded_once
+assert b"EnvironmentFile=-/etc/vm2api/gemini-postgres.env\n" in upgraded_once
+assert maint_obj.attach_unit_oauth_env_file(upgraded_once) == upgraded_once
+
+print("PG18_PASSTHROUGH_OK")

@@ -581,6 +581,36 @@ test('Gemini rebind and model discovery use trusted proxy arguments and return o
   assert.equal((await mismatched('POST', `${environmentPath}/models`)).body.error.code, 'gemini_host_protocol_error')
   const empty = setup(() => record)
   assert.equal((await empty('POST', `${environmentPath}/models`)).body.error.code, 'gemini_models_empty')
+
+  // OAuth slot model discovery automatically syncs newly discovered chat models into google model policy
+  const { getGeminiModelPolicy, loadGeminiModelPolicy, setGeminiModelPolicyTestHooks } = await import(
+    '../../src/lib/protocol/gemini-model-policy.mjs'
+  )
+  const memStore = {}
+  const settings = {
+    get: (k, d = null) => (Object.hasOwn(memStore, k) ? structuredClone(memStore[k]) : d),
+    set: (k, v) => {
+      memStore[k] = structuredClone(v)
+    },
+  }
+  setGeminiModelPolicyTestHooks({ settings })
+  try {
+    loadGeminiModelPolicy({ force: true })
+    const oauthSlot = { ...boundRecord, auth_method: 'oauth' }
+    const syncRun = setup((operation) => {
+      if (operation === 'get') return oauthSlot
+      assert.equal(operation, 'models')
+      return { ...oauthSlot, models: ['gemini-4.9-flash-low', 'gemini-4.9-flash-high'] }
+    }, newProxy)
+    const synced = await syncRun('POST', `${environmentPath}/models`)
+    assert.equal(synced.status, 200)
+    assert.deepEqual(synced.body.data.models, ['gemini-4.9-flash'])
+    const updatedPolicy = getGeminiModelPolicy()
+    assert.equal(updatedPolicy.models['gemini-4.9-flash']?.enabled, true)
+    assert.deepEqual(updatedPolicy.models['gemini-4.9-flash']?.capabilities?.supported_efforts, ['low', 'high'])
+  } finally {
+    setGeminiModelPolicyTestHooks(null)
+  }
 })
 
 test('Gemini test-chat validates bytes and IDs before dispatch and polls or cancels without a proxy', async () => {

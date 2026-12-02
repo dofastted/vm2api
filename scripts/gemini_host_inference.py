@@ -79,6 +79,12 @@ _DIAGNOSTIC_CODES = (
         ),
     ),
     (
+        "gemini_account_ineligible",
+        re.compile(
+            r"account (?:is )?(?:disabled|suspended)|not eligible for antigravity"
+        ),
+    ),
+    (
         "gemini_oauth_required",
         re.compile(
             r"authentication required|not (?:logged|signed) in|(?:re)?authenticate with"
@@ -136,6 +142,35 @@ def parse_models(output):
         if match and (len(match[2]) >= 2 or "\t" in match[2]):
             slugs[match[1]] = None
     return list(slugs)
+
+
+def model_catalog_from_slugs(models):
+    """Build normalized `{id, provider, quota_group}` metadata from `agy models` slugs."""
+    catalog = []
+    seen = set()
+    for raw in models or ():
+        if not isinstance(raw, str):
+            continue
+        slug = raw.strip()
+        if not slug or slug in seen or not re.fullmatch(_MODEL_SLUG, slug):
+            continue
+        seen.add(slug)
+        lower = slug.lower()
+        if lower.startswith("claude-"):
+            provider, quota_group = "anthropic", "3p"
+        elif lower.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex-")):
+            provider, quota_group = "openai", "3p"
+        else:
+            provider = "google"
+            quota_group = "gemini-argon-wtu" if "argon" in lower else "gemini"
+        catalog.append(
+            {
+                "id": slug,
+                "provider": provider,
+                "quota_group": quota_group,
+            }
+        )
+    return sorted(catalog, key=lambda item: item["id"])
 
 
 def _as_clean_text(value):
@@ -521,6 +556,8 @@ class Invocation:
         room = _MAX_DIAGNOSTIC - len(self._stderr)
         if room:
             self._stderr.extend(chunk[:room])
+        if self._models and is_auth_required_stderr(chunk):
+            raise _ProtocolError("gemini_oauth_required")
 
     def _event(self, line):
         if len(line) > _MAX_LINE:
