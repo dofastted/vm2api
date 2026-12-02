@@ -1415,3 +1415,136 @@ test('PG2: initPoolRuntime skips synchronous attemptsRepo.cleanup when DB engine
   runtime.initPoolRuntime()
   assert.equal(attemptsCleanupRan, true, 'SQLite mode retains startup attemptsRepo.cleanup')
 })
+
+test('issue #2201: PoolScheduler.startMaintenance defers initial tick and initPoolRuntime honors startMaintenance=false', async (t) => {
+  const { openDatabase, closeDatabase, getDb } = await import('../../src/lib/db/database.mjs')
+  const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
+  const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-2201-maint-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const quota = new AccountQuota({ db })
+  const origEngine = db.engine
+  const schedulers = []
+  t.after(async () => {
+    db.engine = origEngine
+    for (const s of schedulers) {
+      s?.stopMaintenance?.()
+      await s?.maintenanceFlight
+    }
+    closeDatabase()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1) Direct PoolScheduler with PG pool: startMaintenance() must NOT query synchronously;
+  //    stopMaintenance() before the next tick cancels the kickoff cleanly.
+  let cancelledQueries = 0
+  const cancelledPgPool = {
+    async query() {
+      cancelledQueries += 1
+      return { rows: [] }
+    },
+  }
+  const cancelledPool = new PoolScheduler({
+    projectRoot: root,
+    accountQuota: quota,
+    pgPool: cancelledPgPool,
+    config: { worker_health_ttl_ms: 60_000 },
+  })
+  schedulers.push(cancelledPool)
+  cancelledPool.startMaintenance()
+  assert.equal(cancelledPool.maintenanceFlight, null, 'startMaintenance must not run maintain() synchronously')
+  assert.equal(cancelledQueries, 0, 'startMaintenance must not query pgPool synchronously')
+  cancelledPool.stopMaintenance()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(cancelledQueries, 0, 'stopMaintenance must cancel pending setImmediate kickoff before it touches pgPool')
+
+  // 2) When not stopped, the deferred initial tick executes on the next event-loop turn.
+  let liveQueries = 0
+  const livePgPool = {
+    async query() {
+      liveQueries += 1
+      return { rows: [] }
+    },
+  }
+  const livePool = new PoolScheduler({
+    projectRoot: root,
+    accountQuota: quota,
+    pgPool: livePgPool,
+    config: { worker_health_ttl_ms: 60_000 },
+  })
+  schedulers.push(livePool)
+  livePool.startMaintenance()
+  assert.equal(livePool.maintenanceFlight, null, 'initial tick must remain deferred on calling turn')
+  assert.equal(liveQueries, 0, 'pgPool must remain untouched on calling turn')
+  await new Promise((resolve) => setImmediate(resolve))
+  await livePool.maintenanceFlight
+  assert.ok(liveQueries > 0, 'deferred initial tick must execute PG maintenance on next turn')
+
+  // 3) initPoolRuntime({ startMaintenance: false }) skips scheduling maintenance during boot;
+  //    default initPoolRuntime() schedules maintenance with deferred initial tick.
+  getDb().engine = 'postgres'
+  const ctx = {
+    cfg: { paths: { project: root } },
+    routingConfig: { logging: { retain_days: 7 } },
+    accountQuota: quota,
+  }
+  const runtime = createRoutingRuntime(ctx)
+  runtime.initPoolRuntime({ startMaintenance: false })
+  schedulers.push(ctx.poolScheduler)
+  assert.equal(ctx.poolScheduler.maintenanceTimer, null, 'startMaintenance=false must not arm interval timer')
+  assert.equal(ctx.poolScheduler.maintenanceKickoff, null, 'startMaintenance=false must not arm kickoff')
+  assert.equal(ctx.poolScheduler.maintenanceFlight, null)
+
+  runtime.initPoolRuntime()
+  schedulers.push(ctx.poolScheduler)
+  assert.ok(ctx.poolScheduler.maintenanceTimer, 'default initPoolRuntime must arm maintenance interval')
+  assert.ok(ctx.poolScheduler.maintenanceKickoff, 'default initPoolRuntime must defer initial tick via kickoff')
+  assert.equal(
+    ctx.poolScheduler.maintenanceFlight,
+    null,
+    'default initPoolRuntime must not start maintain synchronously',
+  )
+})
+
+test('issue #2201: server.mjs defers requestLog cleanup and pool maintenance into server.listen background activation', () => {
+  const src = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const listenIdx = src.indexOf('server.listen(cfg.port, cfg.host,')
+  const bgIdx = src.indexOf("runAtActivation('background'", listenIdx)
+  const endIdx = src.indexOf('const addr = server.address()', bgIdx)
+  assert.ok(listenIdx > 0 && bgIdx > listenIdx && endIdx > bgIdx, 'server.listen background block must exist')
+  const beforeListen = src.slice(0, listenIdx)
+  const bgBlock = src.slice(bgIdx, endIdx)
+
+  assert.equal(
+    beforeListen.includes('requestLog.cleanup('),
+    false,
+    'requestLog.cleanup must not execute before server.listen',
+  )
+  assert.equal(
+    beforeListen.includes('requestLog.startCleanupScheduler('),
+    false,
+    'requestLog.startCleanupScheduler must not execute before server.listen',
+  )
+  assert.ok(
+    beforeListen.includes('initPoolRuntime({ startMaintenance: false })'),
+    'top-level boot initPoolRuntime must defer pool maintenance until server.listen',
+  )
+  assert.ok(bgBlock.includes('requestLog.cleanup()'), 'background activation must run initial requestLog.cleanup()')
+  assert.ok(
+    bgBlock.includes('requestLog.startCleanupScheduler()'),
+    'background activation must start requestLog cleanup scheduler',
+  )
+  assert.ok(
+    bgBlock.includes('onLeaderStop(() => requestLog.stopCleanupScheduler())'),
+    'background activation must stop requestLog cleanup scheduler on leader handover/shutdown',
+  )
+  assert.ok(
+    bgBlock.includes('poolScheduler?.startMaintenance?.()'),
+    'background activation must start poolScheduler maintenance after listen',
+  )
+  assert.ok(
+    bgBlock.includes('onLeaderStop(() => poolScheduler?.stopMaintenance?.())'),
+    'background activation must stop poolScheduler maintenance on leader handover/shutdown',
+  )
+})

@@ -6,9 +6,11 @@
 //! - Mutations arriving AFTER a drain snapshot carry a newer `rev` and are NOT erased
 //!   when the earlier `batch_id` is ACKed.
 
+use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     DrainResponse, NodePenaltyDto, PenaltyDeleteKeyDto, StickyBindingDto, StickyDeleteKeyDto,
+    StickyResetWatermarkDto,
 };
 use std::collections::HashMap;
 
@@ -34,6 +36,7 @@ struct Versioned<T> {
 enum BatchMarker {
     Sticky(StickyDeleteKeyDto, u64),
     Penalty(PenaltyDeleteKeyDto, u64),
+    ResetWatermark(CompactString, u64),
 }
 
 #[derive(Default)]
@@ -42,6 +45,7 @@ struct DeltaState {
     next_batch_id: u64,
     sticky: HashMap<StickyDeleteKeyDto, Versioned<StickyDeltaOp>>,
     penalties: HashMap<PenaltyDeleteKeyDto, Versioned<PenaltyDeltaOp>>,
+    reset_watermarks: HashMap<CompactString, Versioned<StickyResetWatermarkDto>>,
     inflight_batches: HashMap<u64, Vec<BatchMarker>>,
 }
 
@@ -57,7 +61,7 @@ impl DirtyDeltaRing {
 
     pub fn pending_count(&self) -> usize {
         let g = self.inner.lock();
-        g.sticky.len() + g.penalties.len()
+        g.sticky.len() + g.penalties.len() + g.reset_watermarks.len()
     }
 
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
@@ -122,6 +126,22 @@ impl DirtyDeltaRing {
         );
     }
 
+    pub fn record_reset_watermark(&self, dto: StickyResetWatermarkDto) {
+        let mut g = self.inner.lock();
+        g.next_rev += 1;
+        let rev = g.next_rev;
+        g.reset_watermarks
+            .entry(dto.scope_key.clone())
+            .and_modify(|cur| {
+                let merged_gen = cur.op.reset_generation.max(dto.reset_generation);
+                let merged_ts = cur.op.updated_at_ms.max(dto.updated_at_ms);
+                cur.rev = rev;
+                cur.op.reset_generation = merged_gen;
+                cur.op.updated_at_ms = merged_ts;
+            })
+            .or_insert(Versioned { rev, op: dto });
+    }
+
     /// Acknowledge an optional previous `ack_batch_id` and optionally drain up to `max_items`.
     pub fn drain(
         &self,
@@ -145,6 +165,11 @@ impl DirtyDeltaRing {
                                 g.penalties.remove(&k);
                             }
                         }
+                        BatchMarker::ResetWatermark(k, rev) => {
+                            if g.reset_watermarks.get(&k).is_some_and(|v| v.rev == rev) {
+                                g.reset_watermarks.remove(&k);
+                            }
+                        }
                     }
                 }
             }
@@ -158,7 +183,8 @@ impl DirtyDeltaRing {
                 sticky_deletes: Vec::new(),
                 penalty_upserts: Vec::new(),
                 penalty_deletes: Vec::new(),
-                remaining: g.sticky.len() + g.penalties.len(),
+                sticky_reset_watermarks: Vec::new(),
+                remaining: g.sticky.len() + g.penalties.len() + g.reset_watermarks.len(),
             };
         }
 
@@ -166,6 +192,7 @@ impl DirtyDeltaRing {
         let mut sticky_deletes = Vec::new();
         let mut penalty_upserts = Vec::new();
         let mut penalty_deletes = Vec::new();
+        let mut sticky_reset_watermarks = Vec::new();
         let mut markers = Vec::new();
         let mut taken = 0usize;
 
@@ -193,6 +220,15 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
+        for (k, v) in &g.reset_watermarks {
+            if taken >= max_items {
+                break;
+            }
+            sticky_reset_watermarks.push(v.op.clone());
+            markers.push(BatchMarker::ResetWatermark(k.clone(), v.rev));
+            taken += 1;
+        }
+
         let batch_id = if markers.is_empty() {
             None
         } else {
@@ -208,7 +244,7 @@ impl DirtyDeltaRing {
             Some(bid)
         };
 
-        let total_pending = g.sticky.len() + g.penalties.len();
+        let total_pending = g.sticky.len() + g.penalties.len() + g.reset_watermarks.len();
         DrainResponse {
             ok: true,
             batch_id,
@@ -216,6 +252,7 @@ impl DirtyDeltaRing {
             sticky_deletes,
             penalty_upserts,
             penalty_deletes,
+            sticky_reset_watermarks,
             remaining: total_pending.saturating_sub(taken),
         }
     }

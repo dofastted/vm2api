@@ -41,6 +41,12 @@ pub struct ActiveLease {
     /// Borrowed for one request because the session home was model-gated:
     /// commit must not move the session pin.
     pub keep_session_pin: bool,
+    pub prior_node_key: Option<NodeKey>,
+    pub prior_generation: u64,
+    pub parent_node_key: Option<NodeKey>,
+    pub reset_generation: u64,
+    /// Authoritative session generation to persist on commit when `!keep_session_pin`.
+    pub target_generation: u64,
     pub committed: bool,
     pub strict_session_overflow: bool,
     /// Immutable `(gate_key, gate_token)` frozen at `acquire()`.

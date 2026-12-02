@@ -158,6 +158,7 @@ async fn min_config_version_barrier_waits_for_sync_then_succeeds() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let eng_sync = Arc::clone(&eng);
@@ -214,6 +215,7 @@ async fn min_config_version_barrier_times_out_when_stale() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let mut req = base_req(
         "r1",
@@ -270,6 +272,7 @@ async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorized() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Missing pool
@@ -400,6 +403,7 @@ async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_pollutes_ori
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Strict key only authorized for `pool_main`, NOT `pool_jev_down`!
@@ -512,6 +516,7 @@ async fn jev_downgrade_still_enforces_tenant_and_model_boundaries() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let mut req = base_req(
@@ -575,6 +580,7 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Normal key rejected
@@ -676,6 +682,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
                 ..Default::default()
             },
         ],
+        sticky_reset_watermarks: vec![],
     });
 
     // Normal traffic must still exclude unschedulable nodes.
@@ -909,6 +916,7 @@ async fn admission_records_all_exclusion_reasons() {
                 ..Default::default()
             },
         ],
+        sticky_reset_watermarks: vec![],
     });
 
     let resp = eng
@@ -983,6 +991,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // S1 binds machine m1 -> vm1 (highest tier)
@@ -1115,6 +1124,7 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Establish S1 pinned to vm1 and machine m1 homed on vm1
@@ -1264,6 +1274,7 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // 1. WaitThenSpill: release vm1 after 30ms -> S1 gets SessionHitAfterWait on vm1!
@@ -1422,6 +1433,7 @@ async fn subagent_follows_parent_vm_and_respects_max_subagents_limit() {
         }],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
@@ -1508,6 +1520,7 @@ async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fallback_pool(
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let scope = ApiKeyScope {
@@ -1609,6 +1622,7 @@ async fn anthropic_cross_prompt_fallback_blocked_unless_explicitly_allowed() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let scope = ApiKeyScope {
@@ -1705,6 +1719,7 @@ async fn mixed_pool_isolates_stickiness_by_model_family_and_locks_prompt_policy_
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Same session_id + machine_id across Claude, Gemini, OpenAI in SAME mixed pool!
@@ -1829,6 +1844,7 @@ async fn anthropic_inherit_global_override_append_and_official_prompt_policies()
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let r_inh = eng
@@ -1939,6 +1955,7 @@ async fn default_pool_inherit_global_never_coerces_to_passthrough() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let r_anth = eng
@@ -2008,6 +2025,7 @@ async fn ephemeral_probe_never_writes_sticky_or_active_sessions() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let mut req = base_req("rp", "p1", "m", ModelFamily::Claude, "sp", Some("mp"));
@@ -2066,6 +2084,7 @@ async fn legacy_scope_key_and_allowed_node_keys_filtering() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let mut r = base_req(
@@ -2145,6 +2164,7 @@ async fn openai_and_google_provider_scope_pools_always_lock_passthrough_prompt()
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let ro = eng
@@ -2249,6 +2269,7 @@ async fn fallback_chain_stops_at_max_depth_three() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let scope = ApiKeyScope {
@@ -2345,6 +2366,7 @@ async fn cross_pool_sticky_isolation_for_same_session_and_machine() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let ra = eng
@@ -2428,6 +2450,7 @@ async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
@@ -2543,6 +2566,7 @@ async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
                 ..Default::default()
             },
         ],
+        sticky_reset_watermarks: vec![],
     });
 
     // Strict KVM pool admits only the node with all required capabilities=true.
@@ -2681,6 +2705,7 @@ fn two_node_engine() -> SchedulerEngine {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     eng
 }
@@ -3094,6 +3119,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
@@ -3259,6 +3285,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Session "s-home" commits on vm1.
@@ -3489,6 +3516,7 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let r_anth = eng
@@ -3606,4 +3634,304 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
     assert_eq!(peer_ok.prompt_policy.mode, SystemPromptMode::Custom);
     assert_eq!(peer_ok.prompt_policy.source, PromptPolicySource::Global);
     release_ok(&eng, &peer_ok.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_ssot"),
+        session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    8,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    7,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+
+    // Turn 1: fresh session -> vm1, gen 1
+    let t1 = eng
+        .acquire(base_req(
+            "t1",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t1.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t1.prior_node_key, None);
+    assert_eq!(t1.prior_generation, 0);
+    assert!(!t1.keep_session_pin);
+    assert_eq!(t1.reset_generation, 0);
+    assert_eq!(t1.sticky_generation, 1);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok(&eng, &t1.lease_id);
+
+    // Turn 2: same slot -> vm1, prior_gen=1, sticky_generation=1
+    let t2 = eng
+        .acquire(base_req(
+            "t2",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t2.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert_eq!(t2.prior_generation, 1);
+    assert!(!t2.keep_session_pin);
+    assert_eq!(t2.reset_generation, 0);
+    assert_eq!(t2.sticky_generation, 1);
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+
+    // Temporary borrow/spill via model gate (keep_session_pin = true): must NOT move vm1 pin!
+    let mut spill_req = base_req(
+        "t_spill",
+        "pool_ssot",
+        "claude-opus-4",
+        ModelFamily::Claude,
+        "s_ssot",
+        None,
+    );
+    spill_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    spill_req.keep_pin_on_model_gate = true;
+    spill_req.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let t_spill = eng.acquire(spill_req).await.unwrap();
+    assert_eq!(t_spill.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(t_spill.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert_eq!(t_spill.prior_generation, 1);
+    assert!(t_spill.keep_session_pin);
+    assert_eq!(t_spill.sticky_generation, 2);
+    eng.commit(CommitRequest {
+        lease_id: t_spill.lease_id.clone(),
+    });
+    release_ok(&eng, &t_spill.lease_id);
+
+    // Returning to vm1 restores exact prior gen=1
+    let t_back = eng
+        .acquire(base_req(
+            "t_back",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t_back.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t_back.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert_eq!(t_back.prior_generation, 1);
+    assert_eq!(t_back.sticky_generation, 1);
+    release_ok(&eng, &t_back.lease_id);
+
+    // Switch A -> B -> A monotonically advances generation (1 -> 2 -> 3)
+    let mut r_b = base_req(
+        "r_b",
+        "pool_ssot",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_ssot",
+        None,
+    );
+    r_b.exclude_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let a_b = eng.acquire(r_b).await.unwrap();
+    assert_eq!(a_b.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(a_b.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert_eq!(a_b.prior_generation, 1);
+    assert_eq!(a_b.sticky_generation, 2);
+    eng.commit(CommitRequest {
+        lease_id: a_b.lease_id.clone(),
+    });
+    release_ok(&eng, &a_b.lease_id);
+
+    let mut r_a2 = base_req(
+        "r_a2",
+        "pool_ssot",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_ssot",
+        None,
+    );
+    r_a2.exclude_nodes = vec![CompactString::const_new("claude_vm:vm2")];
+    let a_2 = eng.acquire(r_a2).await.unwrap();
+    assert_eq!(a_2.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(a_2.prior_node_key.as_deref(), Some("claude_vm:vm2"));
+    assert_eq!(a_2.prior_generation, 2);
+    assert_eq!(a_2.sticky_generation, 3);
+    eng.commit(CommitRequest {
+        lease_id: a_2.lease_id.clone(),
+    });
+    release_ok(&eng, &a_2.lease_id);
+
+    // Subagent cross-slot reports parent_node_key == vm1
+    let mut sub_req = base_req(
+        "r_sub",
+        "pool_ssot",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_sub",
+        None,
+    );
+    sub_req.parent_session_id = Some(CompactString::const_new("s_ssot"));
+    sub_req.exclude_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let sub = eng.acquire(sub_req).await.unwrap();
+    assert_eq!(sub.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(sub.parent_node_key.as_deref(), Some("claude_vm:vm1"));
+    release_ok(&eng, &sub.lease_id);
+
+    // Explicit delete_sticky(record_reset: true) -> deleted == 1, wm == 3; nonexistent -> deleted == 0
+    let del_missing = eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("no_such_session")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(del_missing.deleted, 0);
+    assert!(del_missing.reset_watermarks.is_empty());
+
+    let del_hit = eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_ssot")),
+        ..Default::default()
+    });
+    assert_eq!(del_hit.deleted, 1);
+    assert_eq!(del_hit.reset_watermarks.len(), 1);
+    assert_eq!(del_hit.reset_watermarks[0].scope_key, "session:s_ssot");
+    assert_eq!(del_hit.reset_watermarks[0].reset_generation, 3);
+
+    // Pre-commit re-acquire after reset sees reset_generation=3, sticky_generation=4 even if dropped without commit
+    let pre = eng
+        .acquire(base_req(
+            "r_pre",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pre.prior_node_key, None);
+    assert_eq!(pre.prior_generation, 0);
+    assert_eq!(pre.reset_generation, 3);
+    assert_eq!(pre.sticky_generation, 4);
+    release_ok(&eng, &pre.lease_id);
+
+    // Retry commits gen=4, consuming watermark monotonically for subsequent turn
+    let post = eng
+        .acquire(base_req(
+            "r_post",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(post.reset_generation, 3);
+    assert_eq!(post.sticky_generation, 4);
+    eng.commit(CommitRequest {
+        lease_id: post.lease_id.clone(),
+    });
+    release_ok(&eng, &post.lease_id);
+
+    let settled = eng
+        .acquire(base_req(
+            "r_settled",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_ssot",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settled.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert_eq!(settled.prior_generation, 4);
+    assert_eq!(settled.reset_generation, 0);
+    assert_eq!(settled.sticky_generation, 4);
+    release_ok(&eng, &settled.lease_id);
+
+    // delete_sticky(record_reset: false) removes binding without emitting reset watermark
+    let nr1 = eng
+        .acquire(base_req(
+            "nr1",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_no_wm",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: nr1.lease_id.clone(),
+    });
+    release_ok(&eng, &nr1.lease_id);
+    let del_quiet = eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_no_wm")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(del_quiet.deleted, 1);
+    assert!(del_quiet.reset_watermarks.is_empty());
+    let nr2 = eng
+        .acquire(base_req(
+            "nr2",
+            "pool_ssot",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_no_wm",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(nr2.reset_generation, 0);
+    assert_eq!(nr2.sticky_generation, 1);
+    release_ok(&eng, &nr2.lease_id);
 }

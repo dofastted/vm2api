@@ -591,6 +591,8 @@ export function purifyCragCallerHeaders(
     slotSwitched = false,
     sessionPurified = false,
     sessionDerivedBySlot = false,
+    sessionIdSeed = '',
+    parentEpoch = 0,
     accountId = '',
     vmId = '',
   } = {},
@@ -609,7 +611,8 @@ export function purifyCragCallerHeaders(
       const purifiedParent = derivePurifiedParentSessionId(out['x-claude-code-parent-session-id'], {
         accountId,
         vmId,
-        outboundSessionId: cleanSid || out['x-claude-code-session-id'] || '',
+        parentEpoch,
+        sessionIdSeed,
       })
       if (purifiedParent && purifiedParent !== out['x-claude-code-parent-session-id']) {
         out['x-claude-code-parent-session-id'] = purifiedParent
@@ -1072,7 +1075,9 @@ export function prepareWorkerPayload({
   const headlessBridge = print && isHeadlessBridgeCaps(health?.capabilities)
   const verifiedOfficial = officialTraffic === true || officialPassthrough === true || strictCrag
   const slotSessionSeed =
-    typeof exec?.vm?.machine_profile?.session_id_seed === 'string' && exec.vm.machine_profile.session_id_seed.trim()
+    !strictCrag &&
+    typeof exec?.vm?.machine_profile?.session_id_seed === 'string' &&
+    exec.vm.machine_profile.session_id_seed.trim()
       ? exec.vm.machine_profile.session_id_seed.trim()
       : null
   const slotVmId = exec?.vm?.id || exec?.vmId || null
@@ -1096,16 +1101,19 @@ export function prepareWorkerPayload({
           slotEpoch: resolvedSlotEpoch,
         })
       : undefined
-  const callerHeaders = rawCallerHeaders
-    ? purifyCragCallerHeaders(rawCallerHeaders, {
-        outboundSessionId,
-        slotSwitched,
-        sessionPurified,
-        sessionDerivedBySlot: Boolean(slotSessionSeed),
-        accountId: exec?.vm?.claude?.accountUuid || exec?.vm?.claude?.account_id || identity?.accountUuid || '',
-        vmId: exec?.vmId || exec?.vm?.id || identity?.vmId || '',
-      })
-    : undefined
+  const callerHeaders =
+    rawCallerHeaders && !strictCrag
+      ? purifyCragCallerHeaders(rawCallerHeaders, {
+          outboundSessionId,
+          slotSwitched,
+          sessionPurified,
+          sessionDerivedBySlot: Boolean(slotSessionSeed),
+          sessionIdSeed: slotSessionSeed || '',
+          parentEpoch: resolvedSlotEpoch,
+          accountId: exec?.vm?.claude?.accountUuid || exec?.vm?.claude?.account_id || identity?.accountUuid || '',
+          vmId: slotVmId || identity?.vmId || '',
+        })
+      : rawCallerHeaders
   const nativeOwnsHeaders =
     cliHop &&
     cragPrint === true &&
@@ -1145,6 +1153,7 @@ export function prepareWorkerPayload({
         extractSessionIdFromBodyMetadata(canonicalBody) || extractSessionIdFromBodyMetadata(body),
         512,
       )
+      const cleanOutboundSid = sanitizeCallerHeaderValue(outboundSessionId, 512)
       for (const hdrName of ['x-claude-code-session-id', 'x-claude-code-parent-session-id']) {
         const existingVal = headerValueCaseInsensitive(headers, hdrName)
         const cleanVal = sanitizeCallerHeaderValue(existingVal, 512)
@@ -1153,7 +1162,9 @@ export function prepareWorkerPayload({
         // and `metadata.user_id.session_id` are already derived once — never double-derive.
         if (
           hdrName === 'x-claude-code-session-id' &&
-          ((identitySession && cleanVal === identitySession) || (bodySession && cleanVal === bodySession))
+          ((identitySession && cleanVal === identitySession) ||
+            (bodySession && cleanVal === bodySession) ||
+            (cleanOutboundSid && cleanVal === cleanOutboundSid))
         ) {
           continue
         }
@@ -1311,7 +1322,9 @@ export async function workerEnvelope({
   const print = nativeCragRequest(exec, cragPrint)
   const nativeV3 = print && exec?.workerStatus?.capabilities?.includes('generation_controls_v3')
   const slotProfile =
-    exec?.vm?.machine_profile && typeof exec.vm.machine_profile === 'object' ? exec.vm.machine_profile : null
+    !prepared.strictPassthrough && exec?.vm?.machine_profile && typeof exec.vm.machine_profile === 'object'
+      ? exec.vm.machine_profile
+      : null
   let finalBody = finalized.body
   if (print && slotProfile && finalBody && typeof finalBody === 'object') {
     const rawCragSpec = finalBody.crag_prompt_spec
@@ -1322,14 +1335,15 @@ export async function workerEnvelope({
     if (alignedCragSpec?.sections?.environment?.enabled) {
       const derivedEnv = sanitizeCragEnv(cragEnvFromSpec(alignedCragSpec))
       if (derivedEnv && !finalBody.crag_env && isHeadlessBridgeCaps(exec?.workerStatus?.capabilities)) {
-        finalBody =
-          finalBody === finalized.body ? { ...finalBody, crag_env: derivedEnv } : { ...finalBody, crag_env: derivedEnv }
+        finalBody = { ...finalBody, crag_env: derivedEnv }
       }
     }
   }
   // Top-level `prompt_spec` rides on the worker envelope for cli-node (never inside `envelope.body`).
   const cleanPromptSpec =
-    !print && promptSpec ? alignPromptSpecEnvWithMachineProfile(sanitizePromptSpec(promptSpec), slotProfile) : null
+    !print && promptSpec
+      ? alignPromptSpecEnvWithMachineProfile(sanitizePromptSpec(promptSpec), strictPassthrough ? null : slotProfile)
+      : null
   // Resolve execution defaults even when cacheTtl is null for mixed-TTL accounting.
   const defaultCacheTtl = prepared.strictPassthrough
     ? (cacheTtl ?? null)

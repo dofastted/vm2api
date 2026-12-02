@@ -1,8 +1,11 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -758,3 +761,190 @@ test('Codex 401 token-expired with a revoked refresh token parks the slot and as
     assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
   }
 })
+
+for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
+  test(`Codex /v1/responses stream bills api_keys and persists one 200 verified usage_logs row (${closeMode}, #2370)`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-close-log-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(root, 'vms', 'gpt-a'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a.json'),
+      JSON.stringify({
+        id: 'gpt-a',
+        platform: 'openai',
+        family: 'codex',
+        schedulable: true,
+        status: 'running',
+        has_token: true,
+      }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a', 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: 'gpt-a', access_token: 'test-only', refresh_token: 'test-only', chatgpt_account_id: 'gpt-a' }],
+      }),
+    )
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify({}))
+
+    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+    t.after(() => store.close())
+    let abortCalls = 0
+    const origAbort = store.abort.bind(store)
+    store.abort = (ctx) => {
+      abortCalls++
+      return origAbort(ctx)
+    }
+
+    const billed = []
+    const codexResponse = {
+      id: 'resp_codex_close',
+      object: 'response',
+      model: 'gpt-5.5',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+      usage: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
+    }
+    const inbound = { model: 'gpt-5.5', input: 'hi', stream: true }
+    const handler = createHandleProtocol({
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      writeSSEHeaders: (res) =>
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }),
+      readBody: async () => inbound,
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: store,
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: {
+        acquire: () => ({ ok: true }),
+        release() {},
+        recordUsage: (key, cost, usage) => billed.push({ id: key.id, cost, usage }),
+      },
+      schedulerRuntime: {
+        async acquireNode() {
+          return {
+            lease_id: 'codex-close-lease-1',
+            lease_ttl_ms: 30_000,
+            resolved_pool_id: '__default_codex__',
+            selected_node: { node_type: 'codex_vm', node_id: 'gpt-a', node_key: 'codex_vm:gpt-a' },
+          }
+        },
+        async commitLease() {},
+        async releaseLease() {},
+      },
+      refusalGuards: { get: () => undefined, remember() {} },
+      settings: { get: (_key, fallback) => fallback },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      codexOps: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response: codexResponse })}\n\n`)
+          if (closeMode === 'terminal_hangup') {
+            await new Promise((r) => setTimeout(r, 120))
+          }
+          return {
+            ok: true,
+            status: 200,
+            body: codexResponse,
+            usage: codexResponse.usage,
+            terminalState: 'verified',
+          }
+        },
+      },
+    })
+
+    const thrown = []
+    let handlerDone = null
+    const handlerFinished = new Promise((resolve) => {
+      handlerDone = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-codex-1', group_id: 1, group_type: 'all' }
+      let holdClose = null
+      if (closeMode === 'post_end_close_before_finish') {
+        res.end = () => {
+          Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+          Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+          holdClose = () => {
+            res.socket?.destroy()
+          }
+          return res
+        }
+      }
+      try {
+        await handler.handleProtocol(req, res, 'openai.responses', '/v1/responses')
+      } catch (error) {
+        thrown.push(String(error?.message || error))
+      } finally {
+        if (holdClose) holdClose()
+        handlerDone()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: '/v1/responses',
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (closeMode === 'terminal_hangup' && seen.includes('response.completed')) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(inbound))
+    })
+    await handlerFinished
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    assert.deepEqual(thrown, [])
+    assert.equal(billed.length, 1, 'managed key must be billed exactly once')
+    assert.equal(billed[0].id, 'key-codex-1')
+    if (closeMode === 'post_end_close_before_finish') {
+      assert.equal(abortCalls, 0, 'bindLifecycle abort must not wipe live state before close fallback persists')
+    }
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, input_tokens, output_tokens, api_key_id FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', input_tokens: 120, output_tokens: 30, api_key_id: 'key-codex-1' }],
+    )
+  })
+}

@@ -1730,3 +1730,71 @@ test('P1-1 + P1-2 + P2-2: credential/clear preserves 3-OS opt-in (no legacy down
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('slotHost resetSessionState preserves credentials and .claude.json while wipeSlotCredentials clears them', async () => {
+  const { slotHost } = await import('../../src/lib/vm/slot-host.mjs')
+  const { syncSlotClaudeProfileJson } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-split-'))
+  try {
+    const home = path.join(dir, 'cli-home')
+    const claudeDir = path.join(home, '.claude')
+    const cragSessionsDir = path.join(dir, 'run', 'work', '.crag-sessions', 'sessions', 's1')
+    fs.mkdirSync(path.join(claudeDir, 'crag-v3-continuations'), { recursive: true })
+    fs.mkdirSync(path.join(claudeDir, 'telemetry'), { recursive: true })
+    fs.mkdirSync(cragSessionsDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(claudeDir, 'credentials.json'),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'tok-keep' } }),
+    )
+    fs.writeFileSync(path.join(claudeDir, 'crag-v3-continuations', 'c1.json'), '{"old":true}\n')
+    fs.writeFileSync(path.join(claudeDir, 'telemetry', 't1.json'), '{"old":true}\n')
+    fs.writeFileSync(path.join(cragSessionsDir, 'state.json'), '{}')
+
+    const profile = deriveSlotMachineProfile({
+      accountUuid: 'acct-reset-split',
+      email: 'split@example.com',
+      osFamily: 'linux',
+      pepper: 'test-pepper-split',
+    })
+    const vm = {
+      id: 'vm-reset-split',
+      runtime: { type: 'docker' },
+      machine_profile: profile,
+      claude: { account_uuid: 'acct-reset-split' },
+    }
+    syncSlotClaudeProfileJson(home, vm, { profile })
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), true)
+
+    const host = slotHost(vm)
+    await host.resetSessionState(vm, dir)
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'credentials.json')),
+      true,
+      'resetSessionState must keep credentials.json',
+    )
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), true, 'resetSessionState must keep .claude.json')
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'crag-v3-continuations')),
+      false,
+      'resetSessionState must clear continuations',
+    )
+    assert.equal(fs.existsSync(path.join(claudeDir, 'telemetry')), false, 'resetSessionState must clear telemetry')
+    assert.equal(
+      fs.existsSync(path.join(dir, 'run', 'work', '.crag-sessions')),
+      false,
+      'resetSessionState must clear .crag-sessions',
+    )
+
+    await host.wipeSlotCredentials(vm, dir)
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'credentials.json')),
+      false,
+      'wipeSlotCredentials must remove credentials.json',
+    )
+    assert.equal(fs.existsSync(path.join(home, '.claude.json')), false, 'wipeSlotCredentials must remove .claude.json')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

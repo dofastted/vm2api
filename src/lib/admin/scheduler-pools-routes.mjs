@@ -18,7 +18,6 @@ import {
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { corsHeadersForRequest } from '../http/cors.mjs'
-import { outboundSlotPurifyLedger } from '../identity/session-switch-purify.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
@@ -1964,30 +1963,28 @@ export function createSchedulerPoolsHandler({
             error: { message: '删除粘性绑定至少需要一个过滤条件', code: 'sticky_filter_required' },
           })
         }
-        // Only clear the targeted session's in-memory replay/epoch state and
-        // outbound purify ledger; never perform Node stickyRouter state I/O or
-        // trigger global resets / disk wipes from ordinary scheduler sticky deletion.
+        // Only clear the targeted session's in-memory replay/epoch state;
+        // Rust kin-scheduler is the SSOT for reset_generation watermarks.
+        // Never perform Node stickyRouter state I/O or trigger global resets /
+        // disk wipes from ordinary scheduler sticky deletion.
         const purgeTargetedSessionState = () => {
-          const ledgerPurged = outboundSlotPurifyLedger.purgeByFilter(filter)
           const targetSession = typeof filter.session_id === 'string' ? filter.session_id.trim() : ''
           if (targetSession) {
             resetSlotSessionState({ sessionId: targetSession })
           }
-          return ledgerPurged
         }
 
         if (rt && typeof rt.deleteSticky === 'function') {
           try {
             const result = await rt.deleteSticky(filter)
-            const ledgerPurged = purgeTargetedSessionState()
-            const deleted = Math.max(Number(result?.deleted) || 0, ledgerPurged)
+            purgeTargetedSessionState()
+            const deleted = Number(result?.deleted) || 0
             invalidatePoolsCache(['scheduler_sticky_bindings'])
             return json(res, 200, {
               ok: true,
               deleted,
               rust_deleted: result?.rust_deleted ?? 0,
               db_deleted: result?.db_deleted ?? 0,
-              purify_ledger_purged: ledgerPurged,
               data: { deleted },
             })
           } catch (err) {
@@ -1995,11 +1992,10 @@ export function createSchedulerPoolsHandler({
           }
         }
         try {
-          const dbDeleted = repo.deleteStickyBindings(filter)
-          const ledgerPurged = purgeTargetedSessionState()
-          const deleted = Math.max(dbDeleted, ledgerPurged)
+          const deleted = repo.deleteStickyBindings(filter)
+          purgeTargetedSessionState()
           invalidatePoolsCache(['scheduler_sticky_bindings'])
-          return json(res, 200, { ok: true, deleted, purify_ledger_purged: ledgerPurged, data: { deleted } })
+          return json(res, 200, { ok: true, deleted, data: { deleted } })
         } catch (e) {
           return json(res, httpStatusForPoolError(e), {
             ok: false,

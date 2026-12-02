@@ -709,10 +709,7 @@ export function dropForeignThinkingForCrag(
   try {
     owners = store.ownersOf([...new Set(keys)])
   } catch {}
-  if (!owners) {
-    if (!purifyPrefill || foreignOnly) return { body, ...counts, bailed: 'no_db' }
-    owners = new Map()
-  }
+  if (!owners) return { body, ...counts, bailed: 'no_db' }
 
   let loopStart = 0
   for (let i = messages.length - 1; i >= 0; i -= 1) {

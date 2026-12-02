@@ -103,10 +103,11 @@ import { nodeEgressProxyUrl } from '../cluster/node-egress-socks.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { isCustomKvmMode } from './custom-os-runtime.mjs'
 import {
-  clearCustomKvmSlotState,
   pushCustomKvmClaudeProfile,
+  resetCustomKvmSessionState,
   resolveSlotAgentConnection,
   syncCustomKvmSlotFiles,
+  wipeCustomKvmSlotCredentials,
 } from './kvm-slot-agent-client.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
 import { stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
@@ -119,13 +120,9 @@ const syncLocalCredentials = async (vm, slotDir) => {
   return { skipped: true }
 }
 
-function clearLocalSlotStatePaths(slotDir) {
+function clearLocalSessionStatePaths(slotDir) {
   if (!slotDir) return []
   const targets = [
-    ['credentials', path.join(slotDir, 'cli-home', '.claude', 'credentials.json')],
-    ['credentials_alias', path.join(slotDir, 'cli-home', '.claude', '.credentials.json')],
-    ['claude_profile', path.join(slotDir, 'cli-home', '.claude', '.claude.json')],
-    ['home_claude_profile', path.join(slotDir, 'cli-home', '.claude.json')],
     ['crag_v3_continuations', path.join(slotDir, 'cli-home', '.claude', 'crag-v3-continuations')],
     ['telemetry', path.join(slotDir, 'cli-home', '.claude', 'telemetry')],
     ['crag_sessions', path.join(slotDir, 'run', 'work', '.crag-sessions')],
@@ -140,6 +137,27 @@ function clearLocalSlotStatePaths(slotDir) {
       }
     } catch {}
   }
+  return cleared
+}
+
+function wipeLocalSlotCredentialPaths(slotDir) {
+  if (!slotDir) return []
+  const targets = [
+    ['credentials', path.join(slotDir, 'cli-home', '.claude', 'credentials.json')],
+    ['credentials_alias', path.join(slotDir, 'cli-home', '.claude', '.credentials.json')],
+    ['claude_profile', path.join(slotDir, 'cli-home', '.claude', '.claude.json')],
+    ['home_claude_profile', path.join(slotDir, 'cli-home', '.claude.json')],
+  ]
+  const cleared = []
+  for (const [label, target] of targets) {
+    try {
+      if (fs.lstatSync(target)) {
+        fs.rmSync(target, { recursive: true, force: true })
+        cleared.push(label)
+      }
+    } catch {}
+  }
+  cleared.push(...clearLocalSessionStatePaths(slotDir))
   return cleared
 }
 
@@ -309,7 +327,21 @@ const LOCAL_HOST = Object.freeze({
   queueSyncRun: () => null,
   syncCredentials: syncLocalCredentials,
   syncClaudeProfile: async () => ({ ok: true, local: true }),
-  clearSlotState: async (_vm, slotDir) => ({ ok: true, local: true, cleared: clearLocalSlotStatePaths(slotDir) }),
+  resetSessionState: async (_vm, slotDir) => ({
+    ok: true,
+    local: true,
+    cleared: clearLocalSessionStatePaths(slotDir),
+  }),
+  wipeSlotCredentials: async (_vm, slotDir) => ({
+    ok: true,
+    local: true,
+    cleared: wipeLocalSlotCredentialPaths(slotDir),
+  }),
+  clearSlotState: async (_vm, slotDir) => ({
+    ok: true,
+    local: true,
+    cleared: wipeLocalSlotCredentialPaths(slotDir),
+  }),
   onImport: syncLocalCredentials,
   afterRefresh: noop,
 })
@@ -405,10 +437,20 @@ function nodeHost(nodeId) {
         }
       }
     },
+    resetSessionState: async (_vm, slotDir) => ({
+      ok: true,
+      local: true,
+      cleared: clearLocalSessionStatePaths(slotDir),
+    }),
+    wipeSlotCredentials: async (_vm, slotDir) => ({
+      ok: true,
+      local: true,
+      cleared: wipeLocalSlotCredentialPaths(slotDir),
+    }),
     clearSlotState: async (_vm, slotDir) => ({
       ok: true,
       local: true,
-      cleared: clearLocalSlotStatePaths(slotDir),
+      cleared: wipeLocalSlotCredentialPaths(slotDir),
     }),
     onImport: async (vm, slotDir) => {
       const result = await pushSlotCredentials(vm, slotDir)
@@ -516,10 +558,34 @@ export function slotHost(vm) {
                     ...deps,
                   })
                 },
-                clearSlotState: async (targetVm, slotDir, deps = {}) => {
-                  const localCleared = clearLocalSlotStatePaths(slotDir)
+                resetSessionState: async (targetVm, slotDir, deps = {}) => {
+                  const localCleared = clearLocalSessionStatePaths(slotDir)
                   const projectRoot = path.dirname(path.dirname(slotDir))
-                  const guest = await clearCustomKvmSlotState(projectRoot, targetVm || vm, deps)
+                  const guest = await resetCustomKvmSessionState(projectRoot, targetVm || vm, deps)
+                  return {
+                    ok: guest?.ok !== false,
+                    skipped: guest?.skipped === true,
+                    ...(guest?.reason ? { reason: guest.reason } : {}),
+                    local_cleared: localCleared,
+                    guest_cleared: Array.isArray(guest?.cleared) ? guest.cleared : [],
+                  }
+                },
+                wipeSlotCredentials: async (targetVm, slotDir, deps = {}) => {
+                  const localCleared = wipeLocalSlotCredentialPaths(slotDir)
+                  const projectRoot = path.dirname(path.dirname(slotDir))
+                  const guest = await wipeCustomKvmSlotCredentials(projectRoot, targetVm || vm, deps)
+                  return {
+                    ok: guest?.ok !== false,
+                    skipped: guest?.skipped === true,
+                    ...(guest?.reason ? { reason: guest.reason } : {}),
+                    local_cleared: localCleared,
+                    guest_cleared: Array.isArray(guest?.cleared) ? guest.cleared : [],
+                  }
+                },
+                clearSlotState: async (targetVm, slotDir, deps = {}) => {
+                  const localCleared = wipeLocalSlotCredentialPaths(slotDir)
+                  const projectRoot = path.dirname(path.dirname(slotDir))
+                  const guest = await wipeCustomKvmSlotCredentials(projectRoot, targetVm || vm, deps)
                   return {
                     ok: guest?.ok !== false,
                     skipped: guest?.skipped === true,
