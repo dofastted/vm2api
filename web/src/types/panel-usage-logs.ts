@@ -257,6 +257,17 @@ export type UsageLogRow = {
   specialSettings: SpecialSetting[]
   /** 列表接口按页一次性批量带出（单条 IN 查询），无尝试记录时为 `[]`。 */
   providerChain: ProviderChainItem[]
+  /** 折叠进本请求的零 token 工具续接明细（有合并时非空）。 */
+  toolContinuations?: ToolContinuationItem[]
+}
+
+/** 被折叠进父请求的零 token 本地工具续接记录（Gemini ACP 多工具派发）。 */
+export type ToolContinuationItem = {
+  requestId: string | null
+  ts: string | null
+  durationMs: number | null
+  conversationId: string | null
+  tools: string[]
 }
 
 /** 游标：按 `(created_at DESC, id DESC)` 键集分页。 */

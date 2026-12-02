@@ -1240,6 +1240,27 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       'policy',
     )
 
+    const insRefusalEvidence = db.prepare(`
+      INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+    insRefusalEvidence.run(
+      'req_mock_5',
+      JSON.stringify({ id: 'log_ev_5', request_id: 'req_mock_5', created_at: nowIso, status: 400 }),
+      JSON.stringify({ request_id: 'req_mock_5', ts: nowIso, status: 400 }),
+      JSON.stringify([{ request_id: 'req_mock_5', attempt_no: 1, upstream_status: 400 }]),
+      nowIso,
+      nowIso,
+    )
+    insRefusalEvidence.run(
+      'req_mock_6',
+      JSON.stringify({ id: 'log_ev_6', request_id: 'req_mock_6', created_at: nowIso, status: 400 }),
+      null,
+      null,
+      nowIso,
+      nowIso,
+    )
+
     // 29. sticky_sessions (BIGINT bound_at / expires_at)
     const insSticky = db.prepare(`
       INSERT INTO sticky_sessions (key, account_id, vm_id, session_id, bound_at, expires_at, hits, device_id, generation, slot_index)

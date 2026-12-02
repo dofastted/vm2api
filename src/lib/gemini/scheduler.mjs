@@ -115,7 +115,7 @@ const STREAM_TURN_MS = 300_000
 const THINKING_COMMIT_GRACE_MS = 250
 const MAX_THINKING_COMMIT_GRACE_MS = 60_000
 const STREAM_SILENCE_GRACE_MS = 15_000
-const TOOL_CONTINUATION_TTL_MS = 10 * 60_000
+const TOOL_CONTINUATION_TTL_MS = 30 * 60_000
 const TOOL_CONTINUATION_MAX = 2048
 const MAX_TRACKED_CONVERSATION_IDS = 32
 const CONV_MEMORY_TTL_MS = 1800 * 1000
@@ -1202,6 +1202,7 @@ async function consumePassthroughStreamResponse(
         conversationId:
           typeof headerProviderResult.conversation_id === 'string' ? headerProviderResult.conversation_id : '',
         awaitingToolResults: headerProviderResult.awaiting_tool_results === true,
+        localToolDrain: headerProviderResult.local_tool_drain === true,
       }
     : null
   let usage = usageFromProviderResult(headerProviderResult)
@@ -1479,6 +1480,7 @@ async function consumePassthroughStreamResponse(
         conversationId:
           typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
         awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
+        localToolDrain: parsed.local_tool_drain === true || meta?.localToolDrain === true,
       }
       usage = overlayProviderUsage(usage, parsed)
       return
@@ -2547,6 +2549,7 @@ async function consumePassthroughStreamResponse(
         conversationId:
           typeof parsed.meta.conversation_id === 'string' ? parsed.meta.conversation_id : meta?.conversationId || '',
         awaitingToolResults: parsed.meta.awaiting_tool_results === true || meta?.awaitingToolResults === true,
+        localToolDrain: parsed.meta.local_tool_drain === true || meta?.localToolDrain === true,
       }
     }
     if (typeof chunk.responseId === 'string' && chunk.responseId) geminiResponseId = chunk.responseId
@@ -3325,15 +3328,19 @@ async function consumeStreamResponse(
   const result = collector.result()
   const effectiveProviderResult = streamProviderResult
   result.providerModelVersion = result.reportedModel || providerModelFromResult(effectiveProviderResult)
-  if (effectiveProviderResult && !result.meta) {
+  if (effectiveProviderResult) {
     result.meta = {
       conversationId:
-        typeof effectiveProviderResult.conversation_id === 'string' ? effectiveProviderResult.conversation_id : '',
+        typeof effectiveProviderResult.conversation_id === 'string'
+          ? effectiveProviderResult.conversation_id
+          : result.meta?.conversationId || '',
       nativeConversationId:
         typeof effectiveProviderResult.native_conversation_id === 'string'
           ? effectiveProviderResult.native_conversation_id
-          : '',
-      awaitingToolResults: effectiveProviderResult.awaiting_tool_results === true,
+          : result.meta?.nativeConversationId || '',
+      awaitingToolResults:
+        effectiveProviderResult.awaiting_tool_results === true || result.meta?.awaitingToolResults === true,
+      localToolDrain: effectiveProviderResult.local_tool_drain === true || result.meta?.localToolDrain === true,
     }
   }
   result.usage = observedUsage || result.usage
@@ -5618,6 +5625,8 @@ export function createGeminiScheduler({
               cacheReadTokens +
               cacheWriteTokens +
               Number(usageObj.reasoning_tokens || 0)
+            const explicitLocalToolDrain =
+              collected.providerResult?.local_tool_drain === true || collected.meta?.localToolDrain === true
             const isLocalToolDrain =
               target === 'antigravity' &&
               Boolean(continuationBinding) &&
@@ -5626,7 +5635,7 @@ export function createGeminiScheduler({
               Array.isArray(collected.toolCalls) &&
               collected.toolCalls.length > 0 &&
               totalUsedTokens === 0 &&
-              !collected.providerModelVersion
+              (explicitLocalToolDrain || !providerModelFromResult(collected.providerResult))
             const effectiveParentRequestId = isLocalToolDrain
               ? continuationBinding.parentRequestId || null
               : requestId || null
