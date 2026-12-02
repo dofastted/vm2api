@@ -8,7 +8,7 @@ import {
   stageViaFilter,
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
-import { formatBanReasonLabel } from './upstream-400'
+import { formatBanReasonLabel, upstream400CategoryLabel } from './upstream-400'
 
 describe('risk audit navigation', () => {
   it.each(['distill', 'hard-regex', 'refusal'])(
@@ -81,6 +81,9 @@ describe('risk audit navigation', () => {
     expect(
       formatBanReasonLabel('gemini_upstream_unsupported:context_too_long')
     ).toContain('上游不支持 · 上下文或 Token 超限')
+    expect(upstream400CategoryLabel('upstream_overloaded')).toBe(
+      '上游过载或瞬时容量抖动'
+    )
   })
 
   it('covers classifier, trusted, and jev-downgrade pass reasons and unified key status tones', () => {

@@ -7,6 +7,7 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   gateway_local: '网关/内核本地前置拒绝',
   account_disabled: '上游账号/组织被禁用或受限',
   auth_credential: '上游凭据或鉴权失效',
+  upstream_overloaded: '上游过载或瞬时容量抖动',
   billing_credit: '上游账号余额或额度不足',
   model_unavailable: '上游模型不可用或无权限',
 
