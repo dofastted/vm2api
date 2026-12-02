@@ -5,7 +5,12 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { GeminiConfigPane } from './gemini-config-pane'
+import {
+  GeminiConfigPane,
+  normalizeUsageProbeAccountIds,
+  normalizeUsageProbeIntervalSecs,
+  toggleUsageProbeAccountId,
+} from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
 const slotFixture = vi.hoisted(() => ({ unknown: false }))
@@ -43,6 +48,39 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
   useQuery: (options?: { queryKey?: readonly unknown[] }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('gemini-environments')) {
+      return {
+        data: {
+          available: true,
+          environments: [
+            {
+              id: 'gem-oauth-1',
+              name: '账号 Alpha',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { email: 'alpha@example.com' },
+            },
+            {
+              id: 'gem-oauth-2',
+              name: '账号 Beta',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { email: 'beta@example.com' },
+            },
+            {
+              id: 'gem-apikey-1',
+              name: 'API Key 账号',
+              auth_method: 'api_key',
+              auth_state: 'authorized',
+              account: null,
+            },
+          ],
+        },
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
     if (key.includes('config')) {
       return {
         data: {
@@ -162,6 +200,21 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).not.toContain('强制启用共享内存数据面')
     expect(html).toContain('故障切号与熔断保护')
     expect(html).toContain('50 (推荐)')
+    expect(html).toContain('id="gemini-turn-timeout"')
+    expect(html).toContain('id="gemini-stream-idle-timeout"')
+    const turnStart = html.indexOf('for="gemini-turn-timeout"')
+    const idleStart = html.indexOf('for="gemini-stream-idle-timeout"')
+    const perfStart = html.indexOf('aria-label="CRAGGemini 性能配置"')
+    const turnSlice = html.slice(turnStart, idleStart)
+    const idleSlice = html.slice(idleStart, perfStart)
+    expect(turnSlice).toMatch(
+      /role="radio" aria-checked="true"[^>]*>5 分钟<\/button>/
+    )
+    expect(idleSlice).toMatch(
+      /role="radio" aria-checked="true"[^>]*>3 分钟<\/button>/
+    )
+    expect(idleSlice).toContain('>30 秒</button>')
+    expect(idleSlice).not.toContain('>15 秒</button>')
   })
 
   it('selects low / medium / high performance radio based on shm buffer sizes', () => {
@@ -233,4 +286,50 @@ it('reflects global Clearcut telemetry disabled state in Gemini config pane', ()
   } finally {
     configFixture.telemetry_enabled = true
   }
+})
+
+it('renders agy /usage probe interval (default 60s), custom input, and specified polling accounts', () => {
+  const defaultHtml = renderToStaticMarkup(
+    <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+  )
+  expect(defaultHtml).toContain('agy /usage 额度探测间隔')
+  expect(defaultHtml).toContain('id="gemini-usage-probe-interval"')
+  expect(defaultHtml).toContain('value="60"')
+  expect(defaultHtml).toMatch(
+    /role="radio" aria-checked="true"[^>]*>60 秒 \(默认\)<\/button>/
+  )
+  expect(defaultHtml).toContain('默认轮询全部已授权 OAuth 账号')
+  expect(defaultHtml).toContain('账号 Alpha')
+  expect(defaultHtml).toContain('账号 Beta')
+  expect(defaultHtml).not.toContain('API Key 账号')
+
+  const customHtml = renderToStaticMarkup(
+    <GeminiConfigPane
+      value={{
+        enabled: true,
+        pool: {
+          usage_probe_interval_secs: 45,
+          usage_probe_account_ids: ['gem-oauth-1'],
+        },
+      }}
+      onChange={vi.fn()}
+    />
+  )
+  expect(customHtml).toContain('value="45"')
+  expect(customHtml).toContain('45 秒')
+  expect(customHtml).toContain('已指定 1 个账号')
+  expect(customHtml).toContain('清空（恢复全部）')
+  expect(customHtml).toMatch(/aria-pressed="true"[^>]*>.*账号 Alpha/)
+  expect(customHtml).toMatch(/aria-pressed="false"[^>]*>.*账号 Beta/)
+
+  expect(normalizeUsageProbeIntervalSecs(0)).toBe(0)
+  expect(normalizeUsageProbeIntervalSecs(5)).toBe(15)
+  expect(normalizeUsageProbeIntervalSecs(45)).toBe(45)
+  expect(normalizeUsageProbeIntervalSecs(60)).toBe(60)
+  expect(normalizeUsageProbeIntervalSecs(9999)).toBe(3600)
+  expect(
+    normalizeUsageProbeAccountIds([' gem-oauth-1 ', 'gem-oauth-1', '', 'gem-2'])
+  ).toEqual(['gem-oauth-1', 'gem-2'])
+  expect(toggleUsageProbeAccountId([], 'gem-oauth-1')).toEqual(['gem-oauth-1'])
+  expect(toggleUsageProbeAccountId(['gem-oauth-1'], 'gem-oauth-1')).toEqual([])
 })

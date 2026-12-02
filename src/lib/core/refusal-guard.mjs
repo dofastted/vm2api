@@ -30,6 +30,8 @@ export const RISK_AUDIT_SETTING = 'risk_audit_policy'
 export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
 export const UPSTREAM_400_SESSION_BLOCK_MS = 10 * 60_000
 export const UPSTREAM_400_SESSION_REASON = 'upstream_400'
+export const GEMINI_UPSTREAM_UNSUPPORTED_REASON = 'gemini_upstream_unsupported'
+export const GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE = '上游不支持'
 
 /**
  * Single source of truth for upstream HTTP 400 classification & session-block sanitization.
@@ -112,6 +114,57 @@ export function upstream400CategoryLabel(category) {
   return meta ? meta.label : ''
 }
 
+export const GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES = Object.freeze({
+  acp_builtin_tool_denied: Object.freeze({
+    label: '上游拒绝内置工具调用',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  payload_too_large: Object.freeze({
+    label: '上游拒绝超大请求负载',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  unprocessable_entity: Object.freeze({
+    label: '上游无法处理请求语义',
+    blockSession: true,
+    group: 'session_block',
+  }),
+})
+
+export function isGeminiUpstreamUnsupportedReason(reason) {
+  return (
+    typeof reason === 'string' &&
+    (reason === GEMINI_UPSTREAM_UNSUPPORTED_REASON || reason.startsWith(`${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:`))
+  )
+}
+
+export function geminiUpstreamUnsupportedReasonFor(category) {
+  const raw = String(category || '').trim()
+  const key =
+    Object.hasOwn(GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES, raw) || Object.hasOwn(UPSTREAM_400_CATEGORIES, raw)
+      ? raw
+      : 'unknown'
+  return `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:${key}`
+}
+
+export function geminiUpstreamUnsupportedCategoryFromReason(reason) {
+  if (!isGeminiUpstreamUnsupportedReason(reason)) return ''
+  if (reason === GEMINI_UPSTREAM_UNSUPPORTED_REASON) return 'unknown'
+  const suffix = reason.slice(GEMINI_UPSTREAM_UNSUPPORTED_REASON.length + 1).trim()
+  return Object.hasOwn(GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES, suffix) ||
+    Object.hasOwn(UPSTREAM_400_CATEGORIES, suffix)
+    ? suffix
+    : 'unknown'
+}
+
+export function geminiUpstreamUnsupportedCategoryLabel(category) {
+  if (Object.hasOwn(GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES, category)) {
+    return GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES[category].label
+  }
+  return upstream400CategoryLabel(category)
+}
+
 export const DEFAULT_COMMERCIAL_400_PRESET = 'commercial_warn'
 
 export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
@@ -120,6 +173,10 @@ export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
   Object.freeze({ id: 'api_error_refusal', label: 'API Error Refusal · 违规拒答（封会话与设备）' }),
   Object.freeze({ id: 'unable_to_respond', label: 'Unable to Respond · 上游策略违规（封锁会话）' }),
   Object.freeze({ id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' }),
+  Object.freeze({
+    id: 'gemini_upstream_unsupported',
+    label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
+  }),
   Object.freeze({ id: 'jev_session', label: 'JEV / 风控策略封禁会话' }),
 ])
 
@@ -157,6 +214,10 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '我们的自动化检测系统发现当前会话持续触发上游 400 错误{category_suffix}：\n' +
         '短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n' +
         '请停止重试，排查请求参数后开启新会话；如果继续，我们会限制或停用账号。',
+      gemini_upstream_unsupported:
+        '我们的自动化检测系统发现当前会话持续触发 Gemini 上游不支持错误{category_suffix}：\n' +
+        '短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n' +
+        '请停止重试，调整请求参数、模型或工具配置后开启新会话；如果继续，我们会限制或停用账号。',
       jev_session:
         '我们的自动化检测系统发现您的账号在当前会话有异常调用行为：\n' +
         '当前会话已被风控系统自动拒绝并封锁{expires_suffix}，请停止并按各分组的使用说明调用。\n' +
@@ -178,6 +239,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。',
       upstream_400:
         '温馨提示：当前会话因上游 400 请求异常{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查上下文或客户端参数后开启新会话再试。',
+      gemini_upstream_unsupported:
+        '温馨提示：当前会话因 Gemini 上游不支持{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查模型、工具或请求参数后开启新会话再试。',
       jev_session:
         '温馨提示：当前会话已触发平台风控保护并被封锁{expires_suffix}。请您停止重试并开启新会话，按各分组的使用说明正常调用。',
     }),
@@ -193,6 +256,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
       api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
       unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。',
       upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
+      gemini_upstream_unsupported:
+        '请求已拒绝：上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}，请调整请求并开启新会话。',
       jev_session: '请求已拒绝：此会话已被风控系统封锁{expires_suffix}，请停止重试并开启新会话。',
     }),
   }),
@@ -211,6 +276,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
       upstream_400:
         '[风控通知] 当前会话因上游返回 400 请求异常{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，排查请求参数或新建会话后再行调用。',
+      gemini_upstream_unsupported:
+        '[风控通知] 当前会话因 Gemini 上游返回不支持错误{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，核对模型、工具或请求参数后新建会话再试。',
       jev_session:
         '[风控通知] 当前会话已命中平台安全风控策略并被限制访问{expires_suffix}。请按各分组使用说明规范调用；如存在误判，请保留请求 ID 联系管理员处理。',
     }),
@@ -230,6 +297,8 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session.',
       upstream_400:
         '此会话因上游 400 错误{category_suffix}已临时封锁{expires_suffix}，请停止重试并开启新会话。 / This session is temporarily blocked{expires_suffix_en} due to an upstream HTTP 400 error. Please stop retrying and start a new session.',
+      gemini_upstream_unsupported:
+        '上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}，请停止重试并开启新会话。 / Upstream does not support this request; this session is temporarily blocked{expires_suffix_en}. Please stop retrying and start a new session.',
       jev_session:
         '此会话已被风控系统封锁{expires_suffix}，请停止当前会话并规范调用。 / This session has been blocked by risk control{expires_suffix_en}. Please stop retrying and follow usage guidelines.',
     }),
@@ -695,6 +764,46 @@ const UPSTREAM_400_BETA_EXTRA_INPUT_RE =
 const UPSTREAM_400_BETA_OR_HEADER_RE =
   /anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)/i
 
+function classifyUpstream400ContentCategory(codes, text) {
+  if (
+    codes.some((code) => UPSTREAM_400_CONTEXT_TOO_LONG_CODES.has(code)) ||
+    UPSTREAM_400_CONTEXT_TOO_LONG_RE.test(text)
+  ) {
+    return 'context_too_long'
+  }
+  if (UPSTREAM_400_TOOL_PAIR_RE.test(text)) {
+    return 'tool_pair_broken'
+  }
+  if (codes.some((code) => UPSTREAM_400_THINKING_CODES.has(code)) || UPSTREAM_400_THINKING_RE.test(text)) {
+    return 'thinking_history_broken'
+  }
+  if (UPSTREAM_400_SEARCH_OR_CACHE_RE.test(text)) {
+    return 'search_or_cache_invalid'
+  }
+  if (codes.some((code) => UPSTREAM_400_MEDIA_CODES.has(code)) || UPSTREAM_400_MEDIA_RE.test(text)) {
+    return 'media_invalid'
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_MESSAGE_STRUCTURE_CODES.has(code)) ||
+    UPSTREAM_400_MESSAGE_STRUCTURE_RE.test(text)
+  ) {
+    return 'message_structure_invalid'
+  }
+  if (UPSTREAM_400_BETA_EXTRA_INPUT_RE.test(text)) {
+    return 'beta_or_header_invalid'
+  }
+  if (codes.some((code) => UPSTREAM_400_TOOL_SCHEMA_CODES.has(code)) || UPSTREAM_400_TOOL_SCHEMA_RE.test(text)) {
+    return 'tool_schema_invalid'
+  }
+  if (codes.some((code) => UPSTREAM_400_STATE_REF_CODES.has(code)) || UPSTREAM_400_STATE_REF_RE.test(text)) {
+    return 'state_reference_invalid'
+  }
+  if (UPSTREAM_400_BETA_OR_HEADER_RE.test(text)) {
+    return 'beta_or_header_invalid'
+  }
+  return ''
+}
+
 function makeUpstream400Verdict(category, status = 400) {
   const key = Object.hasOwn(UPSTREAM_400_CATEGORIES, category) ? category : 'unknown'
   const meta = UPSTREAM_400_CATEGORIES[key]
@@ -707,6 +816,224 @@ function makeUpstream400Verdict(category, status = 400) {
     reason: meta.blockSession ? upstream400ReasonFor(key) : '',
     label: meta.label,
   }
+}
+
+const GEMINI_LOCAL_WORKER_INVALID_CODES = new Set([
+  'invalid_json',
+  'invalid_envelope',
+  'invalid_wire_protocol',
+  'body_read',
+  'invalid_request_id',
+  'invalid_stream',
+  'invalid_system_prompt_mode',
+  'invalid_crag_prompt',
+  'invalid_rules_config',
+  'invalid_conversation',
+  'invalid_conversation_id',
+  'prompt_part_too_long',
+  'request_size',
+])
+
+const GEMINI_NON_UNSUPPORTED_CODES = new Set([
+  'gemini_content_rejected',
+  'gemini_unsupported_turn',
+  'gemini_session_conflict',
+  'gemini_operation_busy',
+  'conversation_not_found',
+  'resume_not_found',
+  'mcp_slot_not_found',
+  'gemini_tool_call_required',
+  'gemini_inference_cancelled',
+  'gemini_inference_timeout',
+  'gemini_native_bridge_timeout',
+  'gemini_native_worker_unavailable',
+  'gemini_inference_start_failed',
+  'gemini_host_protocol_error',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_native_config_invalid',
+  'gemini_subscription_sync_pending',
+  'gemini_quota_exhausted',
+  'gemini_pool_overloaded',
+  'gemini_no_account',
+  'gemini_upstream_unavailable',
+  'gemini_oauth_required',
+  'gemini_api_key_invalid',
+  'gemini_auth_failed',
+  'gemini_account_suspended',
+  'gemini_account_ineligible',
+  'gemini_account_verification_required',
+  'gemini_location_unsupported',
+  'gemini_client_unsupported',
+  'partial_output_nonretryable',
+  'idle_timeout',
+  'first_byte_timeout',
+  'turn_timeout',
+  'bridge_disconnected',
+])
+
+function makeGeminiUpstreamUnsupportedVerdict(category, { status = 400, blockSession = true } = {}) {
+  const key =
+    Object.hasOwn(GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES, category) ||
+    Object.hasOwn(UPSTREAM_400_CATEGORIES, category)
+      ? category
+      : 'unknown'
+  const label = geminiUpstreamUnsupportedCategoryLabel(key) || '上游不支持'
+  return {
+    status,
+    category: key,
+    group: blockSession ? 'session_block' : 'skip',
+    blockSession,
+    skipReason: blockSession ? '' : key,
+    reason: blockSession ? geminiUpstreamUnsupportedReasonFor(key) : '',
+    label,
+  }
+}
+
+/**
+ * Classify a real Gemini upstream semantic/request rejection that should block
+ * the caller session for 10 minutes and return HTTP 400 ("上游不支持").
+ *
+ * Scoped strictly to pre-commit real upstream errors on the Gemini channel:
+ * - Real Google upstream 400 / 413 / 422 (after excluding local/account/auth/billing)
+ * - Real upstream 404 model unavailable (`gemini_model_unavailable`)
+ * - `acp_builtin_tool_denied`
+ *
+ * Returns `null` when the error is outside this scope (e.g. localError, committed,
+ * content/policy refusal, 401/403/429/5xx, timeout, cancel, bridge/proxy/license).
+ */
+export function classifyGeminiUpstreamUnsupported(result, { phrases = [], classifier = null } = {}) {
+  if (
+    !result ||
+    result.ok === true ||
+    result.upstreamExecutions === 0 ||
+    result.transportError === true ||
+    result.via === 'kernel-preflight' ||
+    result.committed === true ||
+    result.localError === true ||
+    result.contentRejected === true ||
+    result.finalState === 'content_filter'
+  ) {
+    return null
+  }
+  const error = result?.body?.error
+  const workerCode = String(result?.workerCode || error?.worker_code || '')
+    .trim()
+    .toLowerCase()
+  const codes = [
+    workerCode,
+    error?.code,
+    error?.upstream_code,
+    error?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.type,
+    result?.code,
+    result?.error_code,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase())
+  const text = [
+    error?.type,
+    error?.code,
+    error?.upstream_code,
+    result?.upstreamError?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.message,
+    error?.message,
+    result?.body?.message,
+    typeof result?.body === 'string' ? result.body : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  // Preserve dedicated content/policy refusal pipelines (refusal_guards + permanent session block).
+  if (codes.includes('gemini_content_rejected') || upstreamRiskReason(result, phrases)) {
+    return null
+  }
+
+  // Never misclassify local worker/host/proxy/account/auth/quota/timeout/cancel errors.
+  if (
+    codes.some((code) => GEMINI_NON_UNSUPPORTED_CODES.has(code) || UPSTREAM_400_LICENSE_CODE_RE.test(code)) ||
+    result?.details?.reason === 'prompt_part_too_long'
+  ) {
+    return null
+  }
+
+  const status = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status) || 0
+
+  // 1. ACP built-in tool denied by upstream/kernel contract.
+  if (workerCode === 'acp_builtin_tool_denied' || codes.includes('acp_builtin_tool_denied')) {
+    return makeGeminiUpstreamUnsupportedVerdict('acp_builtin_tool_denied', {
+      status: status || 400,
+      blockSession: true,
+    })
+  }
+
+  // Generic 5xx/empty-stream inference failures (except acp_builtin_tool_denied above) stay outside.
+  if (codes.includes('gemini_inference_invalid_output') || codes.includes('gemini_inference_failed')) {
+    return null
+  }
+
+  // 2. Real upstream 404 model unavailable.
+  if (status === 404 && (codes.includes('gemini_model_unavailable') || codes.includes('model_not_found'))) {
+    return makeGeminiUpstreamUnsupportedVerdict('model_unavailable', { status: 404, blockSession: true })
+  }
+
+  // 3. Real Google upstream 400 / 413 / 422.
+  if (status !== 400 && status !== 413 && status !== 422) {
+    return null
+  }
+
+  if (classifier?.purpose === 'auto_mode_classifier') {
+    return makeGeminiUpstreamUnsupportedVerdict('auto_mode_classifier', { status, blockSession: false })
+  }
+  if (result.credential_ensure_failed === true) {
+    return makeGeminiUpstreamUnsupportedVerdict('auth_credential', { status, blockSession: false })
+  }
+  if (
+    codes.some(
+      (code) =>
+        UPSTREAM_400_GATEWAY_LOCAL_CODES.has(code) ||
+        GEMINI_LOCAL_WORKER_INVALID_CODES.has(code) ||
+        UPSTREAM_400_LICENSE_CODE_RE.test(code),
+    )
+  ) {
+    return makeGeminiUpstreamUnsupportedVerdict('gateway_local', { status, blockSession: false })
+  }
+  if (AUTH_ACCOUNT_BAN_RE.test(text) || UPSTREAM_400_ACCOUNT_DISABLED_RE.test(text)) {
+    return makeGeminiUpstreamUnsupportedVerdict('account_disabled', { status, blockSession: false })
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_AUTH_CREDENTIAL_CODES.has(code)) ||
+    UPSTREAM_400_AUTH_CREDENTIAL_RE.test(text)
+  ) {
+    return makeGeminiUpstreamUnsupportedVerdict('auth_credential', { status, blockSession: false })
+  }
+  if (isThirdPartyClientMessage(text)) {
+    return makeGeminiUpstreamUnsupportedVerdict('third_party_client', { status, blockSession: true })
+  }
+  if (codes.some((code) => UPSTREAM_400_BILLING_CREDIT_CODES.has(code)) || UPSTREAM_400_BILLING_CREDIT_RE.test(text)) {
+    return makeGeminiUpstreamUnsupportedVerdict('billing_credit', { status, blockSession: false })
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_MODEL_UNAVAILABLE_CODES.has(code)) ||
+    UPSTREAM_400_MODEL_UNAVAILABLE_RE.test(text)
+  ) {
+    return makeGeminiUpstreamUnsupportedVerdict('model_unavailable', { status, blockSession: true })
+  }
+
+  const contentCategory = classifyUpstream400ContentCategory(codes, text)
+  if (contentCategory) {
+    return makeGeminiUpstreamUnsupportedVerdict(contentCategory, { status, blockSession: true })
+  }
+  if (status === 413) {
+    return makeGeminiUpstreamUnsupportedVerdict('payload_too_large', { status, blockSession: true })
+  }
+  if (status === 422) {
+    return makeGeminiUpstreamUnsupportedVerdict('unprocessable_entity', { status, blockSession: true })
+  }
+  return makeGeminiUpstreamUnsupportedVerdict('unknown', { status, blockSession: true })
 }
 
 /**
@@ -786,43 +1113,8 @@ export function classifyUpstream400(result, { phrases = [], classifier = null } 
   if (upstreamRiskReason(result, phrases)) {
     return makeUpstream400Verdict('policy_refusal', status)
   }
-  if (
-    codes.some((code) => UPSTREAM_400_CONTEXT_TOO_LONG_CODES.has(code)) ||
-    UPSTREAM_400_CONTEXT_TOO_LONG_RE.test(text)
-  ) {
-    return makeUpstream400Verdict('context_too_long', status)
-  }
-  if (UPSTREAM_400_TOOL_PAIR_RE.test(text)) {
-    return makeUpstream400Verdict('tool_pair_broken', status)
-  }
-  if (codes.some((code) => UPSTREAM_400_THINKING_CODES.has(code)) || UPSTREAM_400_THINKING_RE.test(text)) {
-    return makeUpstream400Verdict('thinking_history_broken', status)
-  }
-  if (UPSTREAM_400_SEARCH_OR_CACHE_RE.test(text)) {
-    return makeUpstream400Verdict('search_or_cache_invalid', status)
-  }
-  if (codes.some((code) => UPSTREAM_400_MEDIA_CODES.has(code)) || UPSTREAM_400_MEDIA_RE.test(text)) {
-    return makeUpstream400Verdict('media_invalid', status)
-  }
-  if (
-    codes.some((code) => UPSTREAM_400_MESSAGE_STRUCTURE_CODES.has(code)) ||
-    UPSTREAM_400_MESSAGE_STRUCTURE_RE.test(text)
-  ) {
-    return makeUpstream400Verdict('message_structure_invalid', status)
-  }
-  if (UPSTREAM_400_BETA_EXTRA_INPUT_RE.test(text)) {
-    return makeUpstream400Verdict('beta_or_header_invalid', status)
-  }
-  if (codes.some((code) => UPSTREAM_400_TOOL_SCHEMA_CODES.has(code)) || UPSTREAM_400_TOOL_SCHEMA_RE.test(text)) {
-    return makeUpstream400Verdict('tool_schema_invalid', status)
-  }
-  if (codes.some((code) => UPSTREAM_400_STATE_REF_CODES.has(code)) || UPSTREAM_400_STATE_REF_RE.test(text)) {
-    return makeUpstream400Verdict('state_reference_invalid', status)
-  }
-  if (UPSTREAM_400_BETA_OR_HEADER_RE.test(text)) {
-    return makeUpstream400Verdict('beta_or_header_invalid', status)
-  }
-  return makeUpstream400Verdict('unknown', status)
+  const contentCategory = classifyUpstream400ContentCategory(codes, text)
+  return makeUpstream400Verdict(contentCategory || 'unknown', status)
 }
 
 /**
@@ -882,6 +1174,7 @@ export function sessionBlockCopyScenario(reason = '') {
   if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
   if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
   if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
+  if (isGeminiUpstreamUnsupportedReason(ban)) return 'gemini_upstream_unsupported'
   if (isUpstream400Reason(ban)) {
     return upstream400CategoryFromReason(ban) === 'third_party_client' ? 'third_party_client' : 'upstream_400'
   }
@@ -892,8 +1185,8 @@ export function sessionBlockCopyScenario(reason = '') {
  * Resolve the client-facing copy for a blocked session (or commercial 400 notice).
  *
  * - Commercial 400 notice OFF (default): returns gentle per-reason text for upstream
- *   triggers (flagged_session / api_error_refusal / unable_to_respond / upstream_400)
- *   while preserving existing JEV permanent-session wording.
+ *   triggers (flagged_session / api_error_refusal / unable_to_respond / upstream_400 /
+ *   gemini_upstream_unsupported) while preserving existing JEV permanent-session wording.
  * - Commercial 400 notice ON: returns the selected preset's tailored copy for the
  *   matching scenario.
  */
@@ -909,6 +1202,9 @@ export function resolveSessionBlockCopy({
     .slice(0, 80)
   const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
   const u400Label = u400Category && u400Category !== 'unknown' ? upstream400CategoryLabel(u400Category) : ''
+  const geminiCategory = isGeminiUpstreamUnsupportedReason(ban) ? geminiUpstreamUnsupportedCategoryFromReason(ban) : ''
+  const geminiLabel =
+    geminiCategory && geminiCategory !== 'unknown' ? geminiUpstreamUnsupportedCategoryLabel(geminiCategory) : ''
   const scenario = sessionBlockCopyScenario(ban)
   const commercialEnabled = policy?.risk_audit?.commercial_400_notice_enabled === true
 
@@ -918,11 +1214,24 @@ export function resolveSessionBlockCopy({
     const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_TEMPLATES[0]
     const template = preset.messages[scenario] || preset.messages.jev_session
     return {
-      message: renderSessionBlockTemplate(template, { u400Label, expiresAt, punishment }),
+      message: renderSessionBlockTemplate(template, {
+        u400Label: u400Label || geminiLabel,
+        expiresAt,
+        punishment,
+      }),
       scenario,
       presetId: preset.id,
       u400Category,
+      ...(geminiCategory ? { geminiCategory } : {}),
     }
+  }
+
+  if (isGeminiUpstreamUnsupportedReason(ban)) {
+    const suffix = geminiLabel ? `（${geminiLabel}）` : ''
+    const message = expiresAt
+      ? `上游不支持${suffix}，当前会话已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+      : `上游不支持${suffix}，请调整请求或开启新会话后重试。`
+    return { message, scenario, presetId: '', u400Category: '', geminiCategory }
   }
 
   if (ban === 'upstream:flagged_session') {
@@ -998,6 +1307,7 @@ function refusalBlockSuffix(match, policy = null) {
             session_block_scenario: resolved.scenario,
             ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
             ...(resolved.u400Category ? { upstream_400_category: resolved.u400Category } : {}),
+            ...(resolved.geminiCategory ? { gemini_upstream_unsupported_category: resolved.geminiCategory } : {}),
             ...(expiresAt ? { expires_at: expiresAt } : {}),
           },
         }
@@ -1074,6 +1384,36 @@ export function refusalGuardError(requestId, match, policy = null) {
     sourceRequestId: match?.row?.source_request_id,
     message: extra?.standalone ? extra.message : REFUSAL_GUARD_MESSAGE + (extra?.message || ''),
     details: extra?.details,
+  })
+}
+
+/** Client-facing non-retryable 400 error for Gemini upstream-unsupported rejections. */
+export function makeGeminiUpstreamUnsupportedClientError({
+  requestId = null,
+  reason = GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  category = '',
+  expiresAt = null,
+  policy = null,
+} = {}) {
+  const normalizedReason = String(reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON).slice(0, 80)
+  const resolved = resolveSessionBlockCopy({
+    reason: normalizedReason,
+    expiresAt: expiresAt || '',
+    policy,
+  })
+  const effectiveCategory = category || resolved.geminiCategory || ''
+  return makeRefusalGuardError({
+    requestId,
+    blockedBy: 'session',
+    message: resolved.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+    details: {
+      reason: 'session',
+      ban_reason: normalizedReason,
+      session_block_scenario: resolved.scenario || 'gemini_upstream_unsupported',
+      ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      ...(effectiveCategory ? { gemini_upstream_unsupported_category: effectiveCategory } : {}),
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+    },
   })
 }
 

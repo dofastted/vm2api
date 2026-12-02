@@ -2289,3 +2289,153 @@ test('ACP overrides validation, direct-client capability passthrough, decoupled 
   assert.equal(projected?.restriction?.permanent, true)
   assert.equal(projected?.circuit, undefined)
 })
+
+test('Gemini error contract separates local validation/infra errors from real upstream 400/404/builtin_denied and recovers pre-commit idle_timeout', async () => {
+  // 1. Local CRAGGemini validation/license/bridge/proxy/host errors explicitly stamp localError=true
+  for (const [status, payload] of [
+    [400, { code: 'invalid_messages', message: 'empty user turn' }],
+    [400, { code: 'unsupported_field', message: 'bad field' }],
+    [400, { code: 'prompt_part_too_long', message: 'too long', limit: 190000, actual: 200000 }],
+    [413, { code: 'request_size', message: 'envelope too large' }],
+    [400, { code: 'unsupported_turn', message: 'unsupported turn' }],
+    [403, { code: 'license_invalid', message: 'bad license' }],
+    [503, { code: 'gemini_subscription_sync_pending', message: 'sync pending' }],
+    [502, { code: 'bridge_disconnected', message: 'native bridge disconnected' }],
+    [502, { code: 'gemini_proxy_error', message: 'proxy failed' }],
+    [502, { code: 'gemini_host_protocol_error', message: 'bad host frame' }],
+    [503, { code: 'queue_full', message: 'queue full' }],
+    [403, { code: 'forbidden', message: '<html>Cloudflare Just a moment</html>' }],
+  ]) {
+    const mapped = mapCragWorkerError(status, payload)
+    assert.equal(mapped.localError, true, `${payload.code} must be marked localError=true`)
+  }
+
+  // 2. Real Google upstream 400/413/422, 404 model_not_found, and acp_builtin_tool_denied keep localError !== true
+  const up400 = mapCragWorkerError(400, {
+    code: 'gemini_invalid_request',
+    upstream_status: 400,
+    message: 'Request contains an invalid argument.',
+  })
+  assert.equal(up400.code, 'gemini_invalid_request')
+  assert.equal(up400.upstreamStatus, 400)
+  assert.notEqual(up400.localError, true)
+
+  const up413 = mapCragWorkerError(413, {
+    code: 'upstream_http',
+    upstream_status: 413,
+    message: 'Payload too large upstream',
+  })
+  assert.equal(up413.code, 'gemini_invalid_request')
+  assert.equal(up413.upstreamStatus, 413)
+  assert.notEqual(up413.localError, true)
+
+  const up422 = mapCragWorkerError(422, {
+    code: 'upstream_http',
+    upstream_status: 422,
+    message: 'Unprocessable entity upstream',
+  })
+  assert.equal(up422.code, 'gemini_invalid_request')
+  assert.equal(up422.upstreamStatus, 422)
+  assert.notEqual(up422.localError, true)
+
+  const up404 = mapCragWorkerError(404, {
+    code: 'model_not_found',
+    upstream_status: 404,
+    message: 'Model not supported upstream',
+  })
+  assert.equal(up404.code, 'gemini_model_unavailable')
+  assert.equal(up404.upstreamStatus, 404)
+  assert.notEqual(up404.localError, true)
+
+  const builtinDenied = mapCragWorkerError(502, {
+    code: 'acp_builtin_tool_denied',
+    message: 'model attempted disabled host built-in tool',
+    retryable: true,
+    failoverable: false,
+  })
+  assert.equal(builtinDenied.workerCode, 'acp_builtin_tool_denied')
+  assert.notEqual(builtinDenied.localError, true)
+  const builtinPolicy = classifyGeminiFailure(builtinDenied, { attemptUpstreamStatus: 502 })
+  assert.equal(builtinPolicy.scope, 'request')
+  assert.equal(builtinPolicy.action, 'stop')
+  assert.equal(builtinPolicy.failoverable, false)
+  assert.equal(builtinPolicy.circuit, false)
+  assert.equal(builtinPolicy.schedulerErrorClass, 'request_protocol')
+  assert.equal(buildGeminiFailureReport(builtinDenied, 502, builtinPolicy).error_class, 'request_protocol')
+
+  // 3. Pre-commit idle_timeout with CRAGGemini's real `retryable: false, failoverable: true` payload:
+  //    (a) switches accounts on a multi-account pool
+  const idleSseFrame = `event: error\ndata: ${JSON.stringify({
+    error: {
+      code: 504,
+      status: 'DEADLINE_EXCEEDED',
+      message: 'native stream idle timed out',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'idle_timeout',
+          metadata: { retryable: 'false', failoverable: 'true' },
+        },
+      ],
+    },
+  })}\n\n`
+  const okSseFrame = `data: ${JSON.stringify({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'recovered-after-idle' }] }, finishReason: 'STOP' }],
+  })}\n\n`
+
+  const multiSeen = []
+  const multiEnvs = [makeEnv('env-idle-1'), makeEnv('env-idle-2')]
+  const multiScheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: multiEnvs }
+      if (op === 'get') return multiEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      multiSeen.push(payload.id)
+      if (multiSeen.length === 1) return sseResponse([idleSseFrame])
+      return sseResponse([okSseFrame])
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+    sameAccountRetryDelayMs: 0,
+  })
+  const multiResult = await multiScheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hello',
+    stickyKey: 'k:idle:multi',
+  })
+  assert.equal(multiResult.text, 'recovered-after-idle')
+  assert.deepEqual(multiSeen, ['env-idle-1', 'env-idle-2'])
+
+  //    (b) performs bounded same-account short retry with fresh recovery conversation_id on a single-account pool
+  const singleSeen = []
+  const singleEnvs = [makeEnv('env-idle-solo')]
+  const singleScheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: singleEnvs }
+      if (op === 'get') return singleEnvs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      singleSeen.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      if (singleSeen.length === 1) return sseResponse([idleSseFrame])
+      return sseResponse([okSseFrame])
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+    sameAccountRetryDelayMs: 0,
+  })
+  const singleResult = await singleScheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'hello',
+    stickyKey: 'k:idle:solo',
+  })
+  assert.equal(singleResult.text, 'recovered-after-idle')
+  assert.equal(singleSeen.length, 2)
+  assert.equal(singleSeen[0].id, 'env-idle-solo')
+  assert.equal(singleSeen[1].id, 'env-idle-solo')
+  assert.notEqual(singleSeen[1].convId, singleSeen[0].convId, 'same-account idle_timeout retry must rotate session')
+})

@@ -25,6 +25,18 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   unknown: '其他上游 400 请求错误',
 }
 
+/**
+ * Mirrors `GEMINI_UPSTREAM_UNSUPPORTED_EXTRA_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
+ */
+export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
+  string,
+  string
+> = {
+  acp_builtin_tool_denied: '上游拒绝内置工具调用',
+  payload_too_large: '上游拒绝超大请求负载',
+  unprocessable_entity: '上游无法处理请求语义',
+}
+
 export const UPSTREAM_400_ACTION_LABELS: Record<string, string> = {
   session_10m: '已封锁会话 10 分钟',
   skipped: '已清洗跳过封锁',
@@ -57,6 +69,16 @@ export function formatBanReasonLabel(reason: string | null | undefined) {
     const cat = raw.slice('upstream_400:'.length)
     const label = UPSTREAM_400_CATEGORY_LABELS[cat]
     return label ? `上游 400 · ${label} (${raw})` : raw
+  }
+  if (raw === 'gemini_upstream_unsupported') {
+    return '上游不支持 · Gemini 上游请求错误 (gemini_upstream_unsupported)'
+  }
+  if (raw.startsWith('gemini_upstream_unsupported:')) {
+    const cat = raw.slice('gemini_upstream_unsupported:'.length)
+    const label =
+      GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS[cat] ||
+      UPSTREAM_400_CATEGORY_LABELS[cat]
+    return label ? `上游不支持 · ${label} (${raw})` : `上游不支持 (${raw})`
   }
   return raw
 }

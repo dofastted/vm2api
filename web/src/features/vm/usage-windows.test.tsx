@@ -1,7 +1,12 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ClaudeQuotaObservations, VmUsageWindows } from './usage-windows'
+import {
+  ClaudeQuotaObservations,
+  VmQuotaActions,
+  VmUsageWindows,
+} from './usage-windows'
 
 function render(five: number | null, seven: number | null) {
   const vm: Vm = {
@@ -161,5 +166,59 @@ describe('Codex quota readings after a quota error', () => {
     expect(html).toContain('2%')
     expect(html).toContain('32%')
     expect(html).not.toContain('>—<')
+  })
+})
+
+describe('GeminiQuotaActions', () => {
+  it('renders agy /usage probe button enabled for authorized OAuth and disabled for api_key', () => {
+    const client = new QueryClient()
+    const renderActions = (
+      auth_method: 'oauth' | 'api_key',
+      auth_state: 'authorized' | 'pending' = 'authorized'
+    ) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmQuotaActions
+            vm={
+              {
+                id: 'gem-1',
+                platform: 'google',
+                has_token: true,
+                gemini: {
+                  id: 'gem-1',
+                  name: 'Gem 1',
+                  proxy_id: 'px-1',
+                  proxy_ready: true,
+                  auth_method,
+                  auth_state,
+                  runtime_ready: true,
+                  billing_ready: false,
+                  kernel_version: '0.6.1',
+                  models: [],
+                  created_at: '2026-12-02T00:00:00Z',
+                  updated_at: '2026-12-02T00:00:00Z',
+                  account: null,
+                },
+              } as Vm
+            }
+            now={0}
+          />
+        </QueryClientProvider>
+      )
+    try {
+      const oauthHtml = renderActions('oauth', 'authorized')
+      expect(oauthHtml).toContain('探测额度')
+      expect(oauthHtml).toContain('刷新数据')
+      expect(oauthHtml).toContain('拉取模型')
+      expect(oauthHtml).toContain('通过 agy /usage 探测当前账号最新可用额度')
+
+      const apiKeyHtml = renderActions('api_key', 'authorized')
+      expect(apiKeyHtml).toContain('探测额度')
+      expect(apiKeyHtml).toContain(
+        '仅已授权且代理就绪的 OAuth 账号支持 agy /usage 探测'
+      )
+    } finally {
+      client.clear()
+    }
   })
 })
