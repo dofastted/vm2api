@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.033 — 2026-12-02 · 修复 Gemini 运行时额度探测必定失败（v1.5.023 起），`/usage-probe` 现在会发到宿主（#2575，修 #2567）
+
+这一版只含 1 个合并（#2575，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **v1.5.023 到 v1.5.032 期间，Gemini 运行时额度探测（定时的 `usage_probe_interval_secs` 与面板“探测额度”）每次都在控制面失败**，记为 `gemini_usage_probe_failed`，请求从未发到宿主；面板上的 Gemini 额度只能靠账号检查与模型刷新更新。1.5.033 修好后，探测会按配置的间隔真正运行 `agy -p /usage`。
+- **后果**：升级后会开始对每个启用的 Gemini 账号定时执行 `/usage` 探测（与 v1.5.023 设计时一致），额度读数会比之前及时；之前处于探测退避的账号会在下一轮重新尝试。
+
+- **额度探测归属查询（#2575）**：
+  - **根因**：`src/lib/gemini/routes.mjs` 的 `createGeminiPanelUsageProbeMonitor` 调了不存在的 `geminiOwnersRepo.ownerOf(id)`（生产传入的 owners 对象只有 `getOwner`，同文件其他 4 处都用 `getOwner`），#2528 引入。#2567 报告者手工 curl 得到的 `503 network_prepare` 是另一回事：手工请求用 `socks5://` 且不带出口选项，与常驻推理池的出口指纹不同，被宿主的单槽位出口身份不变量拒绝；控制面发出的参数与推理一致，不会冲突（读代码并直接调宿主函数验证，没有在真机上跑）。
+  - **做了什么**：2 个文件（`routes.mjs` 一行，回归并入既有的 `gemini-host.test.mjs`），+38 / −1。
+  - **验证**：`gemini-host` 51/51；Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 26 个文件本机复跑全绿。新用例用和 `server.mjs` 同形状的 owners 对象，在未修复代码上为红；手破 2 处各被拦下。
+  - **已知边界**：没有在真实宿主上跑 `agy -p /usage`；宿主侧两处小问题未修（`network_prepare` 失败不写 `usage_probe_error`；请求体不带 `proxy_url` 时取“记住的出口”用错下标，只影响手工调用）。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.032 — 2026-12-02 · 修复 1.5.031 引入的回归：模型真的跑了的 Gemini 原生工具续接轮不再被误折叠进父日志（#2571）
 
 这一版只含 1 个合并（#2571，自有 PR）。
