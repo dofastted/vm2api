@@ -191,6 +191,8 @@ test('exit proxy timezone change syncs vms/<id>.json, 10-slot-preset.json, timez
     const pool = new ProxyPool({
       dataDir: root,
       geoLookup: async () => ({ ok: true, geo: { ip: '203.0.113.55', country: 'Japan', timezone: 'Asia/Tokyo' } }),
+      // A real IPv6 lookup through 1.2.3.4:1080 only waits out geo_timeout_ms (8s) before failing.
+      geoV6Lookup: async () => ({ ok: false, error: 'offline' }),
     })
     pool.stopScheduler()
     const proxyId = pool.importLines('1.2.3.4:1080').items[0].id
