@@ -1,76 +1,28 @@
-import { unsignedToolCallId } from './gemini-convert.mjs'
+// Opt-in until there is a real cross-provider replay fixture. Never infer the
+// provider from an ordinary rs_* ID; legacy IDs from both providers overlap.
+const enabled = () => process.env.KIN_GEMINI_MARKED_REASONING_REPLAY === '1'
+const markedId = /^rs_gemini_(?:[0-9a-f]{20}|[0-9a-f]{24})$/
+const knownFields = new Set(['type', 'id', 'status', 'encrypted_content', 'summary', 'content'])
 
-/**
- * Translate explicit Responses history for the next target. The caller keeps the
- * original history, so returning to a provider can still replay its own state.
- * Unknown content and previous_response_id continue through normal validation.
- */
-const geminiId = /^rs_gemini_(?:[a-f0-9]{20}|[a-f0-9]{24})$/
-const oldGeminiId = /^rs_(?:[a-f0-9]{20}|[a-f0-9]{24})$/
-
-function portableAgentMessage(item) {
-  const parts = typeof item.content === 'string' ? [item.content] : item.content
-  if (!Array.isArray(parts)) return item
-  const content = []
-  for (const part of parts) {
-    const text =
-      typeof part === 'string'
-        ? part
-        : ['input_text', 'output_text', 'text'].includes(part?.type)
-          ? part.text
-          : undefined
-    if (typeof text !== 'string') return item
-    content.push({ type: 'output_text', text })
-  }
-  return { type: 'message', role: 'assistant', content }
+export function geminiResponsesReasoningId(suffix) {
+  return enabled() ? `rs_gemini_${suffix}` : `rs_${suffix}`
 }
 
-export function normalizeResponsesReplay(body, target) {
-  if (!Array.isArray(body?.input)) return body
-  let changed = false
-  const input = []
-  for (const item of body.input) {
-    if (!item || typeof item !== 'object') {
-      input.push(item)
-      continue
-    }
-    if (item.type === 'reasoning' && typeof item.encrypted_content === 'string') {
-      const id = item.id
-      // Legacy Gemini IDs are ambiguous. Keep them on *both* routes. An
-      // unlabelled signature is also supported by the native Gemini converter.
-      if (
-        (target === 'gpt' && geminiId.test(id)) ||
-        (target === 'gemini' &&
-          typeof id === 'string' &&
-          id.startsWith('rs_') &&
-          !geminiId.test(id) &&
-          !oldGeminiId.test(id))
-      ) {
-        changed = true
-        continue
-      }
-    }
-    let normalized = item
-    for (const field of ['content', 'output']) {
-      const parts = item[field]
-      if (!Array.isArray(parts) || !parts.some((part) => part?.type === 'encrypted_content')) continue
-      const visible = parts.filter((part) => part?.type !== 'encrypted_content')
-      // An opaque-only tool result isn't evidence that the tool succeeded.
-      if (field === 'output' && !visible.length) continue
-      normalized = { ...normalized, [field]: visible }
-    }
-    if (normalized.type === 'agent_message') normalized = portableAgentMessage(normalized)
-    if (
-      target === 'gpt' &&
-      typeof item.call_id === 'string' &&
-      item.call_id.includes('__ts') &&
-      /(?:_call|_output)$/.test(item.type)
-    ) {
-      const { id, signature } = unsignedToolCallId(item.call_id)
-      if (signature) normalized = { ...normalized, call_id: id }
-    }
-    changed ||= normalized !== item
-    input.push(normalized)
-  }
-  return changed ? { ...body, input } : body
+function opaqueGeminiItem(item) {
+  return (
+    item?.type === 'reasoning' &&
+    typeof item.id === 'string' &&
+    markedId.test(item.id) &&
+    item.status === 'completed' &&
+    typeof item.encrypted_content === 'string' &&
+    item.encrypted_content.length > 0 &&
+    (item.summary == null || (Array.isArray(item.summary) && item.summary.length === 0)) &&
+    (item.content == null || (Array.isArray(item.content) && item.content.length === 0)) &&
+    Object.keys(item).every((key) => knownFields.has(key))
+  )
+}
+
+export function codexViewOfResponsesHistory(body) {
+  if (!enabled() || !Array.isArray(body?.input) || !body.input.some(opaqueGeminiItem)) return body
+  return { ...body, input: body.input.filter((item) => !opaqueGeminiItem(item)) }
 }

@@ -1083,29 +1083,56 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
   })
 }
 
-test('Codex receives portable assistant history when a Gemini Responses turn is replayed', async (t) => {
-  const agent = { type: 'agent_message', author: 'worker', content: [{ type: 'input_text', text: 'fixture result' }] }
-  const native = { type: 'reasoning', id: 'rs_' + 'f'.repeat(50), encrypted_content: 'codex-state' }
-  const history = [
-    native,
-    { type: 'reasoning', id: 'rs_gemini_' + 'a'.repeat(24), encrypted_content: 'gemini-state' },
-    agent,
-    { role: 'user', content: 'repeat the fixture result' },
+test('Responses history: disabled by default; opt-in filters only gateway-marked opaque state', async (t) => {
+  const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
+    '../../src/lib/protocol/responses-replay.mjs'
+  )
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY'
+  const prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  delete process.env[flag]
+  const suffix = 'a'.repeat(24)
+  const marked = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    summary: [],
+    encrypted_content: 'fixture',
+  }
+  const pure = {
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: 'agent report' },
+      { role: 'user', content: 'continue' },
+      { ...marked, id: 'rs_' + suffix },
+      { ...marked, id: 'rs_unknown_format' },
+      { type: 'function_call_output', call_id: 'c', output: 'fixture' },
+    ],
+  }
+  const uncertain = [
+    { ...marked, summary: [{ type: 'summary_text', text: 'keep' }] },
+    { ...marked, content: ['keep'] },
+    { ...marked, future_field: 'keep' },
   ]
-  let received
+  const mixed = { input: [...pure.input, marked, ...uncertain] }
+  const bytes = JSON.stringify(pure)
+  assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
+  assert.equal(codexViewOfResponsesHistory(mixed), mixed)
+  process.env[flag] = '1'
+  assert.equal(geminiResponsesReasoningId(suffix), marked.id)
+  assert.equal(codexViewOfResponsesHistory(pure), pure)
+  assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
   const fx = fixture(t, {
-    body: { input: history },
+    body: { input: mixed.input },
     hop: async ({ body }) => {
-      received = body.input
+      assert.deepEqual(body.input, [...pure.input, ...uncertain])
       return { ok: true, status: 200, body: response }
     },
   })
   await handleCodexProtocol(fx.args)
   assert.equal(fx.res.statusCode, 200)
-  assert.deepEqual(received, [
-    native,
-    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'fixture result' }] },
-    history.at(-1),
-  ])
-  assert.equal(history[2], agent)
+  assert.equal(mixed.input[pure.input.length], marked)
 })

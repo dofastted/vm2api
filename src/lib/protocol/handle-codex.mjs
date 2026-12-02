@@ -2,7 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
-import { normalizeResponsesReplay } from './responses-replay.mjs'
+import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -747,7 +747,7 @@ export async function handleCodexProtocol({
     })
   }
   if (protocol === 'openai.responses') {
-    const replay = normalizeResponsesReplay(ctx.body, 'gpt')
+    const replay = codexViewOfResponsesHistory(ctx.body)
     if (replay !== ctx.body) ctx = { ...ctx, body: replay }
   }
   let pfCompile = null

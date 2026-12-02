@@ -1,4 +1,3 @@
-import { normalizeResponsesReplay } from '../protocol/responses-replay.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
 import crypto from 'node:crypto'
@@ -4580,8 +4579,6 @@ export function createGeminiPublicHandler({
     if (logBag.inbound_summary == null) {
       logBag.inbound_summary = summarizeBody(body)
     }
-
-    if (protocol === 'openai-responses') body = normalizeResponsesReplay(body, 'gemini')
 
     const pfMode = protoFrontMode()
     if (pfMode === 'go' && protocol !== 'gemini-session') {

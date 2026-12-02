@@ -12,6 +12,7 @@
  * CRAG admission rules: parse once, preserve thinking/thoughtSignature/tools,
  * never silently drop unsupported fields on restricted native-TUI slots.
  */
+import { geminiResponsesReasoningId } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import {
   DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
@@ -5898,7 +5899,7 @@ export function renderGeminiProtocolResponse(
     }
     if (collected.thinking || (includeEnc && lastThinkingSig)) {
       output.push({
-        id: `rs_gemini_${randomHex(12)}`,
+        id: geminiResponsesReasoningId(randomHex(12)),
         type: 'reasoning',
         status: 'completed',
         summary: collected.thinking ? [{ type: 'summary_text', text: collected.thinking }] : [],
@@ -6405,7 +6406,7 @@ export function createGeminiProtocolStreamEncoder(
         } else if (includeEnc && event.signature) {
           let out = ensureStart() + closeText()
           const index = outputIndex++
-          const id = `rs_gemini_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: event.signature }
           out += sse('response.output_item.added', {
             output_index: index,
@@ -6419,7 +6420,7 @@ export function createGeminiProtocolStreamEncoder(
         let out = ensureStart() + closeText()
         if (!openReasoning) {
           const index = outputIndex++
-          const id = `rs_gemini_${randomHex(10)}`
+          const id = geminiResponsesReasoningId(randomHex(10))
           openReasoning = { index, id, text: '', signature: '' }
           out += sse('response.output_item.added', {
             output_index: index,
