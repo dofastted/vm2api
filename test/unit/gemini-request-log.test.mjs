@@ -2417,9 +2417,9 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   let nextAction = null
   const scheduler = {
     catalog: async () => ({ models: [{ id: 'gemini-4-neon' }] }),
-    stream: async ({ onEvent }) => {
+    stream: async ({ onEvent, onRawSseFrame }) => {
       streamCalls += 1
-      return await nextAction({ onEvent })
+      return await nextAction({ onEvent, onRawSseFrame })
     },
   }
   const handler = createGeminiPublicHandler({
@@ -2717,24 +2717,177 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
   }
 
-  // Committed stream error must NOT ban session or rewrite to "上游不支持".
-  const committedSid = '33333333-3333-4333-8333-333333333400'
-  nextAction = async ({ onEvent }) => {
-    onEvent?.({ kind: 'text', text: 'partial answer' })
-    throw Object.assign(new Error('Late upstream 400'), {
-      status: 400,
-      upstreamStatus: 400,
-      code: 'gemini_invalid_request',
+  // Committed non-ACP stream errors (400 & 502) must NOT ban session or rewrite to "上游不支持".
+  for (const [label, sid, makeErr] of [
+    [
+      'committed_400',
+      '33333333-3333-4333-8333-333333333400',
+      () =>
+        Object.assign(new Error('Late upstream 400'), {
+          status: 400,
+          upstreamStatus: 400,
+          code: 'gemini_invalid_request',
+        }),
+    ],
+    [
+      'committed_502',
+      '33333333-3333-4333-8333-333333333502',
+      () =>
+        Object.assign(new Error('Late upstream 502'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_failed',
+        }),
+    ],
+  ]) {
+    nextAction = async ({ onEvent }) => {
+      onEvent?.({ kind: 'text', text: 'partial answer' })
+      throw makeErr()
+    }
+    const committedReq = makeReq({
+      url: '/v1/messages',
+      headers: { 'x-claude-code-session-id': sid },
+      body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'stream' }] },
     })
+    const committedRes = makeRes()
+    await handler(committedReq, committedRes)
+    assert.equal(committedRes.statusCode, 200, label)
+    assert.doesNotMatch(committedRes.bodyText(), /上游不支持/, label)
+    assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, label)
   }
-  const committedReq = makeReq({
-    url: '/v1/messages',
-    headers: { 'x-claude-code-session-id': committedSid },
-    body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'stream' }] },
-  })
-  const committedRes = makeRes()
-  await handler(committedReq, committedRes)
-  assert.equal(committedRes.statusCode, 200)
-  assert.doesNotMatch(committedRes.bodyText(), /上游不支持/)
-  assert.equal(devices.findBan({ principal: 'user:9', sessionId: committedSid }), null)
+
+  // Post-commit (thought-only flushed, headersSent=true) 502 acp_builtin_tool_denied MUST:
+  // 1) rewrite in-stream SSE error frame to 7th-scenario copy (never leaking raw English message),
+  // 2) persist 10m session ban across all 4 streaming protocols (both default gentle and commercial preset),
+  // 3) block follow-up request pre-dispatch (0 scheduler calls) with HTTP 400 + x-should-retry: false + identical message.
+  const extractLastSseErrorJson = (rawText) => {
+    const dataPayloads = [...String(rawText || '').matchAll(/^data:\s*(.+)$/gm)]
+      .map((m) => m[1].trim())
+      .filter((line) => line && line !== '[DONE]')
+    for (let i = dataPayloads.length - 1; i >= 0; i -= 1) {
+      try {
+        const parsed = JSON.parse(dataPayloads[i])
+        if (parsed?.error) return parsed
+      } catch {}
+    }
+    return null
+  }
+
+  const streamProtoSpecs = [
+    {
+      proto: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      thoughtFrame: `data: ${JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'thinking...' }] }, index: 0 }],
+      })}\n\n`,
+    },
+    {
+      proto: 'anthropic',
+      url: '/v1/messages',
+      body: { model: 'gemini-4-neon', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'hello' }] },
+      thoughtFrame: `event: content_block_delta\ndata: ${JSON.stringify({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'thinking...' },
+      })}\n\n`,
+    },
+    {
+      proto: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hello' }] },
+      thoughtFrame: `data: ${JSON.stringify({
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta: { reasoning_content: 'thinking...' } }],
+      })}\n\n`,
+    },
+    {
+      proto: 'openai-responses',
+      url: '/v1/responses',
+      body: { model: 'gemini-4-neon', stream: true, input: 'hello' },
+      thoughtFrame: `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+        type: 'response.reasoning_summary_text.delta',
+        delta: 'thinking...',
+      })}\n\n`,
+    },
+  ]
+
+  for (const [modeName, riskPolicy, expectedMsgRe] of [
+    ['default', null, /^上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至/],
+    [
+      'bilingual',
+      { commercial_400_notice_enabled: true, commercial_400_preset: 'bilingual' },
+      /Upstream does not support this request; this session is temporarily blocked until /,
+    ],
+  ]) {
+    if (riskPolicy) settingsMap.set('risk_audit_policy', riskPolicy)
+    else settingsMap.delete('risk_audit_policy')
+
+    for (let idx = 0; idx < streamProtoSpecs.length; idx += 1) {
+      const spec = streamProtoSpecs[idx]
+      const sid = `55555555-5555-4555-8555-555555${modeName === 'default' ? '00' : '11'}${String(idx).padStart(4, '0')}`
+      const tag = `${spec.proto}:${modeName}`
+      const beforeCalls = streamCalls
+      nextAction = async ({ onRawSseFrame }) => {
+        onRawSseFrame?.(spec.thoughtFrame)
+        throw Object.assign(new Error('model attempted disabled host built-in tool and produced no API output'), {
+          status: 502,
+          upstreamStatus: 502,
+          code: 'gemini_inference_invalid_output',
+          workerCode: 'acp_builtin_tool_denied',
+        })
+      }
+
+      const r1 = makeRes()
+      await handler(
+        makeReq({
+          url: spec.url,
+          headers: { 'x-session-id': sid },
+          body: spec.body,
+        }),
+        r1,
+      )
+      assert.equal(streamCalls, beforeCalls + 1, tag)
+      assert.equal(r1.statusCode, 200, `${tag} already committed via thought chunk`)
+      assert.doesNotMatch(
+        r1.bodyText(),
+        /model attempted disabled host built-in tool and produced no API output/,
+        `${tag} must not leak raw English ACP denial text`,
+      )
+      const sseErr = extractLastSseErrorJson(r1.bodyText())
+      assert.ok(sseErr?.error, `${tag} must emit SSE error frame`)
+      assert.match(sseErr.error.message, expectedMsgRe, tag)
+      if (spec.proto === 'gemini') {
+        assert.equal(sseErr.error.code, 400, tag)
+        assert.equal(sseErr.error.status, 'INVALID_ARGUMENT', tag)
+        assert.equal(sseErr.error.details?.[0]?.reason, 'refusal_guard', tag)
+        assert.equal(sseErr.error.details?.[0]?.metadata?.retryable, 'false', tag)
+      } else {
+        assert.equal(sseErr.error.type, 'policy_blocked', tag)
+        assert.equal(sseErr.error.code, 'refusal_guard', tag)
+        assert.equal(sseErr.error.details?.retryable, false, tag)
+      }
+
+      const ban = devices.findBan({ principal: 'user:9', sessionId: sid })
+      assert.ok(ban, `${tag} must persist 10m session ban`)
+      assert.equal(ban.reason, 'gemini_upstream_unsupported:acp_builtin_tool_denied', tag)
+
+      // Follow-up request on the same session is blocked pre-dispatch (0 scheduler calls) with identical copy.
+      const r2 = makeRes()
+      await handler(
+        makeReq({
+          url: spec.url,
+          headers: { 'x-session-id': sid },
+          body: spec.body,
+        }),
+        r2,
+      )
+      assert.equal(streamCalls, beforeCalls + 1, `${tag} follow-up must not call scheduler`)
+      assert.equal(r2.statusCode, 400, tag)
+      assert.equal(r2.headers['x-should-retry'], 'false', tag)
+      assert.equal(r2.jsonBody().error.message, sseErr.error.message, `${tag} follow-up copy must match SSE frame`)
+    }
+  }
+  settingsMap.delete('risk_audit_policy')
 })
