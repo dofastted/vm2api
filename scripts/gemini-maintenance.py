@@ -104,6 +104,7 @@ CRAG_MEMBERS = (
 CRAG_ASSETS = tuple(name for name in CRAG_MEMBERS if name != "agy")
 SYSTEMD_UNIT = "vm2api-gemini.service"
 OAUTH_ENV_FILE = "/etc/vm2api/gemini-oauth.env"
+UNIT_LIMIT_NOFILE = "65535:524288"
 APPARMOR_SERVICE = "apparmor.service"
 APPARMOR_PROFILE_CONTENT = apparmor_profile_bytes()
 SANDBOX_ERROR_CODES = frozenset(
@@ -1494,6 +1495,46 @@ class Maintenance:
         suffix = "\n" if text.endswith("\n") else ""
         return ("\n".join(out) + suffix).encode("utf-8")
 
+    def attach_unit_limit_nofile(self, data):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise fail("unsupported_service_config") from None
+        directive = f"LimitNOFILE={UNIT_LIMIT_NOFILE}"
+        lines = text.splitlines()
+        section = ""
+        has_service = False
+        has_limit_nofile = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if not trimmed or trimmed.startswith(("#", ";")):
+                continue
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                section = trimmed
+                if section == "[Service]":
+                    has_service = True
+                continue
+            # systemd ignores whitespace around "=", so `LimitNOFILE = 4096` is an admin value too.
+            if section == "[Service]" and trimmed.split("=", 1)[0].strip() == "LimitNOFILE":
+                has_limit_nofile = True
+        if not has_service or has_limit_nofile:
+            return data
+        out = []
+        section = ""
+        inserted = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                if section == "[Service]" and not inserted:
+                    out.append(directive)
+                    inserted = True
+                section = trimmed
+            out.append(raw_line)
+        if section == "[Service]" and not inserted:
+            out.append(directive)
+        suffix = "\n" if text.endswith("\n") else ""
+        return ("\n".join(out) + suffix).encode("utf-8")
+
     def write_unit(self, before, default=None, *, apparmor=None):
         want_apparmor = (
             self.apparmor_userns_restricted() if apparmor is None else bool(apparmor)
@@ -1517,6 +1558,7 @@ class Maintenance:
             self.runtime / "bin/kin-egress"
         ):
             updated = self.attach_unit_oauth_env_file(before)
+            updated = self.attach_unit_limit_nofile(updated)
             return self.attach_unit_apparmor(updated) if want_apparmor else updated
         options["--egress"] = str(self.runtime / "bin/kin-egress")
         if default is not None:
@@ -1557,6 +1599,7 @@ class Maintenance:
             rb"(?m)^[ \t]*ExecStart=[^\r\n]*", line.encode(), before, count=1
         )
         updated = self.attach_unit_oauth_env_file(updated)
+        updated = self.attach_unit_limit_nofile(updated)
         return self.attach_unit_apparmor(updated) if want_apparmor else updated
 
     def is_crag_manifest(self, raw):
