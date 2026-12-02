@@ -11,6 +11,8 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiInferenceLabel,
+  geminiModelAvailability,
+  geminiQuotaLabel,
   geminiUnschedulableLabel,
   groupGeminiModels,
 } from './gemini-account-status'
@@ -764,4 +766,109 @@ it('labels account checks separately without inventing inference success', () =>
   })
   expect(status.accountCheck).toContain('账号检查：正常')
   expect(status.group).toBe('pending')
+})
+
+it('promotes authorized slot with fresh available/partial quota to pool and summarizes per-model availability', () => {
+  const freshAvailable = geminiAccountStatus({
+    ...candidate,
+    quota_status: {
+      state: 'available',
+      snapshot_state: 'fresh',
+      model_count: 2,
+      unknown_count: 0,
+      checked_at: '2026-11-29T12:00:00Z',
+      exhausted_models: [],
+      reset_at: null,
+    },
+  })
+  expect(freshAvailable.group).toBe('pool')
+  expect(freshAvailable.tone).toMatchObject({
+    key: 'pool',
+    cls: 'ok',
+    text: '可用',
+  })
+
+  const freshPartial = geminiAccountStatus({
+    ...candidate,
+    quota_status: {
+      state: 'partial',
+      snapshot_state: 'fresh',
+      model_count: 2,
+      unknown_count: 0,
+      checked_at: '2026-11-29T12:00:00Z',
+      exhausted_models: ['gemini-4-neon'],
+      reset_at: '2030-01-01T00:00:00Z',
+    },
+  })
+  expect(freshPartial.group).toBe('pool')
+  expect(freshPartial.tone.text).toBe('可用')
+
+  expect(
+    geminiQuotaLabel({
+      ...candidate,
+      quota_status: {
+        state: 'available',
+        snapshot_state: 'stale',
+        model_count: 2,
+        unknown_count: 0,
+        checked_at: '2026-11-29T10:00:00Z',
+        exhausted_models: [],
+        reset_at: null,
+      },
+    })
+  ).toBe('额度快照已过期，待刷新')
+
+  const avail = geminiModelAvailability(
+    {
+      models: [
+        'gemini-4-neon-high',
+        'gemini-4-neon-low',
+        'gemini-3-flash',
+        'claude-sonnet-4-6-high',
+      ],
+      account: {
+        model_catalog: [
+          {
+            id: 'claude-sonnet-4-6-high',
+            provider: 'anthropic',
+            quota_group: '3p',
+          },
+        ],
+        quotas: [
+          {
+            model: 'gemini-4-neon-high',
+            remaining_fraction: 0,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+          {
+            model: 'gemini-3-flash',
+            remaining_fraction: 0.75,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
+        ],
+      },
+      quota_status: {
+        exhausted_models: ['gemini-4-neon'],
+      },
+    },
+    Date.parse('2026-11-29T12:00:00Z')
+  )
+  expect(avail.total).toBe(3)
+  expect(avail.availableCount).toBe(2)
+  expect(avail.exhaustedCount).toBe(1)
+  expect(avail.models.map((m) => m.publicId)).toEqual([
+    'gemini-4-neon',
+    'gemini-3-flash',
+    'ag-claude-sonnet-4-6-high',
+  ])
+  expect(avail.models[0]).toMatchObject({
+    exhausted: true,
+    available: false,
+    remainingFraction: 0,
+  })
+  expect(avail.models[1]).toMatchObject({
+    exhausted: false,
+    available: true,
+    remainingFraction: 0.75,
+  })
 })

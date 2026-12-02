@@ -1,5 +1,112 @@
 # Changelog
 
+## 1.5.023 — 2026-12-02 · Gemini 超时与封禁文案对齐、模型可用性显示修复与单账号 `agy -p /usage` 实时额度探测（#2528）
+
+这一版只含 1 个合并（#2528，基线 `origin/dev` `3c6053dd9`，独立验收通过后合入 `4ede9898a`）。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 默认超时与上游不支持封禁文案对齐**：默认流式空闲超时提升至 `180000ms`（回合超时 `300000ms`），避免长思考或工具调用期间误触发 15s 空闲断开；Gemini 上游真实 `400/404/413/422` 与内置工具拒绝触发的 10 分钟会话封锁接入「风险审计 → 封禁文案」第 7 场景 `gemini_upstream_unsupported`，当次返回与封锁期内前置拦截文案字节一致（关闭商用提示时返回默认温和文案，开启后随 5 组预设切换）。
+- **Gemini 额度与模型可用性展示修复**：解除单模型缺 `quotaInfo` 时整号被误判为 `unknown` 的限制，`pull_models` 稳定刷新 `checked_at`/`data_at`，健康探测过滤全部账号额度耗尽的模型且不再写入伪造 `'gemini'` 占位失败快照，前端槽位列表与环境详情统一展示折叠后可用模型计数与状态。
+- **单账号 `agy -p /usage --output-format json` 实时额度探测与可配置 60s 轮询**：宿主新增 `POST /usage-probe` 在独立临时沙箱 `HOME` 中执行 `agy -p /usage --output-format json`（不复用运行中 `craggemini` 的 `HOME`；stderr 命中 `Authentication required` 立即终止并返回 `401` 避免 60s 挂起；硬超时返回 `504`；失败保留上次有效额度并记录 `usage_probe_error`）；控制面新增 `POST /api/panel/gemini/environments/:id/usage`、`GET/POST /api/panel/gemini/usage-probe`（严格 `admin`-only）及可热重载配置 `gemini.pool.usage_probe_interval_secs`（默认 `60`，`0` 关闭，非 0 范围 `15–3600` 秒）、`usage_probe_concurrency`（默认 `2`）、`usage_probe_timeout_ms`（默认 `20000`）与 `usage_probe_account_ids`（默认 `[]` 轮询全部已授权 OAuth 环境）；前端补齐单账号「探测额度 (`agy /usage`)」入口与设置面板。
+
+- **Gemini 超时、封禁文案、可用性与 `agy /usage` 额度探测（#2528）**：
+  - **改了什么**：53 个文件（Python 宿主与解析器 2 个、Node 后端 15 个含新增 `host-client.mjs` 与 `usage-probe-monitor.mjs`、前端 21 个、既有单测 13 个、文档 2 个），零新增测试文件。
+  - **验证**：合并前在 WSL 实跑 `node --check`、`py_compile`、5 套 Python 单测、`biome check`、`prettier --check`、`npm run test:ci`（13/13）、关联后端单测（1156/1156）、`pnpm -C web test:ci`（99/99）、关联 Web 单测（140/140）、`tsc -b` 与 `vite build` 全部通过；完成 5 处手破验证（第 7 场景文案、`agy_usage` 归类、stderr auth 秒杀、ACL 权限边界、耗尽模型过滤）并全部还原复绿；GitHub Actions `ci` / `changes` / 安全与路由评审检查全绿。
+  - **已知边界**：未对真实线上账号发起实时外网 `agy -p /usage` 轮询验证，仅在本地隔离环境实测 `agy` `1.5.20`/`1.5.21` 输出契约与未登录阻塞特征。
+- 部署说明：控制面（Node）、宿主机 Python 守护脚本（`scripts/gemini-host.py`、`scripts/gemini_host_inference.py`）、前端与文档变更；**无数据库迁移，无默认载荷钉选变更，无密钥轮换**。
+
+## 1.5.022 — 2026-12-02 · Codex 额度烧尽的“只有消息、没有 code”的 400 形态，现在会停放并换号（#2523）
+
+这一版只含 1 个合并（#2523，外部贡献者 @grain-lu，生产 v1.4.329 上实测）。我合并前评审并验收了它：在合入 `v1.5.021` 之后 `dev` 的树上跑了测试，做了 6 处手破（含 1 个误伤检查）。**没有真实 Codex 账号、真实 Rust 调度器端到端和 `ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **Codex 槽 5h 窗烧尽后，上游返回 `HTTP 400 + error.type=api_error + error.message="The usage limit has been reached"`（不带 `error.code`）的这种形态，现在被当作额度耗尽处理**：此前三处判定只认 `status === 429` 或 `error.code === 'usage_limit_reached'`，所以①`ingestCodexHop` 的停放门不满足，`codex_limited_until` 不落盘，vm.json 里缓存的 5h 用量停在旧值，调度器仍把这个号当成额度最足的号；②`isCodexFailoverError` 没有分支，不换路，400 原样透传给客户端（`attemptCount=1`）；③`buildCodexFailureReport` 把它归为 `request` / `client` 而不是 `quota_exhausted`。结果是烧尽的号持续吃流量，用户反复看到 “The usage limit has been reached”。现在 `classifyCodexFailure` 的 usage-limit 分支新增消息正则 `/usage limit (?:has been |)reached/i`，`ingestCodexHop` 改为读分类器的 `reason === 'usage_limit_reached'` 来决定停放与 `quotaExceeded`，不再手写 code 匹配；`buildCodexFailureReport` 本来就委托分类器，自动得到正确归类。机器可读的 `error.code` 仍然优先（内容政策拒绝、组织被停用、令牌失效等分支都在这个分支之前）。
+- **后果**：这类 400 现在会让该 Codex 号被停放并换到别的号。如果上游别的 400 恰好带这句话，也会被当作额度耗尽。
+
+- **Codex 额度烧尽的消息形态 400 的停放与换路（#2523）**：
+  - **做了什么**：4 个文件（`src/lib/pool/codex-slot-pool.mjs`、`src/lib/protocol/handle-codex.mjs`，并入既有的 `codex-slot-pool` 与 `codex-quota-stale` 测试），+71 / −6，零新增测试文件，生产代码新增 14 行。
+  - **验证**：合入 `dev` `3c6053dd9` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 16 个文件 238/239、0 失败。对照：两个源码文件换回 `dev` 版、保留本 PR 的测试，3 例红（`codex-slot-pool` 2、`codex-quota-stale` 1），与 PR 自述一致。手破 6 处拦下 5 处：停放条件去掉消息正则、`isUsageLimit` 只认 code、`quotaExceeded` 退回只认 code、停放门退回只认 429 / code。
+  - **已知边界**：存活 1 处——把正则放宽成 `/usage/i`（任何含 “usage” 的消息）后四个测试文件全绿，也就是没有“不含该文案的 400 不应被判为额度耗尽”的反例用例；作者的实际正则很具体，我没有发现它会误伤。消息正则只覆盖 “usage limit (has been )reached” 这一族文案，ChatGPT 后端常见的另一种写法（“You’ve hit your usage limit …”）不在其中，上游再换文案需要再跟一条。用例走模拟调度器，没有真实烧尽账号的换路；作者的 usage_logs 取证是生产实测，我没有复现。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.021 — 2026-12-02 · Gemini 缓存写入 token 的透传与落库，日志页未上报缓存写入时显示 0（#2521）
+
+这一版只含 1 个合并（#2521，维护者自有 PR）。它被合入时没有经过我的合并前验收，我在合并后对 `dev` 头做了验证与手破，**并发现一个需要维护者定夺的计费口径问题（见“这一版会改变的行为”）**。没有真实 Gemini 流量、真实缓存写入上报样本、`ph24` 的验证。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 透传协议的缓存写入 token 被单独记录**：`routes.mjs`、`scheduler.mjs`、`api-protocol.mjs` 现在透传并落库显式上报的缓存写入（`cache_creation_input_tokens`、`cache_creation_tokens`、`cachedWriteTokens`，含 `0` 与正值），覆盖 openai-responses、openai-chat、anthropic 与 legacy host 汇总。
+- **对“输入包含缓存写入”的协议，普通输入改为总输入 − 缓存读取 − 缓存写入**（`hasInclusiveInput` / `hasInclusivePrompt` 判定：没有 `cache_creation_input_tokens` 与 `cache_read_input_tokens`，且存在 `input_tokens_details`、`cache_write_tokens` 或 `cache_creation_tokens`）。原生 Gemini 路径本来就是这个口径（`total_tokens = prompt + cacheWrite + output`），本版把另外几种协议对齐到它。
+- **⚠ 计费影响（需要维护者定夺，我没有改）**：内置价格表里 **Gemini 模型没有缓存写入价格**。我用真实的 `calculateCost` 对同一个请求（总输入 1000，其中 300 为缓存写入）做对比：`gemini-4-hydrogen-medium` 旧口径成本 0.0008、新口径 0.00065（少 19%）；`gemini-3-pro` 0.0032 → 0.0026（少 19%）；`claude-sonnet-4-6` 因为有缓存写入价格，0.0045 → 0.004725（略多）。也就是说，只要上游真的对 Gemini 请求上报了缓存写入，这部分 token 会按 0 计费。这不是本版新引入的缺口（原生路径早已如此），但本版让它覆盖到更多协议。**我没有真实流量数据说明 Gemini 上游会不会上报缓存写入，所以不知道实际影响面。** 可选做法：给 Gemini 补缓存写入价格（按普通输入价），或在没有缓存写入价格时不拆分。
+- **日志页**：已完成的 Codex / Gemini 请求，如果没有单独上报缓存写入（`cacheCreationInputTokens == null`），日志表和详情页显示 `0` 而不是 `-`；进行中的请求仍显示 `-`。接口与数据库层仍保留 `null` 与 `0` 的区别，不从未缓存输入推算，不影响 `total_tokens`。
+
+- **Gemini 缓存写入 token 透传与日志显示（#2521）**：
+  - **改了什么**：10 个文件（`src/lib/gemini/routes.mjs`、`scheduler.mjs`，`src/lib/pool/api-protocol.mjs`，`docs/PANEL_API.md`，web 的 `virtualized-logs-table.tsx`、`summary-tab.tsx`，以及 4 个并入既有文件的测试），+548 / −13，零新增测试文件。
+  - **验证**（合并后）：`dev` `baa3fac52`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 122 个文件容器内 8 个失败，本机复跑后只剩 `native-handoff` 的 `#1845` 用例（下面的已知回归）；web `tsc -b` 通过，改动涉及的 2 个测试文件 21/21，全量 vitest 只有 `vm-stats-error` 一例基线红，eslint 无 error，prettier 无差异。手破 7 处，拦下 5 处：chat 协议不扣缓存写入、responses 协议“包含型输入”恒为假、responses 协议不扣缓存写入、日志表与详情页不显示 0。
+  - **已知边界**：存活 2 处测试缺口——`routes.mjs` 里上游没给 `total` 时 `total_tokens` 回退分支不计入缓存写入，以及缓存写入去掉 `Math.max(0, …)` 下限（负数上报）；四个后端测试文件全绿。没有真实 Gemini 账号与真实缓存写入上报；没有 `ph24`。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：控制面（Node）、前端与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.020 — 2026-12-02 · Google 健康探测改走完整网关回环，不再享受 `x-kin-health-real` 对池系统提示词与 JEV 的豁免（#2516）
+
+这一版只含 1 个合并（#2516，维护者自有 PR）。我在合并前做了验证与手破，**但测试对这条改动的保护很弱：对它删除的豁免和保留的用量免扣做了 6 处手破，只拦下 2 处**，下面逐条写明。**没有真实 Gemini 账号上的健康探测验证，也没有 `ph24`。**
+
+**这一版会改变的行为（升级前请读）**：
+- **健康探测和真实请求现在走同一套策略**。此前 `src/server.mjs` 里的 Google 健康探测直接调用 `geminiScheduler.complete(...)`，绕过网关公开入口；`handle-protocol.mjs` 多处把“主密钥 + `x-kin-health-real: 1`”当作内部调用（`isInternalCall`），跳过池系统提示词策略与 JEV `zeroInject`；`healthMonitor.runChat` 还额外传 `personaMode: 'overwrite'` 与 `unofficial: false`，和面板“测试模型”的请求路径不一致。现在：Google 健康探测统一走新的 `runGeminiLoopbackTestChat`（与面板 Gemini test-chat 共用 `executeGeminiLoopbackRun`，本地回环 `/v1beta/models/<model>:streamGenerateContent?alt=sse`），`server.mjs` 里的探测统一走 `runGeminiLoopbackTestChat` 与 `runVmTestChat`，完整经过鉴权、风控、日志、池策略与调度器；`handle-protocol.mjs` 删除 `x-kin-health-real` 对池系统提示词与 JEV `zeroInject` 的豁免，只保留 `isHealthShape` 与用量免扣（`countUsage: !healthReal`）。
+- **后果是健康探测请求现在会被 JEV 和池提示词策略处理**：可能出现探测被风控拦下、被会话闸门计数、或探测请求体被池策略改写。这是本 PR 的设计意图（让探测反映真实请求的结果），不是意外，但需要在部署后观察。
+
+- **健康探测改走完整网关回环（#2516）**：
+  - **改了什么**：5 个文件（`src/lib/gemini/routes.mjs`、`src/lib/protocol/handle-protocol.mjs`、`src/server.mjs`、两个测试文件，+610 / −227）。`routes.mjs` 新增 `runGeminiLoopbackTestChat`，`handle-protocol.mjs` 在 5 处把 `isInternalCall` 的判定里 `health-real` 的部分去掉。
+  - **验证**：合入 `dev` `c949a55fe` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 78 个文件里本机复跑后只剩 `native-handoff` 的 1 个用例，就是下面的已知回归（`dev` 上同样失败）；`health-real-quota` 11/11、`persona-outbound-contract` 208/208。
+  - **手破**：6 处（把删除的豁免加回 5 处、把 `countUsage: !healthReal` 改成 `true`），**拦下 2 处，存活 4 处**。被拦下的是第 3843 行与第 2965 行恢复豁免；存活的是第 2224、2551、3243 行恢复豁免，以及 `countUsage` 改成总是 `true`（健康探测会被计入用量），五个相关测试文件全绿。这些是**测试缺口**，不是我发现代码已经出错；“探测不被计费”是 PR 声称保留的行为，也没有用例守着。
+  - **已知边界**：没有真实 Gemini 账号的探测端到端；没有核对“探测现在经过 JEV”在真实流量里的后果；作者自述的手破（回退 `runGeminiLoopbackTestChat` 的 `extraHeaders` 透传）我没有独立重做；PR 说明里未改的两处（面板 API 通道调试台 `anthropic-console.mjs` 的 `mode === 'scheduled'` 与 `routes.mjs` 里 `resolveTestChatLoopback()` 为空时的 `callHost('test-chat')` 兜底）仍保持旧路径。
+- **仍然存在的已知回归（`v1.5.015` 起）**：`test/unit/native-handoff.test.mjs` 的 `#1845` 用例（debug 模式下 409 错误响应的调试记录里 `response.headers` 为 `null`，#2484 引入），根因仍未定位，只影响 debug 模式调试记录。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.019 — 2026-12-02 · 可选：发给 Codex 时跳过明确标记的 Gemini 纯密文推理项（默认关闭，#2506）；Gemini 大工具清单复测文档（#2507）
+
+这一版含 2 个合并：#2506（代码，默认关闭）和 #2507（纯文档，上一个版本之后合入，没有单独发版）。两个都来自外部贡献者 @tianbocheng，我合并前都评审并验收了。**默认行为没有变化。没有真实 GPT ↔ Gemini 来回切换的流量，也没有真实推理项样本的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **默认不变**。新增环境变量 `KIN_GEMINI_MARKED_REASONING_REPLAY`（默认未设置，即关闭）。我用真实函数探测过：关闭时，发给 Codex 前的历史处理函数返回的是**同一个对象**，Gemini 新生成的推理项 ID 仍是原来的 `rs_<后缀>`。
+- **只有设成 `1` 才有两处变化**：①Gemini 新生成的推理项 ID 带 `rs_gemini_` 前缀；②发给 Codex 时，跳过满足“`rs_gemini_` + 20 或 24 位十六进制、`status` 为 `completed`、有非空 `encrypted_content`、`summary` 与 `content` 为空或缺失、只含 `type` / `id` / `status` / `encrypted_content` / `summary` / `content` 这几个字段”的推理项；GPT 形状的 ID、旧式 `rs_` + 20/24 位十六进制 ID、带摘要或正文的推理项、带额外字段的项、`agent_message`、工具调用与结果都原样保留。**请不要在没有真实回放验证之前在生产里打开它。**
+- 这个环境变量目前没有文档，PR 里的文档部分已拆出，我在 PR 评论里请作者后续补一行到部署文档。
+
+- **Codex 回放时可选跳过明确标记的 Gemini 纯密文推理项（#2506）**：
+  - **经过**：这个 PR 第一版同时改了 `agent_message` 的角色和按 `rs_*` 形状推断来源。我评审时用真实函数复现：把同一份 `[user, agent_message, user]` 的 Gemini 请求，直接转换得到 `user / user / user`，先经它的规范化再转换得到 `user / assistant / user`，纯 Gemini 会话也会变，并且与 `convert.mjs:821`、`gemini-convert.mjs:2758` 现有的 `agent_message → user` 约定相反。作者随后去掉了 `agent_message` 改写和按形状推断，改为默认关闭、只处理有明确标记的项。
+  - **验证**：合入 `dev` `30838cfed` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 27 个文件里只有 `gemini-session-conflict` 在容器内失败，本机复跑通过（容器里没有 python3）。手破 7 处放宽型变异（去掉各个收窄条件，或让开关失效），拦下 6 处。
+  - **已知边界**：存活 1 处——去掉 `status === 'completed'` 条件后测试全绿，后果是非 `completed` 的同类项也会被丢（仅在开关打开时、仅作用于发给 Codex 的副本）。没有真实 GPT ↔ Gemini 来回切换的流量和真实推理项样本，作者也说明没有把合成测试当成供应商回放。
+- **Gemini 大工具清单复测文档（#2507）**：只改 `docs/gemini-host.md`（+10 行），补充 #2443 的复测方案：在隔离环境用 100 / 200 / 400 / 582 档工具对照原生组件选对率，再用真实 Codex 客户端回环验证“终端读取 → MCP 调用 → 随机值回传”。**这是方案，不是数据**；#2443 的根因仍在闭源 CRAGGemini 的 ACP 工具注册层。我只读了文字，没有执行流程。
+- 部署说明：只有控制面（Node）与文档变更，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.018 — 2026-12-02 · Codex 流式输出后被取消时租约正确归还，修正发给调度器的非法 `error_class`（#2505）
+
+这一版只含 1 个合并（#2505，外部贡献者 @tianbocheng）。我合并前评审并验收了它：在合入 `v1.5.017` 之后 `dev` 的树上跑了测试，并独立做了 4 处手破加 1 个对照，全部被拦下。**没有真实 Rust 调度器、真实 Codex 上游、`ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **发给调度器的 `error_class: 'upstream'` 改为 `'unknown'`**（`src/lib/pool/codex-slot-pool.mjs`）。我读 `scheduler-proto/src/types.rs` 核对过：Rust `ErrorClass` 枚举（`serde(rename_all = "snake_case")`）里没有 `upstream`，所以此前 Codex 流式在已向客户端输出正文之后失败时，向调度器发的 `release` 请求会被拒绝反序列化，这份租约只能等调度器的租约超时回收（`lease_ttl_ms` 默认 120 秒），期间占着节点并发名额与会话闸门。改成 `unknown` 后契约合法；代价是调度器只能把它当未知错误处理，不会做更细的故障归因。
+- **已向客户端输出正文后，客户端断连或内核上报客户端取消，现在以 `outcome: 'aborted'` 归还租约，不再当作上游节点故障上报**：`handle-codex.mjs` 在“已输出后不再切换节点”这条路径上，先判断 `gone.signal.aborted` 或 `isClientCancelledResult(result)`，是取消则只传 `aborted`；否则才带 `http_status`、`error_class` 等失败详情。节点因此不会因为用户关掉了窗口而被扣健康分。已输出后仍不切换、不重放的行为不变。
+
+- **Codex 已输出后取消的租约归还分类（#2505）**：
+  - **做了什么**：改 `src/lib/protocol/handle-codex.mjs`（取消判定分支）与 `src/lib/pool/codex-slot-pool.mjs`（`errorClass`），并入 `test/unit/handle-codex-reliability.test.mjs` 的 3 个 `Codex committed stream releases its lease:` 用例，零新增测试文件。
+  - **验证**：合入 `dev` `3d20cd433` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 16 个文件 235/235。对照：两个源码文件换回 `dev` 版、保留本 PR 的测试，3 例 **0 过 3 红**，与 PR 自述的“修前 0/3”一致。手破 4 处全部被拦下：去掉 `isClientCancelledResult` 判定（“内核上报客户端取消”例红）、去掉 `gone.signal.aborted` 判定（“客户端断连”例红）、取消分支仍上报失败详情（两个取消例红）、`errorClass` 退回 `'upstream'`（“上游失败”例红）。
+  - **已知边界**：用例用的是模拟调度器与模拟 hop，没有真实 Rust 调度器端到端，也没有真实 Codex 流式上游和真实客户端断连时序；PR 里给的“独立测试线程等第一个 delta 后主动关流”的端到端步骤我没有执行。`'upstream'` 不是合法枚举这一点是我读 `types.rs` 的静态结论，没有向真实调度器发一个 `error_class: 'upstream'` 的 `release` 复现它的实际响应码。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
+## 1.5.017 — 2026-12-02 · Codex 节点切换时被取消，旧租约不再无人归还（#2504，修复 #2497）
+
+这一版只含 1 个合并（#2504，外部贡献者 @tianbocheng，修复 #2497）。我合并前评审并验收了它：在合入最新 `dev` 的树上跑了测试，并独立手破了 5 处（含 1 个对照）。**没有真实 Rust 调度器、真实 Codex 上游、`ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **Codex 请求在“切换节点”窗口内被客户端取消时，旧租约现在会被归还**。此前 `switchCodexNode` 在调用调度器 `switchNode` 之前就把本地的 `activeLeaseId` 置空：如果客户端此时取消，而 `switch` 还没交给调度器，外层 `finally` 看到的是空，旧租约没人归还，只能等调度器的租约超时回收（`lease_ttl_ms` 默认 120 秒），这段时间里节点并发名额和会话闸门都被占着。现在收到调度器的交接确认之前保留旧 ID：取消发生在切换前，则不发 `switch` RPC、直接归还旧租约；取消发生在切换中，按旧 ID 归还（Rust 的 `release` 对找不到的租约本来就返回 `ok: true, released: false`，重复归还不会报错）；取消发生在调度器已返回新租约之后，归还新租约、不再派发下一跳。
+- 取消时旧租约以 `outcome: 'aborted'` 归还，不带触发切换的那次失败详情（如 5xx）：节点因此不会为这次失败扣健康分。这是取消语义下的取舍，没有改。
+
+- **Codex 切换节点时的租约交接（#2504，Fixes #2497）**：
+  - **做了什么**：只改 `src/lib/protocol/handle-codex.mjs` 的 `switchCodexNode`（+ 并入 `test/unit/handle-codex-reliability.test.mjs` 的 6 个 `lease handoff:` 用例，零新增测试文件）。
+  - **验证**：合入 `dev` `fcc279413` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 12 个文件 200/200。把源码换回 `dev` 版、保留本 PR 的测试：`lease handoff:` 4 红 2 绿，与 PR 自述一致。手破：去掉切换前取消检查、去掉切换后取消检查、非取消错误后不清 `activeLeaseId`，各被对应用例拦下。
+  - **已知边界**：存活 1 处——去掉 `switchNode` 抛 `AbortError` 时对旧租约的显式归还，测试全绿；我判断是**等价变异**（外层 `finally` 会按同一个旧 ID 以 `aborted` 归还），不是测试缺口。用例用的是模拟调度器，没有真实 Rust 调度器上的端到端；没有真实 Codex 上游与真实客户端取消时序。#2497 的报告者提到的另外几项（第 3 项“旧租约已被调度器消费”由 Rust 侧 `release` 幂等承担，第 4 项“取消后不发起下一跳”由本 PR 断言）我只验证到用例层面。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.016 — 2026-12-02 · 3-OS 槽位机器画像的后续整改：清凭保留 opt-in、M6 能力门控收口、DB pepper 并发安全（#2482）
 
 这一版只含 1 个合并（#2482），是对 v1.5.014 里 #2472 的后续整改。我合并前评审并验收了它：上一轮发现的 1 处回归作者已在 13 分钟内修掉，我在合入最新 `dev` 的树上重跑了关联测试，并独立做了 7 处手破（拦下 5 处，存活 1 处，见“已知边界”）。**没有真实内核、真实账号、`ph24` 的验证。**

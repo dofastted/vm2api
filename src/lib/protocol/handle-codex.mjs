@@ -2,6 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
+import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
@@ -100,6 +101,7 @@ import {
 import {
   classify503Subcategory,
   extractErrorLogFields,
+  isClientCancelledResult,
   resolveLoggedErrorCode,
   rewriteClient503To429,
 } from '../core/errors.mjs'
@@ -294,13 +296,15 @@ function ingestCodexHop(projectRoot, vmId, result, now = Date.now(), policy = nu
   const extra = extraFromCodexHeaders(headers, now)
   let limitedUntil = null
   let quotaExceeded = false
+  const failureDecision = classifyCodexFailure(result)
+  const isUsageLimitFailure = failureDecision?.reason === 'usage_limit_reached'
   if (
     isCodexFailoverError(result) &&
-    (Number(result?.status) === 429 || /usage_limit_reached/.test(String(result?.body?.error?.code || '')))
+    (Number(result?.status) === 429 || isUsageLimitFailure)
   ) {
     const park = extra ? codexQuotaPark(extra, now) : { limited: true, until: now + CODEX_DEFAULT_PARK_MS }
     limitedUntil = park.until || now + CODEX_DEFAULT_PARK_MS
-    quotaExceeded = String(result?.body?.error?.code || result?.error_code || '') === 'usage_limit_reached'
+    quotaExceeded = isUsageLimitFailure
   }
   if (!extra && !limitedUntil && !codexCreditsFromHeaders(headers, now)) return null
   const updated = persistCodexUsage(projectRoot, vmId, { headers, extra, limitedUntil, quotaExceeded, now, policy })
@@ -744,6 +748,10 @@ export async function handleCodexProtocol({
       error: { type: 'permission_error', code: restriction.code, message: restriction.message },
     })
   }
+  if (protocol === 'openai.responses') {
+    const replay = codexViewOfResponsesHistory(ctx.body)
+    if (replay !== ctx.body) ctx = { ...ctx, body: replay }
+  }
   let pfCompile = null
   if (pfMode === 'go') {
     try {
@@ -1103,6 +1111,10 @@ export async function handleCodexProtocol({
 
     const switchCodexNode = async (failureReport) => {
       releaseLocalInFlightNow()
+      if (gone.signal.aborted) {
+        await releaseActiveLeaseNow({ outcome: 'aborted' })
+        return { ok: false, aborted: true }
+      }
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
       if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
@@ -1117,7 +1129,6 @@ export async function handleCodexProtocol({
         return { ok: false, exhausted: true }
       }
       const prevLeaseId = activeLeaseId
-      activeLeaseId = null
       try {
         const switched = await rt.switchNode(
           {
@@ -1132,6 +1143,10 @@ export async function handleCodexProtocol({
           { signal: gone.signal },
         )
         activeLeaseId = switched.lease_id
+        if (gone.signal.aborted) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, aborted: true }
+        }
         activeVmId = String(switched.selected_node?.node_id || '')
         activeStoodIn = switched.stood_in === true
         activeResetGeneration = Number(switched.reset_generation) || activeResetGeneration
@@ -1141,7 +1156,12 @@ export async function handleCodexProtocol({
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
         return { ok: true }
       } catch (switchErr) {
-        if (isAbortErr(switchErr, gone.signal)) return { ok: false, aborted: true }
+        if (isAbortErr(switchErr, gone.signal)) {
+          // The scheduler may have consumed the old lease; release by ID is idempotent.
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+          return { ok: false, aborted: true }
+        }
+        activeLeaseId = null
         if (
           switchErr instanceof SchedulerUnavailableError ||
           switchErr?.code === 'scheduler_unavailable' ||
@@ -1625,14 +1645,18 @@ export async function handleCodexProtocol({
       const failureReport = buildCodexFailureReport(result)
       if (res.headersSent || hopEmitted) {
         if (!gone.signal.aborted) recordFinal400?.(result)
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-        })
+        if (gone.signal.aborted || isClientCancelledResult(result)) {
+          await releaseActiveLeaseNow({ outcome: 'aborted' })
+        } else {
+          await releaseActiveLeaseNow({
+            outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+            http_status: failureReport.http_status || undefined,
+            error_class: failureReport.error_class,
+            error_signature: failureReport.error_signature,
+            error_message: failureReport.error_message,
+            retry_after_sec: failureReport.retry_after_sec,
+          })
+        }
         stats.errors++
         logBag.error_code = result?.body?.error?.code || 'codex_upstream'
         logBag.upstream_status = result?.status || 0

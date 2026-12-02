@@ -533,7 +533,7 @@ export function SummaryTab({
             <div className='rounded-lg border bg-card p-3'>
               <div className='text-xs text-muted-foreground'>缓存写入</div>
               <div className='font-mono text-sm font-semibold'>
-                {formatTokenAmount(row.cacheCreationInputTokens)}
+                {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
               </div>
             </div>
           </div>

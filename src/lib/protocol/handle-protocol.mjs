@@ -2307,10 +2307,9 @@ export function createHandleProtocol(deps) {
           ? 'openai'
           : 'anthropic'
     const routingForGate = getRouting() || {}
-    const isInternalGateCall = Boolean(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))
     const gatePromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routingForGate, {
       nodeProvider: platform.platform,
-      isInternalCall: isInternalGateCall,
+      isInternalCall: false,
     })
     const gateOfficialPassthrough =
       officialCcVerdict.allowPassthrough === true &&
@@ -2318,9 +2317,7 @@ export function createHandleProtocol(deps) {
       !(gatePromptPolicy.applies && gatePromptPolicy.mode !== 'official')
     const poolIsZeroInject =
       gateChannel === 'gemini'
-        ? !isInternalGateCall &&
-          inferenceBackend !== 'api' &&
-          resolveCragGeminiPromptPolicy(routingForGate).preset === 'zero'
+        ? inferenceBackend !== 'api' && resolveCragGeminiPromptPolicy(routingForGate).preset === 'zero'
         : gateOfficialPassthrough
           ? false
           : gatePromptPolicy.isZeroInject === true
@@ -2640,7 +2637,7 @@ export function createHandleProtocol(deps) {
       inferenceBackend === 'api'
         ? resolvePoolSystemPromptPolicy(effectivePool, getRouting() || {}, {
             nodeProvider: platform.platform,
-            isInternalCall: Boolean(requestContext || (req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))),
+            isInternalCall: Boolean(requestContext),
           })
         : null
     const preserveApiCallerBody =
@@ -3054,7 +3051,7 @@ export function createHandleProtocol(deps) {
     // `override` / `passthrough`) owns `system` directly.
     const preRelocatePoolPrompt = resolvePoolSystemPromptPolicy(effectivePool, getRouting() || {}, {
       nodeProvider: platform.platform,
-      isInternalCall: Boolean(requestContext || (req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))),
+      isInternalCall: Boolean(requestContext),
     })
     const preRelocateBody = ctx.body
     const preRelocateCragSystem = cragSystem
@@ -3332,9 +3329,7 @@ export function createHandleProtocol(deps) {
             getRouting() || {},
             {
               nodeProvider: apiNonAnthropic ? platform.platform : 'anthropic',
-              isInternalCall: Boolean(
-                requestContext || (req.apiKeyKind === 'master' && isHealthRealBypass(req.headers)),
-              ),
+              isInternalCall: Boolean(requestContext),
             },
           )
           logBag.prompt_policy = {
@@ -3939,7 +3934,7 @@ export function createHandleProtocol(deps) {
           const resolvedPersona = resolveSlotPersonaPreset(selected.vm, routingNow)
           const attemptPoolPrompt = resolveAttemptPoolPromptPolicy(selected.promptPolicy, effectivePool, routingNow, {
             nodeProvider: 'anthropic',
-            isInternalCall: Boolean(requestContext || healthReal),
+            isInternalCall: Boolean(requestContext),
           })
           const isStrictIngressAttempt =
             strictPassthroughAtIngress &&

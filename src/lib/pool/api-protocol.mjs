@@ -1251,6 +1251,13 @@ async function runGeminiApiInference({
 
   const collected = collector.result()
   const webSearches = Array.isArray(collected.searches) ? collected.searches.length : 0
+  const rawCacheWrite =
+    collected.usage?.cache_creation_input_tokens ??
+    collected.usage?.cache_creation_tokens ??
+    collected.usage?.cached_write_tokens ??
+    collected.usage?.cachedWriteTokens
+  const cacheWrite =
+    rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
   const usage = collected.usage
     ? {
         input_tokens: collected.usage.input_tokens || 0,
@@ -1259,6 +1266,12 @@ async function runGeminiApiInference({
           ? {
               cache_read_input_tokens: collected.usage.cache_read_tokens,
               cache_read_tokens: collected.usage.cache_read_tokens,
+            }
+          : {}),
+        ...(cacheWrite != null
+          ? {
+              cache_creation_input_tokens: cacheWrite,
+              cache_creation_tokens: cacheWrite,
             }
           : {}),
         ...(collected.usage.reasoning_tokens ? { reasoning_tokens: collected.usage.reasoning_tokens } : {}),

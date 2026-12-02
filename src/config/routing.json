@@ -145,12 +145,16 @@
       "session_idle_ttl_secs": 600,
       "max_queue": 32,
       "queue_timeout_ms": 10000,
-      "timeout_ms": 120000,
+      "timeout_ms": 300000,
       "first_byte_timeout_ms": 90000,
-      "idle_timeout_ms": 15000,
+      "idle_timeout_ms": 180000,
       "circuit_failure_threshold": 0,
       "circuit_open_ms": 30000,
-      "eligibility_probe_interval_secs": 180
+      "eligibility_probe_interval_secs": 180,
+      "usage_probe_interval_secs": 60,
+      "usage_probe_concurrency": 2,
+      "usage_probe_timeout_ms": 20000,
+      "usage_probe_account_ids": []
     },
     "sticky": {
       "enabled": true,

@@ -67,7 +67,9 @@ import {
   pickAutoGeminiProxyId,
 } from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt } from './prompt-normalizer.mjs'
-import { isGeminiProtocolAllowed } from './routing-config.mjs'
+import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
+import { createGeminiHostClient } from './host-client.mjs'
+import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
 import {
   createGeminiSlotPrefs,
@@ -94,6 +96,7 @@ import { compileWithProtoFront, protoFrontMode } from '../transport/proto-front-
 import {
   CLIENT_POOL_BUSY_MESSAGE,
   ErrorCode,
+  ErrorType,
   extractErrorLogFields,
   mapUpstreamError,
   resolveLoggedErrorCode,
@@ -101,10 +104,17 @@ import {
   rewritePoolErrorForClient,
   sanitizeClientLicenseInvalidError,
 } from '../core/errors.mjs'
-import { refusalPreview, refusalSessionId, resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
+import {
+  GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+  refusalPreview,
+  refusalSessionId,
+  resolveAuditSessionIdentity,
+  riskPrincipal,
+} from '../core/refusal-guard.mjs'
 import {
   invalidateRiskBanCache,
   observeUpstreamRisk,
+  recordGeminiUpstreamUnsupportedSessionBlock,
   refusalSessionBlockDecision,
 } from '../protocol/intercept-gate.mjs'
 import {
@@ -276,6 +286,8 @@ const HOST_ERRORS = {
   gemini_proxy_calibration_mismatch: [409, '绑定代理校验摘要不匹配，请重新校准代理'],
   gemini_run_not_found: [404, '测试会话不存在或已过期'],
   gemini_proxy_probe_failed: [502, '无法通过绑定代理连接 Gemini'],
+  gemini_usage_probe_timeout: [504, 'Gemini 额度探测超时，请检查代理或稍后重试'],
+  gemini_usage_probe_failed: [502, 'Gemini 额度探测失败'],
   gemini_host_socket_missing: [503, '找不到 Gemini 控制 socket，请检查宿主服务和容器挂载'],
   gemini_host_socket_refused: [503, 'Gemini 控制 socket 拒绝连接，请检查宿主服务状态'],
   gemini_host_socket_denied: [503, '控制面无权访问 Gemini 控制 socket，请检查 vm2api 组和目录权限'],
@@ -749,24 +761,79 @@ function accountView(account) {
         ? { model: quota.model, remaining_fraction: quota.remaining_fraction, reset_at: text(quota.reset_at) }
         : null,
     ),
-    quota_groups: items(account.quota_groups, 12, (group) => {
-      const name = text(group?.name)
-      const windows = items(group?.windows, 4, (window) => {
-        if (
-          !modelName(window?.id) ||
-          !['5h', 'weekly'].includes(window.period) ||
-          !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
-        )
-          return null
-        return {
-          id: window.id,
-          period: window.period,
-          remaining_fraction: window.remaining_fraction,
-          reset_at: text(window.reset_at),
-        }
+    quota_groups: (() => {
+      const grouped = items(account.quota_groups, 12, (group) => {
+        const name = text(group?.name)
+        const windows = items(group?.windows, 4, (window) => {
+          if (
+            !modelName(window?.id) ||
+            !['5h', 'weekly'].includes(window.period) ||
+            !(window.remaining_fraction === null || isFraction(window.remaining_fraction))
+          )
+            return null
+          return {
+            id: window.id,
+            period: window.period,
+            remaining_fraction: window.remaining_fraction,
+            reset_at: text(window.reset_at),
+          }
+        })
+        return name && windows.length ? { name, windows } : null
       })
-      return name && windows.length ? { name, windows } : null
-    }),
+      if (grouped.length > 0 || !Array.isArray(account.quota_groups)) return grouped
+      // Fallback: fold flat agy `/usage` buckets `{ id, group, window, remaining_fraction, reset_at }`.
+      const byGroup = new Map()
+      for (const bucket of account.quota_groups.slice(0, 48)) {
+        const period = bucket?.window || bucket?.period
+        if (
+          !modelName(bucket?.id) ||
+          !['5h', 'weekly'].includes(period) ||
+          !(bucket.remaining_fraction === null || isFraction(bucket.remaining_fraction))
+        )
+          continue
+        const gName = text(bucket.group || bucket.name) || 'Gemini Models'
+        if (!byGroup.has(gName)) {
+          if (byGroup.size >= 12) continue
+          byGroup.set(gName, [])
+        }
+        const list = byGroup.get(gName)
+        if (list.length < 4) {
+          list.push({
+            id: bucket.id,
+            period,
+            remaining_fraction: bucket.remaining_fraction,
+            reset_at: text(bucket.reset_at),
+          })
+        }
+      }
+      return [...byGroup.entries()].map(([name, windows]) => ({ name, windows }))
+    })(),
+    ...(typeof account.usage_source === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(account.usage_source)
+      ? { usage_source: account.usage_source }
+      : {}),
+    ...(text(account.usage_probed_at) ? { usage_probed_at: text(account.usage_probed_at) } : {}),
+    ...(account.usage_probe_error &&
+    typeof account.usage_probe_error === 'object' &&
+    !Array.isArray(account.usage_probe_error)
+      ? (() => {
+          const errCode =
+            typeof account.usage_probe_error.code === 'string' &&
+            /^[a-z0-9][a-z0-9._-]{0,63}$/.test(account.usage_probe_error.code)
+              ? account.usage_probe_error.code
+              : null
+          const errMsg = text(account.usage_probe_error.message, 240)
+          const errAt = text(account.usage_probe_error.at)
+          return errCode || errMsg || errAt
+            ? {
+                usage_probe_error: {
+                  ...(errCode ? { code: errCode } : {}),
+                  ...(errMsg ? { message: errMsg } : {}),
+                  ...(errAt ? { at: errAt } : {}),
+                },
+              }
+            : {}
+        })()
+      : {}),
     credits: items(account.credits, 16, (credit) => {
       const type = text(credit?.type)
       const amount = text(credit?.amount)
@@ -1589,6 +1656,85 @@ export async function checkGeminiAccounts({
   return report
 }
 
+/**
+ * Create the shared Gemini `/usage` (`agy -p /usage --output-format json`) probe monitor
+ * wired to the Gemini host client, slot proxy/egress resolver, and scheduler reconciliation.
+ */
+export function createGeminiPanelUsageProbeMonitor({
+  callHost = callGeminiHost,
+  proxyPool,
+  slotPrefs = null,
+  geminiScheduler = null,
+  geminiOwnersRepo = null,
+  getRoutingConfig = null,
+  now = Date.now,
+  logger = console,
+} = {}) {
+  const hostClient = createGeminiHostClient({ callHost })
+  const envOwnerOf = (id) => (id && geminiOwnersRepo ? geminiOwnersRepo.ownerOf(id) : null)
+  const resolvedSlotPrefs =
+    slotPrefs ||
+    createGeminiSlotPrefs({
+      settingsRepo: { get: (_k, fallback) => fallback, set() {} },
+    })
+
+  return createGeminiUsageProbeMonitor({
+    now,
+    logger,
+    getPolicy: () => {
+      const raw = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+      return normalizeGeminiRouting(raw?.gemini || raw || {})
+    },
+    listEnvironments: async () => {
+      const listed = await hostClient.list()
+      return Array.isArray(listed?.environments) ? listed.environments : []
+    },
+    getEnvironment: async (id) => await hostClient.get(id),
+    probeOne: async (env, { timeoutMs, manual }) => {
+      const id = env?.id
+      const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
+      const ownerUserId = envOwnerOf(id)
+      const proxyUrl = proxyFor(pool, env.proxy_id, { ownerUserId })
+      const egressOptions = proxyEgressOptionsFor(pool, env.proxy_id, { ownerUserId })
+      const response = await hostClient.usageProbe(id, {
+        proxyUrl,
+        ...(egressOptions ? { egressOptions } : {}),
+        timeoutMs,
+      })
+      if (response?.ok === false) {
+        return {
+          ok: false,
+          error: response?.code || response?.error?.code || 'gemini_usage_probe_failed',
+          probe: response,
+        }
+      }
+      let latestEnv = response?.environment && typeof response.environment === 'object' ? response.environment : null
+      if (!latestEnv) {
+        try {
+          latestEnv = await hostClient.get(id)
+        } catch {
+          latestEnv = null
+        }
+      }
+      if (latestEnv) {
+        reconcileGeminiAccountCheck(id, latestEnv, {
+          slotPrefs: resolvedSlotPrefs,
+          geminiScheduler,
+          manual,
+        })
+      }
+      geminiScheduler?.invalidateCatalogCache?.()
+      return {
+        ok: true,
+        id,
+        source: response?.source || 'agy_usage',
+        environment: latestEnv,
+        probe: response,
+      }
+    },
+  })
+}
+
 export function createGeminiTerminal({ proxyPool, geminiOwnersRepo = null, callHost = callGeminiHost }) {
   return createGeminiTerminalBridge({
     callHost,
@@ -1698,6 +1844,16 @@ function parseGeminiSseChunkIntoRun(rawJson, run) {
     run.sseError = extractGeminiLoopbackError(Number(response.error.code) || 502, response)
     return
   }
+  if (typeof response.responseId === 'string' && response.responseId.trim()) {
+    run.responseId = response.responseId.trim()
+  } else if (typeof response.id === 'string' && response.id.trim()) {
+    run.responseId = response.id.trim()
+  }
+  if (typeof response.modelVersion === 'string' && response.modelVersion.trim()) {
+    run.responseModel = response.modelVersion.trim()
+  } else if (typeof response.model === 'string' && response.model.trim()) {
+    run.responseModel = response.model.trim()
+  }
   const candidates = Array.isArray(response.candidates) ? response.candidates : []
   for (const candidate of candidates) {
     if (!candidate || typeof candidate !== 'object') continue
@@ -1730,12 +1886,22 @@ function parseGeminiSseChunkIntoRun(rawJson, run) {
     const thoughtTokens = Number.isFinite(Number(meta.thoughtsTokenCount))
       ? Math.max(0, Math.trunc(meta.thoughtsTokenCount))
       : 0
+    const rawCacheWrite =
+      meta.cachedWriteTokens ??
+      meta.cached_write_tokens ??
+      meta.cacheCreationInputTokenCount ??
+      meta.cache_creation_input_tokens
+    const cacheWrite =
+      rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite))
+        ? Math.max(0, Math.trunc(Number(rawCacheWrite)))
+        : null
     const total = Number.isFinite(Number(meta.totalTokenCount)) ? Math.max(0, Math.trunc(meta.totalTokenCount)) : 0
     run.usage = {
       input_tokens: Math.max(0, promptTokens - cached),
       output_tokens: candTokens + thoughtTokens,
       ...(cached > 0 ? { cache_read_tokens: cached } : {}),
-      total_tokens: total || promptTokens + candTokens + thoughtTokens,
+      ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite, cache_creation_tokens: cacheWrite } : {}),
+      total_tokens: total || promptTokens + (cacheWrite ?? 0) + candTokens + thoughtTokens,
     }
   }
 }
@@ -1767,6 +1933,309 @@ function loopbackHttpPost(rawUrl, { headers, body, signal }) {
   })
 }
 
+export function buildGeminiLoopbackPayload({ model, prompt = 'hello', effort = null, thinkingDisabled = false } = {}) {
+  // Single-turn standard Gemini payload with no session seed -> triggers
+  // validateAntigravityTargetAdmission + canonicalizeInboundForAntigravity + X-Craggemini-Session-Ephemeral: 1.
+  const payload = {
+    contents: [{ role: 'user', parts: [{ text: String(prompt || 'hello') }] }],
+  }
+  const cleanEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
+  if (thinkingDisabled || ['none', 'off', 'disabled', '0'].includes(cleanEffort)) {
+    if (thinkingDisabled || cleanEffort === 'none') {
+      const tc = buildThinkingConfig(
+        { model, requestedModel: model, thinking: { enabled: false, disabled: true }, thinkingDisabled: true },
+        model,
+      )
+      if (tc) payload.generationConfig = { thinkingConfig: tc }
+    }
+  } else if (cleanEffort) {
+    const tc = buildThinkingConfig(
+      {
+        model,
+        requestedModel: model,
+        thinking: { enabled: true, disabled: false, effort: cleanEffort, includeThoughts: true },
+      },
+      model,
+      { defaultEffort: cleanEffort },
+    )
+    if (tc) payload.generationConfig = { thinkingConfig: tc }
+  } else if (isGeminiSeriesId(model)) {
+    const fallbackDefault = resolveGeminiDefaultEffort(model)
+    if (fallbackDefault && fallbackDefault !== 'off') {
+      const tc = buildThinkingConfig({ model, requestedModel: model, thinking: null }, model, {
+        defaultEffort: fallbackDefault,
+      })
+      if (tc) payload.generationConfig = { thinkingConfig: tc }
+    }
+  }
+  return payload
+}
+
+async function executeGeminiLoopbackRun({
+  url,
+  reqHeaders,
+  reqBody,
+  controller,
+  run,
+  fetchImpl = null,
+  onFinish = null,
+}) {
+  const consumeStreamText = (chunkText, state) => {
+    state.buf += chunkText
+    for (;;) {
+      const idx = state.buf.indexOf('\n')
+      if (idx < 0) break
+      let line = state.buf.slice(0, idx)
+      state.buf = state.buf.slice(idx + 1)
+      if (line.endsWith('\r')) line = line.slice(0, -1)
+      if (!line) {
+        if (state.dataLines.length) {
+          const raw = state.dataLines.join('\n').trim()
+          state.dataLines = []
+          if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
+        }
+        continue
+      }
+      if (line.startsWith('data:')) {
+        const val = line.slice(5)
+        state.dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
+      }
+    }
+  }
+
+  const finalizeStream = (state) => {
+    if (state.buf) consumeStreamText('\n', state)
+    if (state.dataLines.length) {
+      const raw = state.dataLines.join('\n').trim()
+      state.dataLines = []
+      if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
+    }
+    if (run.cancelled) return
+    if (run.sseError) {
+      run.state = 'failed'
+      run.error = run.sseError
+      return
+    }
+    if (!run.text.trim() && !run.sawFinish) {
+      run.state = 'failed'
+      run.error = { code: 'gemini_inference_invalid_output' }
+      return
+    }
+    run.state = 'completed'
+  }
+
+  try {
+    if (fetchImpl) {
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: reqBody,
+        signal: controller.signal,
+      })
+      const status = Number(res?.status) || 502
+      run.httpStatus = status
+      const ctype = String(res?.headers?.get?.('content-type') || '').toLowerCase()
+      if (status < 200 || status >= 300) {
+        let errPayload = null
+        try {
+          errPayload = await res.json()
+        } catch {
+          try {
+            const txt = await res.text()
+            errPayload = txt ? { error: { message: txt.slice(0, 600) } } : null
+          } catch {}
+        }
+        if (!run.cancelled) {
+          run.state = 'failed'
+          run.error = extractGeminiLoopbackError(status, errPayload)
+        }
+        return
+      }
+      if (!ctype.includes('text/event-stream')) {
+        const bodyJson = await res.json().catch(() => null)
+        if (bodyJson) parseGeminiSseChunkIntoRun(JSON.stringify(bodyJson), run)
+        finalizeStream({ buf: '', dataLines: [] })
+        return
+      }
+      const sseState = { buf: '', dataLines: [] }
+      const reader = res.body?.getReader?.()
+      if (reader) {
+        const dec = new TextDecoder()
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          consumeStreamText(dec.decode(value, { stream: true }), sseState)
+        }
+        const tail = dec.decode()
+        if (tail) consumeStreamText(tail, sseState)
+      } else if (typeof res.text === 'function') {
+        consumeStreamText(await res.text(), sseState)
+      }
+      finalizeStream(sseState)
+      return
+    }
+
+    const res = await loopbackHttpPost(url, {
+      headers: reqHeaders,
+      body: reqBody,
+      signal: controller.signal,
+    })
+    const status = Number(res.statusCode) || 502
+    run.httpStatus = status
+    const ctype = String(res.headers?.['content-type'] || '').toLowerCase()
+    if (status < 200 || status >= 300) {
+      const chunks = []
+      for await (const chunk of res) chunks.push(chunk)
+      const rawText = Buffer.concat(chunks).toString('utf8')
+      let errPayload = null
+      try {
+        errPayload = rawText ? JSON.parse(rawText) : null
+      } catch {
+        errPayload = rawText ? { error: { message: rawText.slice(0, 600) } } : null
+      }
+      if (!run.cancelled) {
+        run.state = 'failed'
+        run.error = extractGeminiLoopbackError(status, errPayload)
+      }
+      return
+    }
+    if (!ctype.includes('text/event-stream')) {
+      const chunks = []
+      for await (const chunk of res) chunks.push(chunk)
+      const rawText = Buffer.concat(chunks).toString('utf8')
+      if (rawText) parseGeminiSseChunkIntoRun(rawText, run)
+      finalizeStream({ buf: '', dataLines: [] })
+      return
+    }
+    const sseState = { buf: '', dataLines: [] }
+    const dec = new TextDecoder()
+    for await (const chunk of res) {
+      consumeStreamText(dec.decode(chunk, { stream: true }), sseState)
+    }
+    const tail = dec.decode()
+    if (tail) consumeStreamText(tail, sseState)
+    finalizeStream(sseState)
+  } catch (err) {
+    if (run.cancelled) return
+    run.state = 'failed'
+    run.error = run.timedOut
+      ? { code: 'gemini_inference_timeout' }
+      : { code: 'gemini_inference_failed', ...(err?.message ? { message: String(err.message).slice(0, 300) } : {}) }
+  } finally {
+    onFinish?.()
+  }
+}
+
+/**
+ * Single-turn Gemini loopback probe through `/v1beta/models/<model>:streamGenerateContent?alt=sse`.
+ * Shares payload construction and SSE handling with panel test-chat so health probes never bypass the gateway.
+ */
+export async function runGeminiLoopbackTestChat({
+  baseUrl,
+  apiKey,
+  model,
+  prompt = 'hello',
+  envId = '',
+  effort = null,
+  thinkingDisabled = false,
+  timeoutMs = PANEL_TEST_RUN_TIMEOUT_MS,
+  signal = null,
+  fetchImpl = null,
+  extraHeaders = {},
+} = {}) {
+  const cleanBaseUrl = String(baseUrl || '')
+    .trim()
+    .replace(/\/$/, '')
+  const cleanApiKey = String(apiKey || '').trim()
+  const cleanModel = String(model || '').trim()
+  if (!cleanBaseUrl || !cleanApiKey || !cleanModel) {
+    return {
+      ok: false,
+      status: 0,
+      error: !cleanApiKey ? 'gateway master key missing' : 'invalid gemini loopback request',
+    }
+  }
+  const controller = new AbortController()
+  const run = {
+    model: cleanModel,
+    state: 'running',
+    text: '',
+    usage: null,
+    error: null,
+    sseError: null,
+    sawFinish: false,
+    cancelled: false,
+    timedOut: false,
+    httpStatus: 0,
+    responseId: null,
+    responseModel: null,
+  }
+  const onAbort = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener?.('abort', onAbort, { once: true })
+  }
+  const effectiveTimeout = Math.min(Math.max(Number(timeoutMs) || 60_000, 10_000), PANEL_TEST_RUN_TIMEOUT_MS)
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      run.timedOut = true
+      controller.abort()
+    }
+  }, effectiveTimeout)
+  if (typeof timer.unref === 'function') timer.unref()
+
+  const url = `${cleanBaseUrl}/v1beta/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`
+  const reqHeaders = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    authorization: `Bearer ${cleanApiKey}`,
+    'x-api-key': cleanApiKey,
+    'user-agent': 'kin-console-test/1.0',
+    ...(envId ? { 'x-kin-pin-vm': envId, 'x-kin-vm': `gemini:${envId}` } : {}),
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+  }
+  const reqBody = JSON.stringify(
+    buildGeminiLoopbackPayload({ model: cleanModel, prompt: prompt || 'hello', effort, thinkingDisabled }),
+  )
+
+  await executeGeminiLoopbackRun({
+    url,
+    reqHeaders,
+    reqBody,
+    controller,
+    run,
+    fetchImpl,
+    onFinish: () => {
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+    },
+  })
+
+  if (run.state === 'completed') {
+    return {
+      ok: true,
+      status: run.httpStatus || 200,
+      id: run.responseId || null,
+      text: run.text || 'ok',
+      vm_id: envId ? `gemini:${envId}` : 'gemini',
+      account_id: envId || null,
+      model: run.responseModel || cleanModel,
+      stop_reason: 'end_turn',
+      usage: run.usage || { input_tokens: 0, output_tokens: 0 },
+    }
+  }
+  return {
+    ok: false,
+    status: run.httpStatus || 0,
+    vm_id: envId ? `gemini:${envId}` : null,
+    account_id: envId || null,
+    error: run.error?.message || run.error?.code || 'probe_failed',
+    error_detail: run.error || null,
+  }
+}
+
 export function createGeminiPanelHandler({
   json,
   readBody,
@@ -1783,6 +2252,7 @@ export function createGeminiPanelHandler({
   afoBackendModeStore = null,
   supplierTagStore = null,
   geminiMockStore = null,
+  usageProbeMonitor = null,
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
@@ -1884,193 +2354,22 @@ export function createGeminiPanelHandler({
       'x-kin-vm': `gemini:${envId}`,
       'user-agent': 'kin-console-test/1.0',
     }
-    // Single-turn standard Gemini payload with no session seed -> triggers
-    // validateAntigravityTargetAdmission + canonicalizeInboundForAntigravity + X-Craggemini-Session-Ephemeral: 1.
-    const payload = {
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    }
-    const cleanEffort = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
-    if (thinkingDisabled || ['none', 'off', 'disabled', '0'].includes(cleanEffort)) {
-      if (thinkingDisabled || cleanEffort === 'none') {
-        const tc = buildThinkingConfig(
-          { model, requestedModel: model, thinking: { enabled: false, disabled: true }, thinkingDisabled: true },
-          model,
-        )
-        if (tc) payload.generationConfig = { thinkingConfig: tc }
-      }
-    } else if (cleanEffort) {
-      const tc = buildThinkingConfig(
-        {
-          model,
-          requestedModel: model,
-          thinking: { enabled: true, disabled: false, effort: cleanEffort, includeThoughts: true },
-        },
-        model,
-        { defaultEffort: cleanEffort },
-      )
-      if (tc) payload.generationConfig = { thinkingConfig: tc }
-    } else if (isGeminiSeriesId(model)) {
-      const fallbackDefault = resolveGeminiDefaultEffort(model)
-      if (fallbackDefault && fallbackDefault !== 'off') {
-        const tc = buildThinkingConfig({ model, requestedModel: model, thinking: null }, model, {
-          defaultEffort: fallbackDefault,
-        })
-        if (tc) payload.generationConfig = { thinkingConfig: tc }
-      }
-    }
-    const reqBody = JSON.stringify(payload)
+    const reqBody = JSON.stringify(buildGeminiLoopbackPayload({ model, prompt, effort, thinkingDisabled }))
 
     const finishRun = () => {
       clearTimeout(timeoutTimer)
       run.deadline = now() + PANEL_TEST_RUN_TTL_MS
     }
 
-    const consumeStreamText = (chunkText, state) => {
-      state.buf += chunkText
-      for (;;) {
-        const idx = state.buf.indexOf('\n')
-        if (idx < 0) break
-        let line = state.buf.slice(0, idx)
-        state.buf = state.buf.slice(idx + 1)
-        if (line.endsWith('\r')) line = line.slice(0, -1)
-        if (!line) {
-          if (state.dataLines.length) {
-            const raw = state.dataLines.join('\n').trim()
-            state.dataLines = []
-            if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
-          }
-          continue
-        }
-        if (line.startsWith('data:')) {
-          const val = line.slice(5)
-          state.dataLines.push(val.startsWith(' ') ? val.slice(1) : val)
-        }
-      }
-    }
-
-    const finalizeStream = (state) => {
-      if (state.buf) consumeStreamText('\n', state)
-      if (state.dataLines.length) {
-        const raw = state.dataLines.join('\n').trim()
-        state.dataLines = []
-        if (raw && raw !== '[DONE]') parseGeminiSseChunkIntoRun(raw, run)
-      }
-      if (run.cancelled) return
-      if (run.sseError) {
-        run.state = 'failed'
-        run.error = run.sseError
-        return
-      }
-      if (!run.text.trim() && !run.sawFinish) {
-        run.state = 'failed'
-        run.error = { code: 'gemini_inference_invalid_output' }
-        return
-      }
-      run.state = 'completed'
-    }
-
-    const execute = async () => {
-      try {
-        if (target.fetchImpl) {
-          const res = await target.fetchImpl(url, {
-            method: 'POST',
-            headers: reqHeaders,
-            body: reqBody,
-            signal: controller.signal,
-          })
-          const status = Number(res?.status) || 502
-          const ctype = String(res?.headers?.get?.('content-type') || '').toLowerCase()
-          if (status < 200 || status >= 300) {
-            let errPayload = null
-            try {
-              errPayload = await res.json()
-            } catch {
-              try {
-                const txt = await res.text()
-                errPayload = txt ? { error: { message: txt.slice(0, 600) } } : null
-              } catch {}
-            }
-            if (!run.cancelled) {
-              run.state = 'failed'
-              run.error = extractGeminiLoopbackError(status, errPayload)
-            }
-            return
-          }
-          if (!ctype.includes('text/event-stream')) {
-            const bodyJson = await res.json().catch(() => null)
-            if (bodyJson) parseGeminiSseChunkIntoRun(JSON.stringify(bodyJson), run)
-            finalizeStream({ buf: '', dataLines: [] })
-            return
-          }
-          const sseState = { buf: '', dataLines: [] }
-          const reader = res.body?.getReader?.()
-          if (reader) {
-            const dec = new TextDecoder()
-            for (;;) {
-              const { done, value } = await reader.read()
-              if (done) break
-              consumeStreamText(dec.decode(value, { stream: true }), sseState)
-            }
-            const tail = dec.decode()
-            if (tail) consumeStreamText(tail, sseState)
-          } else if (typeof res.text === 'function') {
-            consumeStreamText(await res.text(), sseState)
-          }
-          finalizeStream(sseState)
-          return
-        }
-
-        const res = await loopbackHttpPost(url, {
-          headers: reqHeaders,
-          body: reqBody,
-          signal: controller.signal,
-        })
-        const status = Number(res.statusCode) || 502
-        const ctype = String(res.headers?.['content-type'] || '').toLowerCase()
-        if (status < 200 || status >= 300) {
-          const chunks = []
-          for await (const chunk of res) chunks.push(chunk)
-          const rawText = Buffer.concat(chunks).toString('utf8')
-          let errPayload = null
-          try {
-            errPayload = rawText ? JSON.parse(rawText) : null
-          } catch {
-            errPayload = rawText ? { error: { message: rawText.slice(0, 600) } } : null
-          }
-          if (!run.cancelled) {
-            run.state = 'failed'
-            run.error = extractGeminiLoopbackError(status, errPayload)
-          }
-          return
-        }
-        if (!ctype.includes('text/event-stream')) {
-          const chunks = []
-          for await (const chunk of res) chunks.push(chunk)
-          const rawText = Buffer.concat(chunks).toString('utf8')
-          if (rawText) parseGeminiSseChunkIntoRun(rawText, run)
-          finalizeStream({ buf: '', dataLines: [] })
-          return
-        }
-        const sseState = { buf: '', dataLines: [] }
-        const dec = new TextDecoder()
-        for await (const chunk of res) {
-          consumeStreamText(dec.decode(chunk, { stream: true }), sseState)
-        }
-        const tail = dec.decode()
-        if (tail) consumeStreamText(tail, sseState)
-        finalizeStream(sseState)
-      } catch (err) {
-        if (run.cancelled) return
-        run.state = 'failed'
-        run.error = run.timedOut
-          ? { code: 'gemini_inference_timeout' }
-          : { code: 'gemini_inference_failed', ...(err?.message ? { message: String(err.message).slice(0, 300) } : {}) }
-      } finally {
-        finishRun()
-      }
-    }
-
-    void execute()
+    void executeGeminiLoopbackRun({
+      url,
+      reqHeaders,
+      reqBody,
+      controller,
+      run,
+      fetchImpl: target.fetchImpl,
+      onFinish: finishRun,
+    })
     return { run_id: runId }
   }
   const inventoryKeyOf = (req) => {
@@ -2144,13 +2443,69 @@ export function createGeminiPanelHandler({
       ...opts,
     })
   }
+  const resolvedUsageProbeMonitor =
+    usageProbeMonitor ||
+    geminiScheduler?.usageProbeMonitor ||
+    createGeminiPanelUsageProbeMonitor({
+      callHost,
+      proxyPool,
+      slotPrefs,
+      geminiScheduler,
+      geminiOwnersRepo,
+      getRoutingConfig,
+      now,
+    })
+  const respondUsageProbeFailure = (fail, outcome) => {
+    const code = typeof outcome?.error === 'string' && outcome.error ? outcome.error : 'gemini_usage_probe_failed'
+    if (code === 'gemini_proxy_unavailable') return fail(409, code, '需要绑定可用的 SOCKS5 / HTTP 代理')
+    if (code === 'gemini_environment_not_found') return fail(404, code, 'Gemini 环境不存在')
+    if (code === 'gemini_environment_conflict') return fail(409, code, 'Gemini 环境状态已变化，请刷新后重试')
+    if (code === 'gemini_oauth_required') {
+      return fail(401, code, HOST_ERRORS.gemini_oauth_required?.[1] || '需要重新授权 Gemini 账号')
+    }
+    if (Object.hasOwn(HOST_ERRORS, code)) {
+      const [status, message] = HOST_ERRORS[code]
+      return fail(status, code, message)
+    }
+    return fail(502, 'gemini_usage_probe_failed', 'Gemini 额度探测失败')
+  }
+  const formatUsageProbeSuccess = async (id, outcome) => {
+    let rawEnv =
+      outcome?.data?.environment && typeof outcome.data.environment === 'object' ? outcome.data.environment : null
+    if (!rawEnv) {
+      try {
+        rawEnv = await callHost('get', { id })
+      } catch {
+        rawEnv = null
+      }
+    }
+    const envView = rawEnv ? toEnvView(rawEnv) : null
+    const source = outcome?.data?.source || 'agy_usage'
+    const hostProbe = outcome?.data?.probe && typeof outcome.data.probe === 'object' ? outcome.data.probe : null
+    const probeSummary = {
+      ok: true,
+      id,
+      source,
+      duration_ms: Number(outcome?.duration_ms || 0),
+      ...(text(hostProbe?.checked_at) ? { checked_at: text(hostProbe.checked_at) } : {}),
+      ...(text(hostProbe?.usage_probed_at) ? { usage_probed_at: text(hostProbe.usage_probed_at) } : {}),
+      ...(Array.isArray(hostProbe?.quota_groups) ? { quota_groups: hostProbe.quota_groups } : {}),
+    }
+    return {
+      ok: true,
+      id,
+      source,
+      environment: envView,
+      probe: probeSummary,
+    }
+  }
   const environmentMutations = new Map()
-  return async function handleGeminiPanel(req, res, pathname) {
+  const handleGeminiPanel = async function handleGeminiPanel(req, res, pathname) {
     const resource = /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(\/.*)?$/.exec(pathname)
     const mutation =
       resource &&
       ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
-      !['/test-chat', '/terminal-ticket', '/proxy/probe'].includes(resource[2])
+      !['/test-chat', '/terminal-ticket', '/proxy/probe', '/usage'].includes(resource[2])
     if (!mutation) return handleGeminiPanelUnlocked(req, res, pathname)
     // Host operations yield. Serialize all configuration endpoints for the same
     // environment so rollback cannot overwrite a later operator edit.
@@ -2169,6 +2524,8 @@ export function createGeminiPanelHandler({
       if (environmentMutations.get(id) === pending) environmentMutations.delete(id)
     }
   }
+  handleGeminiPanel.usageProbeMonitor = resolvedUsageProbeMonitor
+  return handleGeminiPanel
   async function handleGeminiPanelUnlocked(req, res, pathname) {
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
@@ -2264,6 +2621,62 @@ export function createGeminiPanelHandler({
         }
         const data = await callHost('daemon-action', body)
         return ok(data)
+      }
+      if (pathname === `${PANEL_PATH}/usage-probe`) {
+        if (req.method === 'GET') {
+          const status = resolvedUsageProbeMonitor.getStatus()
+          const rawRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig
+          const normalized = normalizeGeminiRouting(rawRouting?.gemini || rawRouting || {})
+          return ok({
+            ...status,
+            policy: {
+              usage_probe_interval_secs: normalized.pool.usage_probe_interval_secs,
+              usage_probe_concurrency: normalized.pool.usage_probe_concurrency,
+              usage_probe_timeout_ms: normalized.pool.usage_probe_timeout_ms,
+              usage_probe_account_ids: normalized.pool.usage_probe_account_ids,
+            },
+          })
+        }
+        if (req.method === 'POST') {
+          const body = (await readBody(req, 16 * 1024).catch(() => ({}))) || {}
+          if (typeof body !== 'object' || Array.isArray(body)) {
+            return fail(400, 'invalid_request', '请求体必须是 JSON 对象')
+          }
+          if (body.id !== undefined) {
+            const targetId = typeof body.id === 'string' ? body.id.trim() : ''
+            if (!validId(targetId)) {
+              return fail(400, 'invalid_request', 'Gemini 环境 ID 无效')
+            }
+            const outcome = await resolvedUsageProbeMonitor.probeAccount(targetId, {
+              force: true,
+              reason: 'manual',
+            })
+            if (!outcome?.ok) return respondUsageProbeFailure(fail, outcome)
+            const payload = await formatUsageProbeSuccess(targetId, outcome)
+            return json(res, 200, { ...payload, data: payload })
+          }
+          let accountIds = null
+          if (body.account_ids !== undefined) {
+            if (!Array.isArray(body.account_ids) || body.account_ids.length > 512) {
+              return fail(400, 'invalid_request', 'account_ids 必须是长度不超过 512 的账号 ID 数组')
+            }
+            accountIds = []
+            for (const item of body.account_ids) {
+              const trimmed = typeof item === 'string' ? item.trim() : ''
+              if (!validId(trimmed)) {
+                return fail(400, 'invalid_request', 'account_ids 包含无效的 Gemini 环境 ID')
+              }
+              if (!accountIds.includes(trimmed)) accountIds.push(trimmed)
+            }
+          }
+          const summary = await resolvedUsageProbeMonitor.runNow({
+            reason: 'manual_batch',
+            manual: true,
+            ...(accountIds !== null ? { accountIds } : {}),
+          })
+          return ok(summary)
+        }
+        return fail(405, 'method_not_allowed')
       }
       if (req.method === 'GET' && pathname === `${PANEL_PATH}/crag-subscription`) {
         if (!cragSubscription) return fail(503, 'license_unconfigured', GEMINI_LICENSE_MESSAGES.license_unconfigured)
@@ -2561,7 +2974,7 @@ export function createGeminiPanelHandler({
         return ok(toEnvView(created, { ownerUserId, ...(supplierTagStore ? { supplierTag: savedSupplier } : {}) }))
       }
       const match =
-        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
+        /^\/api\/panel\/gemini\/environments\/([A-Za-z0-9_-]{1,64})(?:\/(authorization|concurrency|disable|refresh|usage|schedulable|prefs|recover|owner|supplier|import|terminal-ticket|fingerprint\/reset|proxy\/probe|proxy|models|test-chat|health|stats|crag-license(?:\/(?:bind|activate|release))?)(?:\/([^/]+))?)?$/.exec(
           pathname,
         )
       if (!match || !validId(match[1])) return fail(404, 'not_found')
@@ -3470,6 +3883,16 @@ export function createGeminiPanelHandler({
         geminiScheduler?.invalidateCatalogCache?.()
         return ok(toEnvView(refreshed))
       }
+      if (action === 'usage') {
+        if (req.method !== 'POST') return fail(405, 'method_not_allowed')
+        const outcome = await resolvedUsageProbeMonitor.probeAccount(id, {
+          force: true,
+          reason: 'manual',
+        })
+        if (!outcome?.ok) return respondUsageProbeFailure(fail, outcome)
+        const payload = await formatUsageProbeSuccess(id, outcome)
+        return json(res, 200, { ...payload, data: payload })
+      }
       if (action !== 'authorization') return fail(404, 'not_found')
       if (req.method === 'POST') {
         const rawEnv = await callHost('get', { id })
@@ -4137,8 +4560,14 @@ function writeStream(res, events) {
   res.end()
 }
 
-function protocolErrorBody(protocol, status, code, message, details = null) {
-  return formatGeminiProtocolError(protocol, status, code, message, details)
+function protocolErrorBody(protocol, status, code, message, details = null, errorType = null) {
+  const body = formatGeminiProtocolError(protocol, status, code, message, details)
+  if (protocol !== 'gemini' && body?.error && typeof body.error === 'object') {
+    const effectiveType =
+      errorType || (code === ErrorCode.REFUSAL_GUARD || code === ErrorCode.POLICY_BLOCKED ? ErrorType.POLICY : null)
+    if (effectiveType) body.error.type = effectiveType
+  }
+  return body
 }
 
 export function googleModelEntry(model) {
@@ -4929,6 +5358,13 @@ export function createGeminiPublicHandler({
     const applyTurnLog = (turn) => {
       const usage = turn?.usage || {}
       const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
+      const rawCacheWrite =
+        usage.cache_creation_input_tokens ??
+        usage.cache_creation_tokens ??
+        usage.cached_write_tokens ??
+        usage.cachedWriteTokens
+      const cacheWrite =
+        rawCacheWrite != null && Number.isFinite(Number(rawCacheWrite)) ? Math.max(0, Number(rawCacheWrite)) : null
       const reasoning = usage.reasoning_tokens ?? 0
       const webSearches =
         Number.isSafeInteger(usage.web_search_requests) && usage.web_search_requests > 0
@@ -4994,6 +5430,7 @@ export function createGeminiPublicHandler({
         input_tokens: usage.input_tokens || 0,
         output_tokens: usage.output_tokens || 0,
         ...(cacheRead > 0 ? { cache_read_input_tokens: cacheRead, cache_read_tokens: cacheRead } : {}),
+        ...(cacheWrite != null ? { cache_creation_input_tokens: cacheWrite, cache_creation_tokens: cacheWrite } : {}),
         ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
         ...(webSearches > 0 ? { web_search_requests: webSearches } : {}),
       }
@@ -5043,13 +5480,33 @@ export function createGeminiPublicHandler({
         if (timing.generationMs != null) logBag.generation_ms = timing.generationMs
       }
       const usage = error.usage
-      if (usage && (usage.input_tokens || usage.output_tokens || usage.cache_read_tokens || usage.reasoning_tokens)) {
+      const rawErrorCacheWrite =
+        usage?.cache_creation_input_tokens ??
+        usage?.cache_creation_tokens ??
+        usage?.cached_write_tokens ??
+        usage?.cachedWriteTokens
+      const errorCacheWrite =
+        rawErrorCacheWrite != null && Number.isFinite(Number(rawErrorCacheWrite))
+          ? Math.max(0, Number(rawErrorCacheWrite))
+          : null
+      if (
+        usage &&
+        (usage.input_tokens ||
+          usage.output_tokens ||
+          usage.cache_read_tokens ||
+          usage.cache_read_input_tokens ||
+          (errorCacheWrite ?? 0) > 0 ||
+          usage.reasoning_tokens)
+      ) {
         const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
         const reasoning = usage.reasoning_tokens ?? 0
         logBag.usage = {
           input_tokens: usage.input_tokens || 0,
           output_tokens: usage.output_tokens || 0,
           ...(cacheRead > 0 ? { cache_read_input_tokens: cacheRead, cache_read_tokens: cacheRead } : {}),
+          ...(errorCacheWrite != null
+            ? { cache_creation_input_tokens: errorCacheWrite, cache_creation_tokens: errorCacheWrite }
+            : {}),
           ...(reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
         }
       }
@@ -5065,8 +5522,8 @@ export function createGeminiPublicHandler({
       }
     }
 
-    const observeGeminiError = (error) => {
-      if (!error || controller.signal.aborted) return
+    const observeGeminiError = (error, { committed = false } = {}) => {
+      if (!error || controller.signal.aborted) return null
       const isContentRejected = error.code === 'gemini_content_rejected' || error.contentRejected === true
       const upstreamStatus = Number(error.upstreamStatus) || 0
       const errCode = typeof error.code === 'string' ? error.code : ''
@@ -5078,12 +5535,14 @@ export function createGeminiPublicHandler({
           errCode === 'gemini_operation_busy' ||
           errCode === 'conversation_not_found')
       ) {
-        return
+        return null
       }
       const observedResult = isContentRejected
         ? {
             ok: false,
             status: 403,
+            committed: committed === true,
+            contentRejected: true,
             finalState: 'content_filter',
             body: {
               error: {
@@ -5097,6 +5556,10 @@ export function createGeminiPublicHandler({
             ok: false,
             status: upstreamStatus,
             upstreamStatus,
+            committed: committed === true,
+            localError: error.localError === true,
+            ...(typeof error.workerCode === 'string' && error.workerCode ? { workerCode: error.workerCode } : {}),
+            ...(error.details && typeof error.details === 'object' ? { details: error.details } : {}),
             ...(error.finalState ? { finalState: error.finalState } : {}),
             ...(error.stopReason ? { stopReason: error.stopReason } : {}),
             body: {
@@ -5108,6 +5571,22 @@ export function createGeminiPublicHandler({
               },
             },
           }
+      if (!committed && !isContentRejected) {
+        const unsupported = recordGeminiUpstreamUnsupportedSessionBlock({
+          ...geminiRiskState,
+          inbound: body,
+          body,
+          headers: req.headers,
+          identity: geminiIdentity,
+          result: observedResult,
+          logBag,
+          requestId: activeLogCtx?.request_id || '',
+          classifier: logBag.classifier,
+        })
+        if (unsupported?.blocked) {
+          return unsupported
+        }
+      }
       const reason = observeUpstreamRisk({
         ...geminiRiskState,
         inbound: body,
@@ -5117,7 +5596,7 @@ export function createGeminiPublicHandler({
         result: observedResult,
         logBag,
         requestId: activeLogCtx?.request_id || '',
-        blockSessionOn400: !isContentRejected && upstreamStatus === 400,
+        blockSessionOn400: false,
       })
       if (reason) {
         logBag.risk_upstream_reason = reason
@@ -5144,6 +5623,31 @@ export function createGeminiPublicHandler({
           }
         }
       }
+      return null
+    }
+
+    const sendGeminiUpstreamUnsupported = (error, unsupported) => {
+      const clientErr = unsupported?.clientError
+      if (!clientErr) return false
+      logBag.error_code = ErrorCode.REFUSAL_GUARD
+      logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
+      if (clientErr.errorDetails) {
+        logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
+      }
+      logBag.final_state = 'refusal_session'
+      res.setHeader?.('x-should-retry', 'false')
+      respondJson(
+        clientErr.status || 400,
+        protocolErrorBody(
+          protocol,
+          clientErr.status || 400,
+          clientErr.body?.error?.code || ErrorCode.REFUSAL_GUARD,
+          clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
+          clientErr.body?.error?.details || null,
+          clientErr.body?.error?.type || ErrorType.POLICY,
+        ),
+      )
+      return true
     }
 
     const inboundIdentity = resolveSchedulerIdentity({
@@ -5231,7 +5735,8 @@ export function createGeminiPublicHandler({
           finishOwnLog(499)
           return
         }
-        observeGeminiError(error)
+        const unsupported = observeGeminiError(error, { committed: false })
+        if (sendGeminiUpstreamUnsupported(error, unsupported)) return
         const mapped = publicError(error, {
           panelDiagnostics,
           diagnosticDetail: panelDiagnostics,
@@ -5636,7 +6141,8 @@ export function createGeminiPublicHandler({
         finishOwnLog(499)
         return
       }
-      observeGeminiError(error)
+      const unsupported = observeGeminiError(error, { committed: headersSent })
+      if (!headersSent && sendGeminiUpstreamUnsupported(error, unsupported)) return
       const mapped = publicError(error, {
         panelDiagnostics,
         diagnosticDetail: panelDiagnostics,

@@ -2554,3 +2554,54 @@ unixTest(
     assert.equal(r403Policy.keys[0].disabled, false)
   },
 )
+
+unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API channels', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-gem-cw-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: {
+            promptTokenCount: 400,
+            cachedContentTokenCount: 150,
+            cachedWriteTokens: 85,
+            candidatesTokenCount: 25,
+            totalTokenCount: 510,
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'google.gemini',
+      clientStream: false,
+      deliveryMode: 'verified',
+      inbound: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-gem', api_key: 'fixture' },
+        upstream_model: 'gemini-4-neon',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.usage?.input_tokens, 250)
+    assert.equal(result.usage?.cache_read_tokens, 150)
+    assert.equal(result.usage?.cache_creation_input_tokens, 85)
+    assert.equal(result.usage?.cache_creation_tokens, 85)
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

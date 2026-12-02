@@ -35,6 +35,7 @@ import { createGeminiCragSubscription } from './lib/gemini/subscription.mjs'
 import { createGeminiScheduler } from './lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from './lib/gemini/slot-prefs.mjs'
 import {
+  createGeminiPanelUsageProbeMonitor,
   createGeminiPublicHandler,
   createGeminiTerminal,
   formatGoogleModelList,
@@ -49,6 +50,7 @@ import {
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
   parseMasterPinnedGeminiEnvId,
+  runGeminiLoopbackTestChat,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -556,6 +558,7 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let usageProbeMonitor = null
+let geminiUsageProbeMonitor = null
 let warmupMonitor = null
 let catalogMonitor = null
 let notifyMonitor = null
@@ -621,6 +624,9 @@ const routingRt = createRoutingRuntime({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
   },
   get warmupMonitor() {
     return warmupMonitor
@@ -897,48 +903,23 @@ healthMonitor = createHealthProbeMonitor({
       prompt: real.prompt,
       max_tokens: real.max_tokens,
       timeoutMs: real.timeout_ms,
-      personaMode: 'overwrite',
       baseUrl: resolveSelfLoopbackBaseUrl(cfg),
       apiKey: cfg.api_key,
-      unofficial: false,
       extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
     }),
   listGeminiTargets: async () => {
     if (!geminiScheduler?.catalog) return { models: [], accounts: [] }
     return geminiScheduler.catalog()
   },
-  runGeminiProbe: async ({ model, prompt, timeout_ms }) => {
-    if (!geminiScheduler?.complete) return { ok: false, error: 'gemini_scheduler_unavailable' }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeout_ms || 60_000)
-    try {
-      const turn = await geminiScheduler.complete({
-        model,
-        text: prompt || 'hello',
-        startedAt: Date.now(),
-        signal: controller.signal,
-        allowUnprefixedNonGemini: false,
-      })
-      return {
-        ok: true,
-        status: turn?.upstream_status ?? 200,
-        text: turn?.text || 'ok',
-        vm_id: turn?.account_id ? `gemini:${turn.account_id}` : 'gemini',
-        account_id: turn?.account_id || null,
-        model: turn?.response_model || turn?.model || model,
-        stop_reason: turn?.stopReason || 'end_turn',
-        usage: turn?.usage || { input_tokens: 0, output_tokens: 0 },
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        status: error?.upstreamStatus || error?.status || 0,
-        error: error?.message || error?.code || String(error),
-      }
-    } finally {
-      clearTimeout(timer)
-    }
-  },
+  runGeminiProbe: async ({ model, prompt, timeout_ms }) =>
+    runGeminiLoopbackTestChat({
+      baseUrl: resolveSelfLoopbackBaseUrl(cfg),
+      apiKey: cfg.api_key,
+      model,
+      prompt: prompt || 'hello',
+      timeoutMs: timeout_ms || 60_000,
+      extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+    }),
 })
 const vmTestSchedule = new VmTestScheduleRunner({
   projectRoot: cfg.paths.project,
@@ -1949,6 +1930,15 @@ const geminiScheduler = createGeminiScheduler({
   },
   listCacheTtlMs: 2000,
 })
+geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
+  callHost: callGeminiHost,
+  proxyPool: () => proxyPool,
+  slotPrefs: geminiSlotPrefs,
+  geminiScheduler,
+  geminiOwnersRepo: geminiOwnersProxy,
+  getRoutingConfig: () => routingConfig,
+})
+geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
 const handleGeminiPublic = createGeminiPublicHandler({
   json,
   readBody,
@@ -2092,6 +2082,9 @@ const handlePanel = createPanelHandler({
   get usageProbeMonitor() {
     return usageProbeMonitor
   },
+  get geminiUsageProbeMonitor() {
+    return geminiUsageProbeMonitor
+  },
   get warmupMonitor() {
     return warmupMonitor
   },
@@ -2199,6 +2192,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
+  } catch {}
+  try {
+    geminiUsageProbeMonitor?.stop?.()
   } catch {}
   try {
     warmupMonitor?.stop?.()
@@ -3321,6 +3317,18 @@ server.listen(cfg.port, cfg.host, () => {
       const checkTimer = setInterval(checkGemini, 60_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
+
+      // Periodic Gemini `/usage` (`agy -p /usage --output-format json`) quota monitor.
+      try {
+        geminiUsageProbeMonitor?.start?.({ immediate: false })
+      } catch (e) {
+        console.warn('[gemini-usage-probe] start failed', e?.message || e)
+      }
+      onLeaderStop(() => {
+        try {
+          geminiUsageProbeMonitor?.stop?.()
+        } catch {}
+      })
     }
     try {
       vmTestSchedule.start()

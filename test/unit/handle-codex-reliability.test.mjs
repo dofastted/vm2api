@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -441,6 +442,103 @@ for (const [code, status, committed, expectedHops] of [
   })
 }
 
+// Drive a real client disconnect through the handler; only the scheduler and kernel are simulated.
+function leaseHandoff(t, { beforeSwitch, onSwitch = ({ grant }) => grant() } = {}) {
+  const hops = []
+  const releases = []
+  const live = new Set(['codex-lease-1', 'unrelated'])
+  const fx = fixture(t, {
+    hop: async ({ exec }) => {
+      hops.push(exec.vmId)
+      if (hops.length > 1) return { ok: true, status: 200, body: response }
+      beforeSwitch?.(abort)
+      return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  const abort = () => fx.args.req.emit('aborted')
+  const rt = fx.args.schedulerRuntime
+  const switchNode = t.mock.method(rt, 'switchNode', async ({ release_lease_id, next_attempt }) => {
+    const consume = () => assert.ok(live.delete(release_lease_id))
+    const grant = async () => {
+      consume()
+      const next = await rt.acquireNode(next_attempt)
+      live.add(next.lease_id)
+      return next
+    }
+    return onSwitch({ abort, consume, grant })
+  })
+  rt.releaseLease = async (id, { outcome }) => {
+    const released = live.delete(id)
+    releases.push([id, outcome, released])
+    return { ok: true, released }
+  }
+  return { ...fx, run: () => handleCodexProtocol(fx.args), hops, releases, live, switchNode }
+}
+
+test('lease handoff: cancellation before switch skips the RPC and releases the original lease', async (t) => {
+  const fx = leaseHandoff(t, { beforeSwitch: (abort) => abort() })
+  await fx.run()
+  assert.equal(fx.switchNode.mock.callCount(), 0)
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', true]])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+for (const consumed of [false, true]) {
+  test(`lease handoff: cancellation during switch, old lease consumed=${consumed}`, async (t) => {
+    const fx = leaseHandoff(t, {
+      onSwitch({ abort, consume }) {
+        if (consumed) consume()
+        abort()
+        throw new DOMException('client disconnected', 'AbortError')
+      },
+    })
+    await fx.run()
+    assert.deepEqual(fx.hops, ['gpt-a'])
+    assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', !consumed]])
+    assert.deepEqual([...fx.live], ['unrelated'])
+    assert.equal(fx.args.logBag.final_state, 'cancelled')
+  })
+}
+
+test('lease handoff: cancellation as switch acknowledges releases the replacement without dispatch', async (t) => {
+  const fx = leaseHandoff(t, {
+    async onSwitch({ abort, grant }) {
+      const next = await grant()
+      abort()
+      return next
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'aborted', true]])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+test('lease handoff: successful switch uses the replacement and releases it after the hop', async (t) => {
+  const fx = leaseHandoff(t, { onSwitch: ({ grant }) => grant() })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a', 'gpt-b'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'ok', true]])
+  assert.equal(fx.res.statusCode, 200)
+})
+
+test('lease handoff: ordinary switch rejection after consumption keeps the original failure', async (t) => {
+  const fx = leaseHandoff(t, {
+    onSwitch({ consume }) {
+      consume()
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'no replacement' })
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.res.body.error.code, 'no_capacity')
+})
+
 test('busy failover respects the attempt budget and preserves the last error', async (t) => {
   let hops = 0
   const fx = fixture(t, {
@@ -518,6 +616,42 @@ test('upstream_sent=unknown halts both same-account retry and cross-slot failove
   assert.equal(fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.length, 1)
   assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
 })
+
+for (const [scenario, status, errorCode, abort] of [
+  ['client disconnect', 499, 'upstream_closed', true],
+  ['kernel-reported client cancellation', 499, 'client_cancelled', false],
+  ['upstream failure', 502, 'upstream_stream_error', false],
+]) {
+  test(`Codex committed stream releases its lease: ${scenario}`, async (t) => {
+    const fx = fixture(t, {
+      body: { stream: true },
+      hop: async ({ onEvent }) => {
+        await onEvent(
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        )
+        if (abort) fx.args.req.emit('aborted')
+        return { ok: false, committed: true, status, body: { error: { code: errorCode } } }
+      },
+    })
+    fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+    const release = t.mock.method(fx.args.schedulerRuntime, 'releaseLease')
+    const switchNode = t.mock.method(fx.args.schedulerRuntime, 'switchNode')
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.args.logBag.attempt_count, 1)
+    assert.equal(switchNode.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    const [lease, payload] = release.mock.calls[0].arguments
+    assert.equal(lease, 'codex-lease-1')
+    if (status === 499) {
+      assert.deepEqual(payload, { outcome: 'aborted' })
+    } else {
+      assert.equal(payload.outcome, 'error')
+      assert.equal(payload.http_status, 502)
+      assert.equal(payload.error_class, 'unknown')
+      assert.equal(payload.error_signature, errorCode)
+    }
+  })
+}
 
 test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
   let captured = null
@@ -948,3 +1082,57 @@ for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
     )
   })
 }
+
+test('Responses history: disabled by default; opt-in filters only gateway-marked opaque state', async (t) => {
+  const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
+    '../../src/lib/protocol/responses-replay.mjs'
+  )
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY'
+  const prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  delete process.env[flag]
+  const suffix = 'a'.repeat(24)
+  const marked = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    summary: [],
+    encrypted_content: 'fixture',
+  }
+  const pure = {
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: 'agent report' },
+      { role: 'user', content: 'continue' },
+      { ...marked, id: 'rs_' + suffix },
+      { ...marked, id: 'rs_unknown_format' },
+      { type: 'function_call_output', call_id: 'c', output: 'fixture' },
+    ],
+  }
+  const uncertain = [
+    { ...marked, summary: [{ type: 'summary_text', text: 'keep' }] },
+    { ...marked, content: ['keep'] },
+    { ...marked, future_field: 'keep' },
+  ]
+  const mixed = { input: [...pure.input, marked, ...uncertain] }
+  const bytes = JSON.stringify(pure)
+  assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
+  assert.equal(codexViewOfResponsesHistory(mixed), mixed)
+  process.env[flag] = '1'
+  assert.equal(geminiResponsesReasoningId(suffix), marked.id)
+  assert.equal(codexViewOfResponsesHistory(pure), pure)
+  assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
+  const fx = fixture(t, {
+    body: { input: mixed.input },
+    hop: async ({ body }) => {
+      assert.deepEqual(body.input, [...pure.input, ...uncertain])
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(mixed.input[pure.input.length], marked)
+})

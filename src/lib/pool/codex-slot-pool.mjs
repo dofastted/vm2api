@@ -175,6 +175,10 @@ const CODEX_TOKEN_EXPIRED_RE = /token is expired|authentication token is expired
 const CODEX_GRANT_REVOKED_RE = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 const CODEX_PROXY_FAILURE_RE =
   /proxy|socks|dial|dns|tls|connect|splice_rst|reset by peer|econnrefused|ehostunreach|enetunreach/i
+// The ChatGPT backend reports a spent Codex credential as HTTP 400 `api_error`
+// with a message-only payload ("The usage limit has been reached"); no
+// machine-readable `error.code` is present in that form.
+const CODEX_USAGE_LIMIT_MESSAGE_RE = /usage limit (?:has been |)reached/i
 
 function codexPolicyBase({ status, code, message }) {
   return {
@@ -222,7 +226,8 @@ export function classifyCodexFailure(
       action: 'stop',
       reason: 'downstream_committed',
       cooldownUntil: null,
-      errorClass: 'upstream',
+      // No more failover after downstream commit. Keep the lease report valid for Rust ErrorClass.
+      errorClass: 'unknown',
     })
   }
 
@@ -324,8 +329,12 @@ export function classifyCodexFailure(
     })
   }
 
-  if (status === 429 || /usage_limit_reached/.test(code)) {
-    const isUsageLimit = code === 'usage_limit_reached'
+  if (
+    status === 429 ||
+    /usage_limit_reached/.test(code) ||
+    CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
+  ) {
+    const isUsageLimit = code === 'usage_limit_reached' || CODEX_USAGE_LIMIT_MESSAGE_RE.test(message)
     return attachFailureDecision({
       ...base,
       scope: 'account',
