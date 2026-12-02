@@ -41,9 +41,9 @@ import {
   clampEffortToSupported,
   getGeminiModelPolicy,
   getGeminiPolicyAliasMap,
+  isAntigravityPolicyModelId,
   isGeminiCatalogModelEnabled,
   isGeminiModelEnabled,
-  isGeminiSeriesId,
   resolveGeminiDefaultEffort,
   resolveGeminiModelFormatProfile,
   resolveGeminiPolicyEntry,
@@ -4293,7 +4293,7 @@ export function createGeminiScheduler({
       const models = []
       for (const agg of publicModels.values()) {
         const discoveredEfforts = sortEfforts([...agg.efforts])
-        const policyEntry = isGeminiSeriesId(agg.id) ? resolveGeminiPolicyEntry(agg.id) : null
+        const policyEntry = isAntigravityPolicyModelId(agg.id) ? resolveGeminiPolicyEntry(agg.id) : null
         const policyEfforts = Array.isArray(policyEntry?.capabilities?.supported_efforts)
           ? policyEntry.capabilities.supported_efforts
           : []
@@ -4304,7 +4304,7 @@ export function createGeminiScheduler({
           : discoveredEfforts.length
             ? discoveredEfforts
             : null
-        const defaultEffort = isGeminiSeriesId(agg.id)
+        const defaultEffort = isAntigravityPolicyModelId(agg.id)
           ? resolveGeminiDefaultEffort(agg.id, {
               policy: activeModelPolicy,
               availableTiers: agg.hasBare ? null : discoveredEfforts.length ? discoveredEfforts : null,
@@ -4499,7 +4499,7 @@ export function createGeminiScheduler({
           })
           if (!pre || !isGeminiModelEnabled(activeModelPolicy, pre.upstreamModel, { effort: pre.resolvedEffort }))
             return null
-          if (!isGeminiSeriesId(pre.publicId)) return pre
+          if (!isAntigravityPolicyModelId(pre.publicId)) return pre
           const collapsed = collapseAntigravityModels(enabledModels, {
             catalogIndex: account.catalogIndex,
           })

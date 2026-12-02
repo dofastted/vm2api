@@ -19,6 +19,8 @@ import {
   Ban,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Eye,
   Layers,
   CircleCheck,
@@ -90,6 +92,10 @@ import {
 import { NodePoolBadges } from '@/features/pools/node-pool-badges'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
+  GeminiCreditsBadge,
+  GeminiFamilyMiniStrip,
+} from '@/features/vm/gemini-account-quota'
+import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
@@ -99,6 +105,7 @@ import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
+import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   emptyZoneCounts,
   GEMINI_EVIDENCE_ZONES,
@@ -830,7 +837,17 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
 /** 健康默认升序（差的在前），其余默认降序。 */
 const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
 
-function GeminiModelsCell({ vm, showMeta }: { vm: Vm; showMeta: boolean }) {
+function GeminiModelsCell({
+  vm,
+  showMeta,
+  now,
+  theme = 'default',
+}: {
+  vm: Vm
+  showMeta: boolean
+  now: number
+  theme?: VmPageTheme
+}) {
   const env = vm.gemini
   if (!env) return null
   const discovered = env.models_discovered === true
@@ -902,6 +919,7 @@ function GeminiModelsCell({ vm, showMeta }: { vm: Vm; showMeta: boolean }) {
       ) : (
         <span className={cn('shrink-0', TERT)}>待拉取</span>
       )}
+      <GeminiFamilyMiniStrip vm={vm} now={now} theme={theme} />
       {showMeta && metaLabel ? (
         <span
           className={cn(
@@ -920,6 +938,7 @@ function GeminiModelsCell({ vm, showMeta }: { vm: Vm; showMeta: boolean }) {
 
 type ColCtx = {
   pureGemini: boolean
+  theme: VmPageTheme
 }
 
 type Col = {
@@ -955,7 +974,12 @@ const COLS: Col[] = [
     sort: 'fable',
     cell: (r, now, ctx) =>
       r.vm.gemini ? (
-        <GeminiModelsCell vm={r.vm} showMeta={ctx.pureGemini} />
+        <GeminiModelsCell
+          vm={r.vm}
+          showMeta={ctx.pureGemini}
+          now={now}
+          theme={ctx.theme}
+        />
       ) : (
         <QuotaCell vm={r.vm} w={r.win.fable} now={now} />
       ),
@@ -1061,6 +1085,7 @@ function ProdCell({
   customWidth,
   split = false,
   showSlotCode = true,
+  theme = 'default',
 }: {
   vm: Vm
   now: number
@@ -1068,6 +1093,7 @@ function ProdCell({
   /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
   split?: boolean
   showSlotCode?: boolean
+  theme?: VmPageTheme
 }) {
   const me = useQuery(meQueryOptions())
   const actions = useVmActions()
@@ -1160,6 +1186,7 @@ function ProdCell({
             {planBadge}
           </span>
         ) : null}
+        <GeminiCreditsBadge vm={vm} compact theme={theme} />
         {vm.gemini.auth_method === 'api_key' ? (
           <span
             className='shrink-0 rounded-[3px] bg-zinc-200 px-1 font-mono text-[10px] leading-[1.5] font-semibold text-zinc-700 dark:bg-zinc-300/20 dark:text-zinc-300'
@@ -1548,16 +1575,24 @@ function summaryTopLabel(vm: Vm, showSlotCode: boolean): string {
 function SummaryBar({
   a,
   showSlotCode = true,
+  ops = false,
 }: {
   a: Agg
   showSlotCode?: boolean
+  ops?: boolean
 }) {
   const pct = aggPct(a)
   const geminiZones = GEMINI_EVIDENCE_ZONES.filter((z) => a.by[z.key] > 0)
   return (
     <section
       aria-label='全局汇总'
-      className='flex flex-wrap gap-y-2 rounded-lg border border-border/60 bg-card py-2'
+      data-ops-summary={ops ? 'true' : undefined}
+      className={cn(
+        'flex flex-wrap gap-y-2 bg-card',
+        ops
+          ? 'min-h-[54px] items-center rounded-[6px] border border-border px-1.5 py-2'
+          : 'rounded-lg border border-border/60 py-2'
+      )}
     >
       <Kpi
         k={a.gemini ? '账号总数' : '在池'}
@@ -1645,6 +1680,23 @@ function SummaryBar({
   )
 }
 
+/** 主题 2（现代 SaaS 运维台）顶部 6-KPI 汇总条，与列表复用同一套聚合口径（SSOT）。 */
+export function VmOpsSummaryStrip({
+  vms,
+  accounts,
+  showSlotCode = true,
+}: {
+  vms: Vm[]
+  accounts?: UsageAccountRow[]
+  showSlotCode?: boolean
+}) {
+  const total = useMemo(
+    () => aggregate(vms.map((vm) => rowData(vm, accounts))),
+    [vms, accounts]
+  )
+  return <SummaryBar a={total} showSlotCode={showSlotCode} ops />
+}
+
 function ToggleBtn({
   on,
   onClick,
@@ -1711,6 +1763,8 @@ export function VmTable({
   accounts,
   zoom = 100,
   showSlotCode = true,
+  theme = 'default',
+  hideSummary = false,
   selection,
 }: {
   vms: Vm[]
@@ -1718,8 +1772,12 @@ export function VmTable({
   /** 列表放大，100–200。100 为原尺寸。 */
   zoom?: number
   showSlotCode?: boolean
+  theme?: VmPageTheme
+  /** 主题 2 页面顶层已展示 6-KPI 汇总条时隐藏表内重复汇总。 */
+  hideSummary?: boolean
   selection?: VmBatchSelection
 }) {
+  const isOps = theme === 'ops'
   const actions = useVmActions()
   const now = useNow()
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
@@ -1776,6 +1834,7 @@ export function VmTable({
   const total = useMemo(() => aggregate(rows), [rows])
   const colCtx: ColCtx = {
     pureGemini: total.gemini > 0 && total.gemini === total.n,
+    theme,
   }
   const sections = grouped
     ? ZONES.map(({ key: k }) => {
@@ -1977,7 +2036,9 @@ export function VmTable({
 
   return (
     <div className='space-y-2'>
-      <SummaryBar a={total} showSlotCode={showSlotCode} />
+      {hideSummary ? null : (
+        <SummaryBar a={total} showSlotCode={showSlotCode} ops={isOps} />
+      )}
       <div className='flex flex-wrap items-center justify-end gap-1.5'>
         {customWidth ? (
           <Button
@@ -2002,12 +2063,42 @@ export function VmTable({
         <ToggleBtn on={pinSec} icon={Eye} onClick={() => setPinSec(!pinSec)}>
           次要信息常显
         </ToggleBtn>
+        {isOps ? (
+          <>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 gap-1 px-2 text-xs'
+              disabled={rows.length === 0}
+              onClick={() => setExpanded(new Set(rows.map((r) => r.vm.id)))}
+            >
+              <ChevronsUpDown className='size-3.5' />
+              全部展开
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 gap-1 px-2 text-xs'
+              disabled={expanded.size === 0}
+              onClick={() => setExpanded(new Set())}
+            >
+              <ChevronsDownUp className='size-3.5' />
+              全部收起
+            </Button>
+          </>
+        ) : null}
       </div>
       <div
         data-vm-table
+        data-vm-theme={theme}
         data-pin={pinSec}
         data-first-col-mode={customWidth ? 'custom' : 'auto'}
-        className='group/tbl overflow-x-auto rounded-lg border border-border/60 bg-card text-[12.5px]'
+        className={cn(
+          'group/tbl overflow-x-auto border bg-card text-[12.5px]',
+          isOps ? 'rounded-[6px] border-border' : 'rounded-lg border-border/60'
+        )}
       >
         <div
           className='grid'
@@ -2023,7 +2114,12 @@ export function VmTable({
         >
           <div
             role='row'
-            className='sticky top-0 z-[6] col-span-full grid h-8 grid-cols-subgrid border-b bg-muted/40 text-[11.5px] text-muted-foreground [--row-bg:var(--card)]'
+            className={cn(
+              'sticky top-0 z-[6] col-span-full grid h-8 grid-cols-subgrid border-b text-[11.5px] text-muted-foreground',
+              isOps
+                ? 'bg-[color:var(--ops-head-bg)] [--row-bg:var(--ops-head-bg)]'
+                : 'bg-muted/40 [--row-bg:var(--card)]'
+            )}
           >
             {selection ? (
               <div
@@ -2200,7 +2296,12 @@ export function VmTable({
             return (
               <Fragment key={sec.key}>
                 {sec.head ? (
-                  <div className='col-span-full border-b bg-muted/50'>
+                  <div
+                    className={cn(
+                      'col-span-full border-b',
+                      isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
+                    )}
+                  >
                     <div className='sticky left-0 flex h-8 w-max items-center gap-4 px-2.5 text-[11.5px] whitespace-nowrap text-muted-foreground'>
                       <button
                         type='button'
@@ -2305,9 +2406,14 @@ export function VmTable({
                                 : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
                             }
                             className={cn(
-                              'group relative col-span-full grid h-[38px] cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              'group relative col-span-full grid h-[38px] cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              isOps
+                                ? 'hover:[--row-bg:var(--ops-row-hover)]'
+                                : 'hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))]',
                               open &&
-                                '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]',
+                                (isOps
+                                  ? '[--row-bg:var(--ops-row-open)]'
+                                  : '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'),
                               selected &&
                                 '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
                             )}
@@ -2383,6 +2489,7 @@ export function VmTable({
                                 customWidth={customWidth}
                                 split={accountCol && !vm.gemini}
                                 showSlotCode={showSlotCode}
+                                theme={theme}
                               />
                             </div>
                             {accountCol ? (
@@ -2458,6 +2565,7 @@ export function VmTable({
                                 vm={vm}
                                 accounts={accounts}
                                 now={now}
+                                theme={theme}
                                 onOpenDetail={() => actions.openDetail(vm)}
                               />
                             </div>
@@ -2470,6 +2578,34 @@ export function VmTable({
           })}
         </div>
       </div>
+      {isOps ? (
+        <p className='px-1 text-[11.5px] text-[color:var(--text-tertiary)]'>
+          操作提示：
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            Enter
+          </kbd>{' '}
+          展开 / 收起，
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            Shift
+          </kbd>
+          +
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            Enter
+          </kbd>{' '}
+          详情页，
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            Esc
+          </kbd>{' '}
+          收起，
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            ↑
+          </kbd>{' '}
+          <kbd className='rounded border border-border bg-card px-1 font-mono text-[10.5px]'>
+            ↓
+          </kbd>{' '}
+          换行。
+        </p>
+      ) : null}
     </div>
   )
 }

@@ -282,6 +282,9 @@ const GEMINI_EFFORT_RANK = new Map<string, number>(
   GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
 )
 const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:ag-)?claude-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_DOTTED_RE =
+  /^(claude-(?:opus|sonnet|haiku)-)(\d+)\.(\d+)(?=$|[-()])/i
 const GOOGLE_GEMINI_PAREN_TIER_RE =
   /\((minimal|low|medium|high|xhigh|extra-high|max)\)$/i
 const GOOGLE_GEMINI_DASH_TIER_RE =
@@ -313,6 +316,73 @@ export function isGoogleGeminiBase(modelId: string): boolean {
     .trim()
     .replace(/^models\//i, '')
   return GOOGLE_GEMINI_BASE_RE.test(stripped)
+}
+
+export function isAntigravityClaudeBase(modelId: string): boolean {
+  const stripped = String(modelId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  return ANTIGRAVITY_CLAUDE_BASE_RE.test(stripped)
+}
+
+export function abstractAntigravityClaudeId(rawId: string): {
+  baseId: string
+  publicId: string
+  effort: string | null
+  isTiered: boolean
+} {
+  const stripped = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  const unprefixed = stripped.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+    ? stripped.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+    : stripped
+  let work = unprefixed.replace(ANTIGRAVITY_CLAUDE_DOTTED_RE, '$1$2-$3')
+  let effort: string | null = null
+  let isTiered = false
+
+  const parenMatch = GOOGLE_GEMINI_PAREN_TIER_RE.exec(work)
+  if (parenMatch && parenMatch.index > 0) {
+    const parsed = normalizeGeminiEffortToken(parenMatch[1])
+    if (parsed) {
+      work = work.slice(0, parenMatch.index)
+      effort = parsed
+      isTiered = true
+    }
+  } else {
+    const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const parsed = normalizeGeminiEffortToken(dashMatch[1])
+      if (parsed) {
+        work = work.slice(0, dashMatch.index)
+        effort = parsed
+        isTiered = true
+      }
+    }
+  }
+
+  if (/-thinking$/i.test(work) && work.length > '-thinking'.length) {
+    work = work.slice(0, -'-thinking'.length)
+  }
+
+  if (!isTiered) {
+    const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const parsed = normalizeGeminiEffortToken(dashMatch[1])
+      if (parsed) {
+        work = work.slice(0, dashMatch.index)
+        effort = parsed
+        isTiered = true
+      }
+    }
+  }
+
+  return {
+    baseId: work,
+    publicId: `${ANTIGRAVITY_MODEL_PREFIX}${work}`,
+    effort,
+    isTiered,
+  }
 }
 
 export function abstractGoogleGeminiId(rawId: string): {
@@ -406,6 +476,10 @@ export function groupGeminiModels(
     string,
     { entry: GeminiGroupedModel; efforts: string[] }
   >()
+  const claudeByBase = new Map<
+    string,
+    { entry: GeminiGroupedModel; efforts: string[] }
+  >()
   const seenNonGoogle = new Set<string>()
   for (const raw of models) {
     const rawId = raw?.trim()
@@ -437,6 +511,31 @@ export function groupGeminiModels(
         existing = { entry: groupedEntry, efforts: [] }
         googleByBase.set(baseKey, existing)
         buckets.google.push(groupedEntry)
+      }
+      if (abs.isTiered && abs.effort) {
+        existing.efforts.push(abs.effort)
+        existing.entry.efforts = sortGeminiEfforts(existing.efforts)
+      }
+      continue
+    }
+    if (preliminaryProvider === 'anthropic' && isAntigravityClaudeBase(rawId)) {
+      const abs = abstractAntigravityClaudeId(rawId)
+      const baseKey = abs.publicId.toLowerCase()
+      const meta =
+        rawMeta ?? catalogMap.get(abs.baseId) ?? catalogMap.get(abs.publicId)
+      const quotaGroup = meta?.quota_group || '3p'
+      let existing = claudeByBase.get(baseKey)
+      if (!existing) {
+        const groupedEntry: GeminiGroupedModel = {
+          rawId: abs.baseId,
+          publicId: abs.publicId,
+          provider: 'anthropic',
+          quotaGroup,
+          efforts: [],
+        }
+        existing = { entry: groupedEntry, efforts: [] }
+        claudeByBase.set(baseKey, existing)
+        buckets.anthropic.push(groupedEntry)
       }
       if (abs.isTiered && abs.effort) {
         existing.efforts.push(abs.effort)
@@ -527,6 +626,12 @@ function canonicalModelMatchKey(rawId: string): string {
     isGoogleGeminiBase(unprefixed)
   ) {
     return abstractGoogleGeminiId(unprefixed).baseId.toLowerCase()
+  }
+  if (
+    inferModelProvider(unprefixed) === 'anthropic' &&
+    isAntigravityClaudeBase(unprefixed)
+  ) {
+    return abstractAntigravityClaudeId(unprefixed).baseId.toLowerCase()
   }
   return unprefixed.toLowerCase()
 }

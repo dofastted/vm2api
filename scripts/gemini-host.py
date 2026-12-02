@@ -8672,37 +8672,19 @@ class Host:
             if data.get("state") not in ("ok", "partial"):
                 self._raise_model_probe_failure(data, api_key=True)
             models = data.get("models", [])
-        elif env.get("auth_method", "oauth") == "oauth" and env.get("profile"):
-            project_hint = (env.get("account") or {}).get("project_id")
-            data = read_account(
-                uid,
-                proxy_url,
-                "oauth-models",
-                profile=self.directory / env["id"] / env["profile"],
-                oauth_token={"project_id": project_hint} if project_hint else None,
-                timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
-                agy_path=self._agy_path(),
-            )
-            if data.get("state") not in ("ok", "partial"):
-                self._raise_model_probe_failure(data, api_key=False)
-            fetched_data = data
-            models = [
-                m
-                for m in (data.get("models") or ())
-                if isinstance(m, str) and MODEL.fullmatch(m)
-            ]
         else:
+            mod = invocation_module()
             run = Headless(
                 self,
                 env,
                 proxy_url,
                 auth,
-                invocation_module().MODEL_ARGS,
+                mod.MODEL_ARGS,
                 None,
                 **({"egress_options": opts} if opts else {}),
             )
             try:
-                deadline = time.monotonic() + 19
+                deadline = time.monotonic() + OAUTH_ACCOUNT_READ_TIMEOUT
                 while True:
                     result = run.poll()
                     if result["state"] != "running":
@@ -8716,7 +8698,17 @@ class Host:
                     err_msg = err_obj.get("message")
                     status = self._HEADLESS_ERROR_STATUS.get(err_code, 502)
                     raise Failure(status, err_code, message=err_msg)
-                models = result.get("models", [])
+                models = [
+                    m
+                    for m in (result.get("models") or ())
+                    if isinstance(m, str) and MODEL.fullmatch(m)
+                ]
+                fetched_data = {
+                    "models": models,
+                    "model_catalog": mod.model_catalog_from_slugs(models),
+                    "models_source": "agy_models",
+                    "checked_at": now(),
+                }
             finally:
                 self._sync_profile_token(env, run)
                 run.close()
@@ -8734,6 +8726,8 @@ class Host:
                     and fetched_data["model_catalog"]
                 ):
                     updated_account["model_catalog"] = fetched_data["model_catalog"]
+                if fetched_data.get("models_source"):
+                    updated_account["models_source"] = fetched_data["models_source"]
                 checked_at = fetched_data.get("checked_at") or now()
                 updated_account["checked_at"] = checked_at
                 updated_account["data_at"] = checked_at
@@ -10310,8 +10304,7 @@ class Host:
                 and auto_pull_models
                 and not env.get("call_models")
                 and not agy_refreshed
-                and not account.get("models")
-                and (env.get("profile") or can_run_agy)
+                and can_run_agy
             ):
                 try:
                     self.pull_models(
@@ -10404,6 +10397,15 @@ class Host:
                     elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
+                prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
+                if prev_account.get("models_source") == "agy_models" and env.get("call_models"):
+                    account["models"] = list(env["call_models"])
+                    account["models_source"] = "agy_models"
+                    if (
+                        isinstance(prev_account.get("model_catalog"), list)
+                        and prev_account["model_catalog"]
+                    ):
+                        account["model_catalog"] = list(prev_account["model_catalog"])
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
