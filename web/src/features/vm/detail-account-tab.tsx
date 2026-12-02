@@ -1,4 +1,4 @@
-import type { ComponentProps } from 'react'
+import { useState, type ComponentProps } from 'react'
 import type { Dashboard } from '@/types/panel-overview'
 import type {
   CredentialLifecycleAggregate,
@@ -13,9 +13,11 @@ import {
 } from '@/lib/cred-type'
 import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
@@ -43,6 +45,7 @@ import {
   probeSourceLabel,
   type ProbeCheck,
 } from '@/features/vm/probe-status'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { VmPackageButton } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
@@ -92,6 +95,9 @@ export function VmAccountTab(props: VmAccountTabProps) {
     onCredentialCommitted,
   } = props
   const perms = useVmPerms()
+  const now = useNow(60_000)
+  const [subDialogOpen, setSubDialogOpen] = useState(false)
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const blocked = vm.can_import_credential === false
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
@@ -171,11 +177,40 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   )}
                 </Field>
               ) : null}
-              {gpt ? (
-                <Field label='订阅到期（以凭证为准）' compact>
-                  {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
-                </Field>
-              ) : null}
+              <Field label='订阅到期' compact>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span
+                    className={cn(
+                      subExpiry?.tone === 'bad' &&
+                        'text-[color:var(--status-bad)]',
+                      subExpiry?.tone === 'warn' &&
+                        'text-[color:var(--status-warn)]',
+                      subExpiry?.tone === 'caution' &&
+                        'text-[color:var(--status-caution)]',
+                      !subExpiry && 'text-muted-foreground'
+                    )}
+                    title={subExpiry?.title}
+                  >
+                    {subExpiry ? subExpiry.detailText : '—'}
+                  </span>
+                  {subExpiry ? (
+                    <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                      {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                    </span>
+                  ) : null}
+                  {perms.admin ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-5 px-1.5 text-xs text-primary'
+                      onClick={() => setSubDialogOpen(true)}
+                    >
+                      {subExpiry ? '修改' : '设置'}
+                    </Button>
+                  ) : null}
+                </div>
+              </Field>
               {credType === 'apikey' ? (
                 <Field label='Key' compact>
                   {vm.has_token ? '已写入' : '—'}
@@ -370,6 +405,13 @@ export function VmAccountTab(props: VmAccountTabProps) {
       ) : null}
 
       <AllowedModelsCard vm={vm} />
+      {perms.admin ? (
+        <SubscriptionExpiryDialog
+          vm={vm}
+          open={subDialogOpen}
+          onOpenChange={setSubDialogOpen}
+        />
+      ) : null}
     </TabsContent>
   )
 }

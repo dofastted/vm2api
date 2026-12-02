@@ -1043,8 +1043,18 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     return None, refreshed
 
 
+FETCH_MODELS_TIMEOUT = 15
+LOAD_ASSIST_FALLBACK_BUDGET_SECS = 20.0
+
+
 def _fetch_available_models_request(
-    proxy_url, headers, *, project_id=None, prefer_empty_body=False
+    proxy_url,
+    headers,
+    *,
+    project_id=None,
+    prefer_empty_body=False,
+    timeout=FETCH_MODELS_TIMEOUT,
+    deadline=None,
 ):
     bases = (CODE_ASSIST_DAILY, CODE_ASSIST)
     last_status = 0
@@ -1057,7 +1067,13 @@ def _fetch_available_models_request(
             bodies = ([{"project": project_id}, {}] if project_id else [{}])
         should_fallback_base = False
         for body_idx, body in enumerate(bodies):
-            status, data = get_json(proxy_url, url, headers, body)
+            req_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 2.0 and (base_idx > 0 or body_idx > 0):
+                    return last_status, last_data
+                req_timeout = max(4, min(timeout, int(remaining)))
+            status, data = get_json(proxy_url, url, headers, body, timeout=req_timeout)
             last_status, last_data = status, data
             if status == 200:
                 parsed_names, _ = models(data)
@@ -1260,13 +1276,18 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
             (CODE_ASSIST_DAILY, ANTIGRAVITY_USER_AGENT),
             (CODE_ASSIST_DAILY, ANTIGRAVITY_FALLBACK_USER_AGENTS[0]),
         ]
+        fallback_deadline = time.monotonic() + LOAD_ASSIST_FALLBACK_BUDGET_SECS
         for fb_base, fallback_ua in fallback_candidates:
+            remaining = fallback_deadline - time.monotonic()
+            if remaining < 2.0:
+                break
             fallback_headers = _code_assist_headers(auth_header, fallback_ua)
             fb_status, fb_data = get_json(
                 proxy_url,
                 fb_base + "loadCodeAssist",
                 fallback_headers,
                 metadata,
+                timeout=max(4, min(10, int(remaining))),
             )
             if (
                 fb_status == 200
@@ -1442,6 +1463,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
     model_data = {}
     if assist_status == 200:
         project_body = {"project": project} if project else {}
+        models_deadline = time.monotonic() + float(FETCH_MODELS_TIMEOUT + 8)
         with ThreadPoolExecutor(max_workers=2) as executor:
             model_result = executor.submit(
                 _fetch_available_models_request,
@@ -1449,6 +1471,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                 code_assist_headers,
                 project_id=project,
                 prefer_empty_body=False,
+                timeout=FETCH_MODELS_TIMEOUT,
+                deadline=models_deadline,
             )
             summary = (
                 executor.submit(
@@ -1457,6 +1481,7 @@ def probe_oauth_token(proxy_url, token, *, imported=False):
                     CODE_ASSIST_DAILY + "retrieveUserQuotaSummary",
                     code_assist_headers,
                     project_body,
+                    timeout=FETCH_MODELS_TIMEOUT,
                 )
                 if project
                 else None

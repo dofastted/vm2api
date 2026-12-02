@@ -42,6 +42,7 @@ import {
   geminiQuotaLabel,
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import {
@@ -92,6 +93,7 @@ import {
   SchedulableSwitch,
   vmSchedulableProps,
 } from '@/features/vm/schedulable-switch'
+import { SubscriptionExpiryBadge } from '@/features/vm/subscription-expiry-badge'
 import { riskFg, RISK_SOLID, riskLevel } from '@/features/vm/usage-meter'
 import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
@@ -1055,11 +1057,13 @@ const COLS: Col[] = [
 
 function ProdCell({
   vm,
+  now,
   customWidth,
   split = false,
   showSlotCode = true,
 }: {
   vm: Vm
+  now: number
   customWidth: boolean
   /** 账号、出口在单独的列里时（次要信息常显），这里只留槽位本身。 */
   split?: boolean
@@ -1196,6 +1200,16 @@ function ProdCell({
               : undefined
           }
         />
+        <SubscriptionExpiryBadge
+          vm={vm}
+          now={now}
+          compact
+          onClick={
+            actions.openSubscriptionExpiry
+              ? () => actions.openSubscriptionExpiry?.(vm)
+              : undefined
+          }
+        />
         {geoChip ? (
           <span
             className={cn(
@@ -1237,7 +1251,7 @@ function ProdCell({
   ).join(' · ')
   const primaryTitle = split
     ? idSummary || vm.id
-    : [idSummary || vm.id, slotAccountSummary(vm), slotExitSummary(vm)]
+    : [idSummary || vm.id, slotAccountSummary(vm, now), slotExitSummary(vm)]
         .filter(Boolean)
         .join('\n')
   return (
@@ -1333,6 +1347,16 @@ function ProdCell({
             : undefined
         }
       />
+      <SubscriptionExpiryBadge
+        vm={vm}
+        now={now}
+        compact
+        onClick={
+          actions.openSubscriptionExpiry
+            ? () => actions.openSubscriptionExpiry?.(vm)
+            : undefined
+        }
+      />
       {!split ? (
         <span
           data-unpinned-exit-overlay
@@ -1355,16 +1379,20 @@ function ProdCell({
  * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
  * Gemini 行的这些信息仍在槽位格里（1.5.008 的排法），这两列留空。
  */
-function slotAccountSummary(vm: Vm): string {
+function slotAccountSummary(vm: Vm, now: number): string {
   const email = slotRawEmail(vm)
   const registration = credentialRegistrationOf(vm)
   const node = vm.node_name || vm.node_id || 'local'
+  const sub = resolveSubscriptionExpiry(vm, now)
   return [
     email || '未绑定邮箱',
     vm.runtime_type === 'kvm' ? 'kvm' : 'vm',
     registration === 'none' ? '无凭证' : registration,
     node,
-  ].join(' · ')
+    sub ? `订阅 ${sub.detailText}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 function slotExitSummary(vm: Vm): string {
@@ -2351,6 +2379,7 @@ export function VmTable({
                             >
                               <ProdCell
                                 vm={vm}
+                                now={now}
                                 customWidth={customWidth}
                                 split={accountCol && !vm.gemini}
                                 showSlotCode={showSlotCode}

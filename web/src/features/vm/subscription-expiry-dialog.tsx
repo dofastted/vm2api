@@ -1,0 +1,210 @@
+import { useEffect, useRef, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { fmtExpiresAt } from '@/lib/format'
+import {
+  formatLocalCalendarDate,
+  shiftCalendarDate,
+  subscriptionDateInputValue,
+} from '@/lib/subscription-expiry'
+import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  GEMINI_INVENTORY_KEY,
+  type GeminiEnvironmentMutationResponse,
+  geminiResource,
+  syncGeminiEnvironment,
+  unwrapGeminiEnvironment,
+} from '@/features/import/gemini-operations'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+
+const PRESETS: ReadonlyArray<[string, number]> = [
+  ['+7 天', 7],
+  ['+30 天', 30],
+  ['+1 年', 365],
+]
+
+export function SubscriptionExpiryDialog({
+  vm,
+  open,
+  onOpenChange,
+}: {
+  vm: Vm | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const qc = useQueryClient()
+  const [dateValue, setDateValue] = useState('')
+  const initializedVmIdRef = useRef<string | null>(null)
+  const vmId = vm?.id ?? null
+
+  useEffect(() => {
+    if (!open || !vm || !vmId) {
+      initializedVmIdRef.current = null
+      return
+    }
+    if (initializedVmIdRef.current === vmId) return
+    initializedVmIdRef.current = vmId
+    setDateValue(subscriptionDateInputValue(vm))
+  }, [open, vm, vmId])
+
+  const { mutate: saveExpiry, isPending } = useMutation({
+    mutationFn: async (nextValue: string | null) => {
+      if (!vm) throw new Error('missing slot')
+      if (vm.gemini) {
+        const updated = await api<GeminiEnvironmentMutationResponse>(
+          geminiResource(vm.id),
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ subscription_expires_at: nextValue }),
+          }
+        )
+        return { kind: 'gemini' as const, updated }
+      }
+      await api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ subscription_expires_at: nextValue }),
+      })
+      return { kind: 'vm' as const }
+    },
+    onSuccess: async (res, nextValue) => {
+      toast.success(nextValue ? '已保存订阅到期时间' : '已清除手工订阅到期时间')
+      onOpenChange(false)
+      if (!vm) return
+      if (res.kind === 'gemini') {
+        const env = unwrapGeminiEnvironment(res.updated)
+        if (env) {
+          await syncGeminiEnvironment(qc, env)
+        } else {
+          await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+        }
+        return
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+      ])
+    },
+    onError: (err: Error) => toast.error(err.message || '保存订阅到期时间失败'),
+  })
+
+  if (!vm) return null
+
+  const email = slotRawEmail(vm)
+  const trimmedDate = dateValue.trim()
+  const hasManual = vm.subscription_expires_source === 'manual'
+  const oauthUntil =
+    isCodexVm(vm) && !vm.gemini ? vm.chatgpt_subscription_active_until : null
+
+  const applyPreset = (days: number) => {
+    const today = formatLocalCalendarDate(new Date())
+    const anchor = trimmedDate && trimmedDate > today ? trimmedDate : today
+    setDateValue(shiftCalendarDate(anchor, days))
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className='sm:max-w-md'>
+        <DialogHeader>
+          <DialogTitle>设置订阅到期时间</DialogTitle>
+          <DialogDescription>
+            为{vm.gemini ? ' Gemini 环境 ' : ' 槽位 '}
+            <span className='font-mono font-medium text-foreground'>
+              {vm.name || vm.id}
+            </span>
+            {email ? ` (${email})` : ` (${vm.id})`} 登记或校准账号订阅到期日期。
+          </DialogDescription>
+        </DialogHeader>
+        <div className='grid gap-3 py-1'>
+          <div className='grid gap-1.5'>
+            <Label htmlFor='vm-subscription-expiry-date'>到期日期</Label>
+            <Input
+              id='vm-subscription-expiry-date'
+              type='date'
+              min='2000-01-01'
+              max='2100-12-31'
+              value={dateValue}
+              onChange={(e) => setDateValue(e.target.value)}
+              disabled={isPending}
+              autoFocus
+            />
+          </div>
+          <div className='flex flex-wrap items-center gap-1.5'>
+            <span className='text-xs text-muted-foreground'>快捷延长：</span>
+            {PRESETS.map(([label, days]) => (
+              <Button
+                key={days}
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 px-2 text-xs'
+                disabled={isPending}
+                onClick={() => applyPreset(days)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          {oauthUntil ? (
+            <p className='text-xs text-muted-foreground'>
+              凭证自动读取（OAuth id_token）：{fmtExpiresAt(oauthUntil)}
+              。手工设置会优先展示；清除后恢复自动读取。
+            </p>
+          ) : (
+            <p className='text-xs text-muted-foreground'>
+              按本地日历当天结束（23:59）计；更换或重置账号后会自动失效，不会串用到新账号。
+            </p>
+          )}
+        </div>
+        <DialogFooter className='gap-2 sm:justify-between'>
+          {hasManual ? (
+            <Button
+              type='button'
+              variant='destructive'
+              size='sm'
+              disabled={isPending}
+              onClick={() => saveExpiry(null)}
+            >
+              清除手工日期
+            </Button>
+          ) : (
+            <span />
+          )}
+          <div className='flex items-center gap-2'>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              disabled={isPending}
+              onClick={() => onOpenChange(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              disabled={isPending || !trimmedDate}
+              onClick={() => saveExpiry(trimmedDate)}
+            >
+              保存
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

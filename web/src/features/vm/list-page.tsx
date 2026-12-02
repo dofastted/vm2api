@@ -95,6 +95,7 @@ const SORT_CHIPS = [
   ['slot', '编号顺序'],
   ['status', '状态'],
   ['name', '邮箱 / 名称'],
+  ['expiry', '订阅到期'],
   ['remain', '5H 剩余'],
   ['today', '今日花费 · 北京时间'],
   ['cost7', '7 天窗口费用'],
@@ -536,7 +537,10 @@ export function VmListPage() {
               onValueChange={(next) => {
                 setSort(next as VmSortKey)
                 setDir(
-                  next === 'slot' || next === 'name' || next === 'status'
+                  next === 'slot' ||
+                    next === 'name' ||
+                    next === 'status' ||
+                    next === 'expiry'
                     ? 'asc'
                     : 'desc'
                 )

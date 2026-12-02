@@ -2619,6 +2619,17 @@ def _resolve_host_oauth_clients(agy_path=None):
     return resolved
 
 
+OAUTH_ACCOUNT_READ_TIMEOUT = 35
+PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
+TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
+    {
+        "gemini_inference_timeout",
+        "gemini_proxy_error",
+        "gemini_upstream_unavailable",
+    }
+)
+
+
 def read_account(
     uid,
     proxy_url,
@@ -2645,8 +2656,21 @@ def read_account(
             env=SYSTEM_ENV,
         )
         return json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        return {
+            "state": "error",
+            "checked_at": now(),
+            "error_code": "gemini_inference_timeout",
+            "error_message": f"账号状态检查超时 ({timeout}s)，代理或 Google 上游响应缓慢",
+            "http_status": 504,
+        }
     except (OSError, subprocess.SubprocessError, ValueError):
-        return {"state": "error", "checked_at": now()}
+        return {
+            "state": "error",
+            "checked_at": now(),
+            "error_code": "gemini_host_unavailable",
+            "error_message": "账号状态检查子进程异常退出，请查看宿主服务日志",
+        }
 
 
 def private_json(target, contents):
@@ -7755,6 +7779,7 @@ class Host:
                     cur,
                     proxy_url,
                     auto_pull_models=False,
+                    periodic=True,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
             except Exception as exc:
@@ -8115,6 +8140,7 @@ class Host:
                     target_env,
                     proxy_url,
                     auto_pull_models=False,
+                    periodic=True,
                     **({"egress_options": egress_opts} if egress_opts else {}),
                 )
                 # If still marked blocked (e.g. stale loadCodeAssist VALIDATION_REQUIRED),
@@ -8652,7 +8678,7 @@ class Host:
                 "oauth-models",
                 profile=self.directory / env["id"] / env["profile"],
                 oauth_token={"project_id": project_hint} if project_hint else None,
-                timeout=25,
+                timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                 agy_path=self._agy_path(),
             )
             if data.get("state") not in ("ok", "partial"):
@@ -9580,6 +9606,7 @@ class Host:
                         raise Failure(503) from err
                 env.update(auth_state="authorized", profile=login.attempt)
                 self.touch_environment(env)
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 env.pop("account", None)
                 env.pop("call_models", None)
                 self.save()
@@ -10154,7 +10181,7 @@ class Host:
             proxy_url,
             "oauth_refresh_import",
             oauth_token=credential,
-            timeout=25,
+            timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
             agy_path=self._agy_path(),
         )
         if not isinstance(result, dict):
@@ -10202,7 +10229,9 @@ class Host:
             os.chown(proj_file, uid, uid)
         return profile_id
 
-    def refresh_account(self, env, proxy_url, *, auto_pull_models=True, egress_options=None):
+    def refresh_account(
+        self, env, proxy_url, *, auto_pull_models=True, egress_options=None, periodic=False
+    ):
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
@@ -10245,6 +10274,7 @@ class Host:
                 proxy_url,
                 "oauth",
                 profile=directory / env["profile"],
+                timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                 agy_path=self._agy_path(),
             )
             if (
@@ -10263,6 +10293,7 @@ class Host:
                         proxy_url,
                         "oauth",
                         profile=directory / env["profile"],
+                        timeout=OAUTH_ACCOUNT_READ_TIMEOUT,
                         agy_path=self._agy_path(),
                     )
                 except Failure as error:
@@ -10320,6 +10351,36 @@ class Host:
                 account.pop("eligibility", None)
                 account.pop("validation_url", None)
                 account["eligibility_verified_at"] = prev_verified_at or now()
+            streaks = getattr(self, "_periodic_check_error_streaks", None)
+            if streaks is None:
+                streaks = {}
+                self._periodic_check_error_streaks = streaks
+            is_transient_error = (
+                account.get("state") == "error"
+                and not account.get("eligibility")
+                and (
+                    account.get("http_status") in (0, 502, 503, 504)
+                    or account.get("error_code") in TRANSIENT_ACCOUNT_CHECK_ERROR_CODES
+                )
+            )
+            if (
+                periodic
+                and is_transient_error
+                and isinstance(env.get("account"), dict)
+                and env["account"].get("state") in ("ok", "partial")
+            ):
+                streak = streaks.get(env["id"], 0) + 1
+                streaks[env["id"]] = streak
+                if streak < PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD:
+                    previous = env["account"]
+                    if not previous.get("data_at"):
+                        previous["data_at"] = previous.get("checked_at")
+                    previous["checked_at"] = account["checked_at"]
+                    self.touch_environment(env, invalidate_business=False)
+                    self.save()
+                    return self.view(env)
+            elif account.get("state") != "error" or not periodic or not is_transient_error:
+                streaks.pop(env["id"], None)
             if account.get("state") in ("error", "reauth_required") and env.get("account"):
                 previous = env["account"]
                 if previous.get("state") in ("ok", "partial") and not previous.get(
@@ -11109,6 +11170,7 @@ class Host:
                     shutil.rmtree(profile)
                 except FileNotFoundError:
                     pass
+            getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
             env.pop("account", None)
             env.pop("call_models", None)
             if env["auth_state"] != "disabled":
@@ -11129,6 +11191,7 @@ class Host:
             self.touch_environment(env)
             self.save()
             if operation == "delete":
+                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
@@ -11168,7 +11231,10 @@ class Host:
                 raise Failure(409)
             self._remember_runtime_proxy(env, proxy_url, egress_opts)
             return self.refresh_account(
-                env, proxy_url, **({"egress_options": egress_opts} if egress_opts else {})
+                env,
+                proxy_url,
+                periodic=bool(body.get("periodic")),
+                **({"egress_options": egress_opts} if egress_opts else {}),
             )
         if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409)

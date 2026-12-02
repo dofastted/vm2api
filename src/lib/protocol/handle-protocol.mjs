@@ -194,6 +194,7 @@ import {
   childDeclaredWithoutParent,
   explicitParentSessionId,
   isParentSessionCompanion,
+  isSessionSideCall,
   isShortProbeRequest,
   scopeStickyKey,
 } from '../pool/sticky-router.mjs'
@@ -2834,8 +2835,11 @@ export function createHandleProtocol(deps) {
     }
     const isProbe = isParentSessionCompanion(inbound) || isParentSessionCompanion(ctx.body)
     // One-shot account and channel tests keep their sticky identity without
-    // holding a session seat the main conversation needs.
-    const seatless = isProbe || isShortProbeRequest(inbound)
+    // holding a session seat the main conversation needs. Session side-calls
+    // (title/compaction/heartbeat hops fired on the main thread while the
+    // previous turn is still generating) queue behind that turn while sharing
+    // its session key although their context is unrelated — see #2541.
+    const seatless = isProbe || isShortProbeRequest(inbound) || isSessionSideCall(inbound)
     // Seat = this client session. Same device, other session = other slot.
     let seatKey = seatless
       ? null

@@ -4,6 +4,7 @@ import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
   BarChart3,
+  CalendarClock,
   Download,
   Gauge,
   Globe,
@@ -179,6 +180,14 @@ export function VmActionMenu({
               标记供应商
             </DropdownMenuItem>
           ) : null}
+          {admin && actions.openSubscriptionExpiry ? (
+            <DropdownMenuItem
+              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
+            >
+              <CalendarClock />
+              设置订阅到期
+            </DropdownMenuItem>
+          ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
             <DropdownMenuItem
               disabled={actions.ownerBusyId === vm.id}
@@ -288,6 +297,14 @@ export function VmActionMenu({
             <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
               <Tag />
               标记供应商
+            </DropdownMenuItem>
+          ) : null}
+          {admin && actions.openSubscriptionExpiry ? (
+            <DropdownMenuItem
+              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
+            >
+              <CalendarClock />
+              设置订阅到期
             </DropdownMenuItem>
           ) : null}
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
