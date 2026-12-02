@@ -11,10 +11,9 @@ import {
   FULL_OAUTH_SCOPE,
   OAUTH_REQUEST_TIMEOUT_MS,
   REDIRECT_URI,
-  SETUP_TOKEN_TTL_SECONDS,
 } from './oauth-contract.mjs'
 import { carryOAuthAttempt, runGuestOAuthAuthService } from './guest-oauth-helper.mjs'
-import { captchaSolverForRouting } from './profile-policy.mjs'
+import { captchaSolverForRouting, expiresInForProfile } from './profile-policy.mjs'
 
 export { CLIENT_ID, REDIRECT_URI }
 
@@ -342,7 +341,15 @@ function fakeOauth(scope) {
 }
 
 function parseFullCode(code, state = '') {
-  const raw = String(code || '').trim()
+  const raw = String(code || '')
+    .replace(/\x1b\[20[01]~/g, '')
+    .trim()
+  if (/^https?:\/\//i.test(raw)) {
+    if (/\/oauth\/authorize(?:\/|$)/i.test(raw)) return { code: '', state: String(state || '') }
+    const extracted = extractOAuthCodeFromRedirect(raw)
+    if (extracted) return { code: extracted.code, state: extracted.state || String(state || '') }
+    return { code: '', state: String(state || '') }
+  }
   const hash = raw.indexOf('#')
   if (hash === -1) return { code: raw, state: String(state || '') }
   return { code: raw.slice(0, hash), state: raw.slice(hash + 1) }
@@ -386,8 +393,8 @@ export async function exchangeTokenViaCookieAuth({
     codeVerifier,
     state: parsed.state,
     profile,
-    // The mint is the CLI's year-long setup token; a CAI login code is not.
-    expiresIn: profile === 'setup-token' ? SETUP_TOKEN_TTL_SECONDS : undefined,
+    // Follow the shared profile policy: neither CAI nor setup-token fabricates a 1-year TTL.
+    expiresIn: expiresInForProfile(profile),
     proxyUrl,
     redirectUri: redirectUri || REDIRECT_URI,
     fetchImpl,

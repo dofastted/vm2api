@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.02-oauth-auth-attestation-v2",
+  "release": "payload-2026.12.02-oauth-auth-setup-link-v1",
   "crag_release": "payload-2026.12.02-crag-5.0.2",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -80,8 +80,8 @@
     {
       "path": "bin/kin-oauth-auth",
       "asset": "kin-oauth-auth",
-      "size": 11587768,
-      "sha256": "9a0bae61f13e608b92af07fc3c728ce0a94000d6a3b2caf6f5944e5062b9e101"
+      "size": 11591864,
+      "sha256": "83d300d0f8d8b2406287802a7e5fe48bb11e8320c6f8d4001c47e3462b4b4129"
     },
     {
       "path": "bin/kin-computer",
