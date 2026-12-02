@@ -1830,7 +1830,8 @@ export function createGeminiPanelUsageProbeMonitor({
   logger = console,
 } = {}) {
   const hostClient = createGeminiHostClient({ callHost })
-  const envOwnerOf = (id) => (id && geminiOwnersRepo ? geminiOwnersRepo.ownerOf(id) : null)
+  // server.mjs passes the shared owners proxy, which exposes `getOwner` (same as the other call sites); `ownerOf` does not exist.
+  const envOwnerOf = (id) => (id ? (geminiOwnersRepo?.getOwner?.(id) ?? null) : null)
   const resolvedSlotPrefs =
     slotPrefs ||
     createGeminiSlotPrefs({
