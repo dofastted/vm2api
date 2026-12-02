@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import {
   DEFAULT_HEALTH_PROBE,
   HEALTH_REAL_HEADER,
@@ -16,8 +20,9 @@ import {
   selectGeminiProbeModel,
   synthesizeProtocolResponse,
 } from '../../src/lib/admin/health-probe.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
-import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiPublicHandler, runGeminiLoopbackTestChat } from '../../src/lib/gemini/routes.mjs'
 
 const unofficial = { 'user-agent': 'curl/8.5.0' }
 
@@ -578,5 +583,147 @@ test('health probes never run concurrently across models, slots, platforms, or s
   await monitor.runRealProbe()
   assert.equal(maxActive, 1)
   assert.equal(events.length, 14)
+  monitor.stop()
+})
+
+test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE entry without scheduler.complete bypass', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
+  t.after(() => requestLog.close?.())
+
+  const seenPaths = []
+  const seenHeaders = []
+  const streamCalls = []
+  const preDispatchCalls = []
+  let blockNextPreDispatch = false
+
+  let monitor = null
+  const handler = createGeminiPublicHandler({
+    json: sendJson,
+    readBody: async (req) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+    },
+    scheduler: {
+      catalog: async () => ({
+        accounts: [{ id: 'gem-env-1', models: ['gemini-3-flash'] }],
+        models: [{ id: 'gemini-3-flash' }],
+      }),
+      complete: async () => {
+        throw new Error('health probe must not call scheduler.complete directly')
+      },
+      stream: async ({ model, targetBodyFor, onEvent }) => {
+        const outboundBody =
+          typeof targetBodyFor === 'function' ? targetBodyFor('antigravity', { upstreamModel: model }) : null
+        streamCalls.push({ model, outboundBody })
+        onEvent?.({ kind: 'text', text: 'loopback-ok' })
+        return {
+          text: 'loopback-ok',
+          parts: [{ kind: 'text', text: 'loopback-ok' }],
+          toolCalls: [],
+          model,
+          response_model: model,
+          account_id: 'gem-env-1',
+          usage: { input_tokens: 6, output_tokens: 4 },
+          stopReason: 'end_turn',
+        }
+      },
+    },
+    requestLog,
+    getHealthMonitor: () => monitor,
+    preDispatch: async (input) => {
+      preDispatchCalls.push({ channel: input.channel, text: input.body?.contents?.[0]?.parts?.[0]?.text || '' })
+      if (blockNextPreDispatch) {
+        return {
+          action: 'block',
+          via: 'jev',
+          final_state: 'policy_blocked',
+          error_code: 'distill_blocked',
+          message: 'blocked by policy',
+          error: {
+            status: 403,
+            body: {
+              error: {
+                type: 'permission_error',
+                code: 'distill_blocked',
+                message: 'blocked by policy',
+              },
+            },
+          },
+        }
+      }
+      return { action: 'pass', jev_passed: true }
+    },
+  })
+
+  const server = http.createServer(async (req, res) => {
+    seenPaths.push(req.url)
+    seenHeaders.push(req.headers)
+    req.apiKeyKind = 'master'
+    await handler(req, res)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  monitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      google: { enabled: true, models: ['gemini-3-flash'], prompt: 'hello' },
+    },
+    listGeminiTargets: async () => ({
+      accounts: [{ id: 'gem-env-1', models: ['gemini-3-flash'] }],
+      models: [{ id: 'gemini-3-flash' }],
+    }),
+    runGeminiProbe: async ({ model, prompt, timeout_ms }) =>
+      runGeminiLoopbackTestChat({
+        baseUrl,
+        apiKey: 'master-test-key',
+        model,
+        prompt,
+        timeoutMs: timeout_ms,
+        extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+      }),
+  })
+
+  // 1. First real probe traverses HTTP /v1beta SSE -> preDispatch -> buildTargetBody -> scheduler.stream -> requestLog
+  const snap1 = await monitor.runRealProbe({ platform: 'google' })
+  assert.equal(snap1.ok, true)
+  assert.equal(snap1.text, 'loopback-ok')
+  assert.deepEqual(seenPaths, ['/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse'])
+  assert.equal(seenHeaders[0][HEALTH_REAL_HEADER], '1')
+  assert.equal(seenHeaders[0]['x-kin-pin-vm'], undefined)
+  assert.equal(preDispatchCalls.length, 1)
+  assert.equal(preDispatchCalls[0].channel, 'gemini')
+  assert.equal(streamCalls.length, 1)
+  assert.ok(streamCalls[0].outboundBody, 'buildTargetBody must run via full public handler')
+
+  const logs = requestLog.listNormal({ limit: 10 })
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].protocol, 'google.gemini')
+  assert.equal(logs[0].path, '/v1beta/models/gemini-3-flash:streamGenerateContent')
+  assert.equal(logs[0].final_state, 'verified')
+
+  // 2. Second real probe bypasses its own valid cache (via HEALTH_REAL_HEADER) and hits live stream again
+  const snap2 = await monitor.runRealProbe({ platform: 'google' })
+  assert.equal(snap2.ok, true)
+  assert.equal(streamCalls.length, 2)
+  assert.equal(preDispatchCalls.length, 2)
+
+  // 3. System policy block in preDispatch is enforced on health probe (never bypassed)
+  blockNextPreDispatch = true
+  const blockedRes = await runGeminiLoopbackTestChat({
+    baseUrl,
+    apiKey: 'master-test-key',
+    model: 'gemini-3-flash',
+    prompt: 'hello',
+    extraHeaders: { [HEALTH_REAL_HEADER]: '1' },
+  })
+  assert.equal(blockedRes.ok, false)
+  assert.match(String(blockedRes.error || ''), /blocked by policy/i)
+  assert.equal(streamCalls.length, 2)
+
   monitor.stop()
 })
