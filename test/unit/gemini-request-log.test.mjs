@@ -1999,3 +1999,269 @@ for (const spec of [
     if (spec.zeroOnlyFrames) await runCase(spec.zeroOnlyFrames, [0, 0, 0])
   })
 }
+
+test('Gemini public routes persist cache_creation_tokens across Google, Anthropic, Responses, and Chat protocols', async (t) => {
+  const cases = [
+    {
+      name: 'google-gemini non-zero cachedWriteTokens',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      expectedWireProtocol: 'gemini',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      frames: [
+        `data: ${JSON.stringify({
+          response: {
+            responseId: 'resp_gem_cw_1',
+            modelVersion: 'gemini-4-neon',
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: {
+              promptTokenCount: 1000,
+              cachedContentTokenCount: 700,
+              cachedWriteTokens: 120,
+              candidatesTokenCount: 50,
+              thoughtsTokenCount: 10,
+              totalTokenCount: 1180,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 300, read: 700, write: 120, output: 60 },
+    },
+    {
+      name: 'google-gemini explicit zero cache write',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      expectedWireProtocol: 'gemini',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      frames: [
+        `data: ${JSON.stringify({
+          response: {
+            responseId: 'resp_gem_cw_0',
+            modelVersion: 'gemini-4-neon',
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            usageMetadata: {
+              promptTokenCount: 500,
+              cachedContentTokenCount: 200,
+              candidatesTokenCount: 20,
+              totalTokenCount: 520,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 300, read: 200, write: 0, output: 20 },
+    },
+    {
+      name: 'anthropic wire message_start + message_delta preserves cache_creation_input_tokens',
+      url: '/v1/messages',
+      expectedWireProtocol: 'anthropic',
+      body: { model: 'gemini-4-neon', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      frames: [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: {
+            id: 'msg_gem_cw_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'gemini-4-neon',
+            content: [],
+            usage: {
+              input_tokens: 200,
+              output_tokens: 0,
+              cache_read_input_tokens: 500,
+              cache_creation_input_tokens: 450,
+            },
+          },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'ok' },
+        })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn' },
+          usage: { output_tokens: 35 },
+        })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+      ],
+      expected: { input: 200, read: 500, write: 450, output: 35 },
+    },
+    {
+      name: 'openai-responses wire cache_write_tokens stays disjoint',
+      url: '/v1/responses',
+      expectedWireProtocol: 'openai-responses',
+      body: { model: 'gemini-4-neon', input: 'hi', stream: false },
+      frames: [
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_oa_cw_1',
+            object: 'response',
+            status: 'completed',
+            model: 'gemini-4-neon',
+            output: [
+              {
+                id: 'msg_1',
+                type: 'message',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: 'ok' }],
+              },
+            ],
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 40,
+              input_tokens_details: { cached_tokens: 600, cache_write_tokens: 150 },
+              total_tokens: 1040,
+            },
+          },
+        })}\n\n`,
+      ],
+      expected: { input: 250, read: 600, write: 150, output: 40 },
+    },
+    {
+      name: 'openai-chat wire cache_write_tokens stays disjoint',
+      url: '/v1/chat/completions',
+      expectedWireProtocol: 'openai-chat',
+      body: { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }], stream: false },
+      frames: [
+        `data: ${JSON.stringify({
+          id: 'chatcmpl_cw_1',
+          object: 'chat.completion.chunk',
+          model: 'gemini-4-neon',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 800,
+            completion_tokens: 30,
+            prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 90 },
+            total_tokens: 830,
+          },
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ],
+      expected: { input: 210, read: 500, write: 90, output: 30 },
+    },
+  ]
+
+  for (const tc of cases) {
+    const store = tmpLogStore('normal')
+    t.after(() => {
+      store.db.close()
+      fs.rmSync(store.dataDir, { recursive: true, force: true })
+    })
+    let seenWireProtocol = null
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      directClient: {
+        resolveTarget: async () => ({
+          capabilities: [
+            'internal_wire_protocol_v1',
+            'internal_anthropic_wire_v1',
+            'internal_gemini_wire_v1',
+            'internal_openai_responses_wire_v1',
+            'internal_openai_chat_wire_v1',
+            'provider_result_v2',
+          ],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+            provider_result_v2: true,
+          },
+        }),
+        openDirectStream: async (_target, opts) => {
+          seenWireProtocol = opts.wireProtocol
+          return {
+            ok: true,
+            res: delayedSseResponse(tc.frames.map((data) => ({ delayMs: 2, data }))),
+          }
+        },
+        cancelDirectTurn: async () => {},
+        invalidate: () => {},
+      },
+      callHost: async (op) => {
+        if (op === 'list') {
+          return {
+            payload_state: 'installed',
+            environments: [
+              {
+                id: 'env-cw-1',
+                proxy_id: 'px-1',
+                auth_state: 'authorized',
+                auth_method: 'oauth',
+                models_discovered: true,
+                models: ['gemini-4-neon'],
+                capabilities: [...FULL_GEMINI_CAPABILITIES],
+              },
+            ],
+          }
+        }
+        if (op === 'get') return { id: 'env-cw-1', proxy_id: 'px-1', auth_method: 'oauth' }
+        throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async () => delayedSseResponse(tc.frames.map((data) => ({ delayMs: 2, data }))),
+      resolveProxy: () => 'socks5h://192.0.2.10:1080',
+    })
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async () => ({}),
+      scheduler,
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const res = makeRes()
+    await handler(makeReq({ url: tc.url, body: tc.body }), res)
+    assert.equal(res.statusCode, 200, `${tc.name}: expected 200`)
+    assert.equal(seenWireProtocol, tc.expectedWireProtocol, `${tc.name}: wireProtocol`)
+    const row = store.queryNormal({ limit: 5 }).items[0]
+    assert.ok(row, `${tc.name}: expected persisted usage_logs row`)
+    assert.equal(row.input_tokens, tc.expected.input, `${tc.name}: input_tokens`)
+    assert.equal(row.cache_read_tokens, tc.expected.read, `${tc.name}: cache_read_tokens`)
+    assert.equal(row.cache_creation_tokens, tc.expected.write, `${tc.name}: cache_creation_tokens`)
+    assert.equal(row.output_tokens, tc.expected.output, `${tc.name}: output_tokens`)
+    const viewRow = new UsageLogsView(store.db).listBatch({ limit: 5 }).logs[0]
+    assert.equal(viewRow.cacheCreationInputTokens, tc.expected.write, `${tc.name}: viewRow.cacheCreationInputTokens`)
+  }
+})
+
+test('Gemini applyErrorLog preserves cache_creation_tokens when an error carries partial usage', async (t) => {
+  const store = tmpLogStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    scheduler: {
+      async stream() {
+        const err = new Error('upstream interrupted')
+        err.status = 502
+        err.code = 'gemini_inference_failed'
+        err.usage = {
+          input_tokens: 100,
+          output_tokens: 10,
+          cache_read_input_tokens: 300,
+          cache_creation_input_tokens: 75,
+        }
+        throw err
+      },
+    },
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const res = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    }),
+    res,
+  )
+  assert.equal(res.statusCode, 502)
+  const row = store.queryNormal({ limit: 5 }).items[0]
+  assert.equal(row.cache_creation_tokens, 75)
+  assert.equal(row.cache_read_tokens, 300)
+})

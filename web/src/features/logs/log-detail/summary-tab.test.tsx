@@ -171,4 +171,59 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).not.toContain('upstream_400_category=tool_pair_broken')
     expect(html).not.toContain('upstream_400_action=session_10m')
   })
+
+  it('renders 0 instead of dash for cache creation when cacheCreationInputTokens is null on cached Codex/Gemini rows', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gpt-5.4',
+            originalModel: 'gpt-5.4',
+            endpoint: '/v1/responses',
+            protocol: 'openai.responses',
+            inputTokens: 823,
+            outputTokens: 58,
+            cacheCreationInputTokens: null,
+            cacheReadInputTokens: 2400,
+            totalTokens: 3281,
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('缓存写入')
+    expect(html).toMatch(
+      /缓存写入<\/div><div class="font-mono text-sm font-semibold">0<\/div>/
+    )
+
+    const withWriteHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gemini-4-neon',
+            originalModel: 'gemini-4-neon',
+            inputTokens: 300,
+            outputTokens: 60,
+            cacheCreationInputTokens: 1500,
+            cacheReadInputTokens: 700,
+            totalTokens: 2560,
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(withWriteHtml).toMatch(
+      /缓存写入<\/div><div class="font-mono text-sm font-semibold">1\.5K<\/div>/
+    )
+  })
 })
