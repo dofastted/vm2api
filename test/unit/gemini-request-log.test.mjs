@@ -3379,4 +3379,316 @@ test('Gemini relaxed + explicit local_tool_drain folds 0-token tool continuation
       },
     )
   }
+
+  await t.test(
+    'gemini ID-less functionCall/functionResponse chains fold multiple 0-token drains into parent row and clear on stop',
+    async () => {
+      const store = tmpLogStore('normal')
+      t.after(() => {
+        store.db.close()
+        fs.rmSync(store.dataDir, { recursive: true, force: true })
+      })
+      const convId = 'cs_1e0b4bf6f3bb1df4d6e9b6be'
+      const tools = [
+        { functionDeclarations: [{ name: 'edit', description: 'edit file', parameters: { type: 'object' } }] },
+      ]
+      let callCount = 0
+      const scheduler = createGeminiScheduler({
+        schedulerRuntime: createMockSchedulerRuntime(),
+        directClient: {
+          resolveTarget: async () => ({
+            protocolCapabilities: {
+              internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+              provider_result_v2: true,
+            },
+          }),
+          openDirectStream: async () => {
+            callCount += 1
+            if (callCount === 1) {
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_28eb8f53f846495fb3fbba71db9574d2',
+                                  name: 'edit',
+                                  args: { p: 'a' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 3299, candidatesTokenCount: 2399, totalTokenCount: 5698 },
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 2) {
+              // 0.6.6-like 0-token drain (no local_tool_drain flag, no modelVersion)
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_f98c614b4efa49c9b77a550c842c4c9a',
+                                  name: 'edit',
+                                  args: { p: 'b' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 3) {
+              // 0.6.7-like chained 2nd 0-token drain (echoes modelVersion + explicit local_tool_drain)
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: {
+                            role: 'model',
+                            parts: [
+                              {
+                                functionCall: {
+                                  id: 'call_6bb8cc5d5cd54d55be10159ae32fc89d',
+                                  name: 'edit',
+                                  args: { p: 'c' },
+                                },
+                              },
+                            ],
+                          },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      modelVersion: 'gemini-4-neon-high',
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            if (callCount === 4) {
+              // Final non-tool answer clears conversationId continuation binding
+              return {
+                ok: true,
+                res: delayedSseResponse([
+                  {
+                    delayMs: 8,
+                    data: `data: ${JSON.stringify({
+                      candidates: [
+                        {
+                          index: 0,
+                          content: { role: 'model', parts: [{ text: 'All edits applied.' }] },
+                          finishReason: 'STOP',
+                        },
+                      ],
+                      usageMetadata: { promptTokenCount: 3691, candidatesTokenCount: 262, totalTokenCount: 3953 },
+                      craggeminiMeta: { conversation_id: convId, awaiting_tool_results: false },
+                    })}\n\n`,
+                  },
+                ]),
+              }
+            }
+            // Turn 5 after stop must NOT falsely fold into Turn 1 or Turn 4
+            return {
+              ok: true,
+              res: delayedSseResponse([
+                {
+                  delayMs: 8,
+                  data: `data: ${JSON.stringify({
+                    candidates: [
+                      {
+                        index: 0,
+                        content: {
+                          role: 'model',
+                          parts: [{ functionCall: { id: 'call_after_stop', name: 'edit', args: { p: 'd' } } }],
+                        },
+                        finishReason: 'STOP',
+                      },
+                    ],
+                    craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+                  })}\n\n`,
+                },
+              ]),
+            }
+          },
+          cancelDirectTurn: async () => {},
+          invalidate() {},
+        },
+        callHost: async (op) => {
+          if (op === 'list')
+            return {
+              payload_state: 'installed',
+              environments: [
+                {
+                  id: 'env-gemini-idless-1',
+                  proxy_id: 'px-1',
+                  auth_state: 'authorized',
+                  auth_method: 'oauth',
+                  models_discovered: true,
+                  models: ['gemini-4-neon-xhigh'],
+                  capabilities: [...FULL_GEMINI_CAPABILITIES],
+                },
+              ],
+            }
+          if (op === 'get') return { id: 'env-gemini-idless-1', proxy_id: 'px-1', auth_method: 'oauth' }
+          throw new Error(`unexpected op ${op}`)
+        },
+        callHostStream: async () => {
+          throw new Error('expected direct passthrough stream')
+        },
+        resolveProxy: () => 'socks5h://192.0.2.10:1080',
+      })
+      const handler = createGeminiPublicHandler({
+        json: jsonResponder,
+        readBody: async () => ({}),
+        scheduler,
+        requestLog: store,
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+
+      const url = '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse'
+      const headers = { 'x-session-id': 'idless-go-sdk-session' }
+
+      // Turn 1: initial request -> parent row
+      const r1 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: { contents: [{ role: 'user', parts: [{ text: 'apply 3 edits' }] }], tools },
+        }),
+        r1,
+      )
+      assert.equal(r1.statusCode, 200)
+
+      // Turn 2: Go SDK omits both functionCall.id and functionResponse.id -> must fold into Turn 1
+      const r2 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'a' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r2,
+      )
+      assert.equal(r2.statusCode, 200)
+
+      // Turn 3: 2nd consecutive ID-less drain -> must ALSO fold into Turn 1
+      const r3 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'a' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'b' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r3,
+      )
+      assert.equal(r3.statusCode, 200)
+
+      // Turn 4: final answer with awaiting_tool_results=false -> standalone 2nd row, clears conv continuation
+      const r4 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'c' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r4,
+      )
+      assert.equal(r4.statusCode, 200)
+
+      const rowsBefore5 = store.db
+        .prepare('SELECT request_id, input_tokens, output_tokens FROM usage_logs ORDER BY created_at ASC')
+        .all()
+      assert.equal(rowsBefore5.length, 2, '2 consecutive ID-less 0-token drains must fold into Turn 1')
+
+      const view = new UsageLogsView(store.db)
+      const batch = view.listBatch({ limit: 10 })
+      const parentRow = batch.logs.find((l) => l.requestId === rowsBefore5[0].request_id)
+      const finalRow = batch.logs.find((l) => l.requestId === rowsBefore5[1].request_id)
+      assert.equal(parentRow?.toolContinuations?.length, 2)
+      assert.deepEqual(parentRow.toolContinuations[0].tools, ['edit'])
+      assert.deepEqual(parentRow.toolContinuations[1].tools, ['edit'])
+      assert.equal(finalRow?.toolContinuations, undefined)
+
+      // Turn 5: after stop cleared the continuation binding, a subsequent 0-token turn must NOT fold into Turn 1/4
+      const r5 = makeRes()
+      await handler(
+        makeReq({
+          url,
+          headers,
+          body: {
+            contents: [
+              { role: 'user', parts: [{ text: 'apply 3 edits' }] },
+              { role: 'model', parts: [{ functionCall: { name: 'edit', args: { p: 'd' } } }] },
+              { role: 'user', parts: [{ functionResponse: { name: 'edit', response: { ok: true } } }] },
+            ],
+            tools,
+          },
+        }),
+        r5,
+      )
+      assert.equal(r5.statusCode, 200)
+      const rowsAfter5 = store.db.prepare('SELECT request_id FROM usage_logs').all()
+      assert.equal(rowsAfter5.length, 3, 'post-stop turn must not fold into cleared continuation binding')
+    },
+  )
 })
