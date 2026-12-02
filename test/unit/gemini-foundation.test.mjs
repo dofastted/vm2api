@@ -2532,7 +2532,8 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'cool all' }] }] },
         apiKeyRecord: { id: 'k1', group_type: 'gemini' },
       }),
-    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 6,
+    // retry_after_ms of 15–90 s cannot be met by a same-account retry, so each account is tried once (#2554).
+    (err) => err.code === 'gemini_quota_exhausted' && err.attemptCount === 3,
   )
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-b:gemini-4-neon-xhigh'), clock + 15_000)
   assert.equal(scheduler._mockRuntime.modelCooldowns.get('gemini_env:env-c:gemini-4-neon-xhigh'), clock + 45_000)
