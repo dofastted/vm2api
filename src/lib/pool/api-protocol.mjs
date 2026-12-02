@@ -236,6 +236,10 @@ async function readLines(stream, onLine) {
 
 const ABORT_READ_CODES = new Set(['ECONNRESET', 'ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE'])
 
+function isAbortReadError(signal, error) {
+  return Boolean(signal?.aborted && (error?.name === 'AbortError' || ABORT_READ_CODES.has(error?.code)))
+}
+
 // A downstream close aborts the request signal and destroys the upstream response. That read failure
 // is a cancellation, not an upstream error: stop reading and let the caller report what was observed
 // (a complete stream stays verified; an incomplete one stays incomplete).
@@ -243,7 +247,7 @@ async function readLinesUntilAbort(signal, stream, onLine) {
   try {
     await readLines(stream, onLine)
   } catch (error) {
-    if (!signal?.aborted || !(error?.name === 'AbortError' || ABORT_READ_CODES.has(error?.code))) throw error
+    if (!isAbortReadError(signal, error)) throw error
   }
 }
 
@@ -1222,6 +1226,7 @@ async function runGeminiApiInference({
     if (!clientStream || !encoder) return
     const chunk = encoder.push(event)
     if (!chunk) return
+    if (res.destroyed || res.closed || res.writableEnded) return
     if (!res.headersSent) converters.writeSSEHeaders(res)
     committed = true
     res.write(chunk)
@@ -1229,13 +1234,17 @@ async function runGeminiApiInference({
   const splitter = createSseFrameSplitter((frame) => {
     decoder.decodeSseFrame(frame, emit)
   })
-  for await (const chunk of upstream) {
-    if (!sawFirstByte) {
-      sawFirstByte = true
-      timing.observe({ type: 'message_start' }, Date.now())
+  try {
+    for await (const chunk of upstream) {
+      if (!sawFirstByte) {
+        sawFirstByte = true
+        timing.observe({ type: 'message_start' }, Date.now())
+      }
+      const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
+      splitter.push(piece)
     }
-    const piece = redaction ? await restoreSseLine(chunk.toString('utf8'), redaction) : chunk
-    splitter.push(piece)
+  } catch (error) {
+    if (!isAbortReadError(signal, error)) throw error
   }
   splitter.flush()
   decoder.flush?.(emit)
@@ -1292,6 +1301,18 @@ async function runGeminiApiInference({
     collected.sawFinish || collected.text || collected.toolCalls.length || collected.images.length,
   )
   if (!hasContent) {
+    if (signal?.aborted) {
+      return {
+        ...resultBase,
+        ...timing.snapshot(),
+        ok: false,
+        status: 499,
+        clientCancelled: true,
+        usage,
+        committed,
+        terminalState: 'cancelled',
+      }
+    }
     return {
       ...resultBase,
       ...timing.snapshot(),
@@ -1316,7 +1337,7 @@ async function runGeminiApiInference({
 
   if (clientStream) {
     const tail = encoder.finish()
-    if (tail) {
+    if (tail && !res.destroyed && !res.closed && !res.writableEnded) {
       if (!res.headersSent) converters.writeSSEHeaders(res)
       committed = true
       res.write(tail)

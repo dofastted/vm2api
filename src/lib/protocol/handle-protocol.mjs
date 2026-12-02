@@ -98,7 +98,12 @@ import {
 } from '../pool/api-protocol.mjs'
 import { classifyClaudeRequestPurpose, prepareClassifierBody, classifierRequestSummary } from './request-purpose.mjs'
 import { agentSummarySession } from './agent-summary.mjs'
-import { summarizeBody, redactHeaders, presentedApiKeyForLog } from '../admin/request-log.mjs'
+import {
+  bindResponseLogPersistence,
+  summarizeBody,
+  redactHeaders,
+  presentedApiKeyForLog,
+} from '../admin/request-log.mjs'
 import { loggedReasoningEffort } from './thinking.mjs'
 import { extractProviderCorrelation, reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
@@ -1624,22 +1629,14 @@ export function createHandleProtocol(deps) {
   }
 
   function settleProtocolLogOnExit(res, logCtx, threw = false) {
+    if (logCtx?._logPersister) {
+      logCtx._logPersister.settleOnExit({ threw })
+      return
+    }
     if (!logCtx || logCtx._liveSettled) return
     if (threw || !res?.writableEnded || res?.destroyed || res?.closed) {
       requestLog.abort?.(logCtx)
     }
-  }
-
-  function onResponseFinishOnce(res, fn) {
-    let fired = false
-    const wrapped = () => {
-      if (fired) return
-      fired = true
-      fn()
-    }
-    if (typeof res?.on === 'function') res.on('finish', wrapped)
-    else if (typeof res?.once === 'function') res.once('finish', wrapped)
-    return wrapped
   }
 
   async function handleProtocol(req, res, protocol, pathName, routeMeta = null) {
@@ -1655,12 +1652,6 @@ export function createHandleProtocol(deps) {
       if (req && typeof req === 'object') {
         if ('rawBodyBytes' in req) req.rawBodyBytes = null
         if ('rawBody' in req) req.rawBody = null
-      }
-      // The client can hang up before `finish` fires (a relay closes as soon as it reads the terminal event);
-      // `writableFinished` is no evidence either way once the socket is gone. The handler returned normally, so
-      // the record is final: persist it instead of dropping a billed request. The callback runs at most once.
-      if (!threw && typeof logCtx?._persistLogOnGone === 'function' && (res?.destroyed || res?.closed)) {
-        logCtx._persistLogOnGone()
       }
       settleProtocolLogOnExit(res, logCtx, threw)
     }
@@ -1713,47 +1704,51 @@ export function createHandleProtocol(deps) {
     }
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
-    logCtx._persistLogOnGone = onResponseFinishOnce(res, () => {
-      try {
-        const usage = logBag.usage || {}
-        toolPruneAttempt?.commit({
-          verified: res.statusCode === 200 && logBag.final_state === 'verified',
-          attemptCount: logBag.attempt_count,
-          inputTokens:
-            Number(usage.input_tokens || 0) +
-            Number(usage.cache_read_tokens ?? usage.cache_read_input_tokens ?? 0) +
-            Number(usage.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0),
-          outputTokens: Number(usage.output_tokens || 0),
-        })
-      } catch {}
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
-      } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
+    logCtx._logPersister = bindResponseLogPersistence(
+      res,
+      () => {
+        try {
+          const usage = logBag.usage || {}
+          toolPruneAttempt?.commit({
+            verified: res.statusCode === 200 && logBag.final_state === 'verified',
+            attemptCount: logBag.attempt_count,
+            inputTokens:
+              Number(usage.input_tokens || 0) +
+              Number(usage.cache_read_tokens ?? usage.cache_read_input_tokens ?? 0) +
+              Number(usage.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0),
+            outputTokens: Number(usage.output_tokens || 0),
+          })
+        } catch {}
+        try {
+          const groupId = req.apiKeyRecord?.group_id ?? 1
+          requestLog.finish(logCtx, {
+            status: res.statusCode || 0,
+            api_key_kind: req.apiKeyKind || null,
+            api_key_id: req.apiKeyRecord?.id || null,
+            user_id: req.apiKeyRecord?.user_id ?? null,
+            group_id: groupId,
+            rate_multiplier: resolveGroupRate(req),
+            ...logBag,
+          })
+        } catch {
+          requestLog.abort?.(logCtx)
+        } finally {
+          // Release large payload references immediately once log entry is enqueued
+          // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+          logBag.inbound_body = null
+          logBag.outbound_body = null
+          logBag.inbound_summary = null
+          logBag.outbound_summary = null
+          logBag.cache_prefix = null
+          logBag.cache_continuity = null
+          if (req && typeof req === 'object') {
+            if ('rawBodyBytes' in req) req.rawBodyBytes = null
+            if ('rawBody' in req) req.rawBody = null
+          }
         }
-      }
-    })
+      },
+      { requestLog, logCtx },
+    )
     if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
@@ -5536,35 +5531,39 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    onResponseFinishOnce(res, () => {
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
-      } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
+    logCtx._logPersister = bindResponseLogPersistence(
+      res,
+      () => {
+        try {
+          const groupId = req.apiKeyRecord?.group_id ?? 1
+          requestLog.finish(logCtx, {
+            status: res.statusCode || 0,
+            api_key_kind: req.apiKeyKind || null,
+            api_key_id: req.apiKeyRecord?.id || null,
+            user_id: req.apiKeyRecord?.user_id ?? null,
+            group_id: groupId,
+            rate_multiplier: resolveGroupRate(req),
+            ...logBag,
+          })
+        } catch {
+          requestLog.abort?.(logCtx)
+        } finally {
+          // Release large payload references immediately once log entry is enqueued
+          // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+          logBag.inbound_body = null
+          logBag.outbound_body = null
+          logBag.inbound_summary = null
+          logBag.outbound_summary = null
+          logBag.cache_prefix = null
+          logBag.cache_continuity = null
+          if (req && typeof req === 'object') {
+            if ('rawBodyBytes' in req) req.rawBodyBytes = null
+            if ('rawBody' in req) req.rawBody = null
+          }
         }
-      }
-    })
+      },
+      { requestLog, logCtx },
+    )
     if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
@@ -5825,35 +5824,39 @@ export function createHandleProtocol(deps) {
       attempt_count: null,
       final_state: null,
     }
-    onResponseFinishOnce(res, () => {
-      try {
-        const groupId = req.apiKeyRecord?.group_id ?? 1
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: groupId,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog.abort?.(logCtx)
-      } finally {
-        // Release large payload references immediately once log entry is enqueued
-        // so 100K-context requests do not pin V8 old-space memory under high concurrency.
-        logBag.inbound_body = null
-        logBag.outbound_body = null
-        logBag.inbound_summary = null
-        logBag.outbound_summary = null
-        logBag.cache_prefix = null
-        logBag.cache_continuity = null
-        if (req && typeof req === 'object') {
-          if ('rawBodyBytes' in req) req.rawBodyBytes = null
-          if ('rawBody' in req) req.rawBody = null
+    logCtx._logPersister = bindResponseLogPersistence(
+      res,
+      () => {
+        try {
+          const groupId = req.apiKeyRecord?.group_id ?? 1
+          requestLog.finish(logCtx, {
+            status: res.statusCode || 0,
+            api_key_kind: req.apiKeyKind || null,
+            api_key_id: req.apiKeyRecord?.id || null,
+            user_id: req.apiKeyRecord?.user_id ?? null,
+            group_id: groupId,
+            rate_multiplier: resolveGroupRate(req),
+            ...logBag,
+          })
+        } catch {
+          requestLog.abort?.(logCtx)
+        } finally {
+          // Release large payload references immediately once log entry is enqueued
+          // so 100K-context requests do not pin V8 old-space memory under high concurrency.
+          logBag.inbound_body = null
+          logBag.outbound_body = null
+          logBag.inbound_summary = null
+          logBag.outbound_summary = null
+          logBag.cache_prefix = null
+          logBag.cache_continuity = null
+          if (req && typeof req === 'object') {
+            if ('rawBodyBytes' in req) req.rawBodyBytes = null
+            if ('rawBody' in req) req.rawBody = null
+          }
         }
-      }
-    })
+      },
+      { requestLog, logCtx },
+    )
     if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'
