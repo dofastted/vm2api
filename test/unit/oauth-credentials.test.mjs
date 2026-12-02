@@ -1639,6 +1639,91 @@ test('P1-1 + P1-2 + P2-2: credential/clear preserves 3-OS opt-in (no legacy down
       undefined,
       'fromNativeLogin with explicit 5.0.0 manifest must still strip machineProfile',
     )
+
+    // 4. Non-Mock P2-2 + real importWorkerCredential downgrade P1-2:
+    // (a) Unset KIN_CRS_MOCK + unreachable socket + no manifest.json -> rustKernelHealth returns { ok: false, status: 0 }
+    //     (truthy object!), and fromNativeLogin must STILL preserve machineProfile via !rustKernelProcessUp(liveKernelHealth).
+    // (b) Downgrade to explicit 5.0.0 manifest while credentials.json ALREADY has machineProfile -> real importWorkerCredential
+    //     must pass includeMachineProfile=false and NOT inherit stale prevDoc.machineProfile back into credentials.json.
+    delete process.env.KIN_CRS_MOCK
+    const realId = 'vm-real-import-downgrade'
+    const realSlotDir = path.join(root, 'vms', realId)
+    const realHomeDir = path.join(realSlotDir, 'cli-home')
+    const realRunDir = path.join(realSlotDir, 'run')
+    fs.mkdirSync(path.join(realHomeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(realRunDir, { recursive: true })
+    const realVmPath = path.join(root, 'vms', `${realId}.json`)
+    const realExisting = {
+      id: realId,
+      kernel: 'ubuntu-24.04',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: { type: 'docker', worker_run_dir: realRunDir },
+      machine_profile_opt_in: true,
+      claude: {},
+    }
+    fs.writeFileSync(realVmPath, JSON.stringify(realExisting))
+    const { commitImportedOauth: commitReal } = createImportCommit({
+      cfg: { paths: { project: root } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {} },
+      // Deliberately omit importWorkerCredential to exercise the real go-worker-client importWorkerCredential!
+    })
+    const realNativeNoManifest = await commitReal({
+      vmId: realId,
+      vmPath: realVmPath,
+      existing: realExisting,
+      oauth: {
+        access_token: 'sk-ant-oat01-REAL-1',
+        refresh_token: 'sk-ant-ort01-REAL-1',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        account_uuid: 'acct-real-1',
+        email: 'real@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(realNativeNoManifest.ok, true)
+    const realCredBeforeDowngrade = JSON.parse(
+      fs.readFileSync(path.join(realHomeDir, '.claude', 'credentials.json'), 'utf8'),
+    )
+    assert.ok(
+      realCredBeforeDowngrade.machineProfile?.device_id,
+      'non-mock fromNativeLogin with unreachable socket and no manifest must keep machineProfile in credentials.json',
+    )
+
+    // Now downgrade the slot to crag-v2 5.0.0 while credentials.json still holds the old machineProfile
+    fs.mkdirSync(path.join(realHomeDir, '.kin', 'crag-v2'), { recursive: true })
+    fs.writeFileSync(
+      path.join(realHomeDir, '.kin', 'crag-v2', 'manifest.json'),
+      JSON.stringify({
+        software_version: '5.0.0',
+        officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' },
+        capabilities: ['headless_claude_bridge_v1'],
+      }),
+    )
+    const realDowngradeRes = await commitReal({
+      vmId: realId,
+      vmPath: realVmPath,
+      existing: JSON.parse(fs.readFileSync(realVmPath, 'utf8')),
+      oauth: {
+        access_token: 'sk-ant-oat01-REAL-2',
+        refresh_token: 'sk-ant-ort01-REAL-2',
+        expires_at: Math.floor(Date.now() / 1000) + 7200,
+        account_uuid: 'acct-real-1',
+        email: 'real@example.com',
+      },
+      skipOfficialCc: true,
+      fromNativeLogin: true,
+    })
+    assert.equal(realDowngradeRes.ok, true)
+    const realCredAfterDowngrade = JSON.parse(
+      fs.readFileSync(path.join(realHomeDir, '.claude', 'credentials.json'), 'utf8'),
+    )
+    assert.equal(
+      realCredAfterDowngrade.machineProfile,
+      undefined,
+      'real importWorkerCredential after downgrade to crag-v2 <= 5.0.0 must not inherit stale prevDoc.machineProfile',
+    )
   } finally {
     if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
     else process.env.KIN_CRS_MOCK = prevMock

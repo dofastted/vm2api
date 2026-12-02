@@ -24,6 +24,7 @@ import { importWorkerCredential, syncClaudeClientCredentials } from '../transpor
 import {
   notifyRustKernelSlotReset,
   rustKernelHealth,
+  rustKernelProcessUp,
   rustKernelReachable,
   rustKernelBusy,
 } from '../transport/rust-kernel-client.mjs'
@@ -320,14 +321,20 @@ export function createImportCommit(ctx) {
     const observedCaps = liveKernelHealth?.capabilities || existing?.workerStatus?.capabilities || null
     const observedVersion = liveKernelHealth?.software_version || liveKernelHealth?.version || null
     const kernelSupportsMachineProfile =
-      fromNativeLogin && !activeCragManifest && !liveKernelHealth && !Array.isArray(observedCaps)
+      fromNativeLogin &&
+      !activeCragManifest &&
+      !rustKernelProcessUp(liveKernelHealth) &&
+      !Array.isArray(observedCaps) &&
+      !observedVersion
         ? Boolean(existing.machine_profile)
         : supportsSlotMachineProfileKernel({
             manifest: activeCragManifest,
             capabilities: observedCaps,
             version: observedVersion,
           })
-    if (!isCodexVm(existing) && existing.machine_profile && kernelSupportsMachineProfile) {
+    const includeMachineProfile =
+      !isCodexVm(existing) && Boolean(existing.machine_profile) && kernelSupportsMachineProfile
+    if (includeMachineProfile) {
       importedCredential.machineProfile = toPublicSlotMachineProfile(existing.machine_profile)
     } else {
       delete importedCredential.machineProfile
@@ -336,7 +343,7 @@ export function createImportCommit(ctx) {
       typeof ctx.importWorkerCredential === 'function' ? ctx.importWorkerCredential : importWorkerCredential
     let workerImport = null
     for (let attempt = 0; attempt < 30; attempt++) {
-      workerImport = await importCred(workerExec, importedCredential)
+      workerImport = await importCred(workerExec, importedCredential, { includeMachineProfile })
       if (workerImport.ok) break
       if (process.env.KIN_CRS_MOCK === '1') break
       await new Promise((resolve) => setTimeout(resolve, 100))
