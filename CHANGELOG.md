@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.035 — 2026-12-02 · 会话侧请求（side-call）不再泄漏主会话的粘性键，判定收紧并支持 Responses 形状（#2579，#2545 的评审追补）
+
+这一版只含 1 个合并（#2579，外部贡献者 @grain-lu）。#2545（v1.5.028）合并时，作者按评审写的修复提交恰好在合并前后被 force-push，没有进入合并快照；本 PR 把它补上。
+
+**这一版会改变的行为（升级前请读）**：
+- **不占会话座位的 side-call 不再绑定主会话的粘性键，也不带 `familyKey`**：此前它溢出到别的节点后，如果那个节点的凭据失效，会经 `releaseSticky` 把主会话在健康节点上的粘性绑定驱逐掉。
+- **side-call 的文本上限从 200 字收紧到 120 字**，降低把真实首轮当成 side-call 的概率；代价是 120–200 字的真实 side-call 会重新排进会话 FIFO（作者评估为有界接受）。
+- **OpenAI Responses 请求（`input` 里的单条 `input_text`）也能被识别为 side-call**；判定同时看入站体与转换后的请求体。
+
+- **side-call 评审追补（#2579）**：
+  - **做了什么**：6 个文件（`failover-runner.mjs`、`sticky-router.mjs`、`handle-protocol.mjs`，测试并入既有的 `failover-runner`、`sticky-router`、`api-backend`），+126 / −32。
+  - **验证**：合入 v1.5.034 之前的 `dev`，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 69 个文件只有已知回归 `native-handoff` 红。手破 5 处拦下 2 处。
+  - **已知边界**：存活 3 处——side-call 去掉 `familyKey`、识别 Responses `input` 形状、同时看 `ctx.body`，这三条新行为没有用例；没有用真实 CLI 流量回放。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.034 — 2026-12-02 · Gemini 输出超过 `max_tokens` 或命中 stop_sequences 时返回截断结果，不再整轮 502（#2582，修 #2572）
 
 这一版只含 1 个合并（#2582，自有 PR）。
