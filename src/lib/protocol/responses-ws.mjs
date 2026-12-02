@@ -19,6 +19,7 @@ import { isOfficialClaudeCodeTraffic } from '../identity/crs-persona.mjs'
 import {
   CALLER_SESSION_BODY_KEYS,
   CALLER_SESSION_HEADER_KEYS,
+  CLIENT_METADATA_SESSION_KEYS,
   CODEX_WINDOW_HEADER_KEY,
 } from '../identity/identity-rewrite.mjs'
 import { resolveInferenceBackend } from '../pool/api-protocol.mjs'
@@ -198,6 +199,8 @@ const UPGRADE_SCOPED_SESSION_HEADERS = Object.freeze([
   'x-codex-parent-thread-id',
 ])
 
+const INHERITED_RESPONSE_CONFIG_KEYS = Object.freeze(['instructions', 'tools', 'tool_choice', 'parallel_tool_calls'])
+
 function frameBodySessionFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null
   let out = null
@@ -206,6 +209,21 @@ function frameBodySessionFields(body) {
     if (typeof raw === 'string' && raw.trim()) {
       if (!out) out = {}
       out[key] = raw.trim()
+    }
+  }
+  const meta = body.client_metadata
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    let clientMetaOut = null
+    for (const key of CLIENT_METADATA_SESSION_KEYS) {
+      const raw = meta[key]
+      if (typeof raw === 'string' && raw.trim()) {
+        if (!clientMetaOut) clientMetaOut = {}
+        clientMetaOut[key] = raw.trim()
+      }
+    }
+    if (clientMetaOut) {
+      if (!out) out = {}
+      out.client_metadata = clientMetaOut
     }
   }
   return out
@@ -217,7 +235,26 @@ function frameBodySessionId(body) {
     const raw = body[key]
     if (typeof raw === 'string' && raw.trim()) return raw.trim()
   }
+  const meta = body.client_metadata
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    for (const key of CLIENT_METADATA_SESSION_KEYS) {
+      const raw = meta[key]
+      if (typeof raw === 'string' && raw.trim()) return raw.trim()
+    }
+  }
   return ''
+}
+
+function extractRequestDefaults(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  let out = null
+  for (const key of INHERITED_RESPONSE_CONFIG_KEYS) {
+    if (body[key] !== undefined) {
+      if (!out) out = {}
+      out[key] = cloneJson(body[key])
+    }
+  }
+  return out
 }
 
 function upgradeHeaderSessionId(headers = {}) {
@@ -246,6 +283,24 @@ export function expandPreviousResponse(body, snapshot) {
     for (const key of CALLER_SESSION_BODY_KEYS) {
       if (next[key] == null && typeof snapshot.sessionFields[key] === 'string' && snapshot.sessionFields[key]) {
         next[key] = snapshot.sessionFields[key]
+      }
+    }
+    if (
+      !frameBodySessionId(next) &&
+      snapshot.sessionFields.client_metadata &&
+      typeof snapshot.sessionFields.client_metadata === 'object'
+    ) {
+      const existingMeta =
+        next.client_metadata && typeof next.client_metadata === 'object' && !Array.isArray(next.client_metadata)
+          ? next.client_metadata
+          : {}
+      next.client_metadata = { ...cloneJson(snapshot.sessionFields.client_metadata), ...existingMeta }
+    }
+  }
+  if (snapshot?.requestDefaults && typeof snapshot.requestDefaults === 'object') {
+    for (const key of INHERITED_RESPONSE_CONFIG_KEYS) {
+      if (next[key] === undefined && snapshot.requestDefaults[key] !== undefined) {
+        next[key] = cloneJson(snapshot.requestDefaults[key])
       }
     }
   }
@@ -284,6 +339,10 @@ export function createConnectionReplay({
       forget(id)
       const sessionFields =
         snapshot.sessionFields && typeof snapshot.sessionFields === 'object' ? cloneJson(snapshot.sessionFields) : null
+      const requestDefaults =
+        snapshot.requestDefaults && typeof snapshot.requestDefaults === 'object'
+          ? cloneJson(snapshot.requestDefaults)
+          : null
       const wsChainSessionId =
         typeof snapshot.wsChainSessionId === 'string' && snapshot.wsChainSessionId.trim()
           ? snapshot.wsChainSessionId.trim()
@@ -292,6 +351,7 @@ export function createConnectionReplay({
         input: cloneJson(snapshot.input),
         output: Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : [],
         sessionFields,
+        requestDefaults,
         ...(wsChainSessionId ? { wsChainSessionId } : {}),
         bytes: 0,
       }
@@ -301,6 +361,7 @@ export function createConnectionReplay({
           input: stored.input,
           output: stored.output,
           ...(stored.sessionFields ? { sessionFields: stored.sessionFields } : {}),
+          ...(stored.requestDefaults ? { requestDefaults: stored.requestDefaults } : {}),
           ...(stored.wsChainSessionId ? { wsChainSessionId: stored.wsChainSessionId } : {}),
         }),
       )
@@ -329,6 +390,7 @@ export function createConnectionReplay({
           input: stored.input,
           output: stored.output,
           ...(stored.sessionFields ? { sessionFields: cloneJson(stored.sessionFields) } : {}),
+          ...(stored.requestDefaults ? { requestDefaults: cloneJson(stored.requestDefaults) } : {}),
           ...(stored.wsChainSessionId ? { wsChainSessionId: stored.wsChainSessionId } : {}),
         },
       }
@@ -668,6 +730,7 @@ export function createResponsesWsHandler({
   function attach(ws, upgradeReq) {
     const replay = createConnectionReplay()
     const queue = []
+    let connectionSessionId = ''
     let queuedBytes = 0
     let busy = false
     let closed = false
@@ -736,7 +799,8 @@ export function createResponsesWsHandler({
             hopBody = expandPreviousResponse(hopBody, resolved.snapshot)
           }
           if (!wsChainSessionId && !frameBodySessionId(hopBody) && !upgradeHeaderSessionId(upgradeReq.headers)) {
-            wsChainSessionId = crypto.randomUUID()
+            if (!connectionSessionId) connectionSessionId = crypto.randomUUID()
+            wsChainSessionId = connectionSessionId
           }
           activeResponseId = null
           activeHopCompleted = false
@@ -960,10 +1024,12 @@ export function createResponsesWsHandler({
             // connection replay cache so follow-ups keep an exact verified prefix.
             if (snap) {
               const sessionFields = frameBodySessionFields(hopBody)
+              const requestDefaults = extractRequestDefaults(hopBody)
               replay.remember(snap.id, {
                 input: hopBody.input,
                 output: snap.output,
                 ...(sessionFields ? { sessionFields } : {}),
+                ...(requestDefaults ? { requestDefaults } : {}),
                 ...(wsChainSessionId ? { wsChainSessionId } : {}),
               })
             }

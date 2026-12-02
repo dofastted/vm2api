@@ -389,12 +389,16 @@ export function prepareInboundProtocolContext({
   apiKeyId = '',
   seedPolicy = defaultSeedPolicy(),
   autoCompactWindow = callerAutoCompactWindow(inbound),
+  wsChainSessionId = '',
+  isResponsesWs = false,
 } = {}) {
   const inboundIdentity = resolveSchedulerIdentity({
     inbound,
     headers,
     poolId,
     apiKeyId,
+    wsChainSessionId,
+    isResponsesWs,
   })
   const legacyInboundIdentity = resolveInboundIdentity({
     inbound,
@@ -1879,6 +1883,8 @@ export function createHandleProtocol(deps) {
       apiKeyId: req.apiKeyRecord?.id ?? '',
       seedPolicy: defaultSeedPolicy(),
       autoCompactWindow,
+      wsChainSessionId: String(req._responsesWsChainSessionId || '').trim(),
+      isResponsesWs: Boolean(req._responsesWsReplay && typeof req._responsesWsReplay === 'object'),
     })
     const outboundReqHeaders = preparedCtx.headers
     let ctx = preparedCtx

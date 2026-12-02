@@ -11,6 +11,7 @@ import {
   rebuildOutboundSession,
   resolveOutboundSessionId,
   resolveInboundIdentity,
+  resolveSchedulerIdentity,
   resolveSeatIdentity,
   sessionContextDiscriminator,
   REBUILD_SESSION_SEED,
@@ -753,4 +754,51 @@ test('hasForeignMultiProtocolToolIds detects cross-account tool ownership across
     ),
     false,
   )
+})
+
+test('extractCallerSession & resolveSchedulerIdentity honor client_metadata keys, wsChainSessionId, and isResponsesWs', () => {
+  assert.equal(
+    extractCallerSession({
+      inbound: { client_metadata: { session_id: 'sess-from-cm' } },
+      body: {},
+      headers: {},
+    }),
+    'sess-from-cm',
+  )
+  assert.equal(
+    extractCallerSession({
+      inbound: { stream: false },
+      body: { client_metadata: { thread_id: 'thread-from-cm' } },
+      headers: {},
+    }),
+    'thread-from-cm',
+  )
+
+  const cmIdent = resolveSchedulerIdentity({
+    inbound: { client_metadata: { session_id: 'sess-cm-ident' }, input: [] },
+    headers: {},
+  })
+  assert.equal(cmIdent.sessionId, 'sess-cm-ident')
+  assert.equal(cmIdent.sessionSource, 'explicit')
+  assert.equal(cmIdent.generated, false)
+
+  const wsWarmupIdent = resolveSchedulerIdentity({
+    inbound: { generate: false, input: [] },
+    headers: {},
+    wsChainSessionId: 'ws-chain-uuid-1',
+    isResponsesWs: true,
+  })
+  assert.equal(wsWarmupIdent.sessionId, 'ws-chain-uuid-1')
+  assert.equal(wsWarmupIdent.sessionSource, 'explicit')
+  assert.equal(wsWarmupIdent.generated, false)
+  assert.equal(wsWarmupIdent.isEphemeralProbe, false)
+
+  const wsShortProbeIdent = resolveSchedulerIdentity({
+    inbound: { input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] },
+    headers: {},
+    wsChainSessionId: 'ws-chain-uuid-2',
+    isResponsesWs: true,
+  })
+  assert.equal(wsShortProbeIdent.sessionId, 'ws-chain-uuid-2')
+  assert.equal(wsShortProbeIdent.isEphemeralProbe, false)
 })

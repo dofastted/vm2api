@@ -2453,3 +2453,59 @@ test('handleCodexProtocol logs real email account_id, derives usage_account_id f
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('handleCodexProtocol keeps FIFO session gating and _responsesWsChainSessionId on _responsesWsReplay turns', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ws-replay-gate-'))
+  try {
+    writeGptVm(root, 'vm-gpt-a')
+    const acquireCalls = []
+    const runtime = {
+      acquireNode: async (params) => {
+        acquireCalls.push(params)
+        return {
+          lease_id: 'lease-ws-1',
+          selected_node: { node_id: 'vm-gpt-a', node_key: 'codex_vm:vm-gpt-a' },
+        }
+      },
+      commitLease: async () => ({ ok: true }),
+      releaseLease: async () => ({ ok: true }),
+    }
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: {
+        headers: {},
+        apiKeyKind: 'user',
+        _responsesWsReplay: { previous_response_id: 'resp_prev_1' },
+        _responsesWsChainSessionId: 'ws-chain-99',
+      },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'hi', stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: { codex: { skip_session_gate: true } },
+      projectRoot: root,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async () => ({ ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_2' } }),
+      },
+    })
+    assert.equal(acquireCalls.length, 1)
+    assert.equal(acquireCalls[0].sessionId, 'ws-chain-99')
+    assert.equal(acquireCalls[0].sessionIdSource, 'explicit')
+    assert.equal(acquireCalls[0].isEphemeralProbe, false)
+    assert.equal(acquireCalls[0].skipSessionGate, undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
