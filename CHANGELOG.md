@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.018 — 2026-12-02 · Codex 流式输出后被取消时租约正确归还，修正发给调度器的非法 `error_class`（#2505）
+
+这一版只含 1 个合并（#2505，外部贡献者 @tianbocheng）。我合并前评审并验收了它：在合入 `v1.5.017` 之后 `dev` 的树上跑了测试，并独立做了 4 处手破加 1 个对照，全部被拦下。**没有真实 Rust 调度器、真实 Codex 上游、`ph24` 的验证。**
+
+**这一版会改变的行为（升级前请读）**：
+- **发给调度器的 `error_class: 'upstream'` 改为 `'unknown'`**（`src/lib/pool/codex-slot-pool.mjs`）。我读 `scheduler-proto/src/types.rs` 核对过：Rust `ErrorClass` 枚举（`serde(rename_all = "snake_case")`）里没有 `upstream`，所以此前 Codex 流式在已向客户端输出正文之后失败时，向调度器发的 `release` 请求会被拒绝反序列化，这份租约只能等调度器的租约超时回收（`lease_ttl_ms` 默认 120 秒），期间占着节点并发名额与会话闸门。改成 `unknown` 后契约合法；代价是调度器只能把它当未知错误处理，不会做更细的故障归因。
+- **已向客户端输出正文后，客户端断连或内核上报客户端取消，现在以 `outcome: 'aborted'` 归还租约，不再当作上游节点故障上报**：`handle-codex.mjs` 在“已输出后不再切换节点”这条路径上，先判断 `gone.signal.aborted` 或 `isClientCancelledResult(result)`，是取消则只传 `aborted`；否则才带 `http_status`、`error_class` 等失败详情。节点因此不会因为用户关掉了窗口而被扣健康分。已输出后仍不切换、不重放的行为不变。
+
+- **Codex 已输出后取消的租约归还分类（#2505）**：
+  - **做了什么**：改 `src/lib/protocol/handle-codex.mjs`（取消判定分支）与 `src/lib/pool/codex-slot-pool.mjs`（`errorClass`），并入 `test/unit/handle-codex-reliability.test.mjs` 的 3 个 `Codex committed stream releases its lease:` 用例，零新增测试文件。
+  - **验证**：合入 `dev` `3d20cd433` 的树，Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 259/259；相关 16 个文件 235/235。对照：两个源码文件换回 `dev` 版、保留本 PR 的测试，3 例 **0 过 3 红**，与 PR 自述的“修前 0/3”一致。手破 4 处全部被拦下：去掉 `isClientCancelledResult` 判定（“内核上报客户端取消”例红）、去掉 `gone.signal.aborted` 判定（“客户端断连”例红）、取消分支仍上报失败详情（两个取消例红）、`errorClass` 退回 `'upstream'`（“上游失败”例红）。
+  - **已知边界**：用例用的是模拟调度器与模拟 hop，没有真实 Rust 调度器端到端，也没有真实 Codex 流式上游和真实客户端断连时序；PR 里给的“独立测试线程等第一个 delta 后主动关流”的端到端步骤我没有执行。`'upstream'` 不是合法枚举这一点是我读 `types.rs` 的静态结论，没有向真实调度器发一个 `error_class: 'upstream'` 的 `release` 复现它的实际响应码。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。是否部署到 `ph24` 由维护者决定，本发布不部署。
+
 ## 1.5.017 — 2026-12-02 · Codex 节点切换时被取消，旧租约不再无人归还（#2504，修复 #2497）
 
 这一版只含 1 个合并（#2504，外部贡献者 @tianbocheng，修复 #2497）。我合并前评审并验收了它：在合入最新 `dev` 的树上跑了测试，并独立手破了 5 处（含 1 个对照）。**没有真实 Rust 调度器、真实 Codex 上游、`ph24` 的验证。**
