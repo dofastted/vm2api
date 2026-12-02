@@ -4958,6 +4958,17 @@ function protocolErrorBody(protocol, status, code, message, details = null, erro
   return body
 }
 
+function protocolStreamErrorFrame(protocol, status, code, message, details = null, errorType = null) {
+  const payload = protocolErrorBody(protocol, status, code, message, details, errorType)
+  if (protocol === 'anthropic' || protocol === 'openai-responses') {
+    return `event: error\ndata: ${JSON.stringify({ type: 'error', error: payload.error })}\n\n`
+  }
+  if (protocol === 'openai-chat') {
+    return `data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`
+  }
+  return `data: ${JSON.stringify(payload)}\n\n`
+}
+
 export function googleModelEntry(model) {
   const id = typeof model === 'string' ? model.trim() : String(model?.id || '').trim()
   const baseEntry =
@@ -5950,7 +5961,11 @@ export function createGeminiPublicHandler({
               },
             },
           }
-      if (!committed && !isContentRejected) {
+      const isAcpBuiltinToolDenied =
+        String(error.workerCode || '')
+          .trim()
+          .toLowerCase() === 'acp_builtin_tool_denied' || errCode.trim().toLowerCase() === 'acp_builtin_tool_denied'
+      if ((!committed || isAcpBuiltinToolDenied) && !isContentRejected) {
         const unsupported = recordGeminiUpstreamUnsupportedSessionBlock({
           ...geminiRiskState,
           inbound: body,
@@ -6005,27 +6020,31 @@ export function createGeminiPublicHandler({
       return null
     }
 
-    const sendGeminiUpstreamUnsupported = (error, unsupported) => {
+    const sendGeminiUpstreamUnsupported = (error, unsupported, { committed = false } = {}) => {
       const clientErr = unsupported?.clientError
       if (!clientErr) return false
+      const errStatus = clientErr.status || 400
+      const errCode = clientErr.body?.error?.code || ErrorCode.REFUSAL_GUARD
+      const errMessage = clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
+      const errDetails = clientErr.body?.error?.details || null
+      const errType = clientErr.body?.error?.type || ErrorType.POLICY
       logBag.error_code = ErrorCode.REFUSAL_GUARD
       logBag.error_message = error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE
       if (clientErr.errorDetails) {
         logBag.error_details = { ...(logBag.error_details || {}), ...clientErr.errorDetails }
       }
       logBag.final_state = 'refusal_session'
+      if (committed) {
+        ownLogStatusOverride = 200
+        try {
+          res.write(protocolStreamErrorFrame(protocol, errStatus, errCode, errMessage, errDetails, errType))
+          res.end()
+        } catch {}
+        if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
+        return true
+      }
       res.setHeader?.('x-should-retry', 'false')
-      respondJson(
-        clientErr.status || 400,
-        protocolErrorBody(
-          protocol,
-          clientErr.status || 400,
-          clientErr.body?.error?.code || ErrorCode.REFUSAL_GUARD,
-          clientErr.body?.error?.message || GEMINI_UPSTREAM_UNSUPPORTED_MESSAGE,
-          clientErr.body?.error?.details || null,
-          clientErr.body?.error?.type || ErrorType.POLICY,
-        ),
-      )
+      respondJson(errStatus, protocolErrorBody(protocol, errStatus, errCode, errMessage, errDetails, errType))
       return true
     }
 
@@ -6521,7 +6540,7 @@ export function createGeminiPublicHandler({
         return
       }
       const unsupported = observeGeminiError(error, { committed: headersSent })
-      if (!headersSent && sendGeminiUpstreamUnsupported(error, unsupported)) return
+      if (sendGeminiUpstreamUnsupported(error, unsupported, { committed: headersSent })) return
       const mapped = publicError(error, {
         panelDiagnostics,
         diagnosticDetail: panelDiagnostics,

@@ -1914,6 +1914,71 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
     assert.match(noSessRec.clientError.body.error.message, /^上游不支持/)
     assert.doesNotMatch(noSessRec.clientError.body.error.message, /已临时封禁至/)
 
+    // 2b. Thought-only post-commit (committed: true) acp_builtin_tool_denied MUST still ban for 10m
+    // and return 7th-scenario copy (both default gentle and commercial preset), matching pre-dispatch byte-for-byte.
+    for (const [modeLabel, sid, modePolicy, msgPattern] of [
+      ['default', 'gem-sess-committed-acp-1', policy, /^上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至/],
+      [
+        'bilingual',
+        'gem-sess-committed-acp-2',
+        {
+          ...policy,
+          risk_audit: { commercial_400_notice_enabled: true, commercial_400_preset: 'bilingual' },
+        },
+        /Upstream does not support this request; this session is temporarily blocked until /,
+      ],
+    ]) {
+      const committedIdentity = { principal: 'user:42', deviceId: '', machineId: '', sessionId: sid }
+      const committedAcp = {
+        ok: false,
+        status: 502,
+        upstreamStatus: 502,
+        committed: true,
+        workerCode: 'acp_builtin_tool_denied',
+        body: {
+          error: {
+            code: 'gemini_inference_invalid_output',
+            message: 'model attempted disabled host built-in tool and produced no API output',
+          },
+        },
+      }
+      const rec = recordGeminiUpstreamUnsupportedSessionBlock({
+        inbound: { model: 'gemini-4-neon' },
+        headers: { 'x-session-id': sid },
+        identity: committedIdentity,
+        result: committedAcp,
+        logBag: {},
+        requestId: `req-committed-acp-${modeLabel}`,
+        policy: modePolicy,
+        devices,
+        now,
+      })
+      assert.equal(rec?.blocked, true, modeLabel)
+      assert.equal(rec.verdict.category, 'acp_builtin_tool_denied', modeLabel)
+      assert.equal(rec.verdict.reason, `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:acp_builtin_tool_denied`, modeLabel)
+      assert.equal(Date.parse(rec.ban.expires_at), now + UPSTREAM_400_SESSION_BLOCK_MS, modeLabel)
+      assert.match(rec.clientError.body.error.message, msgPattern, modeLabel)
+      assert.doesNotMatch(rec.clientError.body.error.message, /disabled host built-in tool/, modeLabel)
+
+      const follow = await runUnifiedPreDispatch({
+        inbound: { model: 'gemini-4-neon' },
+        body: { model: 'gemini-4-neon' },
+        headers: { 'x-session-id': sid },
+        identity: committedIdentity,
+        policy: modePolicy,
+        jev,
+        repo: guards,
+        devices,
+        sessions,
+        requestId: `req-committed-acp-next-${modeLabel}`,
+        channel: 'gemini',
+        now: now + 30_000,
+      })
+      assert.equal(follow.action, 'block', modeLabel)
+      assert.equal(follow.status, 400, modeLabel)
+      assert.equal(follow.error.body.error.message, rec.clientError.body.error.message, modeLabel)
+    }
+
     // 3. Single-factor negative cases: each violates one rule and must NOT trigger session ban or "上游不支持".
     const negativeCases = [
       {
@@ -1934,6 +1999,60 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
           upstreamStatus: 400,
           committed: true,
           body: { error: { code: 'gemini_invalid_request', message: 'late 400' } },
+        },
+      },
+      {
+        name: 'committed_404_model',
+        result: {
+          ok: false,
+          status: 404,
+          upstreamStatus: 404,
+          committed: true,
+          body: { error: { code: 'gemini_model_unavailable', message: 'late 404 model unavailable' } },
+        },
+      },
+      {
+        name: 'committed_502',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          body: { error: { code: 'gemini_inference_failed', message: 'late 502' } },
+        },
+      },
+      {
+        name: 'committed_idle_timeout',
+        result: {
+          ok: false,
+          status: 504,
+          upstreamStatus: 504,
+          committed: true,
+          workerCode: 'idle_timeout',
+          body: { error: { code: 'gemini_inference_timeout', message: 'native stream idle timed out' } },
+        },
+      },
+      {
+        name: 'committed_partial_output_nonretryable',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          workerCode: 'partial_output_nonretryable',
+          body: { error: { code: 'gemini_inference_failed', message: 'partial output lost' } },
+        },
+      },
+      {
+        name: 'committed_localError_acp_builtin_tool_denied',
+        result: {
+          ok: false,
+          status: 502,
+          upstreamStatus: 502,
+          committed: true,
+          localError: true,
+          workerCode: 'acp_builtin_tool_denied',
+          body: { error: { code: 'gemini_inference_invalid_output', message: 'local error' } },
         },
       },
       {
