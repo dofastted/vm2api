@@ -1037,7 +1037,11 @@ export class FailoverRunner {
     const deadline = budget.deadline
     const accountCap = Number(this.config.max_accounts_per_request)
     const bare429Accounts = new Set()
-    const bindKeys = uniqueStickyKeys(stickyKey, stickyKeys)
+    // A seatless side-call may spill onto a node the main conversation never
+    // pinned; a credential death there must not evict the main session's live
+    // binding (#2541). Keep the read-only stickyKey follow for affinity, but
+    // never hand the conversation's keys to failure bookkeeping.
+    const bindKeys = skipSessionSeat ? [] : uniqueStickyKeys(stickyKey, stickyKeys)
     const reqId = String(requestId || '').trim() || `req_${crypto.randomBytes(8).toString('hex')}`
     // Security: NEVER pass client-controlled X-Request-Id (`reqId`) as Rust scheduler's
     // idempotency `request_id`; mint an unpredictable per-run UUIDv4 for Rust scheduling.
