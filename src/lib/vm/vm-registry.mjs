@@ -127,6 +127,18 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
   const kind = normalizeVmKind(rawVm)
   const vm = kind.kind === 'codex' ? mergeVmRuntime(rawVm) : rawVm
   const tempPark = readVmTempPark(vm)
+  const subscriptionProfile = kind.kind === 'codex' ? null : vm.claude?.subscription_profile
+  const verifiedSubscription =
+    subscriptionProfile?.account_uuid &&
+    subscriptionProfile?.org_uuid &&
+    subscriptionProfile.account_uuid === vm.claude.account_uuid &&
+    subscriptionProfile.org_uuid === vm.claude.org_uuid
+      ? {
+          subscription_type: subscriptionProfile.subscription_type,
+          rate_limit_tier: subscriptionProfile.rate_limit_tier,
+          seat_tier: subscriptionProfile.seat_tier,
+        }
+      : null
   const codex = kind.kind === 'codex' ? summarizeCodexSlot(projectRoot, vm) : null
   const quota = codex?.usage?.quota || {}
   const globalOpenAI = normalizeOpenAIQuotaPolicy(routing?.codex?.quota)
@@ -207,6 +219,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     account_tier:
       kind.kind === 'codex' ? 'codex' : vm.claude?.account_tier || (hasAccessPresence(vm.claude) ? 'pro' : null),
     subscription_type: kind.kind === 'codex' ? null : normalizeSubscriptionType(vm.claude?.subscription_type),
+    verified_subscription: verifiedSubscription,
     rate_limit_tier: kind.kind === 'codex' ? null : vm.claude?.rate_limit_tier || null,
     has_session_key: false,
     max_concurrency: kind.kind === 'codex' ? openAIPolicy.max_concurrency : (vm.policy?.maxConcurrency ?? 2),
@@ -343,6 +356,30 @@ export function persistVmSubscription(projectRoot, vmId, profile, { accountUuid 
     if (!changed) return false
   })
   return matched ? vm : null
+}
+
+/** Persist a confirmed profile for the slot's current account and organization. */
+export function persistVmSubscriptionProfile(projectRoot, vmId, profile) {
+  if (!profile?.account_uuid || !profile.org_uuid || !Number.isSafeInteger(profile.observed_at)) return null
+  const { account_uuid, org_uuid, rate_limit_tier, seat_tier, observed_at } = profile
+  const subscription_type = normalizeSubscriptionType(profile.subscription_type)
+  if (!subscription_type) return null
+  let saved = null
+  patchVmRecord(projectRoot, vmId, (vm) => {
+    const claude = vm.claude
+    if (claude?.account_uuid !== account_uuid || claude?.org_uuid !== org_uuid) return false
+    const previous = claude.subscription_profile
+    if (
+      previous?.account_uuid === account_uuid &&
+      previous?.org_uuid === org_uuid &&
+      previous.observed_at >= observed_at
+    ) {
+      return false
+    }
+    saved = { account_uuid, org_uuid, subscription_type, rate_limit_tier, seat_tier, observed_at }
+    claude.subscription_profile = saved
+  })
+  return saved
 }
 
 export function persistAccountTier(projectRoot, vmId, tier, { source = null } = {}) {

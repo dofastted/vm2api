@@ -347,6 +347,28 @@ describe('claudeTier follows OAuth subscription metadata', () => {
     })
   })
 
+  it.each([
+    ['team_program_premium', 'Team Premium'],
+    ['team_premium', 'Team Premium'],
+    ['team_standard', 'Team Standard'],
+    [null, 'Team'],
+  ])('shows the verified seat %s as %s', (seat, label) => {
+    expect(
+      claudeTier(
+        liveVm({
+          subscription_type: 'pro',
+          account_tier: 'pro',
+          account_tier_source: 'profile',
+          verified_subscription: {
+            subscription_type: 'team',
+            rate_limit_tier: 'default_claude_max_5x',
+            seat_tier: seat,
+          },
+        })
+      )
+    ).toMatchObject({ key: 'team', label })
+  })
+
   it('supports team, enterprise and free without guessing from Fable', () => {
     for (const [subscription_type, label] of [
       ['team', 'Team'],

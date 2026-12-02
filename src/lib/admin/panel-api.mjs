@@ -28,6 +28,7 @@ import {
   vmHasClaudeCredential,
   persistAccountTier,
   persistVmSubscription,
+  persistVmSubscriptionProfile,
   isCodexVm,
   migrateVmSchedule,
   markUnschedulable,
@@ -1677,11 +1678,25 @@ export async function buildProbeOne({
       ...(fetchMeta?.resetGenerations ? { resetGenerations: fetchMeta.resetGenerations } : {}),
     })
   }
-  if (result.subscription_type || result.email || result.account_uuid || result.org_uuid) {
-    const updatedVm = persistVmSubscription(cfg.paths.project, id, result, {
-      accountUuid: vm.claude?.account_uuid,
-      orgUuid: vm.claude?.org_uuid,
-    })
+  const subscription = result.subscription_profile
+  const savedSubscription = persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+  const profileHasBinding = subscription?.account_uuid && subscription?.org_uuid
+  const canPersistSubscription = !profileHasBinding || savedSubscription
+  if ((result.subscription_type && canPersistSubscription) || result.email || result.account_uuid || result.org_uuid) {
+    const updatedVm = persistVmSubscription(
+      cfg.paths.project,
+      id,
+      canPersistSubscription
+        ? result
+        : { email: result.email, account_uuid: result.account_uuid, org_uuid: result.org_uuid },
+      {
+        accountUuid: vm.claude?.account_uuid,
+        orgUuid: vm.claude?.org_uuid,
+      },
+    )
+    if (!savedSubscription && updatedVm?.claude?.account_uuid && updatedVm?.claude?.org_uuid) {
+      persistVmSubscriptionProfile(cfg.paths.project, id, subscription)
+    }
     const discoveredEmail = updatedVm?.claude?.email || result.email || null
     const resolvedAccUuid = updatedVm?.claude?.account_uuid || vm.claude?.account_uuid || result.account_uuid || null
     if (discoveredEmail) {
@@ -2794,8 +2809,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
         : v.account_tier_source === 'usage' || q.account_tier_source === 'usage'
           ? 'usage'
           : null,
-    subscription_type: isCodex ? null : v.subscription_type || null,
-    rate_limit_tier: isCodex ? null : v.rate_limit_tier || null,
+    verified_subscription: isCodex ? null : v.verified_subscription || null,
+    subscription_type: isCodex ? null : v.verified_subscription?.subscription_type || v.subscription_type || null,
+    rate_limit_tier: isCodex ? null : v.verified_subscription?.rate_limit_tier || v.rate_limit_tier || null,
     usage_has_fable: isCodex ? null : q.usage_has_fable,
     fable_credits_required: isCodex ? null : q.fable_credits_required || null,
     // pool.fable_requires_max: this slot never gets Fable because it is not Max.
