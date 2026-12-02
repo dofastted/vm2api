@@ -226,4 +226,35 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       /缓存写入<\/div><div class="font-mono text-sm font-semibold">1\.5K<\/div>/
     )
   })
+
+  it('renders committed 2xx failure as 流内失败 instead of green OK, displays slot code + email, and safely serializes object errorDetails', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            finalState: 'incomplete',
+            stopReason: 'end_turn',
+            via: 'craggemini',
+            vmId: 'gemini:gemini-abc',
+            vmCode: 'g-01',
+            vmEmail: 'gem@example.com',
+            errorLabel: '流内中断',
+            errorDetails: {
+              nested: { reason: 'timeout' },
+            } as unknown as UsageLogRow['errorDetails'],
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('流内失败')
+    expect(html).not.toContain('>OK<')
+    expect(html).toContain('g-01')
+    expect(html).toContain('gem@example.com')
+    expect(html).not.toContain('[object Object]')
+    expect(html).toContain('{&quot;reason&quot;:&quot;timeout&quot;}')
+    expect(html).toContain('正常结束 (end_turn)')
+    expect(html).toContain('CRAGGemini (craggemini)')
+  })
 })

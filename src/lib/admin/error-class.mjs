@@ -400,13 +400,77 @@ export function enrichLogRow(row) {
   return { ...row, ...cls }
 }
 
-export function collectErrors(rows = []) {
+function expandErrorSlotIds(vmIds = []) {
+  const out = []
+  const seen = new Set()
+  const add = (val) => {
+    const s = String(val || '').trim()
+    if (!s || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  for (const id of vmIds) {
+    const s = String(id || '').trim()
+    if (!s) continue
+    add(s)
+    if (s.startsWith('gemini:')) add(s.slice('gemini:'.length))
+    else if (s.startsWith('gemini-') || s.startsWith('gmock-')) add(`gemini:${s}`)
+  }
+  return out
+}
+
+function loadErrorSlotCodeMap(db, vmIds = []) {
+  const map = new Map()
+  if (!db?.prepare) return map
+  const list = expandErrorSlotIds(vmIds)
+  if (!list.length) return map
+  try {
+    const ph = list.map(() => '?').join(', ')
+    const rows = db
+      .prepare(
+        `SELECT slot_id, raw_id, slot_code FROM slot_identities WHERE slot_id IN (${ph}) OR raw_id IN (${ph}) ORDER BY active DESC, updated_at DESC`,
+      )
+      .all(...list, ...list)
+    for (const r of rows) {
+      const code = r?.slot_code ? String(r.slot_code).trim() : null
+      if (!code) continue
+      if (r.slot_id && !map.has(String(r.slot_id))) map.set(String(r.slot_id), code)
+      if (r.raw_id && !map.has(String(r.raw_id))) map.set(String(r.raw_id), code)
+    }
+  } catch {}
+  return map
+}
+
+function resolveErrorVmCode(vmId, slotMap) {
+  if (!vmId || !slotMap) return null
+  const s = String(vmId).trim()
+  if (!s) return null
+  const pick = (entry) => {
+    if (!entry) return null
+    if (typeof entry === 'string') return entry
+    if (typeof entry === 'object' && entry.slot_code) return String(entry.slot_code)
+    return null
+  }
+  const get = (k) => (slotMap instanceof Map ? slotMap.get(k) : slotMap[k])
+  const direct = pick(get(s))
+  if (direct) return direct
+  if (s.startsWith('gemini:')) return pick(get(s.slice('gemini:'.length)))
+  if (s.startsWith('gemini-') || s.startsWith('gmock-')) return pick(get(`gemini:${s}`))
+  return null
+}
+
+export function collectErrors(rows = [], { db = null, slotMap = null } = {}) {
   const byClass = new Map()
   const byCode = new Map()
+  const byCodeVms = new Map()
   const recent = []
+  const resolvedSlotMap = slotMap || (db ? loadErrorSlotCodeMap(db, rows.map((r) => r?.vm_id).filter(Boolean)) : null)
+
   for (const raw of rows) {
     const row = enrichLogRow(raw)
     if (!row.error_class) continue
+    const vmId = row.vm_id ? String(row.vm_id) : null
+    const vmCode = resolveErrorVmCode(vmId, resolvedSlotMap)
     const c = byClass.get(row.error_class) || {
       id: row.error_class,
       label: row.error_label,
@@ -427,13 +491,28 @@ export function collectErrors(rows = []) {
       last_message: null,
       last_status: null,
       last_model: null,
+      last_vm_id: null,
+      last_vm_code: null,
     }
     g.count += 1
+    if (vmId) {
+      let vmCounts = byCodeVms.get(key)
+      if (!vmCounts) {
+        vmCounts = new Map()
+        byCodeVms.set(key, vmCounts)
+      }
+      vmCounts.set(vmId, (vmCounts.get(vmId) || 0) + 1)
+    }
     if (!g.last_ts || String(row.ts || '') > String(g.last_ts || '')) {
       g.last_ts = row.ts || null
       g.last_message = row.error_message ? String(row.error_message).slice(0, 180) : null
       g.last_status = row.status ?? null
       g.last_model = row.upstream_model || row.model || null
+      g.last_vm_id = vmId
+      g.last_vm_code = vmCode
+    } else if (!g.last_vm_id && vmId) {
+      g.last_vm_id = vmId
+      g.last_vm_code = vmCode
     }
     byCode.set(key, g)
     if (recent.length < 30)
@@ -442,7 +521,8 @@ export function collectErrors(rows = []) {
         request_id: row.request_id,
         status: row.status,
         model: row.upstream_model || row.model || null,
-        vm_id: row.vm_id || null,
+        vm_id: vmId,
+        vm_code: vmCode,
         error_class: row.error_class,
         error_label: row.error_label,
         error_owner: row.error_owner,
@@ -450,10 +530,31 @@ export function collectErrors(rows = []) {
         error_message: row.error_message ? String(row.error_message).slice(0, 180) : null,
       })
   }
+  const byCodeList = [...byCode.entries()]
+    .map(([key, g]) => {
+      const vmCounts = byCodeVms.get(key)
+      const topVms = vmCounts
+        ? [...vmCounts.entries()]
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .slice(0, 3)
+            .map(([vmId, count]) => ({
+              vm_id: vmId,
+              vm_code: resolveErrorVmCode(vmId, resolvedSlotMap),
+              count,
+            }))
+        : []
+      return {
+        ...g,
+        top_vms: topVms,
+      }
+    })
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 20)
+
   return {
     total: [...byClass.values()].reduce((n, x) => n + x.count, 0),
     by_class: [...byClass.values()].sort((a, b) => b.count - a.count),
-    by_code: [...byCode.values()].sort((a, b) => b.count - a.count).slice(0, 20),
+    by_code: byCodeList,
     recent,
   }
 }

@@ -6,11 +6,14 @@ import {
 } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import {
-  formatSlotEmail,
+  isAutoSlotName,
   kindFromModel,
   platformLabelOf,
   slotAccountLabel,
+  slotCodeOf,
+  slotCustomName,
   slotRawEmail,
+  slotUnboundLabel,
   type VmKind,
   vmKindOf,
 } from '@/lib/vm-kind'
@@ -44,7 +47,7 @@ export function PlatformChip({
   )
 }
 
-/** `[Claude|GPT|Gemini] 邮箱`。`compact` 给卡片 / 表格：字号下调并缩短本地段。 */
+/** `[Claude|GPT|Gemini] [编号] 邮箱`。优先展示完整邮箱（CSS truncate，不做破坏性截断）。 */
 export function SlotIdentity({
   vm,
   vmId,
@@ -53,6 +56,7 @@ export function SlotIdentity({
   protocol,
   emptyLabel,
   compact = false,
+  showSlotCode = false,
   className,
 }: {
   vm?: Vm
@@ -62,6 +66,7 @@ export function SlotIdentity({
   protocol?: string | null
   emptyLabel?: string
   compact?: boolean
+  showSlotCode?: boolean
   className?: string
 }) {
   const kind: VmKind | 'gemini' = vm?.gemini
@@ -70,21 +75,29 @@ export function SlotIdentity({
       ? vmKindOf(vm)
       : kindFromModel(model, protocol)
   const rawEmail = slotRawEmail(vm, email)
-  const full = slotAccountLabel(vm, {
-    email: rawEmail || email,
-    vmId,
-    emptyLabel,
-  })
-  const name = String(vm?.name || '').trim()
-  // 名称优先（识别靠名称体系）；无名称时列表面脱敏展示，完整地址放悬停 title
-  const shown = name || (rawEmail ? formatSlotEmail(rawEmail) : full)
-  const tip = rawEmail
-    ? name && name !== rawEmail
-      ? `${name} · ${rawEmail}`
-      : rawEmail
-    : name && full !== name
-      ? `${name} · ${full}`
-      : undefined
+  const code = slotCodeOf(vm)
+  const customName = slotCustomName(vm, email)
+  const nonAutoId = vm && !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
+  const shown =
+    rawEmail ||
+    customName ||
+    nonAutoId ||
+    (vm
+      ? slotUnboundLabel(vm, emptyLabel)
+      : slotAccountLabel(undefined, {
+          email: rawEmail || email,
+          vmId,
+          emptyLabel,
+        }))
+  const isUnbound = Boolean(vm && !rawEmail && !customName && !nonAutoId)
+  const tipParts = Array.from(
+    new Set(
+      [code, rawEmail, customName, String(vm?.id || vmId || '').trim()].filter(
+        Boolean
+      )
+    )
+  )
+  const tip = tipParts.length > 0 ? tipParts.join(' · ') : undefined
   return (
     <span
       className={cn(
@@ -95,7 +108,22 @@ export function SlotIdentity({
       title={tip}
     >
       <PlatformChip kind={kind} />
-      <span className='min-w-0 flex-1 truncate'>{shown}</span>
+      {showSlotCode && code ? (
+        <span
+          data-slot-code={code}
+          className='shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none font-medium text-muted-foreground tabular-nums'
+        >
+          {code}
+        </span>
+      ) : null}
+      <span
+        className={cn(
+          'min-w-0 flex-1 truncate',
+          isUnbound && 'text-muted-foreground'
+        )}
+      >
+        {shown}
+      </span>
     </span>
   )
 }

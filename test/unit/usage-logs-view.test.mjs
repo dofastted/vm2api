@@ -633,3 +633,146 @@ test('listBatchAsync deduplicates live entries against PG page before filtering 
     'PG-shadowed live entry must be dropped before name lookup',
   )
 })
+
+test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) across logs, chains, live rows, active sessions, filterOptions, and export', async () => {
+  const db = freshDb()
+  const now = Date.now()
+  const gemActiveRaw = 'gemini-a1b2c3d4e5f60718293a4b5c'
+  const gemActiveSlot = `gemini:${gemActiveRaw}`
+  const gemOldRaw = 'gemini-000000000000000000000001'
+  const gemOldSlot = `gemini:${gemOldRaw}`
+
+  db.exec(`
+    INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES
+      ('vm-a', 'vm-a', 'anthropic', 1, 'vm-a-01', 'bob@anthropic.test', 'Prod Claude', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('vm-b', 'vm-b', 'openai', 1, 'vm-c-01', 'carol@openai.test', 'Prod Codex', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('${gemActiveSlot}', '${gemActiveRaw}', 'gemini', 1, 'g-01', 'alice@gmail.com', 'My Gemini', 1, '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+      ('${gemOldSlot}', '${gemOldRaw}', 'gemini', 1, 'g-01', 'old-alice@gmail.com', 'Old Gemini', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ('${gemActiveRaw}', 'u1', '2026-01-01T00:00:00Z');
+  `)
+
+  const [gemRow, gemOldRow, codexRow] = seed(db, [
+    {
+      created_at: new Date(now - 20_000).toISOString(),
+      vm_id: gemActiveSlot,
+      account_id: gemActiveRaw,
+      final_account_id: gemActiveRaw,
+      session_id: 's-gem',
+      outbound_session_id: 'out-gem',
+      via: 'craggemini',
+      model: 'gemini-2.5-pro',
+      duration_ms: 1000,
+    },
+    {
+      created_at: new Date(now - 30_000).toISOString(),
+      vm_id: gemOldSlot,
+      account_id: gemOldRaw,
+      final_account_id: gemOldRaw,
+      via: 'craggemini',
+      model: 'gemini-2.5-pro',
+    },
+    {
+      created_at: new Date(now - 10_000).toISOString(),
+      vm_id: 'vm-b',
+      account_id: 'vm-b',
+      final_account_id: 'vm-b',
+      via: 'codex-kernel',
+      model: 'gpt-5.4',
+    },
+  ])
+
+  const before = (row, ms) => new Date(Date.parse(row.created_at) - ms).toISOString()
+  const insAtt = db.prepare(
+    'INSERT INTO request_attempts (request_id, attempt_no, vm_id, account_id, started_at, selection_reason, downstream_committed) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  )
+  insAtt.run(gemRow.request_id, 1, gemActiveSlot, gemActiveRaw, before(gemRow, 500), 'rust-scheduler', 1)
+
+  const view = new UsageLogsView(db)
+  const logs = view.listBatch({}).logs
+  const byReq = (reqId) => logs.find((r) => r.requestId === reqId)
+
+  const g = byReq(gemRow.request_id)
+  assert.equal(g.vmCode, 'g-01')
+  assert.equal(g.vmName, 'g-01')
+  assert.equal(g.vmEmail, 'alice@gmail.com')
+  assert.equal(g.vmDisplayName, 'My Gemini')
+  assert.equal(g.providerName, 'alice@gmail.com')
+  assert.equal(g.providerChain.length, 1)
+  assert.equal(g.providerChain[0].vmCode, 'g-01')
+  assert.equal(g.providerChain[0].vmName, 'g-01')
+  assert.equal(g.providerChain[0].providerName, 'alice@gmail.com')
+
+  // Historical inactive Gemini row still resolves cleanly to g-01.
+  const gOld = byReq(gemOldRow.request_id)
+  assert.equal(gOld.vmCode, 'g-01')
+  assert.equal(gOld.vmName, 'g-01')
+  assert.equal(gOld.vmEmail, 'old-alice@gmail.com')
+
+  // Codex row resolves to vm-c-01 and email instead of raw vm-b.
+  const c = byReq(codexRow.request_id)
+  assert.equal(c.vmCode, 'vm-c-01')
+  assert.equal(c.vmName, 'vm-c-01')
+  assert.equal(c.vmEmail, 'carol@openai.test')
+  assert.equal(c.providerName, 'carol@openai.test')
+
+  // Active sessions hydrate vmCode and vmEmail.
+  const active = view.activeSessions({ now })
+  const gemSess = active.sessions.find((s) => s.sessionId === 's-gem')
+  assert.equal(gemSess.vmCode, 'g-01')
+  assert.equal(gemSess.vmName, 'g-01')
+  assert.equal(gemSess.vmEmail, 'alice@gmail.com')
+
+  // Live in-flight Gemini entry hydrates vmCode & active_provider cleanly.
+  const liveCache = {
+    liveLogs: {
+      async listLiveAndRecent() {
+        return [
+          {
+            request_id: 'req-live-gem',
+            created_at: new Date(now).toISOString(),
+            vm_id: gemActiveSlot,
+            account_id: gemActiveRaw,
+            in_flight: true,
+            _live: {
+              phase: 'streaming',
+              started_at: now - 100,
+              vm_id: gemActiveSlot,
+              account_id: gemActiveRaw,
+              active_provider: gemActiveSlot,
+            },
+          },
+        ]
+      },
+    },
+  }
+  const liveRes = await view.listBatchAsync({ limit: 10 }, { cache: liveCache, now })
+  const liveGem = liveRes.logs.find((r) => r.requestId === 'req-live-gem')
+  assert.equal(liveGem.vmCode, 'g-01')
+  assert.equal(liveGem.vmName, 'g-01')
+  assert.equal(liveGem.vmEmail, 'alice@gmail.com')
+  assert.equal(liveGem._live.active_provider, 'g-01')
+
+  // Admin filterOptions includes Anthropic, OpenAI, and Gemini in deterministic (provider, seq) order.
+  const adminOpts = view.filterOptions({})
+  assert.deepEqual(
+    adminOpts.vms.map((v) => ({ id: v.id, code: v.code, email: v.email, provider: v.provider })),
+    [
+      { id: 'vm-a', code: 'vm-a-01', email: 'bob@anthropic.test', provider: 'anthropic' },
+      { id: 'vm-b', code: 'vm-c-01', email: 'carol@openai.test', provider: 'openai' },
+      { id: gemActiveSlot, code: 'g-01', email: 'alice@gmail.com', provider: 'gemini' },
+    ],
+  )
+  const tenantOpts = view.filterOptions({ owner_user_id: 'u1' })
+  assert.ok(tenantOpts.vms.some((v) => v.id === gemActiveSlot && v.code === 'g-01'))
+
+  // Export hydrates vm_code and account_email.
+  const exported = view.exportRows({}).items
+  const expGem = exported.find((r) => r.request_id === gemRow.request_id)
+  assert.equal(expGem.vm_code, 'g-01')
+  assert.equal(expGem.account_email, 'alice@gmail.com')
+
+  // UsageLogsRepo.vmOwnerOf resolves gemini_environment_owners for both prefixed and raw Gemini IDs.
+  const repo = new UsageLogsRepo(db)
+  assert.equal(repo.vmOwnerOf(gemActiveSlot), 'u1')
+  assert.equal(repo.vmOwnerOf(gemActiveRaw), 'u1')
+})

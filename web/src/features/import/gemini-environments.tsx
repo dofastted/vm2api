@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { VmCircuit } from '@/types/panel-vm'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  VmCircuit,
+} from '@/types/panel-vm'
 import { Check, Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -40,6 +44,7 @@ import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -207,6 +212,9 @@ export type GeminiComputerProfile = {
 
 export type GeminiEnvironment = GeminiPanelEvidence & {
   id: string
+  slot_code?: string | null
+  slot_seq?: number | null
+  email?: string | null
   name: string
   proxy_id: string
   telemetry_enabled?: boolean | null
@@ -239,6 +247,10 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   active_slots?: number
   inflight?: number
   usage?: GeminiEnvironmentUsage | null
+  lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
+  credential_lifecycle?: CredentialLifecycleSummary | null
+  credential_aggregate?: CredentialLifecycleAggregate | null
+  credential_history?: CredentialLifecycleSummary[]
   created_at: string | null
   updated_at: string | null
   models: string[]
@@ -255,6 +267,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
     data_at?: string | null
     usage_source?: string | null
     email: string | null
+    principal_email?: string | null
     project_id: string | null
     region: string | null
     plan: string | null
@@ -592,6 +605,12 @@ function AntigravityUsage({ environment }: { environment: GeminiEnvironment }) {
           ? '本地逐回合用量已接入请求日志与计费统计；上方额度窗口仅反映上游订阅余量。'
           : '本地逐回合用量尚不可用；请求数、Token 和费用不从额度变化推算。'}
       </p>
+      <CredentialLifecyclePanel
+        lifecycle={environment.credential_lifecycle}
+        aggregate={environment.credential_aggregate}
+        history={environment.credential_history}
+        compact
+      />
     </section>
   )
 }

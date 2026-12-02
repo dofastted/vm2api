@@ -23,6 +23,7 @@ function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
     ...(extra.routingConfig ? { routingConfig: extra.routingConfig } : {}),
     ...(extra.probeLocalKvm ? { probeLocalKvm: extra.probeLocalKvm } : {}),
     ...(extra.panelUsers ? { panelUsers: extra.panelUsers } : {}),
+    ...(extra.slotRegistry ? { slotRegistry: extra.slotRegistry } : {}),
     requireAuth(req) {
       if (extra.role && extra.role !== 'admin') {
         req.panelUser = 'tenant'
@@ -556,4 +557,61 @@ test('create enables the browser desktop only for an admin docker slot', async (
       fs.rmSync(root, { recursive: true, force: true })
     }
   }
+})
+
+test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_code while keeping explicit names', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const db = createDatabase({ dbPath: path.join(root, 'create.sqlite') })
+  t.after(() => db.close())
+  const slotRegistry = createSlotIdentityRegistry({ db })
+
+  // 1. Anthropic without explicit name -> name defaults to vm-a-01
+  const claude1 = makeCreateHandler(root, { start: false, auto_allocate_proxy: false }, null, null, { slotRegistry })
+  await claude1.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(claude1.response.status, 200, JSON.stringify(claude1.response.body))
+  const c1Vm = claude1.response.body.data.vm
+  assert.equal(c1Vm.slot_code, 'vm-a-01')
+  assert.equal(c1Vm.slot_seq, 1)
+  assert.equal(c1Vm.name, 'vm-a-01')
+  const c1Disk = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${c1Vm.id}.json`), 'utf8'))
+  assert.equal(c1Disk.slot_code, 'vm-a-01')
+  assert.equal(c1Disk.slot_seq, 1)
+  assert.equal(c1Disk.name, 'vm-a-01')
+
+  // 2. OpenAI/Codex without explicit name -> name defaults to vm-c-01
+  const codex1 = makeCreateHandler(
+    root,
+    { platform: 'openai', family: 'codex', start: false, auto_allocate_proxy: false },
+    null,
+    null,
+    { slotRegistry },
+  )
+  await codex1.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(codex1.response.status, 200, JSON.stringify(codex1.response.body))
+  const o1Vm = codex1.response.body.data.vm
+  assert.equal(o1Vm.slot_code, 'vm-c-01')
+  assert.equal(o1Vm.slot_seq, 1)
+  assert.equal(o1Vm.name, 'vm-c-01')
+  const o1Disk = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${o1Vm.id}.json`), 'utf8'))
+  assert.equal(o1Disk.slot_code, 'vm-c-01')
+  assert.equal(o1Disk.slot_seq, 1)
+  assert.equal(o1Disk.name, 'vm-c-01')
+
+  // 3. Anthropic with explicit custom name -> keeps custom name and persists vm-a-02
+  const claude2 = makeCreateHandler(root, { name: '主号-Pro', start: false, auto_allocate_proxy: false }, null, null, {
+    slotRegistry,
+  })
+  await claude2.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+  assert.equal(claude2.response.status, 200, JSON.stringify(claude2.response.body))
+  const c2Vm = claude2.response.body.data.vm
+  assert.equal(c2Vm.slot_code, 'vm-a-02')
+  assert.equal(c2Vm.slot_seq, 2)
+  assert.equal(c2Vm.name, '主号-Pro')
+  const c2Disk = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${c2Vm.id}.json`), 'utf8'))
+  assert.equal(c2Disk.slot_code, 'vm-a-02')
+  assert.equal(c2Disk.slot_seq, 2)
+  assert.equal(c2Disk.name, '主号-Pro')
 })

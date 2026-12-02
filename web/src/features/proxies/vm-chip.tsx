@@ -2,6 +2,12 @@ import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { GripVertical, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import {
+  slotCodeOf,
+  slotCustomName,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 
 /** 槽位拖拽的 dataTransfer 类型。自定义 MIME，避免和文本拖拽混淆。 */
 export const VM_DRAG_TYPE = 'application/x-vm2api-vm'
@@ -36,7 +42,14 @@ export function VmChip({
   onDragChange: (vmId: string) => void
 }) {
   const id = vm?.id || vmId || ''
-  const name = vm?.name || id
+  const code = vm ? slotCodeOf(vm) : ''
+  const email = vm ? slotRawEmail(vm) : ''
+  const name = vm ? slotDisplayTitle(vm) : id
+  const custom = vm ? slotCustomName(vm) : ''
+  const tip =
+    Array.from(new Set([code, email, custom, id].filter(Boolean))).join(
+      ' · '
+    ) || undefined
   return (
     <span
       draggable={!disabled}
@@ -47,6 +60,7 @@ export function VmChip({
         onDragChange(id)
       }}
       onDragEnd={() => onDragChange('')}
+      title={tip}
       className={cn(
         'group/chip inline-flex h-6 max-w-full items-center gap-1 rounded-md border bg-background pe-1.5 text-xs transition-colors',
         compact ? 'ps-1.5' : 'ps-1',
@@ -65,6 +79,11 @@ export function VmChip({
         className='size-1.5 shrink-0 rounded-full'
         style={{ backgroundColor: DOT[tone] }}
       />
+      {code && code !== name ? (
+        <span className='shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums'>
+          {code}
+        </span>
+      ) : null}
       {vm ? (
         <Link
           to='/vm/$id'

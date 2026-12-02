@@ -425,3 +425,47 @@ test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, re
   assert.equal(saved.crag_kernel_version, 'v2')
   assert.equal(saved.status, 'stopped')
 })
+
+test('commitVmPackage persists slot_code/slot_seq and migrates legacy default names while keeping custom names', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-slotcode-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
+  const { commitVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
+  const db = createDatabase({ dbPath: path.join(root, 'pkg.sqlite') })
+  t.after(() => db.close())
+  const slotRegistry = createSlotIdentityRegistry({ db })
+
+  const legacyDoc = claudePackage('vm-01')
+  legacyDoc.vm.name = '01'
+  legacyDoc.proxy = { kind: 'local' }
+  const r1 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(legacyDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r1.ok, true, JSON.stringify(r1))
+  const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8'))
+  assert.equal(disk1.slot_code, 'vm-a-01')
+  assert.equal(disk1.slot_seq, 1)
+  assert.equal(disk1.name, 'vm-a-01')
+
+  const customDoc = claudePackage('vm-02')
+  customDoc.vm.name = '包内主号'
+  customDoc.proxy = { kind: 'local' }
+  const r2 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(customDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r2.ok, true, JSON.stringify(r2))
+  const disk2 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
+  assert.equal(disk2.slot_code, 'vm-a-02')
+  assert.equal(disk2.slot_seq, 2)
+  assert.equal(disk2.name, '包内主号')
+})

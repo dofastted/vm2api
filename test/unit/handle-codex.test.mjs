@@ -2349,3 +2349,107 @@ test('main codex inference parks explicit revocation and organization_disabled w
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('handleCodexProtocol logs real email account_id, derives usage_account_id fallback, emits live phases, and records attempt errors on failover', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-live-phase-'))
+  try {
+    writeGptVm(root, 'vm-c1', { email: 'one@openai.test' })
+    writeGptVm(root, 'vm-c2', { email: 'two@openai.test' })
+    // Remove chatgpt_account_id on vm-c2 so deriveCredentialKey fallback is exercised.
+    const vm2Path = path.join(root, 'vms', 'vm-c2.json')
+    const vm2 = JSON.parse(fs.readFileSync(vm2Path, 'utf8'))
+    vm2.email = 'two@openai.test'
+    vm2.codex = { ...(vm2.codex || {}), email: 'two@openai.test', chatgpt_account_id: '' }
+    fs.writeFileSync(vm2Path, JSON.stringify(vm2))
+    const cred2Path = path.join(root, 'vms', 'vm-c2', 'codex-credentials.json')
+    if (fs.existsSync(cred2Path)) {
+      const cred2 = JSON.parse(fs.readFileSync(cred2Path, 'utf8'))
+      if (Array.isArray(cred2.accounts) && cred2.accounts[0]) {
+        cred2.accounts[0].chatgpt_account_id = ''
+        cred2.accounts[0].email = 'two@openai.test'
+      }
+      fs.writeFileSync(cred2Path, JSON.stringify(cred2))
+    }
+
+    const phases = []
+    const attemptErrors = []
+    const runtime = {
+      acquireNode: async () => ({
+        lease_id: 'l-1',
+        selected_node: { node_id: 'vm-c1', node_key: 'codex_vm:vm-c1' },
+      }),
+      switchNode: async () => ({
+        lease_id: 'l-2',
+        selected_node: { node_id: 'vm-c2', node_key: 'codex_vm:vm-c2' },
+      }),
+      commitLease: async () => ({ ok: true }),
+      releaseLease: async () => ({ ok: true }),
+    }
+    const logBag = {}
+    const res = {
+      _kinRequestId: 'req-codex-live-1',
+      headersSent: false,
+      writableEnded: false,
+      setHeader() {},
+      write() {},
+      end() {},
+    }
+    let hop = 0
+    await rawHandleCodexProtocol({
+      req: { headers: {}, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'hello', stream: true } },
+      inbound: { stream: true },
+      logBag,
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_r, s, b) => ({ status: s, body: b }),
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      schedulerRuntime: runtime,
+      requestLog: {
+        updatePhase(reqId, patch) {
+          phases.push({ reqId, ...patch })
+        },
+      },
+      slotRegistry: {
+        resolveSlotIdentity(id) {
+          if (id === 'vm-c1') return { slot_code: 'vm-c-01', email: 'one@openai.test' }
+          if (id === 'vm-c2') return { slot_code: 'vm-c-02', email: 'two@openai.test' }
+          return null
+        },
+      },
+      lifecycleTracker: {
+        recordAttemptError(ev) {
+          attemptErrors.push(ev)
+        },
+      },
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          hop += 1
+          if (hop === 1) {
+            return { ok: false, status: 429, body: { error: { code: 'rate_limit_exceeded', message: 'busy' } } }
+          }
+          await onEvent('data: {"type":"response.output_text.delta","delta":"hi"}\n\n')
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_2', status: 'completed' } }
+        },
+      },
+    })
+
+    assert.equal(logBag.vm_id, 'vm-c2')
+    assert.equal(logBag.account_id, 'two@openai.test')
+    assert.equal(logBag.final_account_id, 'two@openai.test')
+    assert.equal(logBag.usage_account_id, 'openai:email:two@openai.test')
+    assert.ok(phases.some((p) => p.phase === 'upstream' && p.vm_id === 'vm-c1' && p.active_provider === 'vm-c-01'))
+    assert.ok(phases.some((p) => p.phase === 'retrying' && p.vm_id === 'vm-c2' && p.active_provider === 'vm-c-02'))
+    assert.ok(phases.some((p) => p.phase === 'streaming' && p.vm_id === 'vm-c2' && Number.isFinite(p.ttft_ms)))
+    assert.deepEqual(attemptErrors, [{ slotId: 'vm-c1', provider: 'openai', statusCode: 429 }])
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

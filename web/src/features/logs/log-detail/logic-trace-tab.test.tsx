@@ -112,5 +112,37 @@ describe('LogicTraceTab correlation and error diagnostics (#1845)', () => {
     expect(html).toContain('partial_provider_output_nonretryable')
     expect(html).toContain('prior_reason=client_cancelled')
     expect(html).toContain('retry_after_sec=20')
+    // 技术时间线标题仅出现一次（不再重复渲染）
+    expect(html.match(/技术时间线/g)).toHaveLength(1)
+  })
+
+  it('includes slot code on retry step titles and deduplicates raw Gemini IDs', () => {
+    const retryRow: UsageLogRow = {
+      ...row,
+      providerChain: [
+        {
+          ...row.providerChain[0],
+          attemptNumber: 1,
+          vmId: 'gemini:gemini-aabbcc',
+          vmCode: 'g-01',
+          vmEmail: 'g1@example.com',
+          providerName: 'g1@example.com',
+        },
+        {
+          ...row.providerChain[0],
+          attemptNumber: 2,
+          vmId: 'gemini:gemini-ddeeff',
+          vmCode: 'g-02',
+          vmEmail: 'g2@example.com',
+          providerName: 'g2@example.com',
+          upstreamStatus: 200,
+          terminalState: 'verified',
+          downstreamCommitted: true,
+        },
+      ],
+    }
+    const html = renderToStaticMarkup(<LogicTraceTab row={retryRow} />)
+    expect(html).toContain('尝试: g-01')
+    expect(html).toContain('重试 #2 · g-02')
   })
 })

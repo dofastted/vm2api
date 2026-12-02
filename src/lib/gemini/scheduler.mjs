@@ -5,6 +5,7 @@ import {
   completedInferenceEvidence,
 } from './inference-evidence.mjs'
 import { apiKeyGateDetails } from '../admin/api-keys.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
@@ -3452,6 +3453,10 @@ export function createGeminiScheduler({
   getRoutingConfig = null,
   attemptsRepo = null,
   getAttemptsRepo = null,
+  requestLog = null,
+  getRequestLog = null,
+  lifecycleTracker = null,
+  slotRegistry = null,
   rateLimitRetryDelayMs = 250,
   sameAccountRetryDelayMs = DEFAULT_SAME_ACCOUNT_RETRY_DELAY_MS,
   retryDeadlineMs = DEFAULT_RETRY_DEADLINE_MS,
@@ -3463,6 +3468,9 @@ export function createGeminiScheduler({
   now = () => Date.now(),
 }) {
   let boundSchedulerRuntime = schedulerRuntime || null
+  let boundRequestLog = requestLog || null
+  let boundLifecycleTracker = lifecycleTracker || null
+  let boundSlotRegistry = slotRegistry || null
   const resolveSchedulerRuntime = (override = null) =>
     override ||
     boundSchedulerRuntime ||
@@ -3470,6 +3478,38 @@ export function createGeminiScheduler({
     poolScheduler?.schedulerRuntime ||
     null
   const resolveAttemptsRepo = () => (typeof getAttemptsRepo === 'function' ? getAttemptsRepo() : attemptsRepo) || null
+  const resolveRequestLog = (override = null) =>
+    override || boundRequestLog || (typeof getRequestLog === 'function' ? getRequestLog() : null) || null
+  const slotIdentityOf = (envId) => {
+    if (!envId || !boundSlotRegistry) return null
+    try {
+      return (
+        boundSlotRegistry.resolveSlotIdentity?.(envId) ||
+        boundSlotRegistry.getByRawId?.(envId) ||
+        boundSlotRegistry.getBySlotId?.(`gemini:${envId}`) ||
+        null
+      )
+    } catch {
+      return null
+    }
+  }
+  const slotCodeOf = (envId) => slotIdentityOf(envId)?.slot_code || null
+  const emitLivePhase = (reqId, patch, overrideRequestLog = null) => {
+    if (!reqId || !patch) return
+    const rl = resolveRequestLog(overrideRequestLog)
+    if (rl && typeof rl.updatePhase === 'function') {
+      try {
+        rl.updatePhase(reqId, patch)
+        return
+      } catch {}
+    }
+    try {
+      const liveLogs = getCacheRuntime()?.liveLogs
+      if (liveLogs && typeof liveLogs.updatePhase === 'function') {
+        liveLogs.updatePhase(reqId, patch)
+      }
+    } catch {}
+  }
   const envOwnerOf = (envId) => {
     if (typeof getEnvOwner === 'function') return getEnvOwner(envId) ?? null
     if (geminiOwnersRepo?.getOwner) return geminiOwnersRepo.getOwner(envId) ?? null
@@ -3527,8 +3567,22 @@ export function createGeminiScheduler({
         environment.models_discovered === true &&
         models.length > 0
       const schedulable = Boolean(healthy && (!pref || (pref.schedulable !== false && pref.unschedulable == null)))
+      const slotIdent = slotIdentityOf(environment.id)
+      const envEmail =
+        environment.email ||
+        environment.account?.email ||
+        environment.account?.principal_email ||
+        environment.computer_profile?.account?.principal_email ||
+        slotIdent?.email ||
+        null
+      const envName =
+        pref?.display_name || environment.display_name || environment.name || slotIdent?.display_name || null
+      const envSlotCode = environment.slot_code || slotIdent?.slot_code || null
       next.push({
         id: environment.id,
+        name: envName,
+        email: envEmail,
+        slot_code: envSlotCode,
         owner_user_id: envOwner,
         auth_method: authMethod,
         schedule_level: pref?.schedule_level ?? environment.schedule_level ?? 5,
@@ -3897,8 +3951,31 @@ export function createGeminiScheduler({
       boundSchedulerRuntime = rt || null
     },
 
+    setLifecycleTracker(tracker) {
+      boundLifecycleTracker = tracker || null
+    },
+
+    setSlotRegistry(registry) {
+      boundSlotRegistry = registry || null
+    },
+
+    setRequestLog(rl) {
+      boundRequestLog = rl || null
+    },
+
     listEnvironments() {
-      return lastEnvironments
+      if (!boundSlotRegistry) return lastEnvironments
+      return lastEnvironments.map((env) => {
+        if (!env?.id) return env
+        const ident = slotIdentityOf(env.id)
+        if (!ident) return env
+        return {
+          ...env,
+          name: env.name || ident.display_name || null,
+          email: env.email || ident.email || null,
+          slot_code: env.slot_code || ident.slot_code || null,
+        }
+      })
     },
 
     cooldownSnapshot() {
@@ -4220,6 +4297,7 @@ export function createGeminiScheduler({
       allowedEnvIds = null,
       catalogSnapshot = null,
       schedulerRuntime: callSchedulerRuntime = null,
+      requestLog: callRequestLog = null,
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
@@ -4762,6 +4840,7 @@ export function createGeminiScheduler({
           const id = account.id
           const vmId = `gemini:${id}`
           const accountKey = `gemini:${id}`
+          const attemptSlotCode = slotCodeOf(id)
           attempts += 1
           const attemptStartedAt = now()
           poolScheduler?.lastUsed?.set?.(accountKey, attemptStartedAt)
@@ -4778,11 +4857,24 @@ export function createGeminiScheduler({
               requestId,
               attemptNo: attempts,
               vmId,
-              accountId: accountKey,
+              accountId: id,
               model: resolved.publicId,
               selectionReason,
             })
           } catch {}
+
+          emitLivePhase(
+            requestId,
+            {
+              phase: attempts > 1 ? 'retrying' : 'upstream',
+              attempt_count: attempts,
+              vm_id: vmId,
+              account_id: id,
+              vm_owner_user_id: envOwnerOf(id),
+              ...(attemptSlotCode ? { active_provider: attemptSlotCode } : {}),
+            },
+            callRequestLog,
+          )
 
           activeRequests.set(id, (activeRequests.get(id) || 0) + 1)
           try {
@@ -5359,9 +5451,26 @@ export function createGeminiScheduler({
               legacyRun = { id, run_id: started.run_id }
             }
 
+            let streamingPhaseEmitted = false
             const markCommitted = () => {
               emittedOutput = true
               activeCommitted = true
+              if (!streamingPhaseEmitted) {
+                streamingPhaseEmitted = true
+                emitLivePhase(
+                  requestId,
+                  {
+                    phase: 'streaming',
+                    attempt_count: attempts,
+                    vm_id: vmId,
+                    account_id: id,
+                    vm_owner_user_id: envOwner,
+                    ttft_ms: Math.max(0, now() - turnStartedAt),
+                    ...(attemptSlotCode ? { active_provider: attemptSlotCode } : {}),
+                  },
+                  callRequestLog,
+                )
+              }
               if (activeLeaseId && !commitPromise) {
                 const lid = activeLeaseId
                 commitPromise = rt.commitLease(lid).catch(() => {})
@@ -5807,6 +5916,13 @@ export function createGeminiScheduler({
                   latencyMs: attemptLatencyMs,
                 })
               } catch {}
+              try {
+                boundLifecycleTracker?.recordAttemptError?.({
+                  slotId: vmId,
+                  provider: 'gemini',
+                  statusCode: attemptUpstreamStatus ?? 429,
+                })
+              } catch {}
               attemptRecords.push({
                 attempt_no: attempts,
                 account_id: id,
@@ -5885,6 +6001,13 @@ export function createGeminiScheduler({
                   usage: error?.usage || null,
                   ttftMs: error?.timing?.ttftMs ?? null,
                   latencyMs: attemptLatencyMs,
+                })
+              } catch {}
+              try {
+                boundLifecycleTracker?.recordAttemptError?.({
+                  slotId: vmId,
+                  provider: 'gemini',
+                  statusCode: attemptUpstreamStatus ?? 409,
                 })
               } catch {}
               attemptRecords.push({
@@ -5977,6 +6100,15 @@ export function createGeminiScheduler({
             try {
               attemptsRepoRef?.complete?.(requestId, attempts, attemptResult)
             } catch {}
+            if (willRetryOrFailover) {
+              try {
+                boundLifecycleTracker?.recordAttemptError?.({
+                  slotId: vmId,
+                  provider: 'gemini',
+                  statusCode: attemptUpstreamStatus ?? 0,
+                })
+              } catch {}
+            }
             attemptRecords.push({
               attempt_no: attempts,
               account_id: id,
@@ -6053,9 +6185,11 @@ export function createGeminiScheduler({
                   try {
                     console.error(
                       JSON.stringify({
+                        tag: `[gemini ${attemptSlotCode || id}]`,
                         event: 'gemini-scheduler-switch-failed',
                         request_id: requestId,
                         attempt_no: attempts,
+                        slot_code: attemptSlotCode || null,
                         node_key: currentNodeKey,
                         account_id: accountKey,
                         switch_error_code: errorDetails?.upstream_code ?? null,
@@ -6218,6 +6352,7 @@ export function createGeminiScheduler({
       allowedEnvIds = null,
       catalogSnapshot = null,
       schedulerRuntime: callSchedulerRuntime = null,
+      requestLog: callRequestLog = null,
     }) {
       const result = await this.stream({
         model,
@@ -6245,6 +6380,7 @@ export function createGeminiScheduler({
         allowedEnvIds,
         catalogSnapshot,
         schedulerRuntime: callSchedulerRuntime,
+        requestLog: callRequestLog,
       })
       return {
         text: result.text,

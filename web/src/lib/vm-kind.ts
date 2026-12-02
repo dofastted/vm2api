@@ -1,4 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
+import { parseSlotCode, parseVmNum } from './vm-name'
 
 export type VmKind = 'claude' | 'codex'
 
@@ -95,33 +96,160 @@ export function slotAccountLabel(
   return id || fallback?.emptyLabel || '未绑定账号'
 }
 
-/** `vm-01` with only its creation number is unbound. A distinct display name stays visible. */
+const AUTO_SLOT_NAME_RE =
+  /^(?:0*\d+|vm-(?:[ac]-|codex-)?0*\d+|(?:gemini:)?(?:g|gemini)-0*\d+)$/i
+
+/** 是否属于系统自动生成的槽位编号/纯数字名称，而非用户自定义备注名。 */
+export function isAutoSlotName(value?: string | null): boolean {
+  const text = String(value || '').trim()
+  return Boolean(text) && AUTO_SLOT_NAME_RE.test(text)
+}
+
+/** 无邮箱且无自定义名时展示的占位文案（不泄露槽位编号）。 */
+export function slotUnboundLabel(
+  vm?: Pick<Vm, 'has_token' | 'has_refresh' | 'gemini'> | null,
+  emptyLabel?: string
+): string {
+  if (emptyLabel) return emptyLabel
+  if (vm?.gemini) {
+    return vm.gemini.auth_state === 'authorized' ? '未绑定邮箱' : '空槽'
+  }
+  return vm?.has_token || vm?.has_refresh ? '未绑定邮箱' : '空槽'
+}
+
+/** `vm-01` / `vm-c-01` with only its creation number is unbound. A distinct display name stays visible. */
 export function slotNameLabel(vm?: {
   id?: string | null
   name?: string | null
   email?: string | null
+  slot_code?: string | null
+  slot_seq?: number | null
 }): string {
   const id = String(vm?.id || '').trim()
   const rawName = String(vm?.name || '').trim()
   const email = String(vm?.email || '').trim()
+  const code = String(vm?.slot_code || '').trim()
   const nameNum = slotNumber(rawName)
   const idNum = slotNumber(id)
   const sameNumber = nameNum != null && idNum != null && nameNum === idNum
-  if (rawName && rawName !== id && !sameNumber) return rawName
+  const autoName =
+    Boolean(rawName) &&
+    (rawName.toLowerCase() === id.toLowerCase() ||
+      (Boolean(code) && rawName.toLowerCase() === code.toLowerCase()) ||
+      sameNumber ||
+      isAutoSlotName(rawName))
+  if (rawName && !autoName) return rawName
   const name = rawName || id
-  if (email || (name && !/^vm-\d+$/i.test(id))) return name || '未绑定账号'
+  if (email || (name && !isAutoSlotName(id) && !isAutoSlotName(name))) {
+    return name || '未绑定账号'
+  }
   return '未绑定账号'
 }
 
 function slotNumber(value: string): number | null {
-  const matched = value.match(/^vm-(\d+)$/i) || value.match(/^0*(\d+)$/)
-  return matched ? Number(matched[1]) : null
+  return parseVmNum(value)
+}
+
+/** 槽位创建编号（SSOT）：优先后端 `slot_code`，回退 `slot_seq` 或规范 ID/名称。 */
+export function slotCodeOf(
+  vm?: Pick<
+    Vm,
+    | 'id'
+    | 'name'
+    | 'slot_code'
+    | 'slot_seq'
+    | 'gemini'
+    | 'platform'
+    | 'family'
+    | 'codex_kernel'
+    | 'inference_engine'
+    | 'runtime'
+  > | null
+): string {
+  if (!vm) return ''
+  const direct = String(vm.slot_code || vm.gemini?.slot_code || '').trim()
+  if (direct) return direct
+  const seq =
+    typeof vm.slot_seq === 'number' &&
+    Number.isFinite(vm.slot_seq) &&
+    vm.slot_seq > 0
+      ? Math.trunc(vm.slot_seq)
+      : typeof vm.gemini?.slot_seq === 'number' &&
+          Number.isFinite(vm.gemini.slot_seq) &&
+          vm.gemini.slot_seq > 0
+        ? Math.trunc(vm.gemini.slot_seq)
+        : null
+  if (seq != null) {
+    const prefix = vm.gemini ? 'g' : isCodexVm(vm as Vm) ? 'vm-c' : 'vm-a'
+    return `${prefix}-${String(seq).padStart(2, '0')}`
+  }
+  const parsedId = parseSlotCode(vm.id)
+  const parsedName = parseSlotCode(vm.name)
+  if (parsedId && parsedId.prefix !== 'vm') {
+    return parsedId.code
+  }
+  if (parsedName && parsedName.prefix !== 'vm') {
+    return parsedName.code
+  }
+  if (parsedId) {
+    if (vm.gemini) return `g-${String(parsedId.seq).padStart(2, '0')}`
+    return String(vm.id || '').trim()
+  }
+  if (parsedName) return parsedName.code
+  return ''
+}
+
+/** 槽位顺序号（1-based 整数），供自然排序使用。 */
+export function slotSeqOf(
+  vm?: Pick<Vm, 'id' | 'name' | 'slot_code' | 'slot_seq' | 'gemini'> | null
+): number | null {
+  if (!vm) return null
+  if (
+    typeof vm.slot_seq === 'number' &&
+    Number.isFinite(vm.slot_seq) &&
+    vm.slot_seq > 0
+  ) {
+    return Math.trunc(vm.slot_seq)
+  }
+  if (
+    typeof vm.gemini?.slot_seq === 'number' &&
+    Number.isFinite(vm.gemini.slot_seq) &&
+    vm.gemini.slot_seq > 0
+  ) {
+    return Math.trunc(vm.gemini.slot_seq)
+  }
+  const fromCode = parseSlotCode(vm.slot_code || vm.gemini?.slot_code)
+  if (fromCode) return fromCode.seq
+  return parseVmNum(vm.id) ?? parseVmNum(vm.name)
+}
+
+/** 平台分组自然顺序：Claude (`vm-a`) → Codex (`vm-c`) → Gemini (`g`)。 */
+export function slotProviderOrder(vm?: Vm | null): number {
+  if (!vm) return 99
+  if (vm.gemini) return 2
+  return isCodexVm(vm) ? 1 : 0
+}
+
+/** 按平台 + 创建编号自然排序（`vm-a-01`, `vm-a-02`, `vm-c-01`, `g-01`, `g-02`）。 */
+export function compareSlotOrder(a: Vm, b: Vm): number {
+  const pa = slotProviderOrder(a)
+  const pb = slotProviderOrder(b)
+  if (pa !== pb) return pa - pb
+  const sa = slotSeqOf(a)
+  const sb = slotSeqOf(b)
+  if (sa != null && sb != null && sa !== sb) return sa - sb
+  if (sa != null && sb == null) return -1
+  if (sa == null && sb != null) return 1
+  const ca = slotCodeOf(a)
+  const cb = slotCodeOf(b)
+  if (ca !== cb) return ca.localeCompare(cb, undefined, { numeric: true })
+  return String(a.id || '').localeCompare(String(b.id || ''), undefined, {
+    numeric: true,
+  })
 }
 
 /**
- * 槽位邮箱脱敏展示（全槽位 SSOT）：
- * 前缀保留 5 个字符（超出补 `...`），`@` 后保留 5 个字符。
- * 例如：`12345678@gmail21321.com` → `12345...@gmail`。
+ * 槽位邮箱脱敏展示（兼容导出，列表面请优先使用完整邮箱 + CSS truncate）。
  */
 export function formatSlotEmail(
   email: string,
@@ -142,29 +270,88 @@ export function formatSlotEmail(
   return `${localShown}@${domainShown}`
 }
 
-/** 读取任意槽位（Claude / Codex / Gemini）探测到的原始邮箱。 */
+/** 读取任意槽位（Claude / Codex / Gemini）探测到的原始邮箱（全来源 SSOT）。 */
 export function slotRawEmail(
-  vm?: Pick<Vm, 'email' | 'gemini'> | null,
+  vm?: Pick<Vm, 'email' | 'gemini' | 'credential_lifecycle'> | null,
   fallbackEmail?: string | null
 ): string {
   return String(
-    vm?.email || vm?.gemini?.account?.email || fallbackEmail || ''
+    vm?.email ||
+      vm?.gemini?.email ||
+      vm?.gemini?.account?.email ||
+      vm?.gemini?.account?.principal_email ||
+      vm?.gemini?.computer_profile?.account?.principal_email ||
+      vm?.credential_lifecycle?.email ||
+      fallbackEmail ||
+      ''
   ).trim()
 }
 
-/**
- * 槽位展示名（详情/弹窗面）：自定义名称优先（识别靠名称体系）；
- * 无名称时展示完整邮箱供管理员审阅；最后回退 ID。
- * 列表/网格等紧凑面勿用此函数，改用 formatSlotEmail 脱敏。
- */
-export function slotDisplayTitle(
-  vm?: Pick<Vm, 'id' | 'name' | 'email' | 'gemini'> | null,
+/** 仅在自定义名称与邮箱/编号/ID有实质区别时返回，避免重复展示。 */
+export function slotCustomName(
+  vm?: Pick<
+    Vm,
+    | 'id'
+    | 'name'
+    | 'email'
+    | 'slot_code'
+    | 'slot_seq'
+    | 'gemini'
+    | 'credential_lifecycle'
+    | 'platform'
+    | 'family'
+    | 'codex_kernel'
+    | 'inference_engine'
+    | 'runtime'
+  > | null,
   fallbackEmail?: string | null
 ): string {
   const name = String(vm?.name || '').trim()
-  if (name) return name
+  if (!name) return ''
+  const email = slotRawEmail(vm, fallbackEmail)
+  if (email && name.toLowerCase() === email.toLowerCase()) return ''
+  const id = String(vm?.id || '').trim()
+  const code = slotCodeOf(vm)
+  if (
+    (id && name.toLowerCase() === id.toLowerCase()) ||
+    (code && name.toLowerCase() === code.toLowerCase()) ||
+    isAutoSlotName(name)
+  ) {
+    return ''
+  }
+  return name
+}
+
+/**
+ * 槽位展示标题（邮箱优先 SSOT）：
+ * 邮箱 → 有区分度的自定义名称 → 槽位编号 → ID → 未绑定账号。
+ */
+export function slotDisplayTitle(
+  vm?: Pick<
+    Vm,
+    | 'id'
+    | 'name'
+    | 'email'
+    | 'slot_code'
+    | 'slot_seq'
+    | 'gemini'
+    | 'credential_lifecycle'
+    | 'platform'
+    | 'family'
+    | 'codex_kernel'
+    | 'inference_engine'
+    | 'runtime'
+  > | null,
+  fallbackEmail?: string | null
+): string {
   const raw = slotRawEmail(vm, fallbackEmail)
   if (raw) return raw
+  const custom = slotCustomName(vm, fallbackEmail)
+  if (custom) return custom
+  const code = slotCodeOf(vm)
+  if (code) return code
+  const name = String(vm?.name || '').trim()
+  if (name) return name
   return String(vm?.id || '').trim() || '未绑定账号'
 }
 

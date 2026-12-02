@@ -14,7 +14,7 @@ export const LOGS_TABLE_COLUMNS = [
 
 export type LogsTableColumn = (typeof LOGS_TABLE_COLUMNS)[number]['id']
 
-export const DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = ['ip']
+export const DEFAULT_HIDDEN_COLUMNS: LogsTableColumn[] = ['ip', 'sessionId']
 
 const VALID: Record<string, true> = Object.fromEntries(
   LOGS_TABLE_COLUMNS.map((col) => [col.id, true])

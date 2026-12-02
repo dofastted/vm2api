@@ -1191,12 +1191,16 @@ export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
     call(exec, 'profile', { timeoutMs: 30_000 }),
     call(exec, 'models', { timeoutMs: 30_000 }),
   ])
+  const identity = profile?.ok ? flattenOauthIdentity(profile.body) : null
   const tier = profile?.ok ? tierFromOauthProfile(profile.body) : null
   const list = Array.isArray(models?.body?.data) ? models.body.data : []
   return {
     account_tier: tier,
     subscription_type: tier,
-    rate_limit_tier: profile?.ok ? flattenOauthIdentity(profile.body).rate_limit_tier : null,
+    rate_limit_tier: identity?.rate_limit_tier || null,
+    email: identity?.email || null,
+    account_uuid: identity?.account_uuid || null,
+    org_uuid: identity?.org_uuid || null,
     profile_ok: !!profile?.ok,
     profile_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     available_models: models?.ok ? list.map((m) => String(m?.id || '')).filter(Boolean) : null,
@@ -1428,8 +1432,16 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       step: 'profile',
     })
     const account = await collectOfficialCcAccount({ vmId, homeDir, vm }, { slotOauth })
-    if (account.subscription_type) {
-      stats = { ...stats, subscription_type: account.subscription_type, rate_limit_tier: account.rate_limit_tier }
+    if (account.subscription_type || account.email || account.account_uuid || account.org_uuid) {
+      stats = {
+        ...stats,
+        ...(account.subscription_type
+          ? { subscription_type: account.subscription_type, rate_limit_tier: account.rate_limit_tier }
+          : {}),
+        ...(account.email ? { email: account.email } : {}),
+        ...(account.account_uuid ? { account_uuid: account.account_uuid } : {}),
+        ...(account.org_uuid ? { org_uuid: account.org_uuid } : {}),
+      }
     }
     let tierSource = null
     if (account.account_tier) {
