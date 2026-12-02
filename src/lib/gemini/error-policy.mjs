@@ -127,7 +127,6 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_native_worker_unavailable',
   'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
-  'gemini_operation_busy',
 ])
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
@@ -618,6 +617,7 @@ export function shouldTripGeminiCircuit(
 export function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
   if (!policy || !shouldContinue(policy)) return false
   if (policy.scope === 'request') return false
+  if (policy.retrySameAccount === false) return false
   if (policy.retrySameAccount === true) return true
   if (TRANSIENT_SAME_ACCOUNT_CODES.has(failureCode)) return true
   return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599

@@ -14,6 +14,10 @@ import {
   createGeminiEventDecoder,
   createGeminiRestoreTransform,
   createSseFrameSplitter,
+  diagnosticToolName,
+  geminiToolNameFromCall,
+  mergeRawUsage,
+  normalizeGeminiUsage,
   parseGeminiSseFrame,
   restoreAgyBridgeToolArgs,
   validateAntigravityTargetAdmission,
@@ -348,7 +352,7 @@ function normalizeConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
   return Number.isSafeInteger(fallback) && fallback >= 1 && fallback <= MAX_CONCURRENCY ? fallback : DEFAULT_CONCURRENCY
 }
 
-function resolveThinkingCommitGraceMs(explicitValue) {
+export function resolveThinkingCommitGraceMs(explicitValue) {
   if (typeof explicitValue === 'number' && Number.isFinite(explicitValue)) {
     return explicitValue < 0 ? -1 : Math.min(MAX_THINKING_COMMIT_GRACE_MS, Math.round(explicitValue))
   }
@@ -821,30 +825,42 @@ function assertStreamCompleted({ protocolEnded, protocolInvalid = false, provide
   throw err
 }
 
+function mergePassthroughUsage(previous, incoming) {
+  if (!incoming || typeof incoming !== 'object') return previous
+  const merged = mergeRawUsage(previous, incoming)
+  if (!merged) return previous
+  if (merged.cache_read_tokens != null || merged.cache_read_input_tokens != null) {
+    const cacheRead = Math.max(merged.cache_read_tokens || 0, merged.cache_read_input_tokens || 0)
+    merged.cache_read_tokens = cacheRead
+    merged.cache_read_input_tokens = cacheRead
+  }
+  merged.total_tokens =
+    (merged.input_tokens || 0) +
+    (merged.cache_read_tokens || 0) +
+    (merged.cache_creation_input_tokens || 0) +
+    (merged.output_tokens || 0)
+  return merged
+}
+
 // Provider usage records may be sparse; absent counters are not zero deltas.
 function overlayProviderUsage(previous, providerResult) {
   const normalized = usageFromProviderResult(providerResult)
   if (!normalized) return previous
   if (!previous) return normalized
-  const usage = { ...previous }
   const raw = providerResult.usage
+  const incoming = {}
   for (const key of ['input_tokens', 'output_tokens']) {
-    if (raw[key] != null) usage[key] = normalized[key]
+    if (raw[key] != null) incoming[key] = normalized[key]
   }
   if (raw.cache_read_input_tokens != null) {
-    usage.cache_read_tokens = normalized.cache_read_tokens
-    usage.cache_read_input_tokens = normalized.cache_read_input_tokens
+    incoming.cache_read_tokens = normalized.cache_read_tokens
+    incoming.cache_read_input_tokens = normalized.cache_read_input_tokens
   }
   if ((raw.cache_creation_input_tokens ?? raw.cached_write_tokens ?? raw.cachedWriteTokens) != null) {
-    usage.cache_creation_input_tokens = normalized.cache_creation_input_tokens
+    incoming.cache_creation_input_tokens = normalized.cache_creation_input_tokens
   }
-  if (raw.thinking_tokens != null) usage.reasoning_tokens = normalized.reasoning_tokens
-  usage.total_tokens =
-    (usage.input_tokens || 0) +
-    (usage.output_tokens || 0) +
-    (usage.cache_read_tokens || 0) +
-    (usage.cache_creation_input_tokens || 0)
-  return usage
+  if (raw.thinking_tokens != null) incoming.reasoning_tokens = normalized.reasoning_tokens
+  return mergePassthroughUsage(previous, incoming)
 }
 
 function usageFromProviderResult(pr) {
@@ -1155,6 +1171,7 @@ async function consumePassthroughStreamResponse(
       }
     : null
   let usage = usageFromProviderResult(headerProviderResult)
+  let mergedGeminiRawUsage = null
   let providerResponseId =
     typeof headerProviderResult?.response_id === 'string' && headerProviderResult.response_id.trim()
       ? headerProviderResult.response_id.trim()
@@ -1302,12 +1319,18 @@ async function consumePassthroughStreamResponse(
     err.usage = usage
     return err
   }
-  const validateToolCall = (name) => {
+  const validateToolCall = (name, rawToolName = name) => {
     const undeclared = !toolContract.declared.has(name)
     if (undeclared || toolContract.disabled || (toolContract.allowed && !toolContract.allowed.has(name))) {
+      const rawName = String(rawToolName ?? '')
+      const cleanName = geminiToolNameFromCall(rawName)
+      const diag =
+        cleanName && cleanName !== rawName
+          ? `rawName=${diagnosticToolName(rawName)}, cleanName=${diagnosticToolName(cleanName)}`
+          : `rawName=${diagnosticToolName(rawName)}`
       throw toolFailure(
         'gemini_inference_invalid_output',
-        'Upstream returned a function call outside the current tool contract.',
+        `Upstream returned a function call outside the current tool contract. ${diag}`,
         undeclared ? 'undeclared_tool_call' : 'disallowed_tool_call',
       )
     }
@@ -1459,13 +1482,12 @@ async function consumePassthroughStreamResponse(
           const inTok = Number(u.input_tokens || 0)
           const outTok = Number(u.output_tokens || 0)
           const cacheTok = Number(u.cache_read_input_tokens || 0)
-          usage = {
+          usage = mergePassthroughUsage(usage, {
             input_tokens: inTok,
             output_tokens: outTok,
-            total_tokens: inTok + cacheTok + outTok,
             cache_read_tokens: cacheTok,
             cache_read_input_tokens: cacheTok,
-          }
+          })
         }
         pushDownstreamFrame(wireFrame)
         return
@@ -1697,18 +1719,20 @@ async function consumePassthroughStreamResponse(
         }
         if (payload?.usage && typeof payload.usage === 'object') {
           const u = payload.usage
-          const prevIn = usage?.input_tokens || 0
-          const prevCache = usage?.cache_read_input_tokens || 0
-          const inTok = u.input_tokens != null ? Number(u.input_tokens || 0) : prevIn
-          const outTok = Number(u.output_tokens || 0)
-          const cacheTok = u.cache_read_input_tokens != null ? Number(u.cache_read_input_tokens || 0) : prevCache
-          usage = {
-            input_tokens: inTok,
-            output_tokens: outTok,
-            total_tokens: inTok + cacheTok + outTok,
-            cache_read_tokens: cacheTok,
-            cache_read_input_tokens: cacheTok,
+          const incoming = {
+            output_tokens: Number(u.output_tokens || 0),
           }
+          if (u.input_tokens != null) incoming.input_tokens = Number(u.input_tokens || 0)
+          else if (usage?.input_tokens == null) incoming.input_tokens = 0
+          if (u.cache_read_input_tokens != null) {
+            const cacheTok = Number(u.cache_read_input_tokens || 0)
+            incoming.cache_read_tokens = cacheTok
+            incoming.cache_read_input_tokens = cacheTok
+          } else if (usage?.cache_read_input_tokens == null) {
+            incoming.cache_read_tokens = 0
+            incoming.cache_read_input_tokens = 0
+          }
+          usage = mergePassthroughUsage(usage, incoming)
         }
         pushDownstreamFrame(frameToSend, { isTerminal: true })
         return
@@ -1778,11 +1802,11 @@ async function consumePassthroughStreamResponse(
           return { kind: 'other', item }
         }
         if (toolName) {
-          validateToolCall(
-            type === 'function_call' || type === 'custom_tool_call'
-              ? responsesToolIdentity(toolName, item.namespace)
-              : toolName,
-          )
+          const isFunc = type === 'function_call' || type === 'custom_tool_call'
+          const contractName = isFunc ? responsesToolIdentity(toolName, item.namespace) : toolName
+          const displayName =
+            isFunc && item.namespace && item.namespace !== 'functions' ? `${item.namespace}.${toolName}` : toolName
+          validateToolCall(contractName, displayName)
         }
         const dedupeKey =
           (typeof item.call_id === 'string' && item.call_id) ||
@@ -2091,14 +2115,13 @@ async function consumePassthroughStreamResponse(
             const uncachedIn = u.input_tokens_details?.cached_tokens != null ? Math.max(0, rawIn - cached) : rawIn
             const outTok = Number(u.output_tokens || 0)
             const thinkTok = Number(u.output_tokens_details?.reasoning_tokens ?? 0)
-            usage = {
+            usage = mergePassthroughUsage(usage, {
               input_tokens: uncachedIn,
               output_tokens: outTok,
-              total_tokens: uncachedIn + cached + outTok,
               cache_read_tokens: cached,
               cache_read_input_tokens: cached,
               reasoning_tokens: thinkTok,
-            }
+            })
           }
           const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
           if (!enforcedStopSequence && contentTruncated && stopReason === 'length') {
@@ -2184,14 +2207,13 @@ async function consumePassthroughStreamResponse(
         const uncachedIn = Math.max(0, rawPrompt - cached)
         const outTok = Number(u.completion_tokens ?? u.output_tokens ?? 0)
         const thinkTok = Number(u.completion_tokens_details?.reasoning_tokens ?? 0)
-        usage = {
+        usage = mergePassthroughUsage(usage, {
           input_tokens: uncachedIn,
           output_tokens: outTok,
-          total_tokens: uncachedIn + cached + outTok,
           cache_read_tokens: cached,
           cache_read_input_tokens: cached,
           reasoning_tokens: thinkTok,
-        }
+        })
       }
       const choices = Array.isArray(payload?.choices) ? payload.choices : []
       if (choices.length === 0 && payload?.usage) {
@@ -2459,27 +2481,13 @@ async function consumePassthroughStreamResponse(
     const rawUsage = chunk.usageMetadata ?? chunk.usage_metadata
     if (rawUsage && typeof rawUsage === 'object') {
       sawGeminiUsage = true
-      const promptTokens = Number(rawUsage.promptTokenCount ?? rawUsage.prompt_token_count ?? 0)
-      const cachedTokens = Number(rawUsage.cachedContentTokenCount ?? rawUsage.cached_content_token_count ?? 0)
-      const cacheWriteTokens = Number(
-        rawUsage.cachedWriteTokens ??
-          rawUsage.cached_write_tokens ??
-          rawUsage.cacheCreationInputTokenCount ??
-          rawUsage.cache_creation_input_tokens ??
-          0,
-      )
-      const candTokens = Number(rawUsage.candidatesTokenCount ?? rawUsage.candidates_token_count ?? 0)
-      const thoughtTokens = Number(rawUsage.thoughtsTokenCount ?? rawUsage.thoughts_token_count ?? 0)
-      const inputTokens = Math.max(0, promptTokens - cachedTokens)
-      const outputTokens = candTokens + thoughtTokens
-      usage = {
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        total_tokens: inputTokens + cachedTokens + cacheWriteTokens + outputTokens,
-        cache_read_tokens: cachedTokens,
-        cache_read_input_tokens: cachedTokens,
-        cache_creation_input_tokens: cacheWriteTokens,
-        reasoning_tokens: thoughtTokens,
+      mergedGeminiRawUsage = mergeRawUsage(mergedGeminiRawUsage, rawUsage)
+      const normalized = normalizeGeminiUsage(mergedGeminiRawUsage)
+      if (normalized) {
+        usage = mergePassthroughUsage(usage, {
+          ...normalized,
+          cache_read_input_tokens: normalized.cache_read_tokens,
+        })
       }
     }
     let chunkSubstantive = false
@@ -5236,7 +5244,7 @@ export function createGeminiScheduler({
                 streamPoolPolicy: policy.pool,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
-                  const committed = onEvent?.(event)
+                  const committed = onEvent?.(event, markCommitted)
                   if (typeof committed === 'boolean') {
                     if (committed) markCommitted()
                   } else if (event && CONTENT_OUTPUT_EVENTS.has(event.kind)) {
@@ -5510,6 +5518,7 @@ export function createGeminiScheduler({
                 : {}),
             }
           } catch (error) {
+            if (!emittedOutput) onResetStream?.()
             if (legacyRun) {
               try {
                 await callHost('test-chat-cancel', legacyRun)

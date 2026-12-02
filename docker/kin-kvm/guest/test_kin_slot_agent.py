@@ -939,7 +939,7 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(st_final["result"]["crag_sync_pending"], {"license": False, "host": False})
         self.assertEqual(st_final["result"]["crag_files_sha256"]["host"]["entitlement.code"], esha_2)
 
-    def test_sync_claude_profile_and_clear_slot_state(self) -> None:
+    def test_sync_claude_profile_reset_session_vs_wipe_credentials(self) -> None:
         custom_claude_dir = self.state_dir / "home" / ".claude"
         custom_home_dir = self.state_dir / "home"
         custom_cfg = agent.AgentConfig(
@@ -959,7 +959,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         )
         svc = agent.SlotAgentService(custom_cfg)
 
-        # Sync credentials + claude_profile
         creds = b'{"claudeAiOauth":{"accessToken":"tok-clear"}}\n'
         cb64, csha = _b64_and_sha(creds)
         r_cred = svc.handle_request({
@@ -986,7 +985,6 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(nested_profile.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(home_profile.stat().st_mode), 0o600)
 
-        # Reject invalid JSON for claude_profile
         bad_b64, bad_sha = _b64_and_sha(b"not-json")
         r_bad = svc.handle_request({
             "id": "c-prof-bad",
@@ -997,27 +995,50 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(r_bad["ok"])
         self.assertEqual(r_bad["error"], "invalid_params")
 
-        # Seed continuations, telemetry, and .crag-sessions with a 0o555 .masks directory
-        cont_dir = custom_claude_dir / "crag-v3-continuations"
-        cont_dir.mkdir(parents=True, exist_ok=True)
-        (cont_dir / "journal.log").write_text("entry\n", encoding="utf-8")
-        tel_dir = custom_claude_dir / "telemetry"
-        tel_dir.mkdir(parents=True, exist_ok=True)
-        (tel_dir / "batch.json").write_text("{}\n", encoding="utf-8")
-        masks_dir = self.run_dir / "work" / ".crag-sessions" / ".masks" / "m-1"
-        masks_dir.mkdir(parents=True, exist_ok=True)
-        (masks_dir / "stub").write_text("x", encoding="utf-8")
-        os.chmod(masks_dir, 0o555)
-        os.chmod(masks_dir.parent, 0o555)
+        def seed_session_caches() -> tuple[Path, Path, Path]:
+            cont_dir = custom_claude_dir / "crag-v3-continuations"
+            cont_dir.mkdir(parents=True, exist_ok=True)
+            (cont_dir / "journal.log").write_text("entry\n", encoding="utf-8")
+            tel_dir = custom_claude_dir / "telemetry"
+            tel_dir.mkdir(parents=True, exist_ok=True)
+            (tel_dir / "batch.json").write_text("{}\n", encoding="utf-8")
+            masks_dir = self.run_dir / "work" / ".crag-sessions" / ".masks" / "m-1"
+            masks_dir.mkdir(parents=True, exist_ok=True)
+            (masks_dir / "stub").write_text("x", encoding="utf-8")
+            os.chmod(masks_dir, 0o555)
+            os.chmod(masks_dir.parent, 0o555)
+            return cont_dir, tel_dir, self.run_dir / "work" / ".crag-sessions"
 
-        r_clear = svc.handle_request({
-            "id": "c-clear",
+        # 1. reset_session_state removes caches while preserving credentials + .claude.json
+        cont_dir, tel_dir, sess_dir = seed_session_caches()
+        r_reset = svc.handle_request({
+            "id": "c-reset",
             "token": self.token,
-            "op": "clear_slot_state",
+            "op": "reset_session_state",
             "params": {},
         })
-        self.assertTrue(r_clear["ok"], r_clear)
-        cleared = set(r_clear["result"]["cleared"])
+        self.assertTrue(r_reset["ok"], r_reset)
+        self.assertEqual(
+            set(r_reset["result"]["cleared"]),
+            {"crag_v3_continuations", "telemetry", "crag_sessions"},
+        )
+        self.assertFalse(cont_dir.exists())
+        self.assertFalse(tel_dir.exists())
+        self.assertFalse(sess_dir.exists())
+        self.assertTrue((custom_claude_dir / "credentials.json").exists())
+        self.assertTrue((custom_claude_dir / ".credentials.json").is_symlink())
+        self.assertTrue(nested_profile.exists())
+        self.assertTrue(home_profile.exists())
+
+        # 2. wipe_slot_credentials removes credentials + profiles + re-seeded session caches
+        cont_dir, tel_dir, sess_dir = seed_session_caches()
+        r_wipe = svc.handle_request({
+            "id": "c-wipe",
+            "token": self.token,
+            "op": "wipe_slot_credentials",
+            "params": {},
+        })
+        self.assertTrue(r_wipe["ok"], r_wipe)
         self.assertTrue(
             {
                 "credentials",
@@ -1027,8 +1048,8 @@ class KinSlotAgentRpcTests(unittest.TestCase):
                 "crag_v3_continuations",
                 "telemetry",
                 "crag_sessions",
-            }.issubset(cleared),
-            cleared,
+            }.issubset(set(r_wipe["result"]["cleared"])),
+            r_wipe["result"]["cleared"],
         )
         self.assertFalse((custom_claude_dir / "credentials.json").exists())
         self.assertFalse((custom_claude_dir / ".credentials.json").is_symlink())
@@ -1036,7 +1057,7 @@ class KinSlotAgentRpcTests(unittest.TestCase):
         self.assertFalse(home_profile.exists())
         self.assertFalse(cont_dir.exists())
         self.assertFalse(tel_dir.exists())
-        self.assertFalse((self.run_dir / "work" / ".crag-sessions").exists())
+        self.assertFalse(sess_dir.exists())
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
   RequestLogStore,
+  bindResponseLogPersistence,
   resolveLogMode,
   summarizeBody,
   newRequestId,
@@ -2042,4 +2044,101 @@ test('server shutdown drains requestLog.close() after flushWrites() and before c
   assert.ok(flushIdx > 0, 'server.mjs shutdown must call flushWrites()')
   assert.ok(closeLogIdx > flushIdx, 'server.mjs shutdown must drain requestLog.close() after flushWrites()')
   assert.ok(closeCacheIdx > closeLogIdx, 'server.mjs shutdown must drain requestLog.close() before closeCacheRuntime()')
+})
+
+test('bindResponseLogPersistence detaches bindLifecycle before close fallback so close-before-finish persists once without abort wipe (#2370)', (t) => {
+  const store = tmpStore('normal')
+  t.after(() => {
+    store.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  const liveEvents = []
+  store._getCache = () => ({
+    liveLogs: {
+      startRequest: (id, meta) => liveEvents.push({ op: 'start', id, meta }),
+      finishRequest: (id, summary) => liveEvents.push({ op: 'finish', id, summary }),
+    },
+  })
+  let abortCalls = 0
+  const origAbort = store.abort.bind(store)
+  store.abort = (ctx) => {
+    abortCalls++
+    return origAbort(ctx)
+  }
+
+  // 1. Post-res.end() close-before-finish: handler exits normally while writableEnded=true,
+  // writableFinished=false, then socket closes without emitting 'finish'.
+  const req1 = Object.assign(new EventEmitter(), { method: 'POST', headers: {}, socket: {} })
+  const res1 = Object.assign(new EventEmitter(), {
+    statusCode: 200,
+    writableEnded: false,
+    writableFinished: false,
+    destroyed: false,
+    closed: false,
+  })
+  const ctx1 = store.start(req1, { protocol: 'openai.responses', pathName: '/v1/responses' })
+  store.bindLifecycle(ctx1, req1, res1)
+  let persistCalls1 = 0
+  const persister1 = bindResponseLogPersistence(
+    res1,
+    () => {
+      persistCalls1++
+      store.finish(ctx1, {
+        status: res1.statusCode,
+        model: 'gpt-5.4',
+        upstream_model: 'gpt-5.4',
+        final_state: 'verified',
+        usage: { input_tokens: 41, output_tokens: 13 },
+      })
+    },
+    { requestLog: store, logCtx: ctx1 },
+  )
+  res1.writableEnded = true
+  assert.equal(persister1.settleOnExit({ threw: false }), 'armed')
+  res1.closed = true
+  res1.destroyed = true
+  res1.emit('close')
+  assert.equal(persistCalls1, 1, 'close-before-finish must persist immediately without waiting for finish')
+  // A subsequent 'finish' must remain a no-op (single-fire guarantee).
+  res1.emit('finish')
+
+  assert.equal(persistCalls1, 1)
+  assert.equal(abortCalls, 0, 'bindLifecycle close-abort must be detached before close fallback runs')
+  const finishes1 = liveEvents.filter((e) => e.op === 'finish' && e.id === ctx1.request_id)
+  assert.equal(finishes1.length, 1, 'liveLogs must receive exactly one finish transition')
+  assert.ok(finishes1[0].summary !== null, 'live:recent must never be transiently wiped with null summary')
+
+  // 2. Handler threw: must abort live tracking and never persist partial logBag.
+  const req2 = Object.assign(new EventEmitter(), { method: 'POST', headers: {}, socket: {} })
+  const res2 = Object.assign(new EventEmitter(), {
+    statusCode: 200,
+    writableEnded: true,
+    writableFinished: false,
+    destroyed: false,
+    closed: false,
+  })
+  const ctx2 = store.start(req2, { protocol: 'openai.responses', pathName: '/v1/responses' })
+  store.bindLifecycle(ctx2, req2, res2)
+  let persistCalls2 = 0
+  const persister2 = bindResponseLogPersistence(
+    res2,
+    () => {
+      persistCalls2++
+      store.finish(ctx2, { status: 200, model: 'gpt-5.4' })
+    },
+    { requestLog: store, logCtx: ctx2 },
+  )
+  assert.equal(persister2.settleOnExit({ threw: true }), 'aborted')
+  res2.emit('close')
+  res2.emit('finish')
+  assert.equal(persistCalls2, 0)
+  assert.equal(abortCalls, 1)
+
+  const rows = store.db
+    .prepare('SELECT request_id, status, final_state, input_tokens, output_tokens FROM usage_logs ORDER BY created_at')
+    .all()
+  assert.deepEqual(
+    rows.map((r) => ({ ...r })),
+    [{ request_id: ctx1.request_id, status: 200, final_state: 'verified', input_tokens: 41, output_tokens: 13 }],
+  )
 })

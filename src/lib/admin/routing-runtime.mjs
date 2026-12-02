@@ -970,7 +970,7 @@ export function createRoutingRuntime(ctx) {
     return String(tier || '').toLowerCase()
   }
 
-  function initPoolRuntime() {
+  function initPoolRuntime({ startMaintenance = true } = {}) {
     getPool()?.stopMaintenance()
     const routingConfig = getRouting()
     const runtimeRepo = new AccountRuntimeRepo()
@@ -995,7 +995,7 @@ export function createRoutingRuntime(ctx) {
       config: poolSchedulerConfig(),
     })
     setPool(poolScheduler)
-    poolScheduler.startMaintenance()
+    if (startMaintenance) poolScheduler.startMaintenance()
     ctx.accountQuota.onQuotaCooldownCleared = () => {
       try {
         poolScheduler.notifyCapacity()

@@ -976,6 +976,88 @@ for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_foun
         False,
     )
 
+# #2436: prompt_part_too_long forwards strict safe-int (limit, actual) from top-level or nested error,
+# rejecting bools, floats, unsafe ints, partial pairs, and non-prompt_part_too_long codes.
+mapped_ppl_top = native.mapCragWorkerError(
+    400,
+    {
+        "code": "prompt_part_too_long",
+        "error": "prompt exceeds limit",
+        "limit": 190000,
+        "actual": 196215,
+    },
+)
+assert (mapped_ppl_top.status, mapped_ppl_top.code, mapped_ppl_top.worker_code) == (
+    400,
+    "gemini_invalid_request",
+    "prompt_part_too_long",
+)
+assert (mapped_ppl_top.limit, mapped_ppl_top.actual) == (190000, 196215)
+
+mapped_ppl_nested = native.mapCragWorkerError(
+    400,
+    {
+        "error": {
+            "code": "prompt_part_too_long",
+            "message": "nested prompt exceeds limit",
+            "limit": 190000,
+            "actual": 196215,
+        }
+    },
+)
+assert (mapped_ppl_nested.limit, mapped_ppl_nested.actual) == (190000, 196215)
+
+for bad_bounds_payload in (
+    {"code": "prompt_part_too_long", "error": "bool limit", "limit": True, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "bool actual", "limit": 190000, "actual": False},
+    {"code": "prompt_part_too_long", "error": "float", "limit": 190000.0, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "partial", "limit": 190000},
+    {"code": "prompt_part_too_long", "error": "unsafe", "limit": 190000, "actual": 2**53},
+    {"code": "invalid_messages", "error": "wrong code", "limit": 190000, "actual": 196215},
+):
+    bad_mapped = native.mapCragWorkerError(400, bad_bounds_payload)
+    assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
+
+# Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
+import io as _io
+
+host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
+host_mod = module_from_spec(host_spec)
+host_spec.loader.exec_module(host_mod)
+
+
+def _capture_host_error(**emit_kwargs):
+    ch = host_mod.ControlHandler.__new__(host_mod.ControlHandler)
+    ch._headers_sent = False
+    ch.wfile = _io.BytesIO()
+    ch.send_response = lambda _status: None
+    ch.send_header = lambda _k, _v: None
+    ch.end_headers = lambda: None
+    host_mod.Host._emit_json_error(ch, 400, "gemini_invalid_request", "too long", **emit_kwargs)
+    return json.loads(ch.wfile.getvalue().decode("utf-8"))
+
+
+emitted_ok = _capture_host_error(
+    worker_code="prompt_part_too_long",
+    retryable=False,
+    failoverable=False,
+    limit=190000,
+    actual=196215,
+)
+assert emitted_ok["worker_code"] == "prompt_part_too_long"
+assert emitted_ok["limit"] == 190000
+assert emitted_ok["actual"] == 196215
+assert type(emitted_ok["limit"]) is int and type(emitted_ok["actual"]) is int
+
+for bad_emit in (
+    {"limit": True, "actual": 196215},
+    {"limit": 190000, "actual": False},
+    {"limit": 190000, "actual": None},
+    {"limit": 190000, "actual": 2**53},
+):
+    emitted_bad = _capture_host_error(worker_code="prompt_part_too_long", **bad_emit)
+    assert "limit" not in emitted_bad and "actual" not in emitted_bad, bad_emit
+
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"
 )

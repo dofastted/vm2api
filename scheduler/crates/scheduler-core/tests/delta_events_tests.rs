@@ -88,6 +88,7 @@ fn standby_role_strictly_forbids_persistence_drain() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let err = eng
@@ -114,6 +115,7 @@ fn bootstrap_hydrates_live_sticky_without_dirtying_and_skips_expired() {
         active_sticky_bindings: vec![expired, live],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     assert_eq!(resp.sticky_loaded, 1);
     assert_eq!(
@@ -141,6 +143,7 @@ fn delete_sticky_filters_accurately_and_emits_delete_deltas() {
         active_sticky_bindings: vec![sample_sticky("m1", "vm1", 1), s2],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let del = eng.delete_sticky(&StickyQuery {
@@ -170,6 +173,7 @@ fn sync_config_is_monotonic_and_idempotent() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let stale = eng.sync_config(ConfigSyncRequest {
@@ -250,4 +254,155 @@ fn event_ring_returns_409_on_epoch_mismatch_or_bad_cursor() {
         ring.subscribe(Some("ep2:999")).err().unwrap().code(),
         ErrorCode::SnapshotRequired
     );
+}
+
+#[tokio::test]
+async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_delete() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let now = scheduler_core::now_ms();
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_wm"),
+        members: vec![PoolMemberConfig {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: 1,
+        }],
+        ..Default::default()
+    };
+    let node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![node],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![StickyResetWatermarkDto {
+            scope_key: CompactString::const_new("session:s_hyd"),
+            reset_generation: 5,
+            updated_at_ms: now,
+        }],
+    });
+    assert_eq!(eng.health().dirty_deltas, 0);
+
+    let acq = eng
+        .acquire(AcquireRequest {
+            request_id: CompactString::const_new("rq_hyd"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            min_config_version: 1,
+            origin_pool_id: CompactString::const_new("pool_wm"),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope {
+                api_key_id: CompactString::const_new("k1"),
+                pool_binding_mode: PoolBindingMode::StrictPool,
+                default_pool_id: Some(CompactString::const_new("pool_wm")),
+                allowed_pool_ids: vec![CompactString::const_new("pool_wm")],
+                ..Default::default()
+            },
+            model: CompactString::const_new("claude-sonnet-4"),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            machine_id: None,
+            session_id: CompactString::const_new("s_hyd"),
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: vec![],
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: false,
+            continuing_node_keys: vec![],
+            session_affinity_first: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(acq.reset_generation, 5);
+    assert_eq!(acq.sticky_generation, 6);
+    eng.commit(CommitRequest {
+        lease_id: acq.lease_id.clone(),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: acq.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+    });
+
+    // Clear commit deltas before testing delete_sticky watermark drain/ACK roundtrip.
+    let pre = eng.drain_persistence(DrainRequest::default()).unwrap();
+    eng.drain_persistence(DrainRequest {
+        max_items: 0,
+        ack_batch_id: pre.batch_id,
+        ack_only: true,
+    })
+    .unwrap();
+
+    let del = eng.delete_sticky(&StickyQuery {
+        session_id: Some(CompactString::const_new("s_hyd")),
+        ..Default::default()
+    });
+    assert_eq!(del.deleted, 1);
+    assert_eq!(del.reset_watermarks.len(), 1);
+    assert_eq!(del.reset_watermarks[0].reset_generation, 6);
+
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(drained.sticky_reset_watermarks.len(), 1);
+    assert_eq!(
+        drained.sticky_reset_watermarks[0].scope_key,
+        "session:s_hyd"
+    );
+    assert_eq!(drained.sticky_reset_watermarks[0].reset_generation, 6);
+
+    let acked = eng
+        .drain_persistence(DrainRequest {
+            max_items: 0,
+            ack_batch_id: drained.batch_id,
+            ack_only: true,
+        })
+        .unwrap();
+    assert_eq!(acked.remaining, 0);
+    assert_eq!(eng.health().dirty_deltas, 0);
 }

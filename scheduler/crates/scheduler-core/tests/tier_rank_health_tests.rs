@@ -120,6 +120,7 @@ fn boot_pool(
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: telemetry,
+        sticky_reset_watermarks: vec![],
     });
     eng
 }
@@ -954,6 +955,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
             },
         ],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // 1st request gets single probe on `soon`
@@ -1234,6 +1236,7 @@ async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_gates() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     assert_eq!(boot2.orphans_reaped, 1);
@@ -1440,6 +1443,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
             updated_at_ms: now,
         }],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!

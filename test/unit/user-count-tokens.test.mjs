@@ -1341,3 +1341,179 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
   assert.equal((await runGeminiCt('official_full')).status, 403)
   assert.equal((await runGeminiCt('zero')).status, 200)
 })
+
+test('count_tokens applies shared 4-module slot boundary isolation, respects crag_strict_passthrough, and SSE rewriter restores split 40-hex SHA on truncated stream', async () => {
+  const { deriveSlotMachineProfile } = await import('../../src/lib/identity/slot-machine-profile.mjs')
+  const { createCwdMapper } = await import('../../src/lib/identity/cwd-mapping.mjs')
+  const { createGitPersonaRewriter } = await import('../../src/lib/identity/git-persona.mjs')
+  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { createOutboundSlotSseRewriter } = await import('../../src/lib/protocol/handle-protocol.mjs')
+
+  const profile = deriveSlotMachineProfile({
+    accountUuid: 'acct-count-tokens-ssot',
+    email: 'ct@example.com',
+    osFamily: 'darwin',
+  })
+  const callerSession = 'cccccccc-dddd-4eee-8fff-1234567890ab'
+  const parentSession = '22222222-3333-4444-8555-666666666666'
+  const rawSha = '1234567890abcdef1234567890abcdef12345678'
+  const rawToolId = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
+  const rawPriorGuardToolId = 'toolu_01ZyXwVuTsRqPoNmLkJiHgFe'
+  const vm = {
+    id: 'vm-ct-ssot',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-count-tokens-ssot' },
+    machine_profile: profile,
+  }
+  const ctBody = {
+    model: 'claude-sonnet-5-5',
+    system: [
+      {
+        type: 'text',
+        text: `# Environment\n- Primary working directory: /Users/realdev/work/demo\n# gitStatus\nRecent commits:\n${rawSha} initial commit`,
+      },
+    ],
+    safeguards: [
+      {
+        type: 'auto_mode',
+        tool_use_ids: [rawToolId],
+        classifier_context: { prior_turn_context: [{ tool_use_ids: [rawPriorGuardToolId] }] },
+      },
+    ],
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: rawToolId, name: 'Read', input: { file_path: '/Users/realdev/work/demo/app.js' } },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: rawToolId, content: 'ok' }] },
+    ],
+  }
+  const ctReq = {
+    headers: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli)',
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-beta': 'claude-code-20250219',
+      'x-app': 'cli',
+      'x-client-request-id': 'req_ct_slot_01',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'Linux',
+      'x-stainless-arch': 'x64',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v24.3.0',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-claude-code-session-id': callerSession,
+      'x-claude-code-parent-session-id': parentSession,
+    },
+    apiKeyKind: 'master',
+  }
+
+  const runCt = async (strictPassthrough) => {
+    const captured = []
+    let response = null
+    await handleUserCountTokens(
+      ctReq,
+      {},
+      {
+        requireAuth: () => true,
+        cfg: { paths: { project: '/tmp/nonexistent' }, limits: { max_body_bytes: 1024 * 1024 } },
+        getRoutingConfig: () => ({
+          compatibility: {
+            count_tokens: true,
+            official_cc_passthrough: true,
+            crag_strict_passthrough: strictPassthrough,
+          },
+        }),
+        stickyRouter: { extractPoolKey: () => null },
+        readBody: async () => structuredClone(ctBody),
+        json: (_res, status, payload) => {
+          response = { status, payload }
+          return response
+        },
+        getPoolScheduler: () => ({
+          peekAccount: async () => ({
+            ok: true,
+            vmId: vm.id,
+            vm: { ...vm, credential_mode: 'oauth' },
+            workerStatus: { capabilities: ['count_tokens_v1'] },
+            exec: { vmId: vm.id, vm },
+            accountId: 'acct-count-tokens-ssot',
+          }),
+        }),
+        countTokensViaKernel: async (_exec, opts) => {
+          captured.push(opts)
+          return { ok: true, status: 200, body: { input_tokens: 42 }, headers: {} }
+        },
+      },
+    )
+    return { response, sent: captured[0] }
+  }
+
+  // Normal mode: full 4-module isolation
+  const normal = await runCt(false)
+  assert.equal(normal.response?.status, 200)
+  assert.equal(
+    normal.sent.headers['x-claude-code-session-id'],
+    deriveAccountSlotSessionId({
+      sessionIdSeed: profile.session_id_seed,
+      clientSessionId: callerSession,
+      vmId: vm.id,
+      slotEpoch: 0,
+    }),
+  )
+  const sentStr = JSON.stringify(normal.sent.body)
+  assert.equal(sentStr.includes('/Users/realdev/work/demo'), false)
+  assert.equal(sentStr.includes(rawSha), false)
+  assert.equal(sentStr.includes(rawToolId), false)
+  assert.equal(sentStr.includes(rawPriorGuardToolId), false)
+
+  // strictPassthrough mode: zero body/header rewrite
+  const strict = await runCt(true)
+  assert.equal(strict.response?.status, 200)
+  assert.equal(strict.sent.headers['x-claude-code-session-id'], callerSession)
+  const strictStr = JSON.stringify(strict.sent.body)
+  assert.equal(strictStr.includes('/Users/realdev/work/demo'), true)
+  assert.equal(strictStr.includes(rawSha), true)
+  assert.equal(strictStr.includes(rawToolId), true)
+
+  // SSE rewriter: split 40-hex Git SHA across chunks + truncated stream idempotent flush()
+  const cwdMapper = createCwdMapper(profile, { callerCwd: '/Users/realdev/work/demo' })
+  const gitRewriter = createGitPersonaRewriter(profile)
+  const mappedSha = gitRewriter.mapCommitSha(rawSha)
+  const virtualCwd = cwdMapper.getMappingSnapshot().virtualCwd
+  const rewriter = createOutboundSlotSseRewriter({ profile, cwdMapper, gitRewriter })
+  const outLines = []
+  const feed = (l) => outLines.push(...rewriter.transformLine(l))
+  feed('event: content_block_start')
+  feed(`data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`)
+  feed('')
+  feed('event: content_block_delta')
+  feed(
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Commit ${mappedSha.slice(0, 12)}` } })}`,
+  )
+  feed('')
+  feed('event: content_block_delta')
+  feed(
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: mappedSha.slice(12, 26) } })}`,
+  )
+  feed('')
+  feed('event: content_block_delta')
+  feed(
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `${mappedSha.slice(26)} at ${virtualCwd}/src/index.js` } })}`,
+  )
+  feed('')
+  outLines.push(...rewriter.flush())
+  assert.deepEqual(rewriter.flush(), [])
+  const assembledText = outLines
+    .filter((l) => l.startsWith('data:'))
+    .map((l) => JSON.parse(l.slice(5).trim()))
+    .filter((ev) => ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta')
+    .map((ev) => ev.delta.text)
+    .join('')
+  assert.equal(assembledText, `Commit ${rawSha} at /Users/realdev/work/demo/src/index.js`)
+})

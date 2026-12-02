@@ -33,6 +33,7 @@ import crypto from 'node:crypto'
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/
+const LINE_SEPARATORS = /[\u2028\u2029]/
 const LARGEST_BLOCKS = 5
 const LAST_MESSAGES = 4
 
@@ -94,6 +95,7 @@ export function describeRequest(body) {
       for (const text of textsOf(block)) {
         if (CONTROL_CHARS.test(text)) flags.control_chars = true
         if (LONE_SURROGATE.test(text)) flags.lone_surrogates = true
+        if (LINE_SEPARATORS.test(text)) flags.line_separators = true
       }
       const info = describeBlock(block)
       blocks.push({ msg_index: index, ...info })

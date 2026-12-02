@@ -39,6 +39,7 @@ const SYSTEM_LS_OWNERS = new Set([
   'systemd-resolve',
 ])
 
+const USE_BLOCK_TYPES = new Set(['tool_use', 'server_tool_use', 'mcp_tool_use'])
 const LS_LONG_LINE_RE = /^([bcdlps-][rwxstST-]{9}[+@.]?\s+\d+\s+)(\S+)(\s+)(\S+)(\s+)/gm
 const MAX_SSE_HOLD_CHARS = 512
 
@@ -812,7 +813,7 @@ export function createCwdMapper(profile = {}, options = {}) {
         } else if (Array.isArray(block.content)) {
           rewriteBlocksForward(block.content, st, { isToolResult: true })
         }
-      } else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && block.input) {
+      } else if (USE_BLOCK_TYPES.has(block.type) && block.input) {
         rewriteValueForward(block.input, st, { isToolResult: false })
       }
     }
@@ -905,7 +906,7 @@ export function createCwdMapper(profile = {}, options = {}) {
 
       if (block.type === 'text' && typeof block.text === 'string') {
         block.text = rewriteResponseText(block.text)
-      } else if ((block.type === 'tool_use' || block.type === 'server_tool_use') && block.input) {
+      } else if (USE_BLOCK_TYPES.has(block.type) && block.input) {
         rewriteResponseValue(block.input)
       } else if (Array.isArray(block.content)) {
         rewriteResponseBlocks(block.content)
@@ -918,7 +919,7 @@ export function createCwdMapper(profile = {}, options = {}) {
     if (msgObj.type === 'thinking' || msgObj.type === 'redacted_thinking') return msgObj
     if (msgObj.type === 'text' && typeof msgObj.text === 'string') {
       msgObj.text = rewriteResponseText(msgObj.text)
-    } else if ((msgObj.type === 'tool_use' || msgObj.type === 'server_tool_use') && msgObj.input) {
+    } else if (USE_BLOCK_TYPES.has(msgObj.type) && msgObj.input) {
       rewriteResponseValue(msgObj.input)
     }
     if (Array.isArray(msgObj.content)) {

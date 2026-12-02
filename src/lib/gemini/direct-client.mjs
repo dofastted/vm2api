@@ -898,7 +898,7 @@ export function mapCragWorkerError(httpStatus, payload) {
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
-    if (code === 'prompt_part_too_long') {
+    if (code === 'prompt_part_too_long' || extracted.workerCode === 'prompt_part_too_long') {
       const bounds = promptPartBounds(obj)
       if (bounds) err.details = { reason: 'prompt_part_too_long', ...bounds }
     }
@@ -952,6 +952,7 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (code && (WORKER_BUSY_503_CODES.has(code) || WORKER_UNAVAILABLE_503_CODES.has(code))) {
     const isBusy = WORKER_BUSY_503_CODES.has(code)
     const err = makeErr(503, isBusy ? 'gemini_operation_busy' : 'gemini_native_worker_unavailable', message)
+    if (typeof extracted.retryable !== 'boolean') err.retryable = false
     if (typeof extracted.failoverable !== 'boolean') err.failoverable = true
     if (isBusy) err.tripCircuit = false
     return err

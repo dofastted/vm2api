@@ -576,7 +576,7 @@ export function geminiToolNameFromCall(name) {
   return s
 }
 
-function diagnosticToolName(name) {
+export function diagnosticToolName(name) {
   const clean = String(name || '').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
   return JSON.stringify(clean.length > 120 ? `${clean.slice(0, 119)}…` : clean)
 }
@@ -4996,6 +4996,22 @@ export function parseGeminiSseFrame(frame) {
  * Stateful decoder: converts Gemini/CodeAssist response chunks (from SSE or JSON)
  * into normalized IR events for streaming encoders and non-streaming collectors.
  */
+export function mergeRawUsage(previous, incoming) {
+  if (!isPlainObject(incoming)) return isPlainObject(previous) ? { ...previous } : null
+  const next = isPlainObject(previous) ? { ...previous } : {}
+  let changed = false
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v == null) continue
+    // Usage counters are cumulative within one stream: a later 0 (e.g. the synthetic terminal
+    // frame of a tool turn) must not erase a counter an earlier frame already reported.
+    if (v === 0 && typeof next[k] === 'number' && next[k] > 0) continue
+    next[k] = v
+    changed = true
+  }
+  if (!changed && !isPlainObject(previous)) return null
+  return next
+}
+
 export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let started = false
   let reportedModel = null
@@ -5007,26 +5023,17 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
   let latestUsage = null
   let emittedUsage = null
 
-  function mergeRawUsage(raw) {
+  function mergeUsage(raw) {
     if (!isPlainObject(raw)) return null
-    const next = mergedRawUsage ? { ...mergedRawUsage } : {}
-    let changed = false
-    for (const [k, v] of Object.entries(raw)) {
-      if (v == null) continue
-      // usageMetadata is cumulative within one stream: a later 0 (e.g. the synthetic terminal
-      // frame of a tool turn) must not erase a counter an earlier frame already reported.
-      if (v === 0 && typeof next[k] === 'number' && next[k] > 0) continue
-      next[k] = v
-      changed = true
-    }
-    if (!changed && !mergedRawUsage) return null
+    const next = mergeRawUsage(mergedRawUsage, raw)
+    if (!next) return null
     mergedRawUsage = next
     return normalizeGeminiUsage(mergedRawUsage)
   }
 
   function decodeChunk(chunk, emit, meta = null) {
     if (!isPlainObject(chunk)) return
-    const usage = mergeRawUsage(chunk.usageMetadata ?? chunk.usage_metadata)
+    const usage = mergeUsage(chunk.usageMetadata ?? chunk.usage_metadata)
     if (usage) latestUsage = usage
     const chunkModel =
       typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim() ? chunk.modelVersion.trim() : null

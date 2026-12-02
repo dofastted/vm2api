@@ -36,7 +36,7 @@ import {
   vmPoolDenial,
 } from '../admin/key-scope.mjs'
 import { costColumnsFromUsage } from '../admin/pricing.mjs'
-import { presentedApiKeyForLog } from '../admin/request-log.mjs'
+import { bindResponseLogPersistence, presentedApiKeyForLog } from '../admin/request-log.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isNativeNodeVm } from '../cluster/placement.mjs'
 import { applySseSocketTuning, corsHeaders } from '../http/respond.mjs'
@@ -57,17 +57,6 @@ import { slotExec as defaultSlotExec } from '../vm/slot-runtime.mjs'
 
 function responseClosed(res) {
   return !!(res?.destroyed || res?.writableEnded || res?.closed)
-}
-
-function onResponseFinishOnce(res, fn) {
-  let done = false
-  const run = () => {
-    if (done) return
-    done = true
-    fn()
-  }
-  res.once('finish', run)
-  res.once('close', run)
 }
 
 function bindClientAbort(req, res) {
@@ -224,26 +213,39 @@ export function createHandleAgentSessions(deps = {}) {
       final_state: null,
     }
 
-    let settledLog = false
-    const finishLog = () => {
-      if (settledLog || !requestLog?.finish) return
-      settledLog = true
-      try {
-        requestLog.finish(logCtx, {
-          status: res.statusCode || 0,
-          api_key_kind: req.apiKeyKind || null,
-          api_key_id: req.apiKeyRecord?.id || null,
-          user_id: req.apiKeyRecord?.user_id ?? null,
-          group_id: req.apiKeyRecord?.group_id ?? 1,
-          rate_multiplier: resolveGroupRate(req),
-          ...logBag,
-        })
-      } catch {
-        requestLog?.abort?.(logCtx)
-      }
-    }
-    onResponseFinishOnce(res, finishLog)
+    const logPersister = bindResponseLogPersistence(
+      res,
+      () => {
+        if (!requestLog?.finish) return
+        try {
+          requestLog.finish(logCtx, {
+            status: res.statusCode || 0,
+            api_key_kind: req.apiKeyKind || null,
+            api_key_id: req.apiKeyRecord?.id || null,
+            user_id: req.apiKeyRecord?.user_id ?? null,
+            group_id: req.apiKeyRecord?.group_id ?? 1,
+            rate_multiplier: resolveGroupRate(req),
+            ...logBag,
+          })
+        } catch {
+          requestLog?.abort?.(logCtx)
+        }
+      },
+      { requestLog, logCtx },
+    )
 
+    let threw = false
+    try {
+      return await runHandleAgentSessions(req, res, protocol, logCtx, logBag)
+    } catch (err) {
+      threw = true
+      throw err
+    } finally {
+      logPersister.settleOnExit({ threw })
+    }
+  }
+
+  async function runHandleAgentSessions(req, res, protocol, logCtx, logBag) {
     if (!(await authenticateRequest(req, res))) {
       logBag.error_code = req.authError?.code || ErrorCode.INVALID_API_KEY
       logBag.error_message = req.authError?.message || 'Invalid credentials'

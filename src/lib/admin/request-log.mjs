@@ -2168,4 +2168,114 @@ export function logsToJsonl(items = []) {
   )
 }
 
+/**
+ * Single-fire response log persister shared across HTTP handlers.
+ *
+ * Persists via `fn` on `res` `'finish'`, and on normal handler exit (`!threw`)
+ * closes the post-`res.end()` close-before-`finish` race (e.g. a relay tearing
+ * down the socket right after reading the terminal SSE frame):
+ * - if `res` is already destroyed/closed/finished (or lacks event hooks after
+ *   `res.end()`), persists immediately;
+ * - if `res.writableEnded` is true while flushing, detaches `requestLog`'s
+ *   close-abort lifecycle hook and prepends a once `'close'` fallback so
+ *   `requestLog.finish()` wins over `abort()` without transiently wiping live state;
+ * - otherwise (handler threw or exited without ending an open response), aborts
+ *   live tracking via `requestLog.abort(logCtx)`.
+ */
+export function bindResponseLogPersistence(res, fn, { requestLog = null, logCtx = null } = {}) {
+  let settled = false
+  let finishBound = false
+  let closeBound = false
+  const hasFinishHook = typeof res?.once === 'function' || typeof res?.on === 'function'
+
+  const detachListener = (event, listener) => {
+    try {
+      if (typeof res?.off === 'function') res.off(event, listener)
+      else if (typeof res?.removeListener === 'function') res.removeListener(event, listener)
+    } catch {}
+  }
+
+  const onFinish = () => {
+    persist()
+  }
+
+  const onClose = () => {
+    persist()
+  }
+
+  const detachListeners = () => {
+    if (finishBound) {
+      finishBound = false
+      detachListener('finish', onFinish)
+    }
+    if (closeBound) {
+      closeBound = false
+      detachListener('close', onClose)
+    }
+  }
+
+  const persist = (...args) => {
+    if (settled) return false
+    settled = true
+    detachListeners()
+    fn(...args)
+    return true
+  }
+
+  if (typeof res?.on === 'function') {
+    finishBound = true
+    res.on('finish', onFinish)
+  } else if (typeof res?.once === 'function') {
+    finishBound = true
+    res.once('finish', onFinish)
+  }
+
+  const armCloseFallback = () => {
+    if (settled || closeBound) return
+    requestLog?._detachLifecycle?.(logCtx)
+    if (typeof res?.prependOnceListener === 'function') {
+      closeBound = true
+      res.prependOnceListener('close', onClose)
+    } else if (typeof res?.once === 'function') {
+      closeBound = true
+      res.once('close', onClose)
+    } else if (typeof res?.on === 'function') {
+      closeBound = true
+      res.on('close', onClose)
+    }
+  }
+
+  const settleOnExit = ({ threw = false } = {}) => {
+    if (settled) return 'settled'
+    if (threw) {
+      detachListeners()
+      if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+      return 'aborted'
+    }
+    if (res?.destroyed || res?.closed || res?.writableFinished) {
+      persist()
+      return 'persisted'
+    }
+    if (res?.writableEnded) {
+      if (!hasFinishHook) {
+        persist()
+        return 'persisted'
+      }
+      armCloseFallback()
+      return 'armed'
+    }
+    if (logCtx && !logCtx._liveSettled) requestLog?.abort?.(logCtx)
+    return 'aborted'
+  }
+
+  return {
+    persist,
+    settleOnExit,
+    hasFinishHook,
+    get settled() {
+      return settled
+    },
+  }
+}
+
 export { summarizeBody, redactHeaders, clampBody, DEFAULT_RETAIN_DAYS, DEFAULT_DEBUG_RETAIN_DAYS, DEFAULT_MAX_MB }
