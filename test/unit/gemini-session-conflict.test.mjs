@@ -1130,3 +1130,144 @@ test('post-commit partial_output_nonretryable stops without retry/failover/perma
   assert.equal(seenConvs.length, 2)
   assert.notEqual(seenConvs[1].convId, seenConvs[0].convId)
 })
+
+// Shared harness for the account-switch purification cases that carry NO tool IDs: only the conversation memory
+// (or the in-request failover) can reveal that the account changed.
+function makeSwitchHarness(envs, { failIds = [] } = {}) {
+  const state = { active: envs[0].id, failIds: new Set(failIds) }
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return { id, protocolCapabilities: { internal_wire_protocols: ['gemini'], acp_admission_v1: true } }
+    },
+    invalidate() {},
+    async openDirectStream(target, opts) {
+      directCalls.push({ accountId: target.id, ...opts })
+      if (state.failIds.has(target.id)) {
+        const err = new Error('temporary upstream 503')
+        err.status = 503
+        err.upstreamStatus = 503
+        err.retryable = true
+        err.failoverable = true
+        return { ok: false, fallback: false, error: err }
+      }
+      return { ok: true, res: sseOk(`ok-${target.id}`) }
+    },
+  }
+  let seq = 0
+  const runtime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const preferred = `gemini_env:${state.active}`
+      const key =
+        (!excluded.has(preferred) && allowed.includes(preferred) ? preferred : null) ||
+        allowed.find((k) => !excluded.has(k))
+      if (!key) throw new Error('no node')
+      return {
+        lease_id: `switch-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+        explain: { affinity: { why: 'sticky' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub(envs, async () => sseOk('unused')),
+    schedulerRuntime: runtime,
+    directClient,
+  })
+  return { scheduler, directCalls, state }
+}
+
+async function streamGemini(scheduler, body, stickyKey, extra = {}) {
+  return scheduler.stream({
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: body,
+    geminiBody: body,
+    conversationId: stickyKey,
+    stickyKey,
+    apiKeyRecord: { id: 'key-switch', group_type: 'gemini' },
+    ...extra,
+  })
+}
+
+test('a plain-text cross-account switch (no tool IDs) still purifies from the conversation memory alone', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-plain-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-plain-b', proxy_id: 'proxy-b' }
+  const { scheduler, directCalls, state } = makeSwitchHarness([ENV_A, ENV_B])
+  const stickyKey = 'key:purify:plain-text-switch'
+
+  const turn1 = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  await streamGemini(scheduler, turn1, stickyKey)
+  const convA = directCalls[0].conversationId
+  assert.equal(directCalls[0].accountId, ENV_A.id)
+  assert.match(convA, /^cs_[a-f0-9]{24}$/)
+
+  state.active = ENV_B.id
+  const turn2 = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'hello' }] },
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'account a private thought', thoughtSignature: 'sig-a-thought' },
+          { text: 'hi there', thoughtSignature: 'sig-a-text' },
+        ],
+      },
+      { role: 'user', parts: [{ text: 'and now?' }] },
+    ],
+  }
+  await streamGemini(scheduler, turn2, stickyKey, {
+    passthroughHeaders: { 'x-codex-turn-metadata': 'stale-account-a-meta', 'x-codex-exclude-stream-fields': 'keep' },
+  })
+
+  const callB = directCalls.find((c) => c.accountId === ENV_B.id)
+  assert.ok(callB, 'turn 2 must be served by ENV_B')
+  assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+  assert.equal(callB.conversationId.startsWith(convA), false)
+  assert.equal(callB.sessionReset, true)
+  assert.equal(callB.stripThoughtSignatures, true)
+  assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(callB.passthroughHeaders?.['x-codex-exclude-stream-fields'], 'keep')
+  const modelParts = callB.bodyObj.contents[1].parts
+  assert.equal(modelParts.length, 1, 'the thought part must be stripped')
+  assert.equal(modelParts[0].thoughtSignature, undefined)
+})
+
+test('an in-request failover with no memory, binding or tool IDs mints a fresh uncorrelated cs_ id', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-fo-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-fo-b', proxy_id: 'proxy-b' }
+  const { scheduler, directCalls } = makeSwitchHarness([ENV_A, ENV_B], { failIds: [ENV_A.id] })
+  const stickyKey = 'key:purify:failover-first-turn'
+
+  const body = {
+    model: 'gemini-4-neon',
+    contents: [
+      { role: 'user', parts: [{ text: 'q1' }] },
+      { role: 'model', parts: [{ text: 'a1', thoughtSignature: 'sig-before-failover' }] },
+      { role: 'user', parts: [{ text: 'q2' }] },
+    ],
+  }
+  await streamGemini(scheduler, body, stickyKey, {
+    passthroughHeaders: { 'x-codex-turn-metadata': 'meta-before-failover' },
+  })
+
+  const callA = directCalls.find((c) => c.accountId === ENV_A.id)
+  const callB = directCalls.find((c) => c.accountId === ENV_B.id)
+  assert.ok(callA && callB, 'the first attempt on ENV_A must fail over to ENV_B')
+  assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+  assert.equal(callB.conversationId.startsWith(callA.conversationId), false)
+  assert.equal(callB.sessionReset, true)
+  assert.equal(callB.stripThoughtSignatures, true)
+  assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+  assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
+})
