@@ -307,17 +307,6 @@ export function createImportCommit(ctx) {
     const activeCragManifest = !isCodexVm(existing)
       ? activeCragManifestForSlot(ctx.cfg.paths.project, existing, workerExec.homeDir)
       : null
-    if (
-      fromNativeLogin &&
-      !isCodexVm(existing) &&
-      !activeCragManifest &&
-      !slotHost(existing).native &&
-      process.env.KIN_CRS_MOCK !== '1'
-    ) {
-      // Read-only, non-restarting probe so dev/custom kernels without `manifest.json`
-      // still report live capabilities on native login saves.
-      liveKernelHealth = await rustKernelHealth(workerExec).catch(() => null)
-    }
     const observedCaps = liveKernelHealth?.capabilities || existing?.workerStatus?.capabilities || null
     const observedVersion = liveKernelHealth?.software_version || liveKernelHealth?.version || null
     const kernelSupportsMachineProfile =
