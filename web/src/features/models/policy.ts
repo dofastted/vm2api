@@ -120,6 +120,7 @@ export type ModelPolicy = {
   updated_at?: string
   source?: string
   catalog_mode?: string
+  allow_third_party_models?: boolean
   defaults?: PolicyDefaults
   models?: Record<string, Omit<ModelEntry, 'id'>>
   aliases?: Record<string, string>

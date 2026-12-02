@@ -515,10 +515,12 @@ describe('Gemini account presentation', () => {
     ).not.toBeNull()
   })
 
-  it('groups Antigravity models into Google Gemini vs ag- prefixed Anthropic and OpenAI', () => {
+  it('groups Antigravity models into Google Gemini vs ag- prefixed folded Anthropic and OpenAI', () => {
     const groups = groupGeminiModels(
       [
         'claude-sonnet-4-6-high',
+        'claude-sonnet-4-6-low',
+        'claude-opus-4-6-thinking',
         'gemini-4-neon',
         'gemini-4-argon',
         'gpt-oss-120b-medium',
@@ -526,6 +528,11 @@ describe('Gemini account presentation', () => {
       [
         {
           id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
+        {
+          id: 'claude-opus-4-6-thinking',
           provider: 'anthropic',
           quota_group: '3p',
         },
@@ -547,11 +554,22 @@ describe('Gemini account presentation', () => {
       'gemini-4-neon',
       'gemini-4-argon',
     ])
-    expect(groups[1].models[0]).toMatchObject({
-      rawId: 'claude-sonnet-4-6-high',
-      publicId: 'ag-claude-sonnet-4-6-high',
-      quotaGroup: '3p',
-    })
+    expect(groups[1].models).toEqual([
+      {
+        rawId: 'claude-sonnet-4-6',
+        publicId: 'ag-claude-sonnet-4-6',
+        provider: 'anthropic',
+        quotaGroup: '3p',
+        efforts: ['low', 'high'],
+      },
+      {
+        rawId: 'claude-opus-4-6',
+        publicId: 'ag-claude-opus-4-6',
+        provider: 'anthropic',
+        quotaGroup: '3p',
+        efforts: [],
+      },
+    ])
     expect(groups[2].models[0]).toMatchObject({
       rawId: 'gpt-oss-120b-medium',
       publicId: 'ag-gpt-oss-120b-medium',
@@ -825,11 +843,17 @@ it('promotes authorized slot with fresh available/partial quota to pool and summ
         'gemini-4-neon-low',
         'gemini-3-flash',
         'claude-sonnet-4-6-high',
+        'claude-opus-4-6-thinking',
       ],
       account: {
         model_catalog: [
           {
             id: 'claude-sonnet-4-6-high',
+            provider: 'anthropic',
+            quota_group: '3p',
+          },
+          {
+            id: 'claude-opus-4-6-thinking',
             provider: 'anthropic',
             quota_group: '3p',
           },
@@ -845,6 +869,11 @@ it('promotes authorized slot with fresh available/partial quota to pool and summ
             remaining_fraction: 0.75,
             reset_at: '2030-01-02T00:00:00Z',
           },
+          {
+            model: 'claude-opus-4-6',
+            remaining_fraction: 0.5,
+            reset_at: '2030-01-02T00:00:00Z',
+          },
         ],
       },
       quota_status: {
@@ -853,13 +882,14 @@ it('promotes authorized slot with fresh available/partial quota to pool and summ
     },
     Date.parse('2026-11-29T12:00:00Z')
   )
-  expect(avail.total).toBe(3)
-  expect(avail.availableCount).toBe(2)
+  expect(avail.total).toBe(4)
+  expect(avail.availableCount).toBe(3)
   expect(avail.exhaustedCount).toBe(1)
   expect(avail.models.map((m) => m.publicId)).toEqual([
     'gemini-4-neon',
     'gemini-3-flash',
-    'ag-claude-sonnet-4-6-high',
+    'ag-claude-sonnet-4-6',
+    'ag-claude-opus-4-6',
   ])
   expect(avail.models[0]).toMatchObject({
     exhausted: true,
@@ -870,5 +900,10 @@ it('promotes authorized slot with fresh available/partial quota to pool and summ
     exhausted: false,
     available: true,
     remainingFraction: 0.75,
+  })
+  expect(avail.models[3]).toMatchObject({
+    exhausted: false,
+    available: true,
+    remainingFraction: 0.5,
   })
 })
