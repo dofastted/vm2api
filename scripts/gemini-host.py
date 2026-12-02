@@ -11190,6 +11190,8 @@ class Host:
         failoverable=None,
         upstream_status=None,
         validation_url=None,
+        limit=None,
+        actual=None,
     ):
         extra = {}
         if retry_after_ms is not None:
@@ -11208,6 +11210,14 @@ class Host:
             extra["upstream_status"] = upstream_status
         if isinstance(validation_url, str) and validation_url.strip():
             extra["validation_url"] = validation_url.strip()
+        if (
+            type(limit) is int
+            and type(actual) is int
+            and -(2**53 - 1) <= limit <= 2**53 - 1
+            and -(2**53 - 1) <= actual <= 2**53 - 1
+        ):
+            extra["limit"] = limit
+            extra["actual"] = actual
         handler.send_json_error(status, code, message, **extra)
 
     def _stream_api_key_infer(self, ctx, handler):
@@ -11440,6 +11450,8 @@ class Host:
                         retryable=getattr(error, "retryable", None),
                         failoverable=getattr(error, "failoverable", None),
                         upstream_status=getattr(error, "upstream_status", None),
+                        limit=getattr(error, "limit", None),
+                        actual=getattr(error, "actual", None),
                     )
                     return "failed", error.code
             except (BrokenPipeError, ConnectionResetError):
@@ -11547,6 +11559,8 @@ class Host:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
             validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
+            limit = None if diagnostic is not None else getattr(error, "limit", None)
+            actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (
                 "gemini_location_unsupported",
                 "gemini_account_verification_required",
@@ -11577,6 +11591,8 @@ class Host:
                 failoverable=getattr(error, "failoverable", None),
                 upstream_status=getattr(error, "upstream_status", None),
                 validation_url=validation_url,
+                limit=limit,
+                actual=actual,
             )
             return "failed", code
         except (BrokenPipeError, ConnectionResetError):
@@ -11634,6 +11650,8 @@ class ControlHandler(BaseHTTPRequestHandler):
         failoverable=None,
         upstream_status=None,
         validation_url=None,
+        limit=None,
+        actual=None,
     ):
         if self._headers_sent:
             return
@@ -11656,6 +11674,14 @@ class ControlHandler(BaseHTTPRequestHandler):
             payload["upstream_status"] = upstream_status
         if isinstance(validation_url, str) and validation_url.strip():
             payload["validation_url"] = validation_url.strip()
+        if (
+            type(limit) is int
+            and type(actual) is int
+            and -(2**53 - 1) <= limit <= 2**53 - 1
+            and -(2**53 - 1) <= actual <= 2**53 - 1
+        ):
+            payload["limit"] = limit
+            payload["actual"] = actual
         retry_after_sec = None
         if type(retry_after_ms) is int and retry_after_ms > 0:
             payload["retry_after_ms"] = retry_after_ms

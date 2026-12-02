@@ -1693,6 +1693,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
   assert.equal(busy.decision.scope, 'worker')
   assert.equal(busy.circuit, false)
   assert.equal(busy.schedulerErrorClass, 'server5xx')
+  assert.equal(isTransientSameAccountRetryable(busy, busyFail.code, 503), false)
   assert.notEqual(buildGeminiFailureReport(busyFail, 503, busy).error_class, 'overloaded529')
 
   for (const workerErr of [
@@ -1705,6 +1706,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
     assert.equal(p.action, 'continue', workerErr.code)
     assert.equal(p.circuit, false, workerErr.code)
     assert.equal(p.schedulerErrorClass, workerErr.expectedClass, workerErr.code)
+    assert.equal(isTransientSameAccountRetryable(p, workerErr.code, 503), false, workerErr.code)
   }
 
   const bridgeFail = {
