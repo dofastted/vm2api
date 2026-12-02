@@ -342,6 +342,8 @@ const GOOGLE = {
   'gemini-3-flash': gemini(0.5, 3, 0.05),
   'gemini-3.1-flash-lite': gemini(0.25, 1.5, 0.025),
   'gemini-3.5-flash-lite': gemini(0.25, 1.5, 0.025),
+  'gemini-3.6-flash': gemini(0.5, 3, 0.05),
+  'gemini-3.7-flash': gemini(0.5, 3, 0.05),
   'gemini-3.8-flash': gemini(0.5, 3, 0.05),
   'gemini-4-neon': gemini(2, 12, 0.2, {
     tiers: [geminiLong(4, 18, 0.4)],

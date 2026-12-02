@@ -391,7 +391,16 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   const claude = classifyAntigravityModel('claude-sonnet-4-6-high')
   assert.deepEqual(claude, {
     id: 'claude-sonnet-4-6-high',
-    public_id: 'ag-claude-sonnet-4-6-high',
+    public_id: 'ag-claude-sonnet-4-6',
+    provider: 'anthropic',
+    owned_by: 'anthropic',
+    quota_group: '3p',
+  })
+
+  const opusThinking = classifyAntigravityModel('claude-opus-4-6-thinking')
+  assert.deepEqual(opusThinking, {
+    id: 'claude-opus-4-6-thinking',
+    public_id: 'ag-claude-opus-4-6',
     provider: 'anthropic',
     owned_by: 'anthropic',
     quota_group: '3p',
@@ -435,7 +444,7 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   const hitPrefixed = resolveUpstreamModel('ag-claude-sonnet-4-6-high', rawModels, {
     allowUnprefixedNonGemini: false,
   })
-  assert.equal(hitPrefixed.publicId, 'ag-claude-sonnet-4-6-high')
+  assert.equal(hitPrefixed.publicId, 'ag-claude-sonnet-4-6')
   assert.equal(hitPrefixed.upstreamModel, 'claude-sonnet-4-6-high')
   assert.equal(hitPrefixed.quotaGroup, '3p')
 
@@ -531,21 +540,21 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
       catalog.models.map((m) => ({ id: m.id, object: m.object, type: m.type, owned_by: m.owned_by })),
       [
         { id: 'gemini-4-neon', object: 'model', type: 'model', owned_by: 'google' },
-        { id: 'ag-claude-sonnet-4-6-high', object: 'model', type: 'model', owned_by: 'anthropic' },
+        { id: 'ag-claude-sonnet-4-6', object: 'model', type: 'model', owned_by: 'anthropic' },
       ],
     )
     assert.equal(catalog.models[0].capabilities.thinking.supported, true)
     assert.equal(catalog.models[0].capabilities.effort.supported, true)
     assert.ok(catalog.models[0].max_input_tokens > 0)
 
-    // 1. Call ag-claude-sonnet-4-6-high -> env-a hits 429 -> seamlessly fails over to env-b with stripped upstream slug!
+    // 1. Call ag-claude-sonnet-4-6-high -> env-a hits 429 -> seamlessly fails over to env-b with folded publicId & stripped upstream slug!
     const turn1 = await scheduler.stream({
       model: 'ag-claude-sonnet-4-6-high',
       geminiBody: { model: 'ag-claude-sonnet-4-6-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       apiKeyRecord: { id: 'k-all', group_type: 'all' },
     })
     assert.equal(turn1.account_id, 'env-b')
-    assert.equal(turn1.model, 'ag-claude-sonnet-4-6-high')
+    assert.equal(turn1.model, 'ag-claude-sonnet-4-6')
     assert.equal(turn1.upstream_model, 'claude-sonnet-4-6-high')
     assert.equal(turn1.text, 'reply-from-env-b')
     assert.deepEqual(calls, [
@@ -805,10 +814,10 @@ test('Gemini public handler records requestLog once on direct calls and populate
       { logBag: externalLogBag },
     )
     assert.equal(res2.statusCode, 200)
-    assert.equal(res2.jsonBody().model, 'ag-claude-sonnet-4-6-high')
+    assert.equal(res2.jsonBody().model, 'ag-claude-sonnet-4-6')
     assert.equal(started.length, 1)
     assert.equal(finished.length, 1)
-    assert.equal(externalLogBag.model, 'ag-claude-sonnet-4-6-high')
+    assert.equal(externalLogBag.model, 'ag-claude-sonnet-4-6')
     assert.equal(externalLogBag.upstream_model, 'claude-sonnet-4-6-high')
     assert.equal(externalLogBag.vm_id, 'gemini:env-1')
   } finally {

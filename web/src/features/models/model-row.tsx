@@ -171,6 +171,9 @@ export function ModelRow({
                   <Badge variant={live ? 'default' : 'secondary'}>
                     {live ? '对外' : '隐藏'}
                   </Badge>
+                  {google && model.id.startsWith('ag-') ? (
+                    <Badge variant='outline'>Antigravity 3P</Badge>
+                  ) : null}
                   {on ? null : <Badge variant='outline'>停用</Badge>}
                 </div>
                 <p className='mt-1 truncate font-mono text-[11px] text-muted-foreground'>
@@ -362,9 +365,9 @@ export function ModelRow({
                     />
                   </div>
                   <p className='text-xs leading-5 text-muted-foreground'>
-                    此模型仅用于 Google Gemini 系列模型与 Gemini
-                    系列槽位；关闭后将不再进入 Gemini 公开目录，也不会调度到
-                    Gemini 槽位。
+                    {model.id.startsWith('ag-')
+                      ? '此模型为 Antigravity 第三方模型（ag- 前缀与原生 Claude / GPT 池隔离），路由到授权 Gemini / Antigravity 槽位；关闭后将不再进入公开目录或参与调度。'
+                      : '此模型仅用于 Google Gemini 系列模型与 Gemini 系列槽位；关闭后将不再进入 Gemini 公开目录，也不会调度到 Gemini 槽位。'}
                   </p>
                 </div>
               ) : (

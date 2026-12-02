@@ -1451,17 +1451,13 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   )
   assert.equal(listRes.status, 200)
   const view = listRes.body.data.environments[0]
-  assert.deepEqual(view.models, [
-    'gemini-4-neon',
-    'gemini-3.8-flash',
-    'gemini-3.1-flash-image',
-    'claude-sonnet-4-6-high',
-  ])
+  assert.deepEqual(view.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.1-flash-image', 'ag-claude-sonnet-4-6'])
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
     'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
     'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'low' },
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
+    'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
   const directHigh = await directPanel(
     {
