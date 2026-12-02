@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createHook } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -3437,4 +3438,257 @@ test('worker prompt_part_too_long envelope keeps its byte bounds through the sch
       assert.equal(JSON.parse(out.text).error.code, 'gemini_invalid_request', name)
     }
   }
+})
+
+for (const scenario of [
+  {
+    name: 'Gemini native stream tail disconnect keeps 200 verified (non-passthrough sawFinish, #2392)',
+    route: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    marker: '"text":"done"',
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 14, candidatesTokenCount: 6, totalTokenCount: 20 },
+      }),
+    ],
+    native: false,
+  },
+  {
+    name: 'Gemini native stream tail disconnect keeps 200 verified (passthrough, #2392)',
+    route: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    marker: '"finishReason":"STOP"',
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 14, candidatesTokenCount: 6, totalTokenCount: 20 },
+      }),
+    ],
+    native: true,
+  },
+  {
+    name: 'Gemini Responses passthrough stream tail disconnect keeps 200 verified (#2392)',
+    route: '/v1/responses',
+    body: { model, input: 'hello', stream: true },
+    marker: 'response.completed',
+    frames: [
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: 'resp_gem_tail',
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }],
+          usage: { input_tokens: 14, output_tokens: 6 },
+        },
+      })}\n\n`,
+    ],
+    native: true,
+  },
+]) {
+  test(scenario.name, async (t) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-tail-close-'))
+    const store = new RequestLogStore({ dataDir, mode: 'normal' })
+    t.after(() => {
+      store.close()
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    })
+
+    // Hold scheduler.stream()'s post-stream releaseLease until the real client socket
+    // closes after reading the terminal SSE frame (exact #2392 comment 1 race:
+    // controller.signal.aborted flips true before scheduler.stream() returns `turn`).
+    let markResClosed = null
+    let resClosedBeforeReturn = false
+    const resClosed = new Promise((resolve) => {
+      markResClosed = resolve
+    })
+    const runtime = createMockSchedulerRuntime()
+    const origRelease = runtime.releaseLease.bind(runtime)
+    runtime.releaseLease = async (...args) => {
+      await Promise.race([resClosed, new Promise((r) => setTimeout(r, 300))])
+      return origRelease(...args)
+    }
+    const f = fixture({
+      native: scenario.native,
+      runtime,
+      requestLog: store,
+      frames: scenario.frames,
+    })
+    const handler = createGeminiPublicHandler({
+      scheduler: f.scheduler,
+      readBody: async () => scenario.body,
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+
+    let resolveHandler = null
+    const handlerDone = new Promise((resolve) => {
+      resolveHandler = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-gem-tail', group_id: 1, group_type: 'gemini' }
+      req.body = scenario.body
+      res.once('close', () => {
+        if (!res.writableEnded) resClosedBeforeReturn = true
+        markResClosed()
+      })
+      try {
+        await handler(req, res)
+      } finally {
+        resolveHandler()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: scenario.route,
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (seen.includes(scenario.marker)) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(scenario.body))
+    })
+    await handlerDone
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    assert.equal(resClosedBeforeReturn, true, 'client socket must close before res.end() to exercise abort race')
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, error_code, input_tokens, output_tokens FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 14, output_tokens: 6 }],
+    )
+  })
+}
+
+test('Gemini public handler persists one 200 verified row on post-res.end() close-before-finish without abort wipe (#2370)', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-post-end-close-'))
+  const store = new RequestLogStore({ dataDir, mode: 'normal' })
+  t.after(() => {
+    store.close()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+  let abortCalls = 0
+  const origAbort = store.abort.bind(store)
+  store.abort = (ctx) => {
+    abortCalls++
+    return origAbort(ctx)
+  }
+
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const f = fixture({
+    native: false,
+    requestLog: store,
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4, totalTokenCount: 16 },
+      }),
+    ],
+  })
+  const handler = createGeminiPublicHandler({
+    scheduler: f.scheduler,
+    readBody: async () => body,
+    json: (res, status, payload) => {
+      if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(payload))
+    },
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+
+  let handlerDone = null
+  const finished = new Promise((resolve) => {
+    handlerDone = resolve
+  })
+  const server = http.createServer(async (req, res) => {
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'key-gem-post-end', group_id: 1, group_type: 'gemini' }
+    req.body = body
+    let holdClose = null
+    res.end = () => {
+      Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+      Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+      holdClose = () => {
+        res.socket?.destroy()
+      }
+      return res
+    }
+    try {
+      await handler(req, res)
+      assert.equal(res.writableEnded, true)
+      assert.equal(res.writableFinished, false)
+    } finally {
+      if (holdClose) holdClose()
+      handlerDone()
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  await new Promise((resolve) => {
+    const creq = http.request(
+      {
+        host: '127.0.0.1',
+        port: server.address().port,
+        agent: false,
+        method: 'POST',
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        headers: { 'content-type': 'application/json', connection: 'close' },
+      },
+      (cres) => {
+        cres.resume()
+        cres.on('end', resolve)
+        cres.on('close', resolve)
+        cres.on('error', () => resolve())
+      },
+    )
+    creq.on('error', () => resolve())
+    creq.end(JSON.stringify(body))
+  })
+  await finished
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  assert.equal(abortCalls, 0, 'bindLifecycle abort must not fire before close fallback persists')
+  const rows = store.db
+    .prepare('SELECT status, final_state, error_code, input_tokens, output_tokens FROM usage_logs ORDER BY created_at')
+    .all()
+  assert.deepEqual(
+    rows.map((r) => ({ ...r })),
+    [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 12, output_tokens: 4 }],
+  )
 })

@@ -350,8 +350,16 @@ export function createKvmSlotAgentClient({ socketPath, token, timeoutMs = AGENT_
       return invoke('restart_crag', {}, opts)
     },
 
+    resetSessionState(opts = {}) {
+      return invoke('reset_session_state', {}, opts)
+    },
+
+    wipeSlotCredentials(opts = {}) {
+      return invoke('wipe_slot_credentials', {}, opts)
+    },
+
     clearSlotState(opts = {}) {
-      return invoke('clear_slot_state', {}, opts)
+      return invoke('wipe_slot_credentials', {}, opts)
     },
 
     coreCheck({ expectedSha256 } = {}, opts = {}) {
@@ -593,13 +601,7 @@ export async function pushCustomKvmClaudeProfile(projectRoot, vm, opts = {}) {
   return { ok: false, skipped: false, error: res?.error || 'claude_profile_sync_failed', message: res?.message || '' }
 }
 
-/**
- * Best-effort wipe of guest account/session/telemetry state on custom-erofs KVM
- * (`credentials.json`, `.credentials.json`, `.claude.json`, `.claude/.claude.json`,
- * `crag-v3-continuations`, `telemetry`, `/run/kin/work/.crag-sessions`).
- * Older guest agents lacking `clear_slot_state` degrade cleanly with `{ ok: true, skipped: true }`.
- */
-export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
+async function runCustomKvmStateCleanup(projectRoot, vm, opMethod, fallbackError, opts = {}) {
   let agent = opts.client || null
   if (!agent) {
     const conn = resolveSlotAgentConnection(projectRoot, vm, opts)
@@ -613,7 +615,16 @@ export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
     })
   }
 
-  const res = await agent.clearSlotState(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {})
+  const fn =
+    typeof agent[opMethod] === 'function'
+      ? agent[opMethod].bind(agent)
+      : opMethod === 'wipeSlotCredentials' && typeof agent.clearSlotState === 'function'
+        ? agent.clearSlotState.bind(agent)
+        : null
+  if (!fn) {
+    return { ok: true, skipped: true, reason: 'agent_unsupported' }
+  }
+  const res = await fn(opts.timeoutMs != null ? { timeoutMs: opts.timeoutMs } : {})
   if (res?.ok) {
     return { ok: true, cleared: Array.isArray(res.result?.cleared) ? res.result.cleared : [], result: res.result }
   }
@@ -623,5 +634,23 @@ export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
   if (res?.error === 'agent_unreachable') {
     return { ok: true, skipped: true, reason: 'agent_unreachable', error: res.error, message: res.message }
   }
-  return { ok: false, skipped: false, error: res?.error || 'clear_slot_state_failed', message: res?.message || '' }
+  return { ok: false, skipped: false, error: res?.error || fallbackError, message: res?.message || '' }
+}
+
+/**
+ * Reset session/continuation/telemetry state on custom-erofs KVM while preserving credentials.
+ */
+export async function resetCustomKvmSessionState(projectRoot, vm, opts = {}) {
+  return runCustomKvmStateCleanup(projectRoot, vm, 'resetSessionState', 'reset_session_state_failed', opts)
+}
+
+/**
+ * Wipe guest credentials, `.claude.json` profile, and session/telemetry caches on custom-erofs KVM.
+ */
+export async function wipeCustomKvmSlotCredentials(projectRoot, vm, opts = {}) {
+  return runCustomKvmStateCleanup(projectRoot, vm, 'wipeSlotCredentials', 'wipe_slot_credentials_failed', opts)
+}
+
+export async function clearCustomKvmSlotState(projectRoot, vm, opts = {}) {
+  return wipeCustomKvmSlotCredentials(projectRoot, vm, opts)
 }

@@ -345,7 +345,12 @@ function parseFullCode(code, state = '') {
     .replace(/\x1b\[20[01]~/g, '')
     .trim()
   if (/^https?:\/\//i.test(raw)) {
-    if (/\/oauth\/authorize(?:\/|$)/i.test(raw)) return { code: '', state: String(state || '') }
+    try {
+      const parsed = new URL(raw)
+      if (/\/oauth\/authorize(?:\/|$)/i.test(parsed.pathname)) return { code: '', state: String(state || '') }
+    } catch {
+      if (/\/oauth\/authorize(?:[/?#]|$)/i.test(raw)) return { code: '', state: String(state || '') }
+    }
     const extracted = extractOAuthCodeFromRedirect(raw)
     if (extracted) return { code: extracted.code, state: extracted.state || String(state || '') }
     return { code: '', state: String(state || '') }

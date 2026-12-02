@@ -237,3 +237,22 @@ test('a refusal names its stage and never echoes the token', localOnly, async ()
     },
   )
 })
+
+test('exchangeTokenViaCookieAuth rejects authorize URLs carrying ?code=true query parameters', async () => {
+  let called = 0
+  const fetchImpl = async () => {
+    called += 1
+    return json({})
+  }
+  await assert.rejects(
+    () =>
+      exchangeTokenViaCookieAuth({
+        code: 'https://claude.com/cai/oauth/authorize?code=true&state=st-456',
+        codeVerifier: 'verifier-1',
+        state: 'st-456',
+        fetchImpl,
+      }),
+    (err) => err?.code === 'missing_code',
+  )
+  assert.equal(called, 0, 'must reject authorize URL before issuing any token exchange request')
+})

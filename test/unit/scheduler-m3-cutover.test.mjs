@@ -1508,6 +1508,8 @@ test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switc
     'src/lib/pool/pool-scheduler.mjs',
     'src/lib/admin/panel-api.mjs',
     'src/lib/admin/panel-routes.mjs',
+    'src/lib/admin/scheduler-pools-routes.mjs',
+    'src/lib/oauth/import-commit.mjs',
     'src/server.mjs',
   ]
   const stickyStatePattern =

@@ -6381,9 +6381,10 @@ export function createPanelHandler(ctx) {
           const prevAccountId = prev?.claude?.account_uuid || prev?.account_uuid || null
           const slotDir = path.join(cfg.paths.project, 'vms', id)
           try {
-            await slotHost(prev).clearSlotState?.(prev, slotDir)
+            await (slotHost(prev).wipeSlotCredentials?.(prev, slotDir) ??
+              slotHost(prev).clearSlotState?.(prev, slotDir))
           } catch (err) {
-            console.warn(`[credential/clear] vm=${id} clearSlotState failed: ${err?.message || err}`)
+            console.warn(`[credential/clear] vm=${id} wipeSlotCredentials failed: ${err?.message || err}`)
           }
           const removed = []
           for (const file of [

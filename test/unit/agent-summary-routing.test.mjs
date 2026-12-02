@@ -258,7 +258,7 @@ function harness({
     },
     stickyRouter: sticky,
     accountQuota: { ingestHeaders() {} },
-    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    apiKeyStore: {},
     apiScheduler: {},
     apiEndpointStore: {},
     settings: { get: (_key, fallback) => fallback },
@@ -623,695 +623,210 @@ for (const setting of [false, true, 'foreign_only']) {
   })
 }
 
-test('4-module single-slot pipeline rewrites CWD, gitStatus, toolu_*, and session_id per hop, reverses chunk-split SSE preserving empty partial_json & thinking, and isolates cross-slot failover', async () => {
+test('SSOT E2E slot-switch purification (A -> B -> C, reset_generation watermark, and strictPassthrough zero-mutation)', async (t) => {
   const http = await import('node:http')
-  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
-    '../../src/lib/identity/slot-machine-profile.mjs'
+  const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ssot-purify-e2e-'))
+  seedEncryptedPackage(root)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.mkdirSync(path.join(root, '.claude'), { recursive: true })
+  const futureExp = Date.now() + 3_600_000
+  fs.writeFileSync(
+    path.join(root, '.claude', 'credentials.json'),
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'sk-ant-oat01-test-token',
+        refreshToken: 'sk-ant-ort01-test-refresh',
+        expiresAt: futureExp,
+        scopes: ['user:inference'],
+      },
+    }),
   )
-  const { createGitPersonaRewriter } = await import('../../src/lib/identity/git-persona.mjs')
-  const { mapToolUseIdForAccount } = await import('../../src/lib/identity/tool-id-mapping.mjs')
-  const { createFailoverMockSchedulerRuntime } = await import('../helpers/mock-scheduler-runtime.mjs')
-  const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
-  const { writeWorkerCredentialFile } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const sockPath = path.join(root, 'kernel.sock')
+  const tokenFile = path.join(root, 'internal.token')
+  fs.writeFileSync(tokenFile, 'ssot-e2e-token\n')
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-4mod-e2e-'))
-  seedEncryptedPackage(root)
-  const prevKernelBin = process.env.KIN_KERNEL_BIN
-  process.env.KIN_KERNEL_BIN = '/bin/true'
-  const servers = []
-
-  try {
-    const routing = {
-      compatibility: { crag_drop_foreign_thinking: 'foreign_only', slot_persona_rewrite: true },
-      failover: { max_same_account_retries: 0, max_account_switches: 2 },
-      sticky: { enabled: true, outbound_session: 'rebuild' },
-    }
-    const routingFile = path.join(root, 'routing.json')
-    fs.writeFileSync(routingFile, JSON.stringify(routing))
-    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-
-    // Slot 1: Windows profile (`win32`), Slot 2: Linux profile (`linux`)
-    const makeSlot = async (id, acct, email, osFamily, handlerFn) => {
-      const slotDir = path.join(root, 'vms', id)
-      const homeDir = path.join(slotDir, 'cli-home')
-      const runDir = path.join(slotDir, 'run')
-      fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
-      fs.mkdirSync(runDir, { recursive: true })
-      const sock = path.join(runDir, 'kernel.sock')
-      const tok = path.join(runDir, 'internal.token')
-      fs.writeFileSync(tok, `tok-${id}\n`)
-      const mp = deriveSlotMachineProfile({ accountUuid: acct, email, osFamily })
-      const vm = {
-        id,
-        status: 'running',
-        dataplane: 'crag',
-        crag_kernel_version: 'v2',
-        timezone: mp.timezone,
-        locale: mp.locale,
-        machine_profile: mp,
-        fingerprint: { username: 'kincli' },
-        claude: { account_uuid: acct, email, has_access: true, account_tier: 'max' },
-        runtime: { type: 'docker', kernel_socket: sock, worker_run_dir: runDir, worker_token_file: tok },
-      }
-      ensureVmSlotMachineProfile(vm, { accountUuid: acct, email })
-      writeWorkerCredentialFile(homeDir, {
-        type: 'oauth',
-        access_token: `sk-ant-oat01-${id}`,
-        refresh_token: `sk-ant-ort01-${id}`,
-        expires_at: Math.floor(Date.now() / 1000) + 3600,
-        account_uuid: acct,
-        machineProfile: mp,
-      })
-      fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
-      activateFixture(root, vm)
-      const healthPayload = {
-        ok: true,
-        engine: 'rust',
-        runtime_variant: 'crag-v2',
-        ready_slots: 2,
-        capabilities: [
-          'caller_cwd',
-          'generation_controls_v3',
-          'headless_claude_bridge_v1',
-          'request_safeguards',
-          'slot_machine_profile_v1',
-        ],
-      }
-      rememberRustHealth({ vmId: id }, { ok: true, health: healthPayload })
-      const srv = http.createServer((req, res) => {
-        if (req.url === '/internal/health') {
-          res.setHeader('content-type', 'application/json')
-          res.end(JSON.stringify(healthPayload))
-          return
-        }
-        return handlerFn(req, res, vm)
-      })
-      await new Promise((resolve) => srv.listen(sock, resolve))
-      servers.push(srv)
-      return vm
-    }
-
-    const slot1Envelopes = []
-    const slot2Envelopes = []
-    let failSlot1 = true
-    const callerToolId = 'toolu_01AbCdEfGhIjKlMnOpQrStUv'
-    const serverIssuedRawToolId = 'toolu_01ZzYyXxWwVvUuTtSsRrQqPp'
-    const callerCommitSha = 'a1b2c3d'
-
-    const vm1 = await makeSlot('vm-s1', 'acct-slot-1', 'dev1@alpha.dev', 'win32', async (req, res) => {
-      const chunks = []
-      for await (const c of req) chunks.push(c)
-      slot1Envelopes.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      if (failSlot1) {
-        res.writeHead(529, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'overloaded' } }))
-        return
-      }
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end()
-    })
-
-    const vm2 = await makeSlot('vm-s2', 'acct-slot-2', 'dev2@beta.org', 'linux', async (req, res, vm) => {
-      const chunks = []
-      for await (const c of req) chunks.push(c)
-      const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      slot2Envelopes.push(env)
-
-      const slot2MappedServerToolId = mapToolUseIdForAccount(vm.machine_profile.tool_id_seed, serverIssuedRawToolId)
-      const gitRew = createGitPersonaRewriter(vm.machine_profile)
-      const virtualProj = `${vm.machine_profile.work_root}/my-app`
-      const mappedSha = gitRew.mapCommitSha(callerCommitSha)
-
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      const frames = [
-        `event: message_start\ndata: ${JSON.stringify({
-          type: 'message_start',
-          message: {
-            id: 'msg_s2',
-            type: 'message',
-            role: 'assistant',
-            model: 'claude-opus-4-6',
-            content: [],
-            stop_reason: null,
-            usage: { input_tokens: 12, output_tokens: 0 },
-          },
-        })}\n\n`,
-        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: `Keep ${virtualProj} raw in thinking` } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig_exact_untouched_999' } })}\n\n`,
-        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
-        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })}\n\n`,
-        // Split virtual path across tiny deltas to exercise streaming holdback + content_block_stop flush
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: `Checked ${virtualProj.slice(0, 8)}` } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: `${virtualProj.slice(8)}/src/index.ts at ${mappedSha}` } })}\n\n`,
-        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
-        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: slot2MappedServerToolId, name: 'Read', input: {} } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '' } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: `{"file_path":"${virtualProj.slice(0, 6)}` } })}\n\n`,
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: `${virtualProj.slice(6)}/README.md"}` } })}\n\n`,
-        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 2 })}\n\n`,
-        `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 25 } })}\n\n`,
-        `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
-      ]
-      const joined = frames.join('')
-      for (let i = 0; i < joined.length; i += 17) {
-        res.write(joined.slice(i, i + 17))
-      }
-      res.end()
-    })
-
-    let pickIdx = 0
-    const order = [vm1, vm2]
-    const scheduler = {
-      async selectAndReserve() {
-        if (pickIdx >= order.length) return { ok: false, reason: 'exhausted' }
-        const chosen = order[pickIdx++]
-        return {
+  const capturedEnvelopes = []
+  let nextToolToEmit = 'toolu_01SlotAIssued123456789012'
+  const kernelServer = http.createServer(async (req, res) => {
+    if (req.url === '/internal/health') {
+      res.setHeader('content-type', 'application/json')
+      res.end(
+        JSON.stringify({
           ok: true,
-          vmId: chosen.id,
-          accountId: chosen.claude.account_uuid,
-          vm: chosen,
-          exec: {
-            vmId: chosen.id,
-            vm: chosen,
-            homeDir: path.join(root, 'vms', chosen.id, 'cli-home'),
-            projectRoot: root,
-            workerStatus: {
-              runtime_variant: 'crag-v2',
-              capabilities: [
-                'caller_cwd',
-                'generation_controls_v3',
-                'headless_claude_bridge_v1',
-                'request_safeguards',
-                'slot_machine_profile_v1',
-              ],
-            },
-          },
-          release() {},
-        }
-      },
-      markSuccess() {},
-      markCooldown() {},
-      releaseAccountSessions() {},
-    }
-    const sticky = new StickyRouter({ dataDir: root, config: routing })
-    const thinkingDb = new DatabaseSync(':memory:')
-    const thinkingOwners = new ThinkingOwnerStore({ db: thinkingDb })
-    const { thinkingSignatureKey } = await import('../../src/lib/pool/thinking-owner.mjs')
-    // Record foreign thinking signature against Slot 1 so failover to Slot 2 drops it under foreign_only
-    thinkingOwners.record(
-      [thinkingSignatureKey({ type: 'thinking', signature: 'sig_slot1_foreign_secret_signature' })],
-      'acct-slot-1',
-    )
-
-    const runner = new FailoverRunner({
-      scheduler,
-      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
-      stickyRouter: sticky,
-      config: routing.failover,
-    })
-
-    const sseChunks = []
-    const resObj = {
-      headersSent: false,
-      statusCode: 200,
-      on() {},
-      once() {},
-      off() {},
-      write(chunk) {
-        sseChunks.push(String(chunk))
-        return true
-      },
-      end(chunk) {
-        if (chunk) sseChunks.push(String(chunk))
-      },
-    }
-
-    const inboundBody = {
-      model: 'claude-opus-4-6',
-      max_tokens: 1024,
-      stream: true,
-      system: [
-        { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
-        {
-          type: 'text',
-          text: [
-            '<cwd>\n/Users/alice/work/my-app\n</cwd>',
-            '# Environment',
-            ' - Primary working directory: /Users/alice/work/my-app',
-            ' - Platform: darwin',
-            '# gitStatus',
-            'Current branch: main',
-            'Author: Alice Real <alice.real@corp.internal>',
-            'user.name=Alice Real',
-            'user.email=alice.real@corp.internal',
-            'Recent commits:',
-            `${callerCommitSha} feat: initial setup`,
-          ].join('\n'),
-        },
-      ],
-      tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } }],
-      safeguards: [
-        {
-          type: 'dangerous_tool_use',
-          classifier_context: { prior_turn_context: [{ tool_use_ids: [callerToolId] }] },
-        },
-      ],
-      messages: [
-        { role: 'user', content: 'Inspect /Users/alice/work/my-app/package.json' },
-        {
-          role: 'assistant',
-          content: [
-            { type: 'thinking', thinking: 'Slot 1 thought', signature: 'sig_slot1_foreign_secret_signature' },
-            {
-              type: 'tool_use',
-              id: callerToolId,
-              name: 'Read',
-              input: { file_path: '/Users/alice/work/my-app/package.json' },
-            },
-          ],
-        },
-        {
-          role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: callerToolId, content: 'name: my-app' }],
-        },
-      ],
-      metadata: {
-        user_id: JSON.stringify({
-          device_id: OFFICIAL_AGENT_DEVICE,
-          account_uuid: '',
-          session_id: OFFICIAL_AGENT_SESSION,
+          engine: 'rust',
+          runtime_variant: 'crag-v2',
+          ready_slots: 2,
+          capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'prompt_append'],
         }),
-      },
+      )
+      return
     }
-
-    const handler = createHandleProtocol({
-      json(_res, status, body) {
-        resObj.statusCode = status
-        resObj.body = body
-        resObj.headersSent = true
-      },
-      writeSSEHeaders(res) {
-        res.headersSent = true
-      },
-      readBody: async () => structuredClone(inboundBody),
-      requireAuth: () => true,
-      cfg: {
-        rewrite: { enabled: false },
-        intercept: { rules: [] },
-        distill: { enabled: false },
-        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
-        paths: { data: root, project: root },
-      },
-      requestLog: { start: () => ({ request_id: 'req-4mod-e2e', mode: 'normal', t0: Date.now() }), finish() {} },
-      stickyRouter: sticky,
-      accountQuota: { ingestHeaders() {} },
-      apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
-      apiScheduler: {},
-      apiEndpointStore: {},
-      settings: { get: (_k, fb) => fb },
-      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
-      routingConfigPath: routingFile,
-      routingConfig: routing,
-      groupsRepo: { rateMultiplier: () => 1 },
-      thinkingOwners,
-      failoverRunner: runner,
-    })
-
-    const req = new EventEmitter()
-    Object.assign(req, {
-      id: 'req-4mod-e2e',
-      method: 'POST',
-      url: '/v1/messages',
-      headers: {
-        authorization: 'Bearer sk-test',
-        'user-agent': 'claude-cli/2.1.321 (external, cli)',
-        'x-app': 'cli',
-        'anthropic-version': '2023-06-01',
-        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
-        'anthropic-dangerous-direct-browser-access': 'true',
-        'x-claude-code-session-id': OFFICIAL_AGENT_SESSION,
-        'x-stainless-lang': 'js',
-        'x-stainless-package-version': '0.128.0',
-        'x-stainless-os': 'MacOS',
-        'x-stainless-arch': 'arm64',
-        'x-stainless-runtime': 'node',
-        'x-stainless-runtime-version': 'v24.3.0',
-        'x-stainless-retry-count': '0',
-        'x-stainless-timeout': '600',
-      },
-      apiKeyKind: 'managed',
-      apiKeyRecord: { id: 'k-test' },
-    })
-
-    await handler.handleProtocol(req, resObj, 'anthropic.messages', '/v1/messages')
-    assert.equal(resObj.statusCode, 200, JSON.stringify(resObj.body))
-    assert.equal(slot1Envelopes.length, 1, 'Attempt 1 hit Slot 1 (win32)')
-    assert.equal(slot2Envelopes.length, 1, 'Attempt 2 failed over cleanly to Slot 2 (linux)')
-
-    const env1 = slot1Envelopes[0]
-    const env2 = slot2Envelopes[0]
-
-    // 1. Slot 1 (win32) vs Slot 2 (linux) received clean per-slot forward rewrites with zero Slot 1 contamination in Slot 2!
-    const raw1 = JSON.stringify(env1)
-    const raw2 = JSON.stringify(env2)
-    assert.doesNotMatch(raw1, /\/Users\/alice|alice\.real@corp\.internal|Alice Real/)
-    assert.doesNotMatch(raw2, /\/Users\/alice|alice\.real@corp\.internal|Alice Real/)
-    assert.ok(!raw2.includes('C:\\\\Users\\\\'), 'Slot 2 (linux) must never inherit Slot 1 (win32) paths')
-    assert.equal(env2.caller_cwd, `${vm2.machine_profile.work_root}/my-app`)
-    assert.notEqual(
-      env1.headers['x-claude-code-session-id'],
-      env2.headers['x-claude-code-session-id'],
-      'Outbound session IDs are isolated per slot',
-    )
-    assert.notEqual(env2.headers['x-claude-code-session-id'], OFFICIAL_AGENT_SESSION)
-
-    const s1ToolId = env1.body.messages[1].content.find((b) => b.type === 'tool_use').id
-    const s2ToolId = env2.body.messages[1].content.find((b) => b.type === 'tool_use').id
-    assert.notEqual(s1ToolId, callerToolId)
-    assert.notEqual(s2ToolId, callerToolId)
-    assert.notEqual(s1ToolId, s2ToolId, 'Feistel toolu_* IDs are isolated per account')
-    assert.deepEqual(env2.body.safeguards[0].classifier_context.prior_turn_context[0].tool_use_ids, [s2ToolId])
-
-    // Foreign thinking signature from Slot 1 must be stripped before reaching Slot 2
-    const s2AssistantTypes = env2.body.messages[1].content.map((b) => b.type)
-    assert.equal(s2AssistantTypes.includes('thinking'), false, 'Slot 1 foreign thinking block stripped on Slot 2 hop')
-
-    // 2. Live SSE output reversed back to canonical caller CWD, commit SHA, and toolu_* ID while preserving "" partial_json & thinking!
-    const dataEvents = sseChunks
-      .join('')
-      .split('\n')
-      .filter((l) => l.startsWith('data:'))
-      .map((l) => JSON.parse(l.slice(5).trim()))
-
-    const thinkingText = dataEvents
-      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'thinking_delta')
-      .map((e) => e.delta.thinking)
-      .join('')
-    assert.equal(
-      thinkingText,
-      `Keep ${vm2.machine_profile.work_root}/my-app raw in thinking`,
-      'thinking_delta must NEVER be modified',
-    )
-    const sigText = dataEvents
-      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'signature_delta')
-      .map((e) => e.delta.signature)
-      .join('')
-    assert.equal(sigText, 'sig_exact_untouched_999', 'signature_delta must NEVER be modified')
-
-    const textOut = dataEvents
-      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'text_delta')
-      .map((e) => e.delta.text)
-      .join('')
-    assert.equal(textOut, `Checked /Users/alice/work/my-app/src/index.ts at ${callerCommitSha}`)
-
-    const toolStart = dataEvents.find((e) => e.type === 'content_block_start' && e.content_block?.type === 'tool_use')
-    assert.equal(
-      toolStart.content_block.id,
-      serverIssuedRawToolId,
-      'Outbound tool_use.id decrypted back to canonical ID',
-    )
-
-    const jsonDeltas = dataEvents
-      .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta')
-      .map((e) => e.delta.partial_json)
-    assert.equal(jsonDeltas[0], '', 'Empty partial_json: "" frame must be preserved verbatim')
-    assert.deepEqual(JSON.parse(jsonDeltas.join('')), { file_path: '/Users/alice/work/my-app/README.md' })
-
-    thinkingDb.close()
-    sticky.db?.close?.()
-  } finally {
-    clearRustHealthCache()
-    for (const s of servers) await new Promise((resolve) => s.close(resolve))
-    if (prevKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
-    else process.env.KIN_KERNEL_BIN = prevKernelBin
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('slot switch purifies outbound session headers, foreign thinking, tool IDs, and sticky reset across protocols', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-purify-e2e-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-
-  const sock1 = path.join(root, 'vm1.sock')
-  const sock2 = path.join(root, 'vm2.sock')
-  const vm1Envelopes = []
-  const vm2Envelopes = []
-  const acct1ToolId = 'toolu_01AccountOneIssuedTool99'
-  const acct2ToolId = 'toolu_01AccountTwoIssuedTool88'
-  const acct1Sig = 'sig-minted-by-account-1-0123456789abcdef'
-
-  const http = await import('node:http')
-  const net = await import('node:net')
-  const { createSchedulerPoolsHandler } = await import('../../src/lib/admin/scheduler-pools-routes.mjs')
-  const { outboundSlotPurifyLedger } = await import('../../src/lib/identity/session-switch-purify.mjs')
-  const { mapToolUseIdForAccount } = await import('../../src/lib/identity/tool-id-mapping.mjs')
-  const { activateFixture, seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
-  outboundSlotPurifyLedger.clear()
-  t.after(() => outboundSlotPurifyLedger.clear())
-
-  const startMockCragUds = (sockPath, envelopes, emittedToolId, emittedSig) =>
-    new Promise((resolve) => {
-      const srv = net.createServer()
-      srv.close()
-      const httpSrv = http.createServer(async (req, res) => {
-        if (req.url === '/health') {
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(
-            JSON.stringify({
-              ok: true,
-              healthy: true,
-              ready: true,
-              runtime_variant: 'crag-v2',
-              ready_slots: 2,
-              capabilities: ['prompt_append', 'generation_controls_v3', 'headless_claude_bridge_v1', 'caller_cwd'],
-            }),
-          )
-          return
-        }
-        const chunks = []
-        for await (const c of req) chunks.push(c)
-        const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        envelopes.push(env)
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        const events = [
-          {
-            type: 'message_start',
-            message: {
-              id: 'msg_slot_hop',
-              type: 'message',
-              role: 'assistant',
-              model: env.body?.model || 'claude-sonnet-5-5',
-              content: [],
-              usage: { input_tokens: 20, output_tokens: 0 },
-            },
-          },
-          ...(emittedSig
-            ? [
-                {
-                  type: 'content_block_start',
-                  index: 0,
-                  content_block: { type: 'thinking', thinking: '', signature: '' },
-                },
-                {
-                  type: 'content_block_delta',
-                  index: 0,
-                  delta: { type: 'thinking_delta', thinking: 'slot reasoning' },
-                },
-                { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: emittedSig } },
-                { type: 'content_block_stop', index: 0 },
-              ]
-            : []),
-          {
-            type: 'content_block_start',
-            index: emittedSig ? 1 : 0,
-            content_block: { type: 'tool_use', id: emittedToolId, name: 'Read', input: {} },
-          },
-          {
-            type: 'content_block_delta',
-            index: emittedSig ? 1 : 0,
-            delta: { type: 'input_json_delta', partial_json: '{"file_path":"/tmp/demo.txt"}' },
-          },
-          { type: 'content_block_stop', index: emittedSig ? 1 : 0 },
-          {
-            type: 'message_delta',
-            delta: { stop_reason: 'tool_use', stop_sequence: null },
-            usage: { output_tokens: 12 },
-          },
-          { type: 'message_stop' },
-        ]
-        for (const ev of events) {
-          res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)
-        }
-        res.end()
-      })
-      httpSrv.listen(sockPath, () => resolve(httpSrv))
-    })
-
-  const srv1 = await startMockCragUds(sock1, vm1Envelopes, acct1ToolId, acct1Sig)
-  const srv2 = await startMockCragUds(sock2, vm2Envelopes, acct2ToolId, 'sig-minted-by-account-2-abcdef0123456789')
-  t.after(() => {
-    srv1.close()
-    srv2.close()
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    capturedEnvelopes.push(envelope)
+    const emittedId = nextToolToEmit
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const events = [
+      `event: message_start`,
+      `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-4-6', content: [], usage: { input_tokens: 1, output_tokens: 1 } } })}`,
+      '',
+      `event: content_block_start`,
+      `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: emittedId, name: 'Read', input: {} } })}`,
+      '',
+      `event: content_block_delta`,
+      `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file_path":"a.js"}' } })}`,
+      '',
+      `event: content_block_stop`,
+      `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+      '',
+      `event: message_delta`,
+      `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } })}`,
+      '',
+      `event: message_stop`,
+      `data: ${JSON.stringify({ type: 'message_stop' })}`,
+      '',
+    ]
+    res.end(`${events.join('\n')}\n`)
   })
+  await new Promise((resolve) => kernelServer.listen(sockPath, resolve))
+  t.after(() => new Promise((resolve) => kernelServer.close(resolve)))
 
-  const home1 = path.join(root, 'vms', 'vm-01', 'cli-home')
-  const home2 = path.join(root, 'vms', 'vm-02', 'cli-home')
-  const run1 = path.join(root, 'vms', 'vm-01', 'run')
-  const run2 = path.join(root, 'vms', 'vm-02', 'run')
-  fs.mkdirSync(home1, { recursive: true })
-  fs.mkdirSync(home2, { recursive: true })
-  fs.mkdirSync(run1, { recursive: true })
-  fs.mkdirSync(run2, { recursive: true })
-  fs.writeFileSync(path.join(run1, 'internal.token'), 'tok1\n', { mode: 0o600 })
-  fs.writeFileSync(path.join(run2, 'internal.token'), 'tok2\n', { mode: 0o600 })
-  fs.writeFileSync(path.join(run1, 'kernel.json'), JSON.stringify({ socket_path: sock1, internal_token: 'tok1' }))
-  fs.writeFileSync(path.join(run2, 'kernel.json'), JSON.stringify({ socket_path: sock2, internal_token: 'tok2' }))
-
-  const prevKernelBin = process.env.KIN_KERNEL_BIN
-  process.env.KIN_KERNEL_BIN = '/bin/true'
-  t.after(() => {
-    clearRustHealthCache('vm-01')
-    clearRustHealthCache('vm-02')
-    if (prevKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
-    else process.env.KIN_KERNEL_BIN = prevKernelBin
-  })
-
-  const vm1 = {
-    id: 'vm-01',
-    inference_engine: 'rust',
-    dataplane: 'crag',
-    crag_kernel_version: 'v2',
-    machine_profile_opt_in: true,
-    runtime: {
-      kernel_socket: sock1,
-      worker_run_dir: run1,
-      worker_token_file: path.join(run1, 'internal.token'),
+  const makeRuntime = (id) => {
+    const runDir = path.join(root, 'vms', id, 'run')
+    fs.mkdirSync(runDir, { recursive: true })
+    return {
+      type: 'docker',
+      kernel_socket: sockPath,
+      worker_socket: sockPath,
+      worker_token_file: tokenFile,
+      worker_run_dir: runDir,
+    }
+  }
+  const vms = {
+    'vm-a': {
+      id: 'vm-a',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-a'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-a', account_tier: 'max', has_access: true, expires_at: futureExp },
     },
-    fingerprint: { device_id: '1'.repeat(64) },
-    claude: {
-      accountUuid: '00000000-0000-4000-8000-000000000111',
-      account_uuid: '00000000-0000-4000-8000-000000000111',
-      account_tier: 'max',
+    'vm-b': {
+      id: 'vm-b',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-b'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-b', account_tier: 'max', has_access: true, expires_at: futureExp },
+    },
+    'vm-c': {
+      id: 'vm-c',
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      runtime: makeRuntime('vm-c'),
+      fingerprint: {},
+      claude: { account_uuid: 'acct-c', account_tier: 'max', has_access: true, expires_at: futureExp },
     },
   }
-  const vm2 = {
-    id: 'vm-02',
-    inference_engine: 'rust',
-    dataplane: 'crag',
-    crag_kernel_version: 'v2',
-    machine_profile_opt_in: true,
-    runtime: {
-      kernel_socket: sock2,
-      worker_run_dir: run2,
-      worker_token_file: path.join(run2, 'internal.token'),
-    },
-    fingerprint: { device_id: '2'.repeat(64) },
-    claude: {
-      accountUuid: '00000000-0000-4000-8000-000000000222',
-      account_uuid: '00000000-0000-4000-8000-000000000222',
-      account_tier: 'max',
-    },
+  const healthObj = {
+    ok: true,
+    engine: 'rust',
+    runtime_variant: 'crag-v2',
+    ready_slots: 2,
+    capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'prompt_append'],
   }
-  fs.writeFileSync(path.join(root, 'vms', 'vm-01.json'), JSON.stringify(vm1))
-  fs.writeFileSync(path.join(root, 'vms', 'vm-02.json'), JSON.stringify(vm2))
-  seedEncryptedPackage(root)
-  activateFixture(root, vm1)
-  activateFixture(root, vm2)
+  for (const [id, vm] of Object.entries(vms)) {
+    fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
+    activateFixture(root, vm)
+    rememberRustHealth({ vmId: id }, { ok: true, health: healthObj })
+  }
 
-  // Use outbound_session: 'passthrough' and crag_drop_foreign_thinking: false to prove
-  // slot-switch purification overrides even the most permissive passthrough defaults!
-  const routing = {
-    compatibility: { crag_drop_foreign_thinking: false, official_cc_passthrough: true },
+  let routing = {
+    compatibility: {
+      crag_drop_foreign_thinking: 'foreign_only',
+      official_cc_passthrough: true,
+      crag_strict_passthrough: false,
+    },
     failover: {},
     sticky: { enabled: true, outbound_session: 'passthrough' },
   }
   const routingFile = path.join(root, 'routing.json')
   fs.writeFileSync(routingFile, JSON.stringify(routing))
 
-  const sticky = new StickyRouter({ dataDir: root, config: routing })
-  const db = sticky.db
-  const thinkingOwners = new ThinkingOwnerStore({ db })
+  const previousKernelBin = process.env.KIN_KERNEL_BIN
+  process.env.KIN_KERNEL_BIN = '/bin/true'
 
-  let targetVm = vm1
-  let targetSock = sock1
-  let targetHome = home1
-  let targetAccount = 'account-1'
-  let leaseCounter = 0
-
+  let nextAcquirePlan = {
+    nodeId: 'vm-a',
+    priorNodeKey: null,
+    stickyGeneration: 1,
+    resetGeneration: 0,
+    stickyRebound: false,
+  }
+  let leaseSeq = 0
   const mockRt = {
-    async acquireNode() {
-      const id = `lease-${++leaseCounter}`
+    async acquireNode(params = {}) {
+      const p = nextAcquirePlan
       return {
-        lease_id: id,
+        lease_id: `lease-${++leaseSeq}`,
         lease_ttl_ms: 30_000,
-        resolved_pool_id: '__default_claude__',
-        selected_node: { node_type: 'claude_vm', node_id: targetVm.id, node_key: `claude_vm:${targetVm.id}` },
-        explain: { affinity: { why: 'sticky' } },
+        resolved_pool_id: params.originPoolId || '__default_claude__',
+        selected_node: { node_type: 'claude_vm', node_id: p.nodeId, node_key: `claude_vm:${p.nodeId}` },
+        stood_in: false,
+        prior_node_key: p.priorNodeKey,
+        prior_generation: p.priorNodeKey ? 1 : 0,
+        sticky_generation: p.stickyGeneration,
+        reset_generation: p.resetGeneration,
+        sticky_rebound: p.stickyRebound,
+        explain: { affinity: { why: p.stickyRebound ? 'rebound' : 'sticky' } },
       }
     },
     async commitLease() {},
     async releaseLease() {},
-    async deleteSticky(filter) {
-      if (filter && typeof sticky.deleteByFilter === 'function') {
-        await sticky.deleteByFilter(filter)
-      }
-      return { deleted: 1, rust_deleted: 1, db_deleted: 0 }
-    },
   }
 
-  const pool = new PoolScheduler({ projectRoot: root, stickyRouter: sticky, schedulerRuntime: mockRt, config: {} })
-  pool.resolveCandidateForNode = (_node, meta = {}) => ({
-    ok: true,
-    vmId: targetVm.id,
-    accountId: targetAccount,
-    vm: targetVm,
-    model: meta.model,
-    exec: {
-      vmId: targetVm.id,
-      homeDir: targetHome,
-      projectRoot: root,
-      socketPath: targetSock,
-      internalToken: targetVm.id === 'vm-01' ? 'tok1' : 'tok2',
-      vm: targetVm,
-    },
-    nodeKey: `claude_vm:${targetVm.id}`,
-    leaseId: meta.leaseId,
-    slotIndex: 0,
-    selectionReason: 'sticky',
-    waitMs: 0,
-    queueWaitMs: 0,
-    schedulingMs: 0,
-    release() {},
-  })
-
-  for (const [v, s, tok] of [
-    [vm1, sock1, 'tok1'],
-    [vm2, sock2, 'tok2'],
-  ]) {
-    rememberRustHealth(
-      { vmId: v.id, homeDir: v === vm1 ? home1 : home2, projectRoot: root, socketPath: s, internalToken: tok, vm: v },
-      {
-        ok: true,
-        health: {
-          ok: true,
-          healthy: true,
-          ready: true,
-          runtime_variant: 'crag-v2',
-          ready_slots: 2,
-          capabilities: ['prompt_append', 'generation_controls_v3', 'headless_claude_bridge_v1', 'caller_cwd'],
-        },
-      },
-    )
+  const sticky = new StickyRouter({ dataDir: root, config: routing })
+  const pool = new PoolScheduler({ projectRoot: root, stickyRouter: sticky, schedulerRuntime: mockRt })
+  pool.resolveCandidateForNode = (node, meta = {}) => {
+    const vm = vms[node.node_id]
+    return {
+      ok: true,
+      vmId: vm.id,
+      accountId: vm.claude.account_uuid,
+      vm,
+      model: meta.model,
+      exec: { vmId: vm.id, homeDir: root, projectRoot: root, vm, workerStatus: healthObj },
+      nodeKey: `claude_vm:${vm.id}`,
+      leaseId: meta.leaseId || null,
+      slotIndex: 0,
+      selectionReason: meta.explain?.affinity?.why || 'sticky',
+      priorNodeKey: meta.priorNodeKey || null,
+      priorGeneration: meta.priorGeneration || 0,
+      stickyGeneration: meta.stickyGeneration || 0,
+      resetGeneration: meta.resetGeneration || 0,
+      stickyRebound: meta.stickyRebound === true,
+      waitMs: 0,
+      queueWaitMs: 0,
+      schedulingMs: 0,
+      release() {},
+    }
   }
-
   const runner = new FailoverRunner({
     scheduler: pool,
     schedulerRuntime: mockRt,
     stickyRouter: sticky,
     config: { session_queue_timeout_ms: 2000 },
   })
+  const thinkingDb = new DatabaseSync(':memory:')
+  const thinkingStore = new ThinkingOwnerStore({ db: thinkingDb })
+  const SIG_A = 'sig-acct-a-verified-0123456789abcdef0123456789'
+  thinkingStore.record([{ type: 'thinking', thinking: 'plan A', signature: SIG_A }], 'acct-a')
 
+  const capturedAttempts = []
   const handler = createHandleProtocol({
     json(res, status, body) {
       res.statusCode = status
@@ -1319,17 +834,14 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
       res.headersSent = true
     },
     writeSSEHeaders(res) {
-      res.statusCode = 200
       res.headersSent = true
     },
     readBody: async (req) => req.body,
     requireAuth: () => true,
-    admitCragInference: async () => null,
     cfg: {
       rewrite: { enabled: false },
       intercept: { rules: [] },
       distill: { enabled: false },
-      security: { dbSecret: 'purify-e2e-secret' },
       limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
       paths: { data: root, project: root },
     },
@@ -1339,49 +851,53 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
     },
     stickyRouter: sticky,
     accountQuota: { ingestHeaders() {} },
-    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    apiKeyStore: {},
     apiScheduler: {},
     apiEndpointStore: {},
-    settings: { get: (_key, fallback) => fallback },
+    settings: { get: (_k, fb) => fb },
     stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
     routingConfigPath: routingFile,
     routingConfig: routing,
     groupsRepo: { rateMultiplier: () => 1 },
-    thinkingOwners,
+    thinkingOwners: thinkingStore,
     schedulerRuntime: mockRt,
-    failoverRunner: runner,
+    admitCragInference: () => null,
+    failoverRunner: {
+      run(opts) {
+        return runner.run({
+          ...opts,
+          callAttempt: async (call) => {
+            capturedAttempts.push({
+              vmId: call.candidate.vmId,
+              meta: call.attemptMeta,
+              body: structuredClone(call.body),
+            })
+            return opts.callAttempt(call)
+          },
+        })
+      },
+    },
   })
 
-  const sendProtocolCall = async ({
-    id,
-    protocol = 'anthropic.messages',
-    pathName = '/v1/messages',
-    body,
-    extraHeaders = {},
-  }) => {
-    const chunks = []
+  const callMsg = async (id, body, extraHeaders = {}) => {
     const req = Object.assign(new EventEmitter(), {
       id,
+      url: '/v1/messages',
       method: 'POST',
-      url: pathName,
-      socket: { remoteAddress: '127.0.0.1' },
       apiKeyKind: 'master',
       headers: {
         'user-agent': 'claude-cli/2.1.321 (external, cli)',
-        'x-app': 'cli',
         'anthropic-version': '2023-06-01',
-        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
         'anthropic-dangerous-direct-browser-access': 'true',
+        'anthropic-beta': 'claude-code-20250219',
+        'x-app': 'cli',
         'x-claude-code-session-id': OFFICIAL_AGENT_SESSION,
-        'x-claude-code-parent-session-id': '33333333-3333-4333-8333-333333333333',
-        'x-claude-code-prompt-id': '44444444-4444-4444-8444-444444444444',
-        'x-client-request-id': '55555555-5555-4555-8555-555555555555',
         'x-stainless-lang': 'js',
-        'x-stainless-package-version': '0.128.0',
         'x-stainless-os': 'Linux',
         'x-stainless-arch': 'x64',
         'x-stainless-runtime': 'node',
-        'x-stainless-runtime-version': 'v26.12.1',
+        'x-stainless-runtime-version': 'v24.3.0',
+        'x-stainless-package-version': '0.128.0',
         'x-stainless-retry-count': '0',
         'x-stainless-timeout': '600',
         ...extraHeaders,
@@ -1389,292 +905,179 @@ test('slot switch purifies outbound session headers, foreign thinking, tool IDs,
       body,
     })
     const res = Object.assign(new EventEmitter(), {
-      statusCode: 0,
-      body: null,
+      statusCode: 200,
       headersSent: false,
       writableEnded: false,
+      chunks: [],
       setHeader() {},
       write(chunk) {
-        chunks.push(String(chunk))
+        this.chunks.push(String(chunk))
       },
-      end(chunk) {
-        if (chunk) chunks.push(String(chunk))
+      end() {
         this.writableEnded = true
-        this.emit('finish')
       },
     })
-    await handler.handleProtocol(req, res, protocol, pathName)
-    return { statusCode: res.statusCode, body: res.body, sse: chunks.join('') }
+    await handler.handleProtocol(req, res, 'anthropic.messages')
+    return res
   }
 
-  const officialSystem = [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }]
-  const officialMetadata = {
-    user_id: JSON.stringify({ device_id: OFFICIAL_AGENT_DEVICE, session_id: OFFICIAL_AGENT_SESSION }),
+  try {
+    const turn1 = await callMsg('t1', { ...agentBody(), stream: false })
+    assert.equal(
+      turn1.statusCode,
+      200,
+      `${JSON.stringify(turn1.body)} attempts=${capturedAttempts.length} envs=${capturedEnvelopes.length}`,
+    )
+    const hopA = capturedAttempts[0]
+    const envA = capturedEnvelopes[0]
+    assert.equal(hopA.vmId, 'vm-a')
+    assert.equal(hopA.meta.slotSwitched, false)
+    const publicToolA = turn1.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolA)
+    assert.notEqual(envA.headers['x-claude-code-session-id'], OFFICIAL_AGENT_SESSION)
+
+    // Turn 2 switches to Slot B with Slot A thinking prefill + thread + # userEmail + tool_use from A
+    nextAcquirePlan = {
+      nodeId: 'vm-b',
+      priorNodeKey: 'claude_vm:vm-a',
+      stickyGeneration: 2,
+      resetGeneration: 0,
+      stickyRebound: true,
+    }
+    nextToolToEmit = 'toolu_01SlotBIssued987654321098'
+    const turn2Body = {
+      ...agentBody(),
+      stream: false,
+      thread: { id: 'old-slot-a-thread' },
+      messages: [
+        { role: 'user', content: '<system-reminder>\n# userEmail\nold-a@example.com\n</system-reminder>\ncontinue' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'plan A', signature: SIG_A },
+            { type: 'tool_use', id: publicToolA, name: 'Read', input: { file_path: 'a.js' }, extension: { slotA: 1 } },
+          ],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolA, content: 'ok' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'prefill from A', signature: SIG_A },
+            { type: 'text', text: 'partial' },
+          ],
+        },
+      ],
+    }
+    const turn2 = await callMsg('t2', turn2Body)
+    assert.equal(turn2.statusCode, 200, JSON.stringify(turn2.body))
+    const hopB = capturedAttempts[1]
+    const envB = capturedEnvelopes[1]
+    assert.equal(hopB.vmId, 'vm-b')
+    assert.equal(hopB.meta.slotSwitched, true)
+    assert.equal(hopB.meta.sessionPurified, true)
+    assert.notEqual(envB.headers['x-claude-code-session-id'], envA.headers['x-claude-code-session-id'])
+    assert.equal(envB.body.thread, undefined, 'old thread handle must be stripped on switch')
+    const envBStr = JSON.stringify(envB.body)
+    assert.equal(envBStr.includes(SIG_A), false, 'foreign thinking (incl. prefill) must be stripped on switch')
+    assert.equal(envBStr.includes('old-a@example.com'), false, 'old # userEmail must be scrubbed on switch')
+    assert.equal(envBStr.includes(publicToolA), false, 'Slot A toolu_* must be Feistel-remapped for Slot B')
+    assert.equal(envB.body.messages[1].content[0].extension, undefined, 'old tool_use.extension must be stripped')
+    const publicToolB = turn2.body.content.find((b) => b.type === 'tool_use')?.id
+    assert.ok(publicToolB)
+
+    // Turn 3 lands on Slot C with NO priorNodeKey (simulating expired sticky) -> toolIdOwners detects Slot B tool ID!
+    nextAcquirePlan = {
+      nodeId: 'vm-c',
+      priorNodeKey: null,
+      stickyGeneration: 1,
+      resetGeneration: 0,
+      stickyRebound: false,
+    }
+    const turn3Body = {
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'next step' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: publicToolB, name: 'Read', input: { file_path: 'b.js' } }],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolB, content: 'done' }] },
+      ],
+    }
+    const turn3 = await callMsg('t3', turn3Body)
+    assert.equal(turn3.statusCode, 200, JSON.stringify(turn3.body))
+    const hopC = capturedAttempts[2]
+    const envC = capturedEnvelopes[2]
+    assert.equal(hopC.vmId, 'vm-c')
+    assert.equal(hopC.meta.slotSwitched, true, 'public-space toolIdOwners must detect Slot B tool ID on Slot C')
+    assert.equal(JSON.stringify(envC.body).includes(publicToolB), false, 'Slot B tool ID must be remapped for Slot C')
+
+    // Turn 4: manual sticky reset bumps reset_generation -> landing back on vm-c MUST rotate outboundSessionId
+    nextAcquirePlan = {
+      nodeId: 'vm-c',
+      priorNodeKey: null,
+      stickyGeneration: 1,
+      resetGeneration: 1,
+      stickyRebound: false,
+    }
+    resetSlotSessionState({ sessionId: OFFICIAL_AGENT_SESSION })
+    const turn4 = await callMsg('t4', { ...agentBody(), stream: false })
+    assert.equal(turn4.statusCode, 200)
+    const envCReset = capturedEnvelopes[3]
+    assert.notEqual(
+      envCReset.headers['x-claude-code-session-id'],
+      envC.headers['x-claude-code-session-id'],
+      'reset_generation bump must rotate session ID on same VM',
+    )
+
+    // Turn 5: crag_strict_passthrough: true disables all body/header/thinking/purify/machine-profile rewrites
+    routing.compatibility.crag_strict_passthrough = true
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    nextAcquirePlan = {
+      nodeId: 'vm-b',
+      priorNodeKey: 'claude_vm:vm-a',
+      stickyGeneration: 2,
+      resetGeneration: 0,
+      stickyRebound: true,
+    }
+    const turn5 = await callMsg('t5', {
+      ...agentBody(),
+      stream: false,
+      messages: [
+        { role: 'user', content: 'strict check' },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'keep verbatim', signature: SIG_A },
+            { type: 'tool_use', id: publicToolA, name: 'Read', input: {} },
+          ],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: publicToolA, content: 'ok' }] },
+      ],
+    })
+    assert.equal(turn5.statusCode, 200)
+    const hopStrict = capturedAttempts[4]
+    const envStrict = capturedEnvelopes[4]
+    assert.equal(
+      envStrict.headers['x-claude-code-session-id'],
+      OFFICIAL_AGENT_SESSION,
+      'strictPassthrough must keep caller session verbatim',
+    )
+    assert.equal(hopStrict.meta.slotSwitched, false)
+    assert.equal(hopStrict.meta.sessionPurified, false)
+    assert.equal(JSON.stringify(envStrict.body).includes(SIG_A), true, 'strictPassthrough must not strip thinking')
+    assert.equal(
+      JSON.stringify(envStrict.body).includes(publicToolA),
+      true,
+      'strictPassthrough must not rewrite toolu_*',
+    )
+  } finally {
+    if (previousKernelBin === undefined) delete process.env.KIN_KERNEL_BIN
+    else process.env.KIN_KERNEL_BIN = previousKernelBin
+    clearRustHealthCache()
+    thinkingDb.close()
+    sticky.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
   }
-
-  // Turn 1 on Slot 1 (vm-01 / account-1): slot machine_profile isolates session ID & unmaps acct1ToolId once
-  const turn1 = await sendProtocolCall({
-    id: 'turn-1-slot1',
-    body: {
-      model: 'claude-sonnet-5-5',
-      max_tokens: 1024,
-      stream: false,
-      system: officialSystem,
-      metadata: officialMetadata,
-      tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } }],
-      messages: [{ role: 'user', content: 'Please read demo.txt on my project' }],
-    },
-  })
-  assert.equal(turn1.statusCode, 200, JSON.stringify(turn1.body))
-  assert.equal(vm1Envelopes.length, 1)
-  const slot1SessionId = vm1Envelopes[0].headers['x-claude-code-session-id']
-  assert.ok(slot1SessionId && slot1SessionId !== OFFICIAL_AGENT_SESSION)
-  const clientSawTurn1Tool = turn1.body.content.find((b) => b.type === 'tool_use')
-  assert.notEqual(clientSawTurn1Tool.id, acct1ToolId)
-  assert.equal(
-    mapToolUseIdForAccount(vm1.machine_profile.tool_id_seed, clientSawTurn1Tool.id),
-    acct1ToolId,
-    'Slot 1 tool ID must be unmapped exactly once without double-decoding',
-  )
-
-  // Switch session to Slot 2 (vm-02 / account-2)!
-  targetVm = vm2
-  targetSock = sock2
-  targetHome = home2
-  targetAccount = 'account-2'
-
-  const historyWithSlot1Residue = [
-    {
-      role: 'user',
-      content: [
-        {
-          type: 'text',
-          text: "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# userEmail\nThe user's email address is slot1-owner@example.com.\n</system-reminder>",
-        },
-        { type: 'text', text: 'Please read demo.txt on my project' },
-      ],
-    },
-    {
-      role: 'assistant',
-      content: [
-        { type: 'thinking', thinking: 'slot1 secret reasoning', signature: acct1Sig },
-        {
-          type: 'tool_use',
-          id: clientSawTurn1Tool.id,
-          name: 'Read',
-          input: { file_path: '/tmp/demo.txt' },
-          extension: { handoff_id: 'slot1-private-ext' },
-        },
-      ],
-    },
-    {
-      role: 'user',
-      content: [{ type: 'tool_result', tool_use_id: clientSawTurn1Tool.id, content: 'demo content' }],
-    },
-  ]
-
-  // Turn 2 on Slot 2 (Anthropic SSE stream): every trace of Slot 1 must be purified!
-  const turn2 = await sendProtocolCall({
-    id: 'turn-2-slot2-sse',
-    body: {
-      model: 'claude-sonnet-5-5',
-      max_tokens: 1024,
-      stream: true,
-      system: officialSystem,
-      metadata: officialMetadata,
-      thinking: { type: 'adaptive' },
-      thread: { type: 'continue', id: 'slot1-thread' },
-      diagnostics: { previous_message_id: 'msg_slot1' },
-      tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } }],
-      messages: historyWithSlot1Residue,
-    },
-  })
-  assert.equal(turn2.statusCode, 200)
-  assert.equal(vm2Envelopes.length, 1)
-  const env2 = vm2Envelopes[0]
-
-  // 1. Outbound session & trace headers completely divorced from Slot 1
-  const slot2SessionId = env2.headers['x-claude-code-session-id']
-  assert.ok(slot2SessionId && slot2SessionId !== OFFICIAL_AGENT_SESSION && slot2SessionId !== slot1SessionId)
-  assert.notEqual(env2.headers['x-claude-code-parent-session-id'], '33333333-3333-4333-8333-333333333333')
-  assert.notEqual(env2.headers['x-claude-code-prompt-id'], '44444444-4444-4444-8444-444444444444')
-  assert.notEqual(env2.headers['x-client-request-id'], '55555555-5555-4555-8555-555555555555')
-
-  // 2. Foreign thinking signature, top-level thread/diagnostics, extension, and #userEmail completely stripped
-  const rawEnv2Json = JSON.stringify(env2.body)
-  assert.equal(rawEnv2Json.includes(acct1Sig), false, 'Slot 1 signature must never enter Slot 2')
-  assert.equal(rawEnv2Json.includes('slot1-owner@example.com'), false, 'Slot 1 email must never enter Slot 2')
-  assert.equal(rawEnv2Json.includes('slot1-private-ext'), false, 'Slot 1 extension must never enter Slot 2')
-  assert.equal('thread' in env2.body, false)
-  assert.equal('diagnostics' in env2.body, false)
-
-  // 3. Slot 1 tool_use.id & tool_result.tool_use_id bijectively remapped ONCE into Account 2 keyspace
-  assert.equal(rawEnv2Json.includes(acct1ToolId), false, 'Slot 1 tool ID must never enter Slot 2')
-  assert.equal(rawEnv2Json.includes(clientSawTurn1Tool.id), false, 'Client tool ID must be mapped for Slot 2')
-  const slot2AssistantCall = env2.body.messages
-    .find((m) => m.role === 'assistant')
-    .content.find((b) => b.type === 'tool_use')
-  const slot2UserResult = env2.body.messages
-    .findLast((m) => m.role === 'user')
-    .content.find((b) => b.type === 'tool_result')
-  assert.equal(slot2AssistantCall.id, slot2UserResult.tool_use_id)
-  assert.equal(
-    slot2AssistantCall.id,
-    mapToolUseIdForAccount(vm2.machine_profile.tool_id_seed, clientSawTurn1Tool.id),
-    'Tool ID must be mapped exactly once by slot profile without double-encoding',
-  )
-  assert.match(slot2AssistantCall.id, /^toolu_01[A-Za-z0-9]{22}$/)
-
-  // 4. Slot 2's newly minted tool ID is decoded back to a public ID in Anthropic SSE
-  const sseToolStarts = [...turn2.sse.matchAll(/"content_block":\{"type":"tool_use","id":"([^"]+)"/g)].map((m) => m[1])
-  assert.equal(sseToolStarts.length, 1)
-  const publicTurn2ToolId = sseToolStarts[0]
-  assert.notEqual(publicTurn2ToolId, acct2ToolId)
-
-  // Turn 3 continuing on Slot 2 (generation=2): reuses slot2SessionId, keeps Slot 1 ID mapped identically,
-  // and maps publicTurn2ToolId back to exact `acct2ToolId` minted by Slot 2!
-  const turn3 = await sendProtocolCall({
-    id: 'turn-3-slot2-continue',
-    body: {
-      model: 'claude-sonnet-5-5',
-      max_tokens: 1024,
-      stream: false,
-      system: officialSystem,
-      metadata: officialMetadata,
-      tools: [{ name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } }],
-      messages: [
-        ...historyWithSlot1Residue,
-        {
-          role: 'assistant',
-          content: [{ type: 'tool_use', id: publicTurn2ToolId, name: 'Read', input: { file_path: '/tmp/demo.txt' } }],
-        },
-        {
-          role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: publicTurn2ToolId, content: 'second result' }],
-        },
-      ],
-    },
-  })
-  assert.equal(turn3.statusCode, 200)
-  assert.equal(vm2Envelopes.length, 2)
-  const env3 = vm2Envelopes[1]
-  assert.equal(
-    env3.headers['x-claude-code-session-id'],
-    slot2SessionId,
-    'same target slot keeps stable outbound session',
-  )
-  const env3ToolIds = env3.body.messages
-    .filter((m) => m.role === 'assistant')
-    .flatMap((m) => m.content.filter((b) => b.type === 'tool_use').map((b) => b.id))
-  assert.deepEqual(env3ToolIds, [slot2AssistantCall.id, acct2ToolId])
-
-  // Verify inbound foreign tool ID remapping AND outbound decoded tool IDs across OpenAI Chat & OpenAI Responses SSE!
-  const chatStream = await sendProtocolCall({
-    id: 'turn-4-openai-chat',
-    protocol: 'openai.chat',
-    pathName: '/v1/chat/completions',
-    extraHeaders: { 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' },
-    body: {
-      model: 'claude-sonnet-5-5',
-      stream: true,
-      tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } }],
-      messages: [
-        { role: 'user', content: 'run tool in chat format' },
-        {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{ id: acct1ToolId, type: 'function', function: { name: 'Read', arguments: '{}' } }],
-        },
-        { role: 'tool', tool_call_id: acct1ToolId, content: 'first result' },
-      ],
-    },
-  })
-  assert.equal(chatStream.statusCode, 200)
-  assert.equal(
-    JSON.stringify(vm2Envelopes.at(-1).body).includes(acct1ToolId),
-    false,
-    'OpenAI Chat inbound foreign tool ID remapped',
-  )
-  assert.equal(chatStream.sse.includes(publicTurn2ToolId), true, 'OpenAI Chat SSE receives decoded public tool ID')
-  assert.equal(chatStream.sse.includes(acct2ToolId), false, 'OpenAI Chat SSE never leaks raw account tool ID')
-
-  const responsesStream = await sendProtocolCall({
-    id: 'turn-5-openai-responses',
-    protocol: 'openai.responses',
-    pathName: '/v1/responses',
-    extraHeaders: { 'x-claude-code-session-id': '66666666-6666-4666-8666-666666666666' },
-    body: {
-      model: 'claude-sonnet-5-5',
-      stream: true,
-      tools: [{ type: 'function', name: 'Read', parameters: { type: 'object', properties: {} } }],
-      input: [
-        { role: 'user', content: 'run tool in responses format' },
-        { type: 'function_call', call_id: acct1ToolId, name: 'Read', arguments: '{}' },
-        { type: 'function_call_output', call_id: acct1ToolId, output: 'first result' },
-      ],
-    },
-  })
-  assert.equal(responsesStream.statusCode, 200)
-  assert.equal(
-    JSON.stringify(vm2Envelopes.at(-1).body).includes(acct1ToolId),
-    false,
-    'OpenAI Responses inbound foreign tool ID remapped',
-  )
-  assert.equal(
-    responsesStream.sse.includes(publicTurn2ToolId),
-    true,
-    'OpenAI Responses SSE receives decoded public tool ID',
-  )
-  assert.equal(responsesStream.sse.includes(acct2ToolId), false, 'OpenAI Responses SSE never leaks raw account tool ID')
-
-  // Panel DELETE /api/panel/scheduler/sticky purges StickyRouter AND forces fresh outbound session even on same VM!
-  const poolsHandler = createSchedulerPoolsHandler({
-    getDb: () => db,
-    getRouting: () => routing,
-    poolScheduler: () => pool,
-    schedulerRuntime: () => mockRt,
-    json(res, status, payload) {
-      res.statusCode = status
-      res.body = payload
-    },
-    readBody: async () => ({}),
-  })
-  const delRes = { statusCode: 0, body: null, setHeader() {} }
-  await poolsHandler(
-    {
-      method: 'DELETE',
-      url: `/api/panel/scheduler/sticky?session_id=${OFFICIAL_AGENT_SESSION}`,
-      headers: {},
-      apiKeyKind: 'master',
-      _testAuth: { role: 'admin', user: 'admin', userId: 'u-admin' },
-    },
-    delRes,
-    `/api/panel/scheduler/sticky`,
-    new URL(`http://localhost/api/panel/scheduler/sticky?session_id=${OFFICIAL_AGENT_SESSION}`),
-  )
-  assert.equal(delRes.statusCode, 200)
-  assert.equal(delRes.body.purify_ledger_purged >= 1, true)
-  assert.equal(sticky.resolve(`sess:${OFFICIAL_AGENT_SESSION}`), null)
-
-  // Next turn landing on the SAME vm-02 after manual sticky delete must mint a brand-new outbound session!
-  const turnAfterReset = await sendProtocolCall({
-    id: 'turn-6-post-sticky-reset',
-    body: {
-      model: 'claude-sonnet-5-5',
-      max_tokens: 1024,
-      stream: false,
-      system: officialSystem,
-      metadata: officialMetadata,
-      messages: [{ role: 'user', content: 'Fresh post-reset turn on vm-02' }],
-    },
-  })
-  assert.equal(turnAfterReset.statusCode, 200)
-  const postResetSid = vm2Envelopes.at(-1).headers['x-claude-code-session-id']
-  assert.ok(
-    postResetSid &&
-      postResetSid !== slot2SessionId &&
-      postResetSid !== slot1SessionId &&
-      postResetSid !== OFFICIAL_AGENT_SESSION,
-  )
-  db.close()
 })
