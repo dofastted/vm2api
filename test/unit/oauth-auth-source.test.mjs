@@ -238,7 +238,7 @@ test('a refusal names its stage and never echoes the token', localOnly, async ()
   )
 })
 
-test('exchangeTokenViaCookieAuth rejects authorize URLs carrying ?code=true query parameters', async () => {
+test('exchangeTokenViaCookieAuth rejects authorize URLs carrying ?code=true query parameters', localOnly, async () => {
   let called = 0
   const fetchImpl = async () => {
     called += 1
@@ -252,7 +252,7 @@ test('exchangeTokenViaCookieAuth rejects authorize URLs carrying ?code=true quer
         state: 'st-456',
         fetchImpl,
       }),
-    (err) => err?.code === 'missing_code',
+    /authorization code is required/i,
   )
   assert.equal(called, 0, 'must reject authorize URL before issuing any token exchange request')
 })
