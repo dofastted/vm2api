@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.032 — 2026-12-02 · 修复 1.5.031 引入的回归：模型真的跑了的 Gemini 原生工具续接轮不再被误折叠进父日志（#2571）
+
+这一版只含 1 个合并（#2571，自有 PR）。
+
+**这一版会改变的行为（升级前请读）**：
+- **修复 1.5.031 的回归**：1.5.031 里的 #2553 把“本地工具排空”的判定改成只认 `provider_result` 里的模型字段，丢掉了原生 Gemini 帧 `modelVersion` 这个上游证据。结果是：原生 `google.gemini` 入口上、上游帧带 `modelVersion`（模型确实推理过）的工具续接轮，会被当成本地工具排空折叠进父请求的日志、`usage` 记为 0，造成这类轮次漏计。1.5.032 恢复用 #2435 的上游证据字段判定；#2553 新增的显式 `local_tool_drain` 标记照常生效。Responses / Chat / Anthropic 格式化出口不受影响（它们的 `model` 回显本来就不算证据）。
+- **升级建议**：已经升级到 1.5.031 的，请升级到 1.5.032；1.5.031 运行期间原生入口上被误折叠的轮次，其 `usage` 不会被自动补回。
+
+- **原生 `modelVersion` 证据（#2571）**：
+  - **根因**：`src/lib/gemini/scheduler.mjs` 的折叠条件 `(explicitLocalToolDrain || !providerModelFromResult(collected.providerResult))`；`collected.providerModelVersion` 才是同时包含 `provider_result` 与原生帧 `modelVersion` 的上游证据字段。`gemini-native-tool-contract.test.mjs`（不在 `test:ci`）在 1.5.031 上 166/168，#2553 合并前我已在 PR 上指出并建议了本修法。
+  - **做了什么**：1 个文件 1 行条件（加注释）。
+  - **验证**：`gemini-native-tool-contract` 168/168、`gemini-request-log` 59/59、`gemini-foundation` 50/50、`refusal-session-block` 24/24；Node 22 容器 + 真实 `kin-scheduler`：`test:ci` 261/261，关联 117 个文件除已知回归外全绿。手破 2 处（去掉显式标记、退回 #2553 写法）各被拦下。
+  - **已知边界**：没有用真实 CRAGGemini 0.6.7 跑 ACP 工具续接。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.031 — 2026-12-02 · Gemini 工具排水续传归并日志并钉选 CRAGGemini 0.6.7（#2553）；拒答与封号证据日志独立归档防清理（#2546）；上游 400 会话封锁排除 KYC、停用工作区与过载误伤（#2568）
 
 这一版含 3 个合并（#2553 自有 PR、#2546 外部贡献者 @DoyoDia、#2568 自有 PR），全部经独立代码审查与 CI 验证后按序合入 `dev`。
