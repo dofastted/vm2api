@@ -23,13 +23,15 @@ const BOOT_MOUNTS = new Set(['/boot', '/boot/efi'])
 // (Linux: `/`, macOS: `$HOME`), so a second data disk such as /mnt/docker-data
 // was invisible. Pseudo filesystems are excluded here; parseNodeHost keeps the
 // old scalar fields untouched so older frontends stay compatible.
+// `-l` keeps df off network filesystems: a stale NFS/CIFS mount would hang df, the
+// whole script would hit NODE_HOST_TIMEOUT_MS, and the node would lose every host stat.
 const DISK_MOUNTS_LINUX = [
-  `df -Pk -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x cgroup2`,
+  `df -Pkl -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs -x cgroup2`,
   `  -x proc -x sysfs -x devpts -x securityfs -x pstore -x bpf -x tracefs`,
   `  -x hugetlbfs -x mqueue -x debugfs -x configfs -x fusectl -x nsfs 2>/dev/null`,
   `  | awk 'NR>1 && index($1,"/dev/")==1 {print "diskmnt", $1, $6, $2, $3, $4}'`,
 ].join(' ')
-const DISK_MOUNTS_DARWIN = `df -Pk 2>/dev/null | awk 'NR>1 && index($1,"/dev/")==1 {print "diskmnt", $1, $6, $2, $3, $4}'`
+const DISK_MOUNTS_DARWIN = `df -Pkl 2>/dev/null | awk 'NR>1 && index($1,"/dev/")==1 {print "diskmnt", $1, $6, $2, $3, $4}'`
 
 const NODE_HOST_SCRIPT = [
   'echo "ncpu $(nproc)"',
@@ -115,12 +117,7 @@ export function parseNodeHost(stdout) {
       const fig = diskFigures(total, used, avail)
       // Only real block devices with an absolute mount point; `df` may still
       // print placeholder rows (`-`) or pseudo filesystems on odd hosts.
-      if (
-        device?.startsWith('/dev/') &&
-        mount?.startsWith('/') &&
-        !BOOT_MOUNTS.has(mount) &&
-        fig.disk_total != null
-      ) {
+      if (device?.startsWith('/dev/') && mount?.startsWith('/') && !BOOT_MOUNTS.has(mount) && fig.disk_total != null) {
         disks.push({ device, mount, total: fig.disk_total, used: fig.disk_used, pct: fig.disk_pct })
       }
     } else if (parts[0] === 'cg') {

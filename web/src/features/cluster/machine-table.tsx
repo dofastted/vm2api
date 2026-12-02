@@ -95,7 +95,8 @@ function diskTitle(m: ClusterMachine): string {
   const base = m.role === 'local' ? '数据目录所在磁盘' : '根分区'
   if (!m.disks?.length) return base
   const lines = m.disks.map(
-    (d) => `${d.device} (${d.mount})  ${gib(d.used, 0)}/${gib(d.total, 0)}G · ${Math.round(d.pct)}%`
+    (d) =>
+      `${d.device} (${d.mount})  ${gib(d.used, 0)}/${gib(d.total, 0)}G · ${Math.round(d.pct)}%`
   )
   return [base, ...lines].join('\n')
 }

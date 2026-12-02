@@ -107,6 +107,9 @@ test('parseNodeHost skips malformed diskmnt rows', () => {
 test('host scripts enumerate real mounts', () => {
   assert.match(NODE_HOST_COMMAND, /diskmnt/)
   assert.match(NODE_HOST_COMMAND_DARWIN, /diskmnt/)
+  // Local filesystems only: a stale network mount must not hang the whole host-stats script.
+  assert.match(NODE_HOST_COMMAND, /df -Pkl -x /)
+  assert.match(NODE_HOST_COMMAND_DARWIN, /df -Pkl 2>/)
 })
 
 test('NODE_HOST_COMMAND runs on Linux and parses', { skip: process.platform !== 'linux' }, () => {
