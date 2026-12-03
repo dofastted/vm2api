@@ -316,7 +316,7 @@ export function resolveInboundIdentity({ inbound = {}, body = {}, headers = {} }
     if (sessionId && deviceId) break
   }
   // A sub-agent hop keeps the main session_id; it is its own session.
-  sessionId = agentSessionId(sessionId, claudeCodeAgentId(headers))
+  sessionId = agentSessionId(sessionId, claudeCodeAgentId(headers, identityBody(inbound, body)))
   if (deviceId) return attachMachineIdentity({ sessionId, deviceId, source: 'metadata' }, machineId, machineSource)
 
   const explicitDevice =
@@ -401,9 +401,58 @@ export function resolveSeatIdentity({ inbound = {}, body = {}, headers = {}, cli
  * Claude Code (>= 2.1.139) sends the main session_id on every hop and marks
  * sub-agent hops with x-claude-code-agent-id (nested agents add
  * x-claude-code-parent-agent-id). Main-thread hops carry neither.
+ *
+ * Some clients lose that header before it reaches us (seen with Claude
+ * Desktop's third-party mode behind a gateway). Every sub-agent hop then
+ * carries the bare main session_id, and the SessionGate serializes the main
+ * thread and all of its agents into one FIFO. The body still says what the
+ * hop is: Claude Code writes `cc_is_subagent=true;` into its billing system
+ * block on sub-agent hops only. Pass the inbound body and a header-less
+ * sub-agent hop is identified by that marker plus its first instruction,
+ * which stays the same for the agent's whole lifetime.
  */
-export function claudeCodeAgentId(headers = {}) {
-  return headerValue(headers, 'x-claude-code-agent-id').trim()
+export function claudeCodeAgentId(headers = {}, body = null) {
+  const fromHeader = headerValue(headers, 'x-claude-code-agent-id').trim()
+  if (fromHeader || !body) return fromHeader
+  return claudeCodeBodyAgentId(body)
+}
+
+const BILLING_HEADER_LINE_RE = /^\s*x-anthropic-billing-header\s*:[^\r\n]*/i
+const SUBAGENT_BILLING_FLAG_RE = /(?:^|[\s:;])cc_is_subagent=true\s*(?:;|$)/i
+export const BODY_AGENT_ID_PREFIX = 'body:'
+
+/**
+ * `cc_is_subagent=true` on the billing header line of Claude Code's billing
+ * system block. Only that line is billing (same rule as stripSubagentBilling);
+ * later lines and user content are ordinary text.
+ */
+export function isClaudeCodeSubagentBody(body = {}) {
+  const system = body?.system
+  const blocks = typeof system === 'string' ? [system] : Array.isArray(system) ? system : []
+  for (const block of blocks) {
+    const text = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
+    const line = BILLING_HEADER_LINE_RE.exec(text)?.[0]
+    if (line) return SUBAGENT_BILLING_FLAG_RE.test(line)
+  }
+  return false
+}
+
+/**
+ * Agent id for a sub-agent hop that arrived without x-claude-code-agent-id:
+ * the agent's first instruction (first non-reminder text of its first user
+ * message) never changes across its hops and differs between agents. '' when
+ * the body is not a marked sub-agent hop or has no instruction to anchor on.
+ */
+export function claudeCodeBodyAgentId(body = {}) {
+  if (!isClaudeCodeSubagentBody(body)) return ''
+  const instruction = cleanIdentityValue(extractFirstUserIdentity(body?.messages))
+  if (!instruction || isSystemReminderOnly(instruction)) return ''
+  return BODY_AGENT_ID_PREFIX + crypto.createHash('sha256').update(instruction).digest('hex').slice(0, 16)
+}
+
+/** The raw caller body when present (identity reads the client's request, not our rewrite). */
+function identityBody(inbound, body) {
+  return inbound && typeof inbound === 'object' && Object.keys(inbound).length ? inbound : body
 }
 
 /**
@@ -420,7 +469,7 @@ export function agentSessionId(rootSessionId, agentId) {
 
 /** Main session a Claude Code sub-agent hop belongs to; '' on main-thread hops. */
 export function claudeCodeAgentRootSession({ inbound = {}, body = {}, headers = {} } = {}) {
-  if (!claudeCodeAgentId(headers)) return ''
+  if (!claudeCodeAgentId(headers, identityBody(inbound, body))) return ''
   return rootCallerSession({ inbound, body, headers })
 }
 
@@ -438,7 +487,10 @@ export function subagentRootSession(body, headers, summary = false) {
  * A Claude Code sub-agent hop gets its own session under that root.
  */
 export function extractCallerSession({ inbound = {}, body = {}, headers = {} } = {}) {
-  return agentSessionId(rootCallerSession({ inbound, body, headers }), claudeCodeAgentId(headers))
+  return agentSessionId(
+    rootCallerSession({ inbound, body, headers }),
+    claudeCodeAgentId(headers, identityBody(inbound, body)),
+  )
 }
 
 function rootCallerSession({ inbound, body, headers }) {
@@ -571,7 +623,7 @@ export function resolveSchedulerIdentity({
   const baseInbound = resolveInboundIdentity({ inbound, body, headers })
   const deviceId = baseInbound.deviceId || null
 
-  const agentId = claudeCodeAgentId(headers) || null
+  const agentId = claudeCodeAgentId(headers, primaryBody) || null
   const callerRoot = rootCallerSession({ inbound, body, headers })
   const wsRoot = cleanIdentityValue(wsChainSessionId)
   const explicitRoot =
