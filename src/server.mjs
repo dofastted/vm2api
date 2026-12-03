@@ -102,6 +102,9 @@ import { normalizeOfficialCcConfig } from './lib/oauth/official-cc-bootstrap.mjs
 import { invalidateLiveCredentialCache } from './lib/admin/panel-live-credentials.mjs'
 import { normalizeHealthProbeConfig, createHealthProbeMonitor, HEALTH_REAL_HEADER } from './lib/admin/health-probe.mjs'
 import { normalizeNotifyConfig, createNotifyMonitor, dispatchNotify } from './lib/admin/notify.mjs'
+import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
+import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
+import { localDisk } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
 import { resolveSelfLoopbackBaseUrl, runVmTestChat } from './lib/admin/vm-test-chat.mjs'
 import { VmTestScheduleRunner } from './lib/admin/vm-test-schedule.mjs'
@@ -1130,11 +1133,25 @@ catalogMonitor = createCatalogMonitor({
   cfg,
   log: (event) => console.log(JSON.stringify(event)),
 })
+const notifyAuditRepo = new NotifyAuditRepo()
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
   jevSnapshot: () => jevHealthSnapshot(readJevConfig((k, d) => new SettingsRepo().get(k, d))),
   config: routingConfig.notify,
   baseUrl: cfg.base_url,
+  auditRepo: notifyAuditRepo,
+  operationalSnapshot: ({ baseSnapshot, cfg: notifyCfg, includeLongPeriods }) =>
+    collectOperationalSnapshot({
+      baseSnapshot,
+      geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
+      concurrency: getCacheRuntime()?.concurrency || null,
+      hostStatsFn: panel.hostStats,
+      localDiskFn: () => localDisk(dataDir),
+      clusterManager: typeof clusterManager !== 'undefined' ? clusterManager : null,
+      auditRepo: notifyAuditRepo,
+      cfg: notifyCfg,
+      includeLongPeriods,
+    }),
   snapshot: () =>
     panel.snapshotAccountPool({
       cfg,

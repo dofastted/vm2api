@@ -31,6 +31,8 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
   assert.ok(MIGRATION_TABLES.includes('credential_lifecycles'))
   assert.ok(MIGRATION_TABLES.includes('vm_daily_session_creations'))
   assert.ok(MIGRATION_TABLES.includes('refusal_evidence_logs'))
+  assert.ok(MIGRATION_TABLES.includes('notify_deliveries'))
+  assert.ok(MIGRATION_TABLES.includes('notify_incident_state'))
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-seed-check-'))
   try {
     const outPath = path.join(tmpDir, 'mock.db')
@@ -45,6 +47,8 @@ test('MIGRATION_TABLES and seedMockSqlite cover every active SQLite table includ
     assert.ok(seeded.tableCounts.credential_lifecycles >= 3)
     assert.ok(seeded.tableCounts.vm_daily_session_creations >= 2)
     assert.ok(seeded.tableCounts.refusal_evidence_logs >= 2)
+    assert.ok(seeded.tableCounts.notify_deliveries >= 2)
+    assert.ok(seeded.tableCounts.notify_incident_state >= 2)
     for (const table of Object.keys(seeded.tableCounts)) {
       if (table === 'schema_migrations') continue
       assert.ok(MIGRATION_TABLES.includes(table), `MIGRATION_TABLES missing active table: ${table}`)

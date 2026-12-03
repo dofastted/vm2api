@@ -1,0 +1,112 @@
+import type { NotifyEfficiencyPayload } from '@/types/panel-routing'
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
+
+type Props = {
+  series: NotifyEfficiencyPayload['series']
+}
+
+const LEGEND_ITEMS = [
+  { key: 'sent', label: '已发送', color: 'var(--status-ok)' },
+  { key: 'suppressed', label: '降噪拦截', color: 'var(--status-none)' },
+  { key: 'merged', label: '聚合合并', color: 'var(--status-caution)' },
+  { key: 'failed', label: '发送失败', color: 'var(--status-bad)' },
+] as const
+
+export default function NotifyEfficiencyChart({ series }: Props) {
+  if (!series.length) {
+    return (
+      <div className='flex h-[220px] items-center justify-center rounded-md border border-dashed text-xs text-muted-foreground'>
+        当前时间窗口内暂无趋势数据
+      </div>
+    )
+  }
+
+  return (
+    <div className='space-y-3'>
+      <div className='flex flex-wrap items-center gap-4 text-xs text-muted-foreground'>
+        {LEGEND_ITEMS.map((item) => (
+          <span key={item.key} className='inline-flex items-center gap-1.5'>
+            <span
+              className='inline-block h-2.5 w-2.5 rounded-xs'
+              style={{ backgroundColor: item.color }}
+              aria-hidden='true'
+            />
+            {item.label}
+          </span>
+        ))}
+      </div>
+      <div className='h-[220px] w-full'>
+        <ResponsiveContainer width='100%' height='100%'>
+          <BarChart
+            data={series}
+            margin={{ top: 6, right: 8, left: -18, bottom: 0 }}
+          >
+            <CartesianGrid
+              strokeDasharray='3 3'
+              vertical={false}
+              stroke='var(--border)'
+              opacity={0.6}
+            />
+            <XAxis
+              dataKey='label'
+              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tickLine={false}
+              axisLine={false}
+              minTickGap={16}
+            />
+            <YAxis
+              allowDecimals={false}
+              tick={{ fontSize: 11, fill: 'var(--muted-foreground)' }}
+              tickLine={false}
+              axisLine={false}
+            />
+            <Tooltip
+              cursor={{ fill: 'var(--muted)', opacity: 0.35 }}
+              contentStyle={{
+                backgroundColor: 'var(--popover)',
+                borderColor: 'var(--border)',
+                borderRadius: '0.5rem',
+                fontSize: '12px',
+                color: 'var(--popover-foreground)',
+              }}
+            />
+            <Bar
+              dataKey='sent'
+              name='已发送'
+              stackId='notify'
+              fill='var(--status-ok)'
+              radius={[0, 0, 0, 0]}
+            />
+            <Bar
+              dataKey='suppressed'
+              name='降噪拦截'
+              stackId='notify'
+              fill='var(--status-none)'
+            />
+            <Bar
+              dataKey='merged'
+              name='聚合合并'
+              stackId='notify'
+              fill='var(--status-caution)'
+            />
+            <Bar
+              dataKey='failed'
+              name='发送失败'
+              stackId='notify'
+              fill='var(--status-bad)'
+              radius={[3, 3, 0, 0]}
+            />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  )
+}

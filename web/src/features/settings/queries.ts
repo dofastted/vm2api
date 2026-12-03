@@ -2,6 +2,8 @@ import { queryOptions } from '@tanstack/react-query'
 import type {
   BackupConfigPayload,
   BackupsPayload,
+  NotifyDeliveriesPayload,
+  NotifyEfficiencyPayload,
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
@@ -63,6 +65,41 @@ export function notifyQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'notify'] as const,
     queryFn: () => api<NotifyStatus>('/api/panel/notify'),
+  })
+}
+
+export function notifyEfficiencyQueryOptions(
+  range: '24h' | '7d' | '30d' = '24h'
+) {
+  return queryOptions({
+    queryKey: ['panel', 'notify', 'efficiency', range] as const,
+    queryFn: () =>
+      api<NotifyEfficiencyPayload>(
+        `/api/panel/notify/efficiency?range=${encodeURIComponent(range)}`
+      ),
+  })
+}
+
+export function notifyDeliveriesQueryOptions(
+  params: {
+    decision?: string
+    category?: string
+    channel?: string
+    limit?: number
+    cursor?: string
+  } = {}
+) {
+  const qs = new URLSearchParams()
+  if (params.decision) qs.set('decision', params.decision)
+  if (params.category) qs.set('category', params.category)
+  if (params.channel) qs.set('channel', params.channel)
+  if (params.limit) qs.set('limit', String(params.limit))
+  if (params.cursor) qs.set('cursor', params.cursor)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return queryOptions({
+    queryKey: ['panel', 'notify', 'deliveries', params] as const,
+    queryFn: () =>
+      api<NotifyDeliveriesPayload>(`/api/panel/notify/deliveries${suffix}`),
   })
 }
 

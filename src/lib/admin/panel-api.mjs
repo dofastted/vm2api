@@ -2135,10 +2135,12 @@ export async function snapshotAccountPool({
     todayPromise,
   ])
   const billing = stampVmBilling(vms, rawBilling, accounts)
-  return summarizePoolAvailability(vms, Date.now(), { billing, today })
+  const summary = summarizePoolAvailability(vms, Date.now(), { billing, today })
+  Object.defineProperty(summary, 'raw_vms', { value: vms, enumerable: false, configurable: true })
+  return summary
 }
 
-function hostStats() {
+export function hostStats() {
   const cpus = os.cpus() || []
   const n = cpus.length || 1
   const [load1, load5, load15] = os.loadavg()

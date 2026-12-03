@@ -1261,6 +1261,82 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
       nowIso,
     )
 
+    const insNotifyDelivery = db.prepare(`
+      INSERT INTO notify_deliveries (
+        id, created_at, category, event_type, severity, platform, fingerprint,
+        decision, channel, merged_count, reason, title, payload_preview, latency_ms, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insNotifyDelivery.run(
+      'nd_mock_1',
+      nowIso,
+      'alert',
+      'pool_low',
+      'warning',
+      'claude',
+      'pool_low:claude',
+      'sent',
+      'telegram',
+      1,
+      null,
+      'Claude 可用槽位偏低',
+      '当前可用槽位 1 / 5',
+      128,
+      null,
+    )
+    insNotifyDelivery.run(
+      'nd_mock_2',
+      nowIso,
+      'alert',
+      'pool_low',
+      'warning',
+      'claude',
+      'pool_low:claude',
+      'suppressed',
+      'telegram',
+      1,
+      'cooldown',
+      'Claude 可用槽位偏低',
+      null,
+      null,
+      null,
+    )
+
+    const insNotifyIncident = db.prepare(`
+      INSERT INTO notify_incident_state (
+        fingerprint, event_type, severity, platform, state,
+        first_seen_at, last_seen_at, last_sent_at, last_sent_value, sent_count, resolved_at, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    insNotifyIncident.run(
+      'pool_low:claude',
+      'pool_low',
+      'warning',
+      'claude',
+      'active',
+      nowIso,
+      nowIso,
+      nowIso,
+      1,
+      1,
+      null,
+      JSON.stringify({ usable: 1, total: 5 }),
+    )
+    insNotifyIncident.run(
+      'pool_empty:gemini',
+      'pool_empty',
+      'critical',
+      'gemini',
+      'resolved',
+      nowIso,
+      nowIso,
+      nowIso,
+      0,
+      1,
+      nowIso,
+      JSON.stringify({ usable: 2, total: 2 }),
+    )
+
     // 29. sticky_sessions (BIGINT bound_at / expires_at)
     const insSticky = db.prepare(`
       INSERT INTO sticky_sessions (key, account_id, vm_id, session_id, bound_at, expires_at, hits, device_id, generation, slot_index)
