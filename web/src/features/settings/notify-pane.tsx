@@ -3,6 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   NotifyAntiNoiseConfig,
   NotifyConfig,
+  NotifyDingtalkConfig,
   NotifyEmailConfig,
   NotifyEvents,
   NotifyFeishuConfig,
@@ -269,6 +270,13 @@ function notifyConfig(value: NotifyConfig | undefined): NormalizedNotifyConfig {
       secret: '',
       ...(value?.feishu || {}),
     },
+    dingtalk: {
+      enabled: false,
+      webhook: '',
+      secret: '',
+      mention_all: false,
+      ...(value?.dingtalk || {}),
+    },
   }
 }
 
@@ -329,6 +337,7 @@ export function NotifyPane({
   const telegram = config.telegram
   const wecom = config.wecom
   const feishu = config.feishu
+  const dingtalk = config.dingtalk
   const antiNoise = config.anti_noise
   const thresholds = config.thresholds
   const reports = config.reports
@@ -445,6 +454,23 @@ export function NotifyPane({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const testDingtalk = useMutation({
+    mutationFn: () => {
+      if (!dingtalk.webhook.trim() && !dingtalk.webhook_set) {
+        throw new Error('先填写钉钉 Webhook 地址')
+      }
+      return api('/api/panel/notify/test', {
+        method: 'POST',
+        body: JSON.stringify({ channel: 'dingtalk', dingtalk }),
+      })
+    },
+    onSuccess: async () => {
+      toast.success('测试钉钉已发送')
+      await status.refetch()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   const patch = (next: Partial<NotifyConfig>) =>
     onChange({ ...config, ...next })
   const patchEmail = (next: Partial<NotifyEmailConfig>) =>
@@ -455,6 +481,8 @@ export function NotifyPane({
     patch({ wecom: { ...wecom, ...next } })
   const patchFeishu = (next: Partial<NotifyFeishuConfig>) =>
     patch({ feishu: { ...feishu, ...next } })
+  const patchDingtalk = (next: Partial<NotifyDingtalkConfig>) =>
+    patch({ dingtalk: { ...dingtalk, ...next } })
   const patchEvent = (key: keyof NotifyEvents, enabled: boolean) =>
     patch({ events: { ...config.events, [key]: enabled } })
   const patchAntiNoise = (next: Partial<NotifyAntiNoiseConfig>) =>
@@ -632,6 +660,14 @@ export function NotifyPane({
                 status.data?.channels?.feishu
                   ? { key: 'feishu-ready', cls: 'ok', text: '飞书已就绪' }
                   : { key: 'feishu-missing', cls: 'none', text: '飞书未就绪' }
+              }
+              variant='pill'
+            />
+            <StatusMark
+              tone={
+                status.data?.channels?.dingtalk
+                  ? { key: 'dingtalk-ready', cls: 'ok', text: '钉钉已就绪' }
+                  : { key: 'dingtalk-missing', cls: 'none', text: '钉钉未就绪' }
               }
               variant='pill'
             />
@@ -1370,6 +1406,95 @@ export function NotifyPane({
                 />
               </SettingRow>
             ) : null}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardTitle>钉钉群自定义机器人</CardTitle>
+            <Button
+              variant='outline'
+              size='sm'
+              loading={testDingtalk.isPending}
+              onClick={() => testDingtalk.mutate()}
+            >
+              发送测试
+            </Button>
+          </CardHeader>
+          <CardContent className='divide-y'>
+            <SettingRow label='启用钉钉' desc='保存后发送已启用的通知事件'>
+              <Switch
+                checked={dingtalk.enabled}
+                aria-label='启用钉钉'
+                onCheckedChange={(enabled) => patchDingtalk({ enabled })}
+              />
+            </SettingRow>
+            <SettingRow
+              label='Webhook'
+              desc={
+                dingtalk.webhook_set
+                  ? '已保存，留空保留'
+                  : '群设置 → 智能群助手 → 添加自定义机器人 → 复制完整 Webhook 地址'
+              }
+            >
+              <Input
+                aria-label='钉钉 Webhook'
+                className='w-full min-w-56 sm:w-80'
+                type='password'
+                autoComplete='new-password'
+                maxLength={500}
+                placeholder={
+                  dingtalk.webhook_set
+                    ? '已保存，留空保留'
+                    : 'https://oapi.dingtalk.com/robot/send?access_token=…'
+                }
+                value={dingtalk.webhook}
+                onChange={(event) =>
+                  patchDingtalk({ webhook: event.target.value })
+                }
+              />
+            </SettingRow>
+            <SettingRow
+              label='加签密钥'
+              desc='群机器人开启「加签」安全设置时填写'
+            >
+              <Input
+                aria-label='钉钉加签密钥'
+                className='w-full min-w-56 sm:w-80'
+                type='password'
+                autoComplete='new-password'
+                placeholder={
+                  dingtalk.secret_set && !dingtalk.clear_secret
+                    ? '已保存，留空保留'
+                    : '选填（SEC…）'
+                }
+                value={dingtalk.secret}
+                disabled={dingtalk.clear_secret}
+                onChange={(event) =>
+                  patchDingtalk({ secret: event.target.value })
+                }
+              />
+            </SettingRow>
+            {dingtalk.secret_set ? (
+              <SettingRow label='移除已保存的加签密钥'>
+                <Switch
+                  checked={dingtalk.clear_secret === true}
+                  aria-label='移除钉钉加签密钥'
+                  onCheckedChange={(clear_secret) =>
+                    patchDingtalk({ clear_secret, secret: '' })
+                  }
+                />
+              </SettingRow>
+            ) : null}
+            <SettingRow label='@所有人' desc='通知消息提醒群内所有成员'>
+              <Switch
+                checked={dingtalk.mention_all}
+                aria-label='钉钉 @所有人'
+                onCheckedChange={(mention_all) =>
+                  patchDingtalk({ mention_all })
+                }
+              />
+            </SettingRow>
           </CardContent>
         </Card>
 

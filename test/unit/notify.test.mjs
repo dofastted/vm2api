@@ -266,6 +266,193 @@ test('Feishu outage cards put incident details ahead of metrics and link to the 
   assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'feishu' }] })
 })
 
+const dingtalkWebhook = 'https://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef0123456789abcdef'
+
+test('notification settings accept only official DingTalk robot addresses', () => {
+  for (const webhook of ['', SECRET_KEEP, dingtalkWebhook]) {
+    assert.doesNotThrow(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }))
+  }
+  for (const webhook of [
+    'http://oapi.dingtalk.com/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com.example.test/robot/send?access_token=0123456789abcdef',
+    'https://oapi.dingtalk.com/robot/send',
+    dingtalkWebhook + '&extra=1',
+    'https://oapi.dingtalk.com/robot/send/extra?access_token=0123456789abcdef',
+  ]) {
+    assert.throws(() => validateNotifyRoutingPatch({ notify: { dingtalk: { webhook } } }), {
+      code: 'invalid_dingtalk_webhook',
+    })
+  }
+})
+
+test('DingTalk settings keep and redact credentials and allow removing the signing secret', () => {
+  const config = mergeNotifyConfig(
+    {
+      dingtalk: {
+        enabled: true,
+        webhook: dingtalkWebhook,
+        secret: 'SECtestsecret',
+        mention_all: true,
+      },
+    },
+    { dingtalk: { webhook: '', secret: SECRET_KEEP } },
+  )
+  assert.equal(config.dingtalk.webhook, dingtalkWebhook)
+  assert.equal(config.dingtalk.secret, 'SECtestsecret')
+  assert.equal(config.dingtalk.mention_all, true)
+  assert.deepEqual(publicRoutingConfig({ notify: config }).notify.dingtalk, {
+    enabled: true,
+    webhook: '',
+    webhook_set: true,
+    secret: '',
+    secret_set: true,
+    mention_all: true,
+  })
+  assert.equal(mergeNotifyConfig(config, { dingtalk: { clear_secret: true } }).dingtalk.secret, '')
+  assert.equal(notifyChannelsReady(config).dingtalk, true)
+  assert.equal(notifyChannelsReady({ dingtalk: { enabled: true, webhook: dingtalkWebhook + '&extra=1' } }).any, false)
+})
+
+test('DingTalk manual test signs millisecond timestamp in query and sends compact markdown', async () => {
+  const secret = 'SECtest+slash/secret='
+  const fixedNow = 1733212800123
+  const config = normalizeNotifyConfig({
+    dingtalk: { webhook: dingtalkWebhook, secret, mention_all: true },
+  })
+  const result = await sendNotifyTest(config, 'dingtalk', {
+    now: () => fixedNow,
+    fetch: async (url, options) => {
+      const parsed = new URL(url)
+      assert.equal(parsed.origin + parsed.pathname, 'https://oapi.dingtalk.com/robot/send')
+      assert.equal(parsed.searchParams.get('access_token'), '0123456789abcdef0123456789abcdef')
+      assert.equal(parsed.searchParams.get('timestamp'), String(fixedNow))
+      const expectedSign = createHmac('sha256', secret).update(`${fixedNow}\n${secret}`, 'utf8').digest('base64')
+      assert.equal(parsed.searchParams.get('sign'), expectedSign)
+      assert.equal(options.method, 'POST')
+      assert.equal(options.redirect, 'error')
+      const payload = JSON.parse(options.body)
+      assert.equal(payload.msgtype, 'markdown')
+      assert.equal(payload.markdown.title, '钉钉通知测试')
+      assert.match(payload.markdown.text, /钉钉群机器人已收到 VM2API 的测试通知/)
+      assert.doesNotMatch(payload.markdown.text, /凭证 0|429 \/ 529|请求量/)
+      assert.deepEqual(payload.at, { isAtAll: true })
+      return Response.json({ errcode: 0, errmsg: 'ok' })
+    },
+  })
+  assert.deepEqual(result, { ok: true, channel: 'dingtalk' })
+})
+
+test('DingTalk delivery reports safe errors without leaking webhook or secret', async () => {
+  const config = normalizeNotifyConfig({
+    dingtalk: { enabled: true, webhook: dingtalkWebhook, secret: 'SECtopsecret' },
+  })
+  for (const [responseBody, expected] of [
+    [
+      { errcode: 310000, errmsg: `sign not match ${dingtalkWebhook} SECtopsecret` },
+      '钉钉签名校验失败，请检查机器人加签密钥或系统时间',
+    ],
+    [
+      { errcode: 310000, errmsg: `keywords not in content ${dingtalkWebhook}` },
+      '钉钉机器人拒绝请求，请检查自定义关键词设置',
+    ],
+    [{ errcode: 310000, errmsg: 'ip 1.2.3.4 not in whitelist' }, '钉钉机器人拒绝请求，请检查 IP 白名单'],
+    [{ errcode: 300001, errmsg: dingtalkWebhook }, '钉钉机器人不存在或凭证无效，请检查 Webhook 地址'],
+    [{ errcode: 130101, errmsg: 'send too fast' }, '钉钉机器人发送频率超限，请稍后重试'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        channels: ['dingtalk'],
+        fetch: async () => Response.json(responseBody),
+      },
+    )
+    assert.deepEqual(result, {
+      ok: false,
+      results: [{ ok: false, channel: 'dingtalk', error: expected }],
+    })
+  }
+  await assert.rejects(sendNotifyTest(config, 'dingtalk', { fetch: async () => Response.json({}) }), /无效响应/)
+  await assert.rejects(
+    sendNotifyTest({ dingtalk: { webhook: 'https://example.test/' } }, 'dingtalk'),
+    /钉钉群自定义机器人/,
+  )
+})
+
+test('DingTalk delivery exposes safe DNS, TLS, timeout diagnostics and propagates cancellation', async () => {
+  const config = normalizeNotifyConfig({ dingtalk: { enabled: true, webhook: dingtalkWebhook } })
+  for (const [code, message] of [
+    ['ENOTFOUND', 'DNS 解析失败'],
+    ['CERT_HAS_EXPIRED', 'TLS 校验失败'],
+    ['UND_ERR_CONNECT_TIMEOUT', '请求超时'],
+  ]) {
+    const result = await dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        fetch: async () => {
+          throw new TypeError(dingtalkWebhook, { cause: Object.assign(new Error(dingtalkWebhook), { code }) })
+        },
+      },
+    )
+    assert.deepEqual(result.results, [{ ok: false, channel: 'dingtalk', error: `钉钉 Webhook ${message}` }])
+  }
+
+  const controller = new AbortController()
+  const reason = new DOMException('test aborted', 'AbortError')
+  await assert.rejects(
+    dispatchNotify(
+      config,
+      { text: 'test' },
+      {
+        signal: controller.signal,
+        fetch: async (_url, { signal }) => ({
+          ok: true,
+          text: async () => {
+            controller.abort(reason)
+            signal.throwIfAborted()
+          },
+        }),
+      },
+    ),
+    (error) => error === reason,
+  )
+})
+
+test('DingTalk outage markdown includes incident details, metrics, usage, and console link', async () => {
+  const config = normalizeNotifyConfig({
+    console_url: 'https://panel.example/cc/',
+    dingtalk: { enabled: true, webhook: dingtalkWebhook },
+  })
+  const message = formatNotifyMessage(
+    { type: 'vm_down', id: 'vm-01', node_id: 'node-01', reason: 'node_offline' },
+    {
+      available: 2,
+      online: 2,
+      unavailable: 1,
+      with_token: 3,
+      total: 3,
+      today: { requests: 128, tokens: 92000, cost: 2.48, sla: 0.992, errors: 1, status_429: 1 },
+    },
+    config,
+  )
+  const result = await dispatchNotify(config, message, {
+    fetch: async (_url, options) => {
+      const { markdown, at } = JSON.parse(options.body)
+      assert.equal(markdown.title, 'VM / 节点下线')
+      assert.match(markdown.text, /### VM \/ 节点下线/)
+      assert.match(markdown.text, /- vm-01\n- 节点 node-01\n- 原因 node_offline/)
+      assert.match(markdown.text, /可用 \*\*2\*\* · 在线 \*\*2\*\* · 不可用 \*\*1\*\*/)
+      assert.match(markdown.text, /请求量 128 · Token 92\.0k · 费用 \$2\.48/)
+      assert.match(markdown.text, /SLA 99\.2% · 失败请求 1 · 429 \/ 529 1 \/ 0/)
+      assert.match(markdown.text, /\[打开集群控制台\]\(https:\/\/panel\.example\/cc#\/cluster\)/)
+      assert.deepEqual(at, { isAtAll: false })
+      return Response.json({ errcode: 0 })
+    },
+  })
+  assert.deepEqual(result, { ok: true, results: [{ ok: true, channel: 'dingtalk' }] })
+})
+
 test('summarize matches overview usable口径', () => {
   const now = Date.parse('2026-08-24T12:00:00+08:00')
   const snap = summarizePoolAvailability(

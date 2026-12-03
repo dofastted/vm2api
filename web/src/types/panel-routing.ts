@@ -417,6 +417,16 @@ export type NotifyFeishuConfig = {
   clear_secret?: boolean
 }
 
+export type NotifyDingtalkConfig = {
+  enabled: boolean
+  webhook: string
+  webhook_set?: boolean
+  secret: string
+  secret_set?: boolean
+  clear_secret?: boolean
+  mention_all: boolean
+}
+
 export type NotifyEmailConfig = {
   enabled: boolean
   host: string
@@ -447,6 +457,7 @@ export type NotifyConfig = {
   telegram: NotifyTelegramConfig
   wecom: NotifyWecomConfig
   feishu: NotifyFeishuConfig
+  dingtalk: NotifyDingtalkConfig
   email?: NotifyEmailConfig
 }
 
@@ -630,6 +641,7 @@ export type NotifyStatus = {
     telegram?: boolean
     wecom?: boolean
     feishu?: boolean
+    dingtalk?: boolean
     any?: boolean
   }
 }
