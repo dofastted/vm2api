@@ -1,26 +1,25 @@
 /**
- * Antigravity (CRAGGemini / agy) MCP tool budget & wire-name governance.
+ * Antigravity (CRAGGemini / agy) MCP tool byte-budget governance.
  *
  * Background:
- * - `agy` enforces a hard regex `^[a-zA-Z0-9_-]{1,64}$` AFTER prepending its 18-char
- *   MCP server prefix `mcp_crag_<8hex>_`. Because CRAGGemini 0.6.9 truncates long
- *   tool names to 55 chars (for legacy 9-char prefix), any tool whose effective wire
- *   name exceeds 46 chars (64 - 18) is unconditionally rejected by `agy`.
- * - `agy` also enforces a ~60-64 KiB total MCP tool payload budget and packs smaller
- *   tools first when over budget, silently evicting larger core tools such as Codex's
- *   `exec_command` (~2.7 KB) in favor of hundreds of small plugin tools.
+ * - When CRAGGemini's `CustomizationBudget` hook is skipped on newer `agy` binaries
+ *   (>= 1.5.20), `agy` falls back to its default `customizationTokenBudget` (20000)
+ *   and evicts larger client tools first when the MCP tool catalog exceeds ~60-64 KiB,
+ *   silently dropping core tools such as Codex's `exec_command` (~2.7 KB).
+ * - This module provides a deterministic control-plane safeguard until the closed-source
+ *   CRAGGemini hook is ported to `agy >= 1.5.20`.
  *
  * Design invariants:
- * - Zero-diff fast path: requests already within budget and with valid wire names are
- *   returned untouched (reference-identical).
+ * - Zero-diff fast path: requests already within budget are returned reference-identically.
  * - Pure, deterministic, and strictly idempotent (`f(f(x)) === f(x)`).
- * - Never mutates caller objects or arrays in place; never renames tools.
- * - Preserves `tool_choice` targets, conversation-history tools, and core top-level
- *   non-MCP tools ahead of third-party plugin namespaces.
+ * - Never mutates caller objects or arrays in place; never renames tools; never drops
+ *   tools solely based on name length (session-1 9-char prefixes accept 47-55 char names).
+ * - Compaction eligibility depends strictly on static `baseTier`, NEVER on conversation
+ *   history or `tool_choice`, so appending tool calls across turns keeps `tools` byte-stable
+ *   for prompt caching. History and `tool_choice` only govern Phase 4 eviction priority.
  */
 
 export const DEFAULT_AGY_MCP_TOOL_BUDGET_BYTES = 48 * 1024 // 49,152 B (safe margin below ~64 KiB agy cliff)
-export const DEFAULT_AGY_MAX_WIRE_TOOL_NAME_CHARS = 46 // 64 - 18 (`mcp_crag_<8hex>_`)
 export const PER_FUNCTION_MCP_OVERHEAD_BYTES = 96
 
 const MIN_BUDGET_BYTES = 4 * 1024
@@ -71,11 +70,7 @@ export function resolveAntigravityToolBudgetOptions(overrides = null) {
           MIN_BUDGET_BYTES,
           MAX_BUDGET_BYTES,
         )
-  const maxWireNameChars =
-    Number.isInteger(overrides?.maxWireNameChars) && overrides.maxWireNameChars >= 0
-      ? Math.min(256, overrides.maxWireNameChars)
-      : parseIntEnv(process.env.VM2API_GEMINI_MAX_WIRE_TOOL_NAME_CHARS, DEFAULT_AGY_MAX_WIRE_TOOL_NAME_CHARS, 0, 256)
-  return { enabled, budgetBytes, maxWireNameChars }
+  return { enabled, budgetBytes }
 }
 
 /**
@@ -93,7 +88,7 @@ function safeTruncateText(raw, maxChars) {
 }
 
 /**
- * Recursively strips non-structural verbose text fields (`description`, `title`, `examples`)
+ * Recursively strips non-structural verbose text fields (`description`, `title`, `examples`, `$comment`)
  * from a JSON Schema while strictly preserving all structural validation keys
  * (`type`, `properties`, `required`, `enum`, `items`, `anyOf`, `oneOf`, `allOf`, `additionalProperties`, etc.).
  */
@@ -282,22 +277,39 @@ function collectPinnedToolKeys(protocol, body) {
   return { forced, history }
 }
 
-function classifyToolTier({ name, namespace, isBuiltin, forced, history }) {
+/**
+ * Static tool class (independent of conversation history or `tool_choice`) used strictly
+ * for compaction eligibility so prompt-cache prefixes stay byte-identical across turns:
+ * - 0: core top-level non-MCP / built-in tools (e.g. `exec_command`, `write_stdin`, `Bash`)
+ * - 1: local/core MCP tools and non-connector namespaces (e.g. `multi_agent_v1`, `mcp__codex_app`)
+ * - 2: third-party connector app namespaces/tools (`mcp__codex_apps__*`)
+ */
+function classifyStaticBaseTier({ name, namespace, isBuiltin }) {
+  if (isBuiltin) return 0
+  if (namespace) {
+    const nsLower = namespace.toLowerCase()
+    if (nsLower.startsWith('mcp__codex_apps__') || nsLower.startsWith('mcp_codex_apps_')) return 2
+    return 1
+  }
+  const lower = String(name || '').toLowerCase()
+  if (lower.startsWith('mcp__codex_apps__') || lower.startsWith('mcp_codex_apps_')) return 2
+  if (lower.startsWith('mcp__')) return 1
+  return 0
+}
+
+/**
+ * Eviction priority (lower number is kept first when packing into `budgetBytes`):
+ * - 0: forced by `tool_choice` / `allowedFunctionNames`
+ * - 1: referenced in conversation history (affects eviction order only, never compaction)
+ * - 2..4: `baseTier + 2` (core > local MCP > third-party connectors)
+ */
+function classifyKeepPriority({ name, namespace, baseTier, forced, history }) {
   const key = makeToolKey(namespace, name)
   const wireName = namespace ? `${namespace}_${name}` : name
   const wireKey = makeToolKey('', wireName)
   if (forced.has(key) || (wireName && forced.has(wireKey))) return 0
   if (history.has(key) || (wireName && history.has(wireKey))) return 1
-  if (isBuiltin) return 2
-  if (namespace) {
-    const nsLower = namespace.toLowerCase()
-    if (nsLower.startsWith('mcp__codex_apps__') || nsLower.startsWith('mcp_codex_apps_')) return 4
-    return 3
-  }
-  const lower = String(name || '').toLowerCase()
-  if (lower.startsWith('mcp__codex_apps__') || lower.startsWith('mcp_codex_apps_')) return 4
-  if (lower.startsWith('mcp__')) return 3
-  return 2
+  return baseTier + 2
 }
 
 function compactSingleToolObject(obj, { maxDescChars, stripSchemaDocs }) {
@@ -338,7 +350,6 @@ function compactSingleToolObject(obj, { maxDescChars, stripSchemaDocs }) {
     return { value: next, descChanged: res.descChanged, schemaChanged: res.schemaChanged }
   }
 
-  // Handle `parameters`, `input_schema`, `parametersJsonSchema`
   const schemaKeys = ['parameters', 'input_schema', 'parametersJsonSchema']
   if (typeof obj.description === 'string' && obj.description.length > 0 && maxDescChars != null) {
     const shortened = safeTruncateText(obj.description, maxDescChars)
@@ -397,11 +408,11 @@ function extractToolPlan(protocol, list, pinned) {
         const childName = String(
           (childFn ? childFn.name : child.type === 'custom' ? child.name || child.custom?.name : child.name) || '',
         ).trim()
-        const wireName = nsName && childName ? `${nsName}_${childName}` : childName
-        const tier = classifyToolTier({
+        const baseTier = classifyStaticBaseTier({ name: childName, namespace: nsName, isBuiltin: false })
+        const keepPriority = classifyKeepPriority({
           name: childName,
           namespace: nsName,
-          isBuiltin: false,
+          baseTier,
           forced: pinned.forced,
           history: pinned.history,
         })
@@ -411,8 +422,8 @@ function extractToolPlan(protocol, list, pinned) {
           childIdx,
           name: childName,
           namespace: nsName,
-          wireName,
-          tier,
+          baseTier,
+          keepPriority,
           isFunctionDecl: true,
           value: child,
           rawBytes: jsonBytes(child),
@@ -436,10 +447,11 @@ function extractToolPlan(protocol, list, pinned) {
         const decl = entry.functionDeclarations[childIdx]
         if (!isPlainObj(decl)) continue
         const declName = typeof decl.name === 'string' ? decl.name.trim() : ''
-        const tier = classifyToolTier({
+        const baseTier = classifyStaticBaseTier({ name: declName, namespace: '', isBuiltin: false })
+        const keepPriority = classifyKeepPriority({
           name: declName,
           namespace: '',
-          isBuiltin: false,
+          baseTier,
           forced: pinned.forced,
           history: pinned.history,
         })
@@ -449,8 +461,8 @@ function extractToolPlan(protocol, list, pinned) {
           childIdx,
           name: declName,
           namespace: '',
-          wireName: declName,
-          tier,
+          baseTier,
+          keepPriority,
           isFunctionDecl: true,
           value: decl,
           rawBytes: jsonBytes(decl),
@@ -491,10 +503,11 @@ function extractToolPlan(protocol, list, pinned) {
 
     const containerId = containers.length
     containers.push({ kind: 'standalone', topIdx, raw: entry, shellBytes: 0 })
-    const tier = classifyToolTier({
+    const baseTier = classifyStaticBaseTier({ name, namespace: '', isBuiltin })
+    const keepPriority = classifyKeepPriority({
       name,
       namespace: '',
-      isBuiltin,
+      baseTier,
       forced: pinned.forced,
       history: pinned.history,
     })
@@ -504,8 +517,8 @@ function extractToolPlan(protocol, list, pinned) {
       childIdx: 0,
       name,
       namespace: '',
-      wireName: isBuiltin ? '' : name,
-      tier,
+      baseTier,
+      keepPriority,
       isFunctionDecl: !isBuiltin && Boolean(name),
       value: entry,
       rawBytes: jsonBytes(entry),
@@ -559,7 +572,7 @@ function rebuildToolList(containers, keptItems) {
   return out
 }
 
-function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars }) {
+function governToolArray(protocol, list, pinned, { budgetBytes }) {
   const { containers, items } = extractToolPlan(protocol, list, pinned)
   if (!items.length) return { value: list, changed: false, stats: null }
 
@@ -567,34 +580,15 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
   const originalRawBytes = jsonBytes(list)
   const originalEstBytes = estimatePlanBytes(containers, items)
 
-  const isOverlong = (it) =>
-    maxWireNameChars > 0 && it.tier > 0 && typeof it.wireName === 'string' && it.wireName.length > maxWireNameChars
-
-  const hasOverlong = items.some(isOverlong)
-
-  // Fast path: already fits budget and has no guaranteed-rejected overlong names.
-  if (!hasOverlong && originalEstBytes <= budgetBytes) {
+  // Fast path: already fits budget — zero modification.
+  if (originalEstBytes <= budgetBytes) {
     return { value: list, changed: false, stats: null }
   }
 
   let active = items.slice()
-  let droppedOverlong = 0
   let droppedOverBudget = 0
   let compactedDescriptions = 0
   let strippedSchemaDescriptions = 0
-
-  // Phase 1: drop tools guaranteed to be rejected by agy (>46 chars after 18-char mcp_crag_<8hex>_ prefix)
-  if (hasOverlong) {
-    const filtered = []
-    for (const it of active) {
-      if (isOverlong(it)) {
-        droppedOverlong += 1
-      } else {
-        filtered.push(it)
-      }
-    }
-    active = filtered
-  }
 
   const compactNamespaceShells = (maxNsDescChars) => {
     for (const c of containers) {
@@ -610,9 +604,11 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
     }
   }
 
-  const applyCompactPass = (minTier, { maxDescChars, stripSchemaDocs }) => {
+  // Compaction strictly uses static `baseTier` (never `keepPriority` / history / `tool_choice`)
+  // so calling a tool in turn N never expands its declaration in turn N+1.
+  const applyCompactPass = (minBaseTier, { maxDescChars, stripSchemaDocs }) => {
     for (const it of active) {
-      if (it.tier < minTier || !it.isFunctionDecl) continue
+      if (it.baseTier < minBaseTier || !it.isFunctionDecl) continue
       const res = compactSingleToolObject(it.value, { maxDescChars, stripSchemaDocs })
       if (res.value !== it.value) {
         it.value = res.value
@@ -623,20 +619,20 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
     }
   }
 
-  // Phase 2A: gently compact descriptions of MCP / plugin tools (Tier 3 & Tier 4)
+  // Phase 1A: gently compact descriptions of MCP / plugin tools (`baseTier >= 1`)
   if (estimatePlanBytes(containers, active) > budgetBytes) {
     compactNamespaceShells(COMPACT_PASS1_NS_DESC_CHARS)
-    applyCompactPass(3, { maxDescChars: COMPACT_PASS1_DESC_CHARS, stripSchemaDocs: false })
+    applyCompactPass(1, { maxDescChars: COMPACT_PASS1_DESC_CHARS, stripSchemaDocs: false })
   }
 
-  // Phase 2B: aggressively compact descriptions & verbose schema docs of Tier 3 & Tier 4 tools
+  // Phase 1B: aggressively compact descriptions & verbose schema docs of MCP / plugin tools (`baseTier >= 1`)
   if (estimatePlanBytes(containers, active) > budgetBytes) {
     compactNamespaceShells(COMPACT_PASS2_NS_DESC_CHARS)
-    applyCompactPass(3, { maxDescChars: COMPACT_PASS2_DESC_CHARS, stripSchemaDocs: true })
+    applyCompactPass(1, { maxDescChars: COMPACT_PASS2_DESC_CHARS, stripSchemaDocs: true })
   }
 
-  // Phase 3: only if core tools (Tier 0..2) alone exceed 85% of budget, compact core descriptions gently
-  const coreItems = active.filter((it) => it.tier <= 2)
+  // Phase 2: only if static core tools (`baseTier === 0`) alone exceed 85% of budget, compact core descriptions gently
+  const coreItems = active.filter((it) => it.baseTier === 0)
   if (
     estimatePlanBytes(containers, active) > budgetBytes &&
     estimatePlanBytes(containers, coreItems) > budgetBytes * 0.85
@@ -647,9 +643,12 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
     }
   }
 
-  // Phase 4: deterministic priority-first packing into budgetBytes
+  // Phase 3: deterministic priority-first packing into `budgetBytes`
+  // (`tool_choice` forced > history > core > local MCP > app connectors)
   if (estimatePlanBytes(containers, active) > budgetBytes) {
-    const ranked = active.slice().sort((a, b) => (a.tier !== b.tier ? a.tier - b.tier : a.order - b.order))
+    const ranked = active
+      .slice()
+      .sort((a, b) => (a.keepPriority !== b.keepPriority ? a.keepPriority - b.keepPriority : a.order - b.order))
     let usedBytes = 2
     for (const c of containers) {
       if (c.kind === 'passthrough') usedBytes += c.bytes + 1
@@ -663,8 +662,8 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
       const itemDelta = it.rawBytes + 1 + (it.isFunctionDecl ? PER_FUNCTION_MCP_OVERHEAD_BYTES : 0)
       const totalDelta = shellDelta + itemDelta
 
-      // Always keep Tier 0 (`tool_choice` forced targets); keep everything else while within budget.
-      if (it.tier === 0 || usedBytes + totalDelta <= budgetBytes) {
+      // Always keep `keepPriority === 0` (`tool_choice` forced targets); keep everything else while within budget.
+      if (it.keepPriority === 0 || usedBytes + totalDelta <= budgetBytes) {
         usedContainers.add(it.containerId)
         usedBytes += totalDelta
         packed.push(it)
@@ -677,8 +676,7 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
     active = packed
   }
 
-  const mutated =
-    droppedOverlong > 0 || droppedOverBudget > 0 || compactedDescriptions > 0 || strippedSchemaDescriptions > 0
+  const mutated = droppedOverBudget > 0 || compactedDescriptions > 0 || strippedSchemaDescriptions > 0
   if (!mutated) return { value: list, changed: false, stats: null }
 
   const rebuilt = rebuildToolList(containers, active)
@@ -690,7 +688,6 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
     stats: {
       original_functions: originalFunctions,
       kept_functions: active.length,
-      dropped_overlong: droppedOverlong,
       dropped_over_budget: droppedOverBudget,
       compacted_descriptions: compactedDescriptions,
       stripped_schema_descriptions: strippedSchemaDescriptions,
@@ -698,13 +695,12 @@ function governToolArray(protocol, list, pinned, { budgetBytes, maxWireNameChars
       final_bytes: finalRawBytes,
       final_est_mcp_bytes: finalEstBytes,
       budget_bytes: budgetBytes,
-      max_wire_name_chars: maxWireNameChars,
     },
   }
 }
 
 /**
- * Applies Antigravity MCP tool budget & wire-name governance to a canonicalized request body.
+ * Applies Antigravity MCP tool byte-budget governance to a canonicalized request body.
  * Returns `{ body, changed, stats }` without mutating caller inputs.
  */
 export function applyAntigravityToolBudget(protocol, body, options = null) {
