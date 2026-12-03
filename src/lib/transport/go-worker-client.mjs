@@ -1428,8 +1428,16 @@ function invalidKernelResult(error) {
   }
 }
 
+// helper 的 409 回的是纯文本码。签名历史命中脱敏规则、或 continuation 与当前脱敏状态不符，
+// 同一份请求原样重发结果不会变；不带终态标记，调用方和中继只看到一个 409，会一直重发。
+const REDACTION_SIGNED_HISTORY_MESSAGE =
+  'Content redaction matched text inside signed thinking history, which cannot be rewritten. ' +
+  'Resending the same request will not help: start a new conversation, ' +
+  'or ask the administrator to adjust the redaction rules or allow list.'
+
 function redactionResult(error) {
   if (!String(error?.code || '').startsWith('redaction_')) return null
+  const terminal = error.status === 413 || error.status === 409
   return {
     ok: false,
     status: error.status || 503,
@@ -1439,8 +1447,11 @@ function redactionResult(error) {
       error: {
         type: error.status === 413 ? 'invalid_request_error' : 'api_error',
         code: error.code,
-        message: String(error.message || error).slice(0, 300),
-        ...(error.status === 413 ? { details: { retryable: false } } : {}),
+        message:
+          error.code === 'redaction_signed_history_requires_reset'
+            ? REDACTION_SIGNED_HISTORY_MESSAGE
+            : String(error.message || error).slice(0, 300),
+        ...(terminal ? { details: { retryable: false } } : {}),
       },
     },
     headers: {},
