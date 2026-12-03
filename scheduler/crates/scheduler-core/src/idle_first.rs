@@ -105,7 +105,13 @@ pub fn compute(
 
     for entry in session_sticks.iter() {
         let stick = entry.value();
-        if !candidate_keys.contains(&stick.pinned_node) || occupied.contains(&stick.pinned_node) {
+        let pin_relevant =
+            candidate_keys.contains(&stick.pinned_node) && !occupied.contains(&stick.pinned_node);
+        let stand_in_relevant = stick
+            .stand_in_node
+            .as_ref()
+            .is_some_and(|sn| candidate_keys.contains(sn) && !occupied.contains(sn));
+        if !pin_relevant && !stand_in_relevant {
             continue;
         }
         if same_conversation(entry.key(), own, parent) {
@@ -114,7 +120,14 @@ pub fn compute(
         if now_ms > stick.expires_at_ms || now_ms.saturating_sub(stick.last_seen_ms) > window_ms {
             continue;
         }
-        occupied.insert(stick.pinned_node.clone());
+        if pin_relevant {
+            occupied.insert(stick.pinned_node.clone());
+        }
+        if stand_in_relevant {
+            if let Some(sn) = stick.stand_in_node.as_ref() {
+                occupied.insert(sn.clone());
+            }
+        }
     }
 
     let has_active_role = admitted
