@@ -432,7 +432,7 @@ function buildUsagePeriodSql(caps) {
          SUM(CASE WHEN u.status = 400 THEN 1 ELSE 0 END) AS downstream_400
        FROM usage_logs u
        ${slotJoin}
-       WHERE u.ts >= ?
+       WHERE u.created_at >= ?
        GROUP BY 1`
 }
 

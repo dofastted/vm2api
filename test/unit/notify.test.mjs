@@ -965,7 +965,7 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
       lifecycle_id TEXT PRIMARY KEY, credential_key TEXT, provider TEXT, status TEXT, ended_at TEXT
     );
     CREATE TABLE usage_logs (
-      id TEXT PRIMARY KEY, ts TEXT, vm_id TEXT, model TEXT, status INTEGER,
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, status INTEGER,
       upstream_status INTEGER, error_code TEXT, total_cost REAL
     );
     CREATE TABLE request_attempts (
@@ -1384,7 +1384,7 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   const dbNoSlotIdent = new DatabaseSync(':memory:')
   dbNoSlotIdent.exec(`
     CREATE TABLE usage_logs (
-      id TEXT PRIMARY KEY, ts TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
+      id TEXT PRIMARY KEY, created_at TEXT, vm_id TEXT, model TEXT, upstream_type TEXT,
       status INTEGER, upstream_status INTEGER, error_code TEXT, total_cost REAL
     );
     CREATE TABLE request_attempts (
@@ -1465,4 +1465,35 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   }
   assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
   auditDb.close()
+})
+
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+  // Earlier cases build usage_logs by hand; this one runs every migration so a
+  // column rename in the real schema cannot hide behind a hand-made table.
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createDatabase } = await import('../../src/lib/db/database.mjs')
+  const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
+  const db = createDatabase({ dataDir: tmp })
+  try {
+    const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
+    const insert = db.prepare(
+      'INSERT INTO usage_logs (id, request_id, model, vm_id, status, created_at, total_cost, upstream_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    insert.run('r1', 'q1', 'claude-opus-5-5', 'vm-01', 200, at(5), 1, null)
+    insert.run('r2', 'q2', 'gemini-4-neon', 'gemini:acc1', 200, at(10), 2, null)
+    insert.run('r3', 'q3', 'custom-model-x', '', 502, at(20), 0, 'openai')
+    insert.run('r4', 'q4', 'claude-opus-5-5', 'vm-02', 200, at(180), 3, null) // before the window
+    const sinceIso = at(60)
+    for (const stats of [queryPeriodStats({ db, sinceIso }), await queryPeriodStatsAsync({ db, sinceIso })]) {
+      assert.equal(stats.requests_total, 3)
+      assert.deepEqual(stats.requests_by_platform, { anthropic: 1, openai: 1, google: 1 })
+      assert.equal(stats.cost_total, 3)
+    }
+  } finally {
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
