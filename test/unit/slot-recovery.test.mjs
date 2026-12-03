@@ -8,6 +8,7 @@ import { kernelFaults } from '../../src/lib/transport/rust-kernel-client.mjs'
 import {
   createSlotBridgeHealer,
   diagnoseSlotServices,
+  powerOnSlot,
   recoverSlot,
   reviveDownSlots,
 } from '../../src/lib/vm/slot-recovery.mjs'
@@ -468,6 +469,7 @@ test('recover of a node slot that cannot reach its node never stops the containe
 
 test('boot revival starts only running-intent slots whose container is down', async () => {
   const booted = []
+  const inspected = []
   const { events, watchdog } = recorder()
   const containers = {
     'vm-exited': { exists: true, running: false, status: 'exited' },
@@ -479,11 +481,16 @@ test('boot revival starts only running-intent slots whose container is down', as
       { id: 'vm-exited', status: 'running' },
       { id: 'vm-gone', status: 'running' },
       { id: 'vm-up', status: 'running' },
+      { id: 'vm-codex-host', status: 'running', platform: 'openai', runtime: { type: 'host' } },
+      { id: 'vm-codex-legacy', status: 'running', platform: 'openai', runtime: { type: 'docker' } },
       { id: 'vm-off', status: 'stopped' },
       { id: 'vm-paused', status: 'paused' },
       { id: 'vm-node', status: 'running', node_id: 'node-a' },
     ],
-    inspect: async (vm) => containers[vm.id],
+    inspect: async (vm) => {
+      inspected.push(vm.id)
+      return containers[vm.id]
+    },
     linkReady: () => false,
     powerOn: async (id) => {
       booted.push(id)
@@ -493,6 +500,12 @@ test('boot revival starts only running-intent slots whose container is down', as
     logger: quiet,
   })
   assert.deepEqual(booted, ['vm-exited', 'vm-gone'])
+  assert.equal(inspected.includes('vm-codex-host'), false, 'host Codex slots must not trigger container inspect')
+  assert.equal(
+    inspected.includes('vm-codex-legacy'),
+    false,
+    'host-first Codex slots must not trigger container inspect',
+  )
   assert.deepEqual(revived, [
     { id: 'vm-exited', ok: true, code: null },
     { id: 'vm-gone', ok: false, code: 'proxy_required' },
@@ -603,4 +616,99 @@ test('bridge healer waits for an async liveness answer before deciding (#1495)',
   })
   await heal([{ id: 'vm-a', status: 'running' }])
   assert.deepEqual(started, ['px-a'], 'a pending promise is truthy; the answer has to be awaited')
+})
+
+test('host Codex diagnosis skips container and kin-eg-px-local bridge checks and verifies computer identity', async () => {
+  const vm = {
+    id: 'vm-codex-host-diag',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0 },
+  }
+  const root = project([vm])
+  let containerCalls = 0
+  let localEgressCalls = 0
+  const baseProbes = healthyProbes({
+    container: async () => {
+      containerCalls += 1
+      return { exists: false, running: false }
+    },
+    localEgress: () => {
+      localEgressCalls += 1
+      return { ok: false, reason: 'local_network_missing' }
+    },
+  })
+
+  const missingProfile = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
+  assert.equal(containerCalls, 0, 'host Codex diagnosis must not inspect Docker containers')
+  assert.equal(localEgressCalls, 0, 'host Codex diagnosis must not check kin-eg-px-local Docker bridge')
+  assert.equal(missingProfile.host_runtime, true)
+  assert.deepEqual(
+    missingProfile.checks.map((c) => c.id),
+    ['record', 'credential', 'egress', 'identity', 'kernel', 'watchdog', 'schedule'],
+  )
+  const byMissing = Object.fromEntries(missingProfile.checks.map((c) => [c.id, c]))
+  assert.equal(byMissing.egress.status, 'ok')
+  assert.equal(byMissing.identity.status, 'warn')
+  assert.equal(byMissing.identity.code, 'computer_profile_missing')
+  assert.equal(missingProfile.ok, true)
+
+  const compDir = path.join(root, 'data', 'computers', vm.id)
+  fs.mkdirSync(compDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(compDir, 'computer-profile.json'),
+    JSON.stringify({
+      platform: 'linux',
+      fingerprint_rev: 1,
+      device: { installation_id: '11111111-2222-4333-8444-555555555555' },
+    }),
+  )
+  const withProfile = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
+  const identity = withProfile.checks.find((c) => c.id === 'identity')
+  assert.equal(identity.status, 'ok')
+  assert.equal(identity.code, null)
+  assert.equal(identity.detail.installation_id_present, true)
+})
+
+test('powerOnSlot skips Docker CPU validation and boots host Codex kernel directly', async () => {
+  const vm = {
+    id: 'vm-codex-host-on',
+    status: 'stopped',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    // Corrupt docker cpu quota must not block host Codex boot.
+    machine: { vcpus: -99 },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const root = project([vm])
+  const proxyPool = { ensureBoundToVm: () => SOCKS }
+  let startedHost = 0
+  const res = await powerOnSlot({
+    projectRoot: root,
+    id: vm.id,
+    proxyPool,
+    fillTimezone: async () => {},
+    ops: {
+      startSlotReady: async (target) => {
+        startedHost += 1
+        assert.equal(target.runtime.type, 'host')
+        return {
+          ok: true,
+          host: true,
+          engine: 'codex',
+          runtime: { type: 'host', stopped: false },
+          kernel: { ok: true },
+        }
+      },
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(startedHost, 1)
+  assert.equal(res.vm.status, 'running')
+  assert.equal(res.vm.runtime.type, 'host')
 })

@@ -3,6 +3,8 @@
  * Matches codex-proxy-rs: loopback callback is pasted back, exchange via slot SOCKS5.
  */
 import crypto from 'node:crypto'
+import path from 'node:path'
+import { deriveCodexIdentityFromComputerProfile, readComputerProfile } from '../identity/unified-identity.mjs'
 import {
   CODEX_APP_VERSION,
   CODEX_OAUTH_AUTHORIZE_URL,
@@ -106,7 +108,7 @@ function buildDesktopAuthUrl({ state, codeChallenge, installationId }) {
   return outer.toString()
 }
 
-export function generateCodexAuthUrl({ vmId, proxyUrl, installationId } = {}) {
+export function generateCodexAuthUrl({ vmId, proxyUrl, installationId, projectRoot } = {}) {
   sweepExpired()
   if (!vmId) throw fail('vm_required', 'vm_id required (先创建虚拟机)')
   if (proxyUrl == null) throw fail('proxy_required', '虚拟机未绑定 SOCKS5，请先分配代理再生成授权链接')
@@ -115,7 +117,14 @@ export function generateCodexAuthUrl({ vmId, proxyUrl, installationId } = {}) {
   const codeChallenge = b64url(crypto.createHash('sha256').update(codeVerifier).digest())
   const sessionId = crypto.randomBytes(16).toString('hex')
   const createdAt = Date.now()
-  const install = String(installationId || crypto.randomUUID())
+  let resolvedInstallId = String(installationId || '').trim()
+  if (!resolvedInstallId && projectRoot) {
+    try {
+      const profile = readComputerProfile(path.join(projectRoot, 'data', 'computers', String(vmId)))
+      resolvedInstallId = deriveCodexIdentityFromComputerProfile(profile)?.deviceId || ''
+    } catch {}
+  }
+  const install = resolvedInstallId || crypto.randomUUID()
   while (sessions.size >= MAX_CODEX_OAUTH_SESSIONS) {
     const oldest = sessions.keys().next().value
     if (oldest === undefined) break

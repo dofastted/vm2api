@@ -1,10 +1,17 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { Tabs } from '@/components/ui/tabs'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   isCragDebian13Kernel,
 } from './create-options'
 import { CreateVmForm, draftSpecRows } from './create-vm-form'
+import { VmOpsTab } from './detail-ops-tab'
+import { VmPhysicalFeaturesCard } from './physical-features-card'
+import { RuntimeChip } from './runtime-chip'
 
 const draft = {
   name: '测试槽',
@@ -79,11 +86,198 @@ describe('slot name wording', () => {
     const codexHtml = renderToStaticMarkup(
       <CreateVmForm
         draft={
-          { ...draft, platform: 'openai', kernel: 'ubuntu-24.04' } as never
+          {
+            ...draft,
+            platform: 'openai',
+            runtimeType: 'host',
+            kernel: 'ubuntu-24.04',
+          } as never
         }
         variant='flow'
       />
     )
-    expect(codexHtml).toContain('CRAG Debian 13 仅支持 Claude / CRAG 槽位')
+    expect(codexHtml).toContain('宿主机 Rust 内核')
+    expect(codexHtml).not.toContain('槽位形态')
+    expect(codexHtml).not.toContain('客体系统')
+    expect(codexHtml).not.toContain('槽位内存')
+
+    const codexSpecRows = draftSpecRows({
+      ...draft,
+      platform: 'openai',
+      runtimeType: 'host',
+    } as never)
+    expect(codexSpecRows.find((r) => r.label === '形态')?.value).toBe(
+      '宿主机 Rust 内核'
+    )
+    expect(codexSpecRows.find((r) => r.label === '系统')).toBeUndefined()
+    expect(codexSpecRows.find((r) => r.label === '规格')).toBeUndefined()
+  })
+})
+
+describe('Codex host runtime UI', () => {
+  it('renders RuntimeChip for host, docker, and kvm', () => {
+    expect(
+      renderToStaticMarkup(<RuntimeChip vm={{ runtime_type: 'host' }} />)
+    ).toContain('宿主机 Rust 内核')
+    expect(
+      renderToStaticMarkup(<RuntimeChip vm={{ runtime: { type: 'host' } }} />)
+    ).toContain('宿主机 Rust 内核')
+    expect(
+      renderToStaticMarkup(<RuntimeChip vm={{ runtime_type: 'kvm' }} />)
+    ).toContain('KVM')
+    expect(renderToStaticMarkup(<RuntimeChip vm={{}} />)).toContain('容器')
+  })
+
+  it('renders CodexKernelHealthFields for both ABI 2 shared mode and legacy ABI 1', () => {
+    const sharedHtml = renderToStaticMarkup(
+      <CodexKernelHealthFields
+        health={{
+          reachable: true,
+          mode: 'shared',
+          abi: 2,
+          registry_state: 'ready',
+          worker_version: '0.5.0',
+          proxy_ok: true,
+          accounts: { total: 6, ready: 5, failing: 1 },
+        }}
+      />
+    )
+    expect(sharedHtml).toContain('共享守护 (ABI 2) · 已就绪')
+    expect(sharedHtml).toContain('0.5.0')
+    expect(sharedHtml).toContain('托管账号')
+    expect(sharedHtml).toContain('共 6 · 就绪 5 · 异常 1')
+
+    const legacyHtml = renderToStaticMarkup(
+      <CodexKernelHealthFields
+        health={{
+          reachable: true,
+          worker_version: '0.4.10',
+          proxy_ok: true,
+          accounts: 1,
+        }}
+      />
+    )
+    expect(legacyHtml).toContain('0.4.10')
+    expect(legacyHtml).toContain('凭证条数')
+    expect(legacyHtml).not.toContain('运行模式')
+  })
+
+  it('renders computer_profile and reset button on Codex VmPhysicalFeaturesCard without collect button', () => {
+    const codexVm = {
+      id: 'vm-c-01',
+      name: 'Codex Host 01',
+      platform: 'openai',
+      family: 'codex',
+      runtime_type: 'host' as const,
+      computer_profile: {
+        provider: 'codex',
+        platform: 'linux',
+        fingerprint_rev: 2,
+        egress: {
+          bound_ip: '198.51.100.10',
+          request_ip_address: '203.0.113.42',
+          geo: {
+            country: 'United States',
+            iso3166: 'US',
+            region: 'Oregon',
+            city: 'Portland',
+            timezone: 'America/Los_Angeles',
+            locale: 'en-US',
+            source: 'proxy_geo',
+          },
+        },
+        device: {
+          hostname: 'wks-codex-01',
+          mac_address: '00:1b:21:86:b5:94',
+          machine_id: 'ce7f6831cfb9c49da065bb5064e3428f',
+          installation_id: '11111111-2222-4333-8444-555555555555',
+          os_id: 'ubuntu',
+          os_version: '24.04',
+          os_release: { id: 'ubuntu', version_id: '24.04' },
+          machine: 'x86_64',
+          term: 'xterm-256color',
+          timezone: 'America/Los_Angeles',
+          locale: 'en-US',
+        },
+      },
+    }
+    const html = renderToStaticMarkup(
+      <VmPhysicalFeaturesCard
+        vm={codexVm}
+        onCollect={() => {}}
+        onResetFingerprint={() => {}}
+      />
+    )
+    expect(html).toContain('Linux · x86_64 · v2')
+    expect(html).toContain('ubuntu 24.04')
+    expect(html).toContain('wks-codex-01')
+    expect(html).toContain('203.0.113.42')
+    expect(html).toContain('Portland, Oregon · US')
+    expect(html).toContain('实测')
+    expect(html).toContain('重置硬件指纹')
+    expect(html).not.toContain('>采集<')
+
+    const claudeHtml = renderToStaticMarkup(
+      <VmPhysicalFeaturesCard
+        vm={{ id: 'vm-a-01', platform: 'anthropic', runtime_type: 'docker' }}
+        onCollect={() => {}}
+      />
+    )
+    expect(claudeHtml).toContain('>采集<')
+    expect(claudeHtml).not.toContain('重置硬件指纹')
+  })
+
+  it('hides container card for host Codex and shows migration button for legacy Docker/KVM Codex in VmOpsTab', () => {
+    const baseProps = {
+      proxy: {},
+      officialCc: false,
+      credType: 'oauth' as const,
+      canRefresh: true,
+      refreshBlocked: '',
+      savingTimezone: false,
+      onAction: () => {},
+      busy: () => false,
+      onRefresh: () => {},
+      onTimezoneSave: () => {},
+      onTimezoneFollowProxy: () => {},
+      onReset: () => {},
+      onDelete: () => {},
+    }
+
+    const renderOps = (vm: Parameters<typeof VmOpsTab>[0]['vm']) => {
+      const qc = new QueryClient()
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <Tabs defaultValue='ops'>
+              <VmOpsTab {...baseProps} vm={vm} />
+            </Tabs>
+          </TooltipProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    const hostHtml = renderOps({
+      id: 'vm-c-01',
+      platform: 'openai',
+      family: 'codex',
+      runtime_type: 'host',
+      runtime: { type: 'host' },
+    })
+    expect(hostHtml).toContain('宿主机运行形态')
+    expect(hostHtml).toContain('宿主机 Rust 内核')
+    expect(hostHtml).not.toContain('迁移至宿主机并清理空壳容器')
+    expect(hostHtml).not.toContain('采集特征')
+
+    const legacyHtml = renderOps({
+      id: 'vm-c-02',
+      platform: 'openai',
+      family: 'codex',
+      runtime_type: 'docker',
+      runtime: { type: 'docker', container: 'kin-vm-c-02' },
+    })
+    expect(legacyHtml).toContain('迁移至宿主机并清理空壳容器')
+    expect(legacyHtml).toContain('kin-vm-c-02')
+    expect(legacyHtml).not.toContain('采集特征')
   })
 })

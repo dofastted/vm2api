@@ -14,6 +14,8 @@ import {
 import { openaiClaimsFromIdToken, openaiIdentityFromOauthTokens } from '../oauth/openai-jwt.mjs'
 import { applyUnschedulable } from '../pool/schedule-state.mjs'
 import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
+import { createUnifiedComputerIdentity, readComputerProfile } from '../identity/unified-identity.mjs'
+import { RUNTIME_HOST, runtimeKind } from './runtime-kind.mjs'
 
 export { isCodexVm }
 
@@ -611,5 +613,210 @@ export function summarizeCodexSlot(projectRoot, rawVm = {}) {
     // 面板据此显示具体状态而非笼统「受限」。
     refresh_error: vm.codex?.refresh_error || vm.refresh_error || null,
     refresh_error_at: vm.codex?.refresh_error_at || null,
+  }
+}
+
+const CODEX_UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function validCodexInstallationId(value) {
+  const s = String(value || '')
+    .trim()
+    .toLowerCase()
+  return CODEX_UUID_V4_RE.test(s) ? s : ''
+}
+
+function readLegacyCodexInstallationId(vm, projectRoot, existingProfile = null) {
+  const fromProfile = validCodexInstallationId(existingProfile?.device?.installation_id)
+  if (fromProfile) return fromProfile
+  const fromCodex = validCodexInstallationId(vm?.codex?.installation_id)
+  if (fromCodex) return fromCodex
+  if (projectRoot && vm?.id) {
+    try {
+      const file = path.join(projectRoot, 'vms', vm.id, 'run', 'codex-installation-id')
+      const fromFile = validCodexInstallationId(fs.readFileSync(file, 'utf8'))
+      if (fromFile) return fromFile
+    } catch {}
+  }
+  const fromDevice = validCodexInstallationId(vm?.device_id)
+  if (fromDevice) return fromDevice
+  return ''
+}
+
+function proxyBoundIpOf(vm) {
+  const host = String(vm?.proxy?.exit_ip || vm?.proxy?.geo?.ip || vm?.proxy?.host || '').trim()
+  if (!host || host.toLowerCase() === 'local') return null
+  return host
+}
+
+function stripStaleContainerFields(record, { oldType, migratedAt, installationId } = {}) {
+  const next = { ...record }
+  const running = String(next.status || '').toLowerCase() === 'running'
+  next.runtime = {
+    type: RUNTIME_HOST,
+    migrated_from: oldType,
+    migrated_at: migratedAt,
+    stopped: !running,
+  }
+  delete next.runtime_type
+  delete next.container
+  delete next.machine
+  if (installationId) {
+    next.codex = {
+      ...(next.codex && typeof next.codex === 'object' ? next.codex : {}),
+      installation_id: installationId,
+    }
+  }
+  next.updated_at = migratedAt
+  return next
+}
+
+/**
+ * Migrate a legacy Docker/KVM Codex slot to host runtime (`runtime.type = 'host'`).
+ *
+ * - Idempotent: if already `host`, returns `{ ok: true, already_host: true }`.
+ * - Stops and removes any real legacy shell container without touching
+ *   `vms/<id>/codex-credentials.json`, `vm.json` credentials/proxy/stats.
+ * - Preserves legacy `installation_id` (priority: existing `computer-profile.json`
+ *   -> `vm.codex.installation_id` -> `vms/<id>/run/codex-installation-id` -> `vm.device_id`)
+ *   when creating `data/computers/<id>/`.
+ * - Switches `vm.runtime` to `{ type: 'host', migrated_from, migrated_at }` and clears
+ *   stale container metadata.
+ */
+export async function migrateCodexSlotToHost(vm, deps = {}) {
+  if (!vm || typeof vm !== 'object' || !vm.id) {
+    return { ok: false, code: 'vm_required', error: 'vm required' }
+  }
+  if (!isCodexVm(vm)) {
+    return { ok: false, code: 'not_codex_slot', error: 'only Codex slots can migrate to host runtime' }
+  }
+  const projectRoot = String(deps.projectRoot || '').trim()
+  const computerDir = projectRoot ? path.join(projectRoot, 'data', 'computers', vm.id) : ''
+  const readProfile = deps.readProfile || readComputerProfile
+  const existingProfile = computerDir ? readProfile(computerDir) : null
+  const oldType = runtimeKind(vm)
+
+  if (oldType === RUNTIME_HOST) {
+    const installationId = readLegacyCodexInstallationId(vm, projectRoot, existingProfile) || null
+    return {
+      ok: true,
+      vm_id: vm.id,
+      already_host: true,
+      migrated: false,
+      previous_runtime: RUNTIME_HOST,
+      runtime: vm.runtime,
+      installation_id: installationId,
+      container_removed: false,
+      computer_dir: computerDir || null,
+      vm,
+    }
+  }
+
+  let containerRemoved = false
+  if (typeof deps.stopCodexKernel === 'function') {
+    await deps.stopCodexKernel(vm.id)
+  }
+  if (typeof deps.stopContainer === 'function' || typeof deps.destroyContainer === 'function') {
+    if (typeof deps.stopContainer === 'function') {
+      const stopped = await deps.stopContainer(vm)
+      if (stopped?.ok === false) {
+        return {
+          ok: false,
+          code: stopped.code || 'legacy_container_stop_failed',
+          error: stopped.error || 'failed to stop legacy Codex container',
+        }
+      }
+    }
+    if (typeof deps.destroyContainer === 'function') {
+      const destroyed = await deps.destroyContainer(vm)
+      if (destroyed?.ok === false) {
+        return {
+          ok: false,
+          code: destroyed.code || 'legacy_container_destroy_failed',
+          error: destroyed.error || 'failed to destroy legacy Codex container',
+        }
+      }
+      containerRemoved = destroyed?.action === 'removed' || destroyed?.removed === true
+    }
+  } else {
+    const { slotHost } = await import('./slot-host.mjs')
+    const host = slotHost(vm)
+    const stopped = await host.stop(vm)
+    if (stopped?.ok === false) {
+      return {
+        ok: false,
+        code: stopped.code || 'legacy_container_stop_failed',
+        error: stopped.error || 'failed to stop legacy Codex container',
+      }
+    }
+    const destroyed = await host.destroy(vm, { requireConfirmation: false })
+    if (destroyed?.ok === false) {
+      return {
+        ok: false,
+        code: destroyed.code || 'legacy_container_destroy_failed',
+        error: destroyed.error || 'failed to destroy legacy Codex container',
+      }
+    }
+    containerRemoved = destroyed?.action === 'removed'
+  }
+
+  const preservedInstallationId = readLegacyCodexInstallationId(vm, projectRoot, existingProfile)
+  const boundIp = deps.boundIp ?? proxyBoundIpOf(vm)
+  const proxyGeo = deps.proxyGeo ?? (vm.proxy?.geo && typeof vm.proxy.geo === 'object' ? vm.proxy.geo : null)
+  let identityResult = null
+  const createIdentity = deps.createIdentity || (projectRoot ? createUnifiedComputerIdentity : null)
+  if (typeof createIdentity === 'function') {
+    identityResult = await createIdentity({
+      projectRoot,
+      envId: vm.id,
+      outDir: computerDir || undefined,
+      provider: 'codex',
+      platform: 'linux',
+      boundIp,
+      requestIp: boundIp,
+      proxyGeo,
+      ...(preservedInstallationId ? { preserveInstallationId: preservedInstallationId } : {}),
+    })
+  }
+  const installationId =
+    validCodexInstallationId(identityResult?.profile?.device?.installation_id) || preservedInstallationId || null
+  const migratedAt = typeof deps.now === 'function' ? deps.now() : new Date().toISOString()
+
+  let persisted = null
+  if (typeof deps.persistVm === 'function') {
+    persisted = await deps.persistVm(vm.id, (current) =>
+      stripStaleContainerFields(current || vm, { oldType, migratedAt, installationId }),
+    )
+  } else if (projectRoot) {
+    const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
+    let base = vm
+    try {
+      if (fs.existsSync(vmPath)) {
+        const onDisk = readJsonCached(vmPath)
+        if (onDisk && typeof onDisk === 'object') base = onDisk
+      }
+    } catch {}
+    persisted = stripStaleContainerFields(base, { oldType, migratedAt, installationId })
+    if (fs.existsSync(path.dirname(vmPath))) {
+      atomicWriteJson(vmPath, persisted, { mode: 0o600 })
+    }
+  } else {
+    persisted = stripStaleContainerFields(vm, { oldType, migratedAt, installationId })
+  }
+
+  return {
+    ok: true,
+    vm_id: vm.id,
+    already_host: false,
+    migrated: true,
+    previous_runtime: oldType,
+    migrated_from: oldType,
+    migrated_at: migratedAt,
+    runtime: persisted.runtime,
+    installation_id: installationId,
+    installation_id_preserved: Boolean(preservedInstallationId && installationId === preservedInstallationId),
+    container_removed: containerRemoved,
+    computer_dir: identityResult?.computerDir || computerDir || null,
+    computer_profile: identityResult?.profile || existingProfile || null,
+    vm: persisted,
   }
 }
