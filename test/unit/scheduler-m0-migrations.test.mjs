@@ -40,6 +40,15 @@ const NEW_TABLES = [
   'scheduler_node_penalties',
 ]
 
+// Pending migrations are derived from the directory (same filter and order as
+// applyMigrations), so adding a later migration does not break these upgrade tests.
+function sqliteMigrationFiles() {
+  return fs
+    .readdirSync(SQLITE_MIG_DIR)
+    .filter((f) => /^\d+.*\.sql$/.test(f))
+    .sort()
+}
+
 function makePre071Db(tmpDir, fileName = 'pre071.db') {
   const oldDir = path.join(tmpDir, 'migs-pre071')
   fs.mkdirSync(oldDir, { recursive: true })
@@ -77,17 +86,11 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
   )
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, [
-    '071_scheduler_center.sql',
-    '072_scheduler_pool_prompt_default.sql',
-    '073_api_endpoint_body_policy_default.sql',
-    '074_codex_slot_runtime.sql',
-    '075_scheduler_pool_required_capabilities.sql',
-    '076_optimize_risk_indexes.sql',
-    '077_vm_daily_session_creations.sql',
-    '078_slot_identities_and_credential_lifecycles.sql',
-    '079_refusal_evidence_logs.sql',
-  ])
+  assert.equal(applied[0], '071_scheduler_center.sql')
+  assert.deepEqual(
+    applied,
+    sqliteMigrationFiles().filter((f) => f >= '071'),
+  )
 
   // Re-applying is idempotent
   assert.deepEqual(applyMigrations(db), [])
@@ -765,16 +768,11 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
   const applied = applyMigrations(db)
-  assert.deepEqual(applied, [
-    '072_scheduler_pool_prompt_default.sql',
-    '073_api_endpoint_body_policy_default.sql',
-    '074_codex_slot_runtime.sql',
-    '075_scheduler_pool_required_capabilities.sql',
-    '076_optimize_risk_indexes.sql',
-    '077_vm_daily_session_creations.sql',
-    '078_slot_identities_and_credential_lifecycles.sql',
-    '079_refusal_evidence_logs.sql',
-  ])
+  assert.equal(applied[0], '072_scheduler_pool_prompt_default.sql')
+  assert.deepEqual(
+    applied,
+    sqliteMigrationFiles().filter((f) => f > '071_scheduler_center.sql'),
+  )
 
   const modeOf = (id) =>
     db.prepare('SELECT system_prompt_mode FROM scheduler_pools WHERE id = ?').get(id).system_prompt_mode
