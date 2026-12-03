@@ -27,7 +27,10 @@ export const CUSTOM_OS_CLAUDE_CURRENT = `${CUSTOM_OS_CLAUDE_DIR}/current`
 export const CUSTOM_OS_PROFILES_DIR = `${CUSTOM_OS_STORE_GUEST_DIR}/profiles`
 export const CUSTOM_OS_CRAG_DIR = `${CUSTOM_OS_STORE_GUEST_DIR}/crag`
 export const CUSTOM_OS_BRIDGE_TMPFS_DIR = '/run/kin/bridge'
-export const CUSTOM_OS_BRIDGE_TMPFS_OPTS = 'rw,noexec,nosuid,nodev,size=16m'
+// mode=1777 is required: without it runc gives the tmpfs root the mode of an existing mountpoint.
+// The first start leaves a root:root 0755 `run/bridge` mountpoint in the bind-mounted host `run/`,
+// so every later start made the bridge dir unwritable for the slot uid (crag-v2 EACCES, #2773).
+export const CUSTOM_OS_BRIDGE_TMPFS_OPTS = 'rw,noexec,nosuid,nodev,size=16m,mode=1777'
 export const CUSTOM_OS_MANAGED_SETTINGS_D = '/etc/claude-code/managed-settings.d'
 
 export const KVM_MODE_LEGACY = 'legacy'
