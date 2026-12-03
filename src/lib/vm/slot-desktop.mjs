@@ -23,8 +23,10 @@ import {
   containerAction,
   createContainerRaw,
   ensureImage,
+  ensureVolume,
   imageIdOrNull,
   inspectContainerOrNull,
+  inspectVolumeOrNull,
   openExecStream,
   removeContainer,
   removeVolume,
@@ -116,6 +118,23 @@ export function desktopContainerBody(vm, { slotId, image = DESKTOP_IMAGE } = {})
 }
 
 /**
+ * Decide whether a pre-existing home volume belongs to this slot. Pure.
+ * The volume name is derived from the slot container name, and slot ids are
+ * reused after a delete: a failed teardown (or a manual container rm) can leave
+ * the previous occupant's browser profile behind, and the engine silently
+ * re-mounts it onto the new slot. The volume's own record is the ground truth:
+ * a volume we created carries this slot's id; anything else — unlabeled, or
+ * labeled for a different slot — is treated as inherited regardless of age.
+ * @returns {'fresh'|'own'|'inherited'}
+ */
+export function volumeOwnership(vm, volume) {
+  if (!volume) return 'fresh'
+  const owner = String(volume.Labels?.['kin.companion.vm'] || '').trim()
+  if (owner === String(vm?.id)) return 'own'
+  return 'inherited'
+}
+
+/**
  * Decide what to do with an existing companion. Pure. `imageId` is the engine's
  * current id for `image`: a re-pulled or rebuilt tag keeps its name, so only the
  * id tells that the companion runs an outdated image.
@@ -173,15 +192,57 @@ async function ensureSlotDesktopOnce(vm, { connect = slotHost(vm).dockerApi(), i
   const action = desktopAction(slot, companion, image, imageId)
   if (action === 'recreate') await removeContainer(connect, names.container)
   if (action === 'create' || action === 'recreate') {
+    // Slot ids are reused after a delete and the volume name derives from the
+    // slot container name: a failed teardown (or a manual container rm) can
+    // leave the previous occupant's browser profile behind, and the engine
+    // would silently re-mount it onto this slot. Drop it, then create the
+    // volume ourselves so it carries this slot's ownership label — the next
+    // occupant of a reused slot id will then be able to tell it apart.
+    const dropped = await dropInheritedVolume(vm, names.volume, connect)
+    try {
+      await ensureVolume(connect, names.volume, { 'kin.companion': 'desktop', 'kin.companion.vm': String(vm.id) })
+    } catch {
+      // Pre-exists with the right owner, or the engine created it implicitly;
+      // either way the mount below still resolves.
+    }
     await ensureImage(connect, image)
     await createContainerRaw(connect, names.container, desktopContainerBody(vm, { slotId: slot.Id, image }))
     await containerAction(connect, names.container, 'start')
+    return { ok: true, action, container: names.container, volume: dropped ? 'inherited_removed' : 'fresh' }
   } else if (action === 'start') {
     await containerAction(connect, names.container, 'start')
   } else if (action === 'restart') {
     await containerAction(connect, names.container, 'restart', { t: 5 })
   }
   return { ok: true, action, container: names.container }
+}
+
+/**
+ * Drop a home volume left behind by a previous occupant. Slot ids are reused
+ * after a delete, and the volume name derives from the slot container name:
+ * when a teardown failed (or a manual rm bypassed it), the engine would
+ * silently re-mount the previous occupant's browser profile — cookies and all —
+ * onto this slot. No-op when the volume is absent or belongs to this very
+ * slot. Best effort: a failed removal must not block the desktop; the engine's
+ * existing behavior (mount whatever is there) is the fallback, and the panel
+ * surfaces `volume: 'inherited'` so the operator can clean up by hand.
+ * @returns {Promise<boolean>} whether an inherited volume was removed
+ */
+export async function dropInheritedVolume(vm, volume, connect = slotHost(vm).dockerApi()) {
+  let existing
+  try {
+    existing = await inspectVolumeOrNull(connect, volume)
+  } catch {
+    return false
+  }
+  if (volumeOwnership(vm, existing) !== 'inherited') return false
+  try {
+    await removeVolume(connect, volume)
+    return true
+  } catch (e) {
+    console.warn('[slot-desktop]', vm?.id, 'inherited volume removal failed:', e?.message || e)
+    return false
+  }
 }
 
 /** Stop the viewer side only: the companion container goes, the browser profile volume stays. */
