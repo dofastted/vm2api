@@ -1,6 +1,27 @@
 # Changelog
 
 
+## 1.5.052 — 2026-12-03 · 默认钉选 CRAGGemini 0.6.9 并同步 `client_metadata` 规范；上线 Telegram 通知有效率工作台与 7 级防噪管道（#2645、#2642）
+
+这一版含 2 个合并（#2645、#2642）。
+
+**这一版会改变的行为（升级前请读）**：
+- **Gemini 默认 Linux amd64 载荷升级至 `CRAGGemini 0.6.9`（`payload-2026.12.03-gemini-0.6.9`）**：替换此前默认钉选的 `0.6.8`。修复 Claude Code `2.1.321` 的 `tool_addition` `tool_reference` 与 Codex `0.173.0` `/v1/responses` 顶层 `client_metadata` 导致的 HTTP 400；入站规范化改为显式剥离 `client_metadata` 并记入 `stripped_fields`，不再污染 `unknown_top_fields_observed`。本次为延续签名发布，**零密钥轮换**（`crag-license-public.pem`、`issuer_public_key_id`、`payload_key_id` 保持不变）。
+- **通知通道接入 7 级防无效推送管道与双引擎审计表**：经防抖、去重、冷却指数升级、静默时段、事件合批、风暴预算与成对恢复判定后，送达/拦截/失败明细写入新增的 `notify_deliveries` 与 `notify_incident_state` 表（启动自动执行增量迁移 SQLite `080_notify_audit.sql` / PostgreSQL `021_notify_audit.sql`）；新增日/周/月定时报表与 `/api/panel/notify/*` 有效率/快照/预览/审计接口，Telegram 客户端增强 HTML 转义、≤4096 字符分片、`429 retry_after` 退避与代理凭据脱敏。
+- **面板 `/settings/notify` 升级为通知有效率工作台**：新增 4 栏 KPI 卡片、有效率堆叠图、三平台（Claude / Codex / Gemini）实时健康快照、Telegram 消息预览卡、7 级防噪与定时报表开关，以及可筛选的通知审计表。
+
+- **CRAGGemini 0.6.9 与 `agy-acp-spec` 同步（#2645）**：
+  - **做了什么**：同步 `src/config/agy-acp-spec.json`（加入 `client_metadata`，与内核 `antigravity-cli-proxy#41` `a199550` 逐字节一致，`keys=88`），更新 `src/lib/gemini/prompt-normalizer.mjs`、`deploy/payload.json`（`geminiDefaultLinuxAmd64` → `payload-2026.12.03-gemini-0.6.9`）与 `docs/gemini-host.md`；用例并入既有的 `test/unit/gemini-prompt-normalizer.test.mjs`。
+  - **验证**：`sync-agy-acp-spec --check`、`fetch-payload --check --skip-os`、`fetch-default-gemini-pins.py`、`gemini-host-license-align.py`、`test:ci` 13/13 与 7 个关联单测全绿；手破 `agy-acp-spec SSOT` 拦下。实拉远端 `payload-2026.12.03-gemini-0.6.9` 全部 5 个公开资产核对大小与 SHA-256 一致，`install-gemini-payload --check`、`craggemini --version`（`0.6.9`）与 `--license-capabilities` 实跑通过；关联内核 `antigravity-cli-proxy#41`（`a199550`）完成 `cli-replay` + `acp-mock` + PostgreSQL 18.7 5 轮 100% 200 OK 端到端压测（Round 1 `48/48`、Round 2 `24/24` + `think`/`tool-loop`/`parallel-tools`、Round 3 `247/247` `ph24` 语料库 100% parity、Round 4 Chaos `4/4`、`<= 1` 重试、Round 5 `480/480` @ `c=48`, `712.77 req/s`, `FD delta=+0`）。
+  - **已知边界**：未在生产机 `ph24` 做真实 Google OAuth 回合与 KVM / custom-os 客机实跑；如需回退默认载荷，可将 `deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 回滚至 `payload-2026.12.03-gemini-0.6.8` 并重装旧版 `craggemini`。
+- **Telegram 通知有效率工作台与 7 级防噪管道（#2642）**：
+  - **做了什么**：新增双引擎增量迁移 `080_notify_audit.sql` / `021_notify_audit.sql`（同步注册到 `migrate-sqlite-to-pg.mjs` / `seed-mock-sqlite.mjs`）、`notify-audit-repo.mjs`、`src/lib/admin/notify/{noise-engine,report-scheduler,snapshot,telegram-client,templates}.mjs`、`notify.mjs` / `panel-routes.mjs` / `server.mjs`，以及前端 `web/src/features/settings/notify/*` 与 `notify-pane.tsx`；用例并入既有的 `test/unit/notify.test.mjs`、`sqlite-to-pg-migration.test.mjs` 与 `settings-ops-audit.test.tsx`。
+  - **验证**：`test/unit/notify.test.mjs` 33/33、`settings-ops-audit.test.tsx` 11/11、Biome/Prettier、PR CI 与 `dev` CI（含 `pg-redis-integration`）通过。
+  - **已知边界**：未附独立手破与真实 Telegram Bot 线上实发验证记录，未在真实 `ph24` 面板截图核对。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：含控制面（Node）、面板（前端）、`deploy/payload.json` 默认 `CRAGGemini` 载荷升级（`0.6.8` → `0.6.9`）以及向后兼容的增量数据库迁移（SQLite `080_notify_audit.sql` / PostgreSQL `021_notify_audit.sql`，新增 `notify_deliveries` 与 `notify_incident_state` 表）；**无破坏性数据库变更，无密钥轮换**。本发布不自动部署至 `ph24`。
+
+
 ## 1.5.051 — 2026-12-03 · 号池里部分槽到了每日会话上限时，不再误报到午夜的 429；压缩续写不再被日上限挡住（#2641）
 
 这一版只含 1 个合并（#2641，外部贡献者 @Niutopia）。
