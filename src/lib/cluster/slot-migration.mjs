@@ -87,6 +87,24 @@ export function migrationRequest(vm, body, routing) {
   return { targetNodeId, memory }
 }
 
+/**
+ * Live runtime state (pid, sockets, container) belongs to the stopped instance, but the
+ * hypervisor kind does not: a KVM slot created through the panel only records it as
+ * runtime.type, so dropping it would boot the replacement as a Docker container.
+ */
+export function migratedRuntime(record) {
+  return { type: runtimeKind(record) }
+}
+
+function bootFailure(result) {
+  if (!result?.ok) {
+    const code = (result?.cause || result?.boot?.cause)?.code
+    const cause = code ? ` <- ${code}` : ''
+    return `${result?.code || 'start_failed'}${cause}`
+  }
+  return result.boot?.rust_ok === false ? 'rust_not_ready' : 'kernel_not_ready'
+}
+
 async function drain(scheduler, id, { wait = sleep, now = Date.now } = {}) {
   if (!(scheduler?.vmInflight instanceof Map))
     throw migrationError('migration_drain_unavailable', '无法确认在途请求，未停止原槽')
@@ -127,7 +145,7 @@ export function startSlotMigration(args) {
 }
 
 async function runMigration(args, job) {
-  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, ops = {} } = args
+  const { projectRoot, id, body, routing, proxyPool, watchdog, poolScheduler, bindSubscription = false, ops = {} } = args
   const local = !getVm(projectRoot, id)?.node_id
   const preflight = ops.preflight || (local ? preflightLocalResize : preflightMigration)
   const power = ops.powerOn || powerOnSlot
@@ -149,10 +167,11 @@ async function runMigration(args, job) {
       routing,
       fillTimezone: async () => {},
       by: 'migration',
-      runtimeOptions: { pinnedImageId: plan?.sourceInfo?.Image || null },
+      // Stopping a host-scoped CRAG slot can release its seat; an administrator move must be able to take it back.
+      runtimeOptions: { pinnedImageId: plan?.sourceInfo?.Image || null, bindSubscription: bindSubscription === true },
     })
     if (!result.ok || result.boot?.rust_ok === false || result.boot?.kernel?.ok === false)
-      throw migrationError('migration_boot_failed', '槽位启动或内核就绪检查失败')
+      throw migrationError('migration_boot_failed', `槽位启动或内核就绪检查失败（${bootFailure(result)}）`)
   }
   try {
     const vm = getVm(projectRoot, id)
@@ -197,7 +216,7 @@ async function runMigration(args, job) {
         memory: request.memory,
         ...(local && plan?.sourceInfo?.Image ? { kvm_image_id: plan.sourceInfo.Image } : {}),
       },
-      runtime: {},
+      runtime: migratedRuntime(record),
     }))
     update({ phase: 'starting' })
     await boot()
@@ -244,11 +263,13 @@ async function runMigration(args, job) {
         })
         if (!restored.ok) throw migrationError('migration_rollback_unhealthy', '原槽服务尚未恢复')
         update({ status: 'failed', phase: 'rolled_back', error: redactSecrets(err.message) })
-      } catch {
+      } catch (rollbackErr) {
         update({
           status: 'needs_attention',
           phase: 'rollback_failed',
-          error: '自动回滚未完成；保持维护暂停，请按文档核对两端，禁止同时启动两份槽位',
+          error: redactSecrets(
+            `自动回滚未完成（${rollbackErr?.message || rollbackErr}）；保持维护暂停，请按文档核对两端，禁止同时启动两份槽位`,
+          ),
         })
       }
     } else update({ status: 'failed', phase: 'failed', error: redactSecrets(err.message) })
