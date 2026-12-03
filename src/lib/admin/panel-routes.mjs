@@ -201,6 +201,7 @@ import {
   ownerScopeFromApiKey,
   vmOwnerId,
 } from './resource-owner.mjs'
+import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
 import { servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
@@ -3023,6 +3024,22 @@ export function createPanelHandler(ctx) {
           res,
           200,
           panel.ok({ items: items.map((item) => ({ ...item, two_factor: !!twoFactor.get(item.username) })) }),
+        )
+      }
+      // GET /api/panel/users/vms — admin-only (panel ACL denies other roles): one row per user, paged by user.
+      if (req.method === 'GET' && p === '/api/panel/users/vms') {
+        return json(
+          res,
+          200,
+          panel.ok(
+            buildUserVmDirectory({
+              users: panelUsers.list(),
+              vms: listVms(cfg.paths.project, ctx.routingConfig),
+              geminiOwners: ctx.geminiOwnersRepo?.ownerMap?.() || null,
+              q: url.searchParams.get('q'),
+              ...parseUserVmPage(url.searchParams),
+            }),
+          ),
         )
       }
       if (req.method === 'POST' && p === '/api/panel/users') {
