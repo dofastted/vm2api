@@ -468,6 +468,8 @@ export async function handleAfoPanelRoute(
     panel,
     json,
     readBody,
+    stopSlotImpl = stopSlot,
+    powerOnSlotImpl = powerOnSlot,
   },
 ) {
   // GET / PUT / PATCH /api/panel/afo/mode
@@ -591,7 +593,7 @@ export async function handleAfoPanelRoute(
         json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
         return true
       }
-      const halt = await stopSlot(existing)
+      const halt = await stopSlotImpl(existing)
       if (!halt.ok) {
         json(res, 500, {
           ok: false,
@@ -618,7 +620,7 @@ export async function handleAfoPanelRoute(
       })
 
       const afoCfg = backendModeStore.getConfig()
-      const started = await powerOnSlot({
+      const started = await powerOnSlotImpl({
         projectRoot: cfg.paths.project,
         id,
         proxyPool,

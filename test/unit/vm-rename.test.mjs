@@ -13,6 +13,7 @@ import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { renameVmId, retargetVmId } from '../../src/lib/vm/vm-rename.mjs'
+import { discardSlotContainer } from '../../src/lib/vm/vm-runtime.mjs'
 
 function seed(root, id, extra = {}) {
   const dir = path.join(root, 'vms', id)
@@ -206,6 +207,67 @@ test('renameVmId handles legacy stopped slots with stale runtime.stopped=false s
     assert.equal(runRes.ok, false)
     assert.equal(runRes.code, 'vm_running')
     assert.equal(runDiscardCalled, false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('discardSlotContainer and renameVmId fail closed when docker inspect errors on legacy stale records', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-inspect-err-'))
+  try {
+    seed(root, 'slot-stale', {
+      status: 'stopped',
+      runtime: { type: 'docker', container: 'kin-slot-stale', stopped: false, pid: 1234, ip: '10.0.0.5' },
+    })
+
+    // Docker daemon unreachable -> fail closed, do not rename
+    const daemonDownRun = () => ({
+      ok: false,
+      stdout: '',
+      stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?',
+      code: 1,
+    })
+    const downDiscard = discardSlotContainer('slot-stale', { run: daemonDownRun })
+    assert.equal(downDiscard.ok, false)
+    assert.equal(downDiscard.code, 'container_inspect_failed')
+
+    const downRename = renameVmId(root, 'slot-stale', 'slot-next', {
+      discardContainer: (id) => discardSlotContainer(id, { run: daemonDownRun }),
+    })
+    assert.equal(downRename.ok, false)
+    assert.equal(downRename.code, 'container_inspect_failed')
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-stale.json')), true)
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-next.json')), false)
+
+    // Docker socket permission denied -> fail closed, do not rename
+    const permDeniedRun = () => ({
+      ok: false,
+      stdout: '',
+      stderr: 'permission denied while trying to connect to the Docker daemon socket',
+      code: 1,
+    })
+    const permRename = renameVmId(root, 'slot-stale', 'slot-next', {
+      discardContainer: (id) => discardSlotContainer(id, { run: permDeniedRun }),
+    })
+    assert.equal(permRename.ok, false)
+    assert.equal(permRename.code, 'container_inspect_failed')
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-stale.json')), true)
+
+    // Docker explicitly reports container missing -> safe to rename and heal runtime
+    const missingRun = () => ({
+      ok: false,
+      stdout: '',
+      stderr: 'Error: No such object: kin-slot-stale',
+      code: 1,
+    })
+    const okRename = renameVmId(root, 'slot-stale', 'slot-next', {
+      discardContainer: (id) => discardSlotContainer(id, { run: missingRun }),
+    })
+    assert.equal(okRename.ok, true, `expected missing container to allow rename, got: ${JSON.stringify(okRename)}`)
+    const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'slot-next.json'), 'utf8'))
+    assert.equal(saved.runtime?.stopped, true)
+    assert.equal(saved.runtime?.pid, null)
+    assert.equal(saved.runtime?.ip, null)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

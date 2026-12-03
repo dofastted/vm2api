@@ -11,6 +11,7 @@ import { setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import { getActiveVmId, setActiveVm } from '../../src/lib/vm/vm-registry.mjs'
 import { reloadActiveVm } from '../../src/lib/core/config.mjs'
 import { renameVmId } from '../../src/lib/vm/vm-rename.mjs'
+import { handleAfoPanelRoute } from '../../src/lib/afo/integration-ext.mjs'
 
 let project
 let cfg
@@ -345,4 +346,60 @@ test('POST /api/panel/vms/:id/stop clears stale runtime.stopped=false even when 
   assert.equal(saved.runtime?.stopped, true)
   assert.equal(saved.runtime?.pid, null)
   assert.equal(saved.runtime?.ip, null)
+})
+
+test('AFO POST /api/panel/vms/:id/restart persists runtime.stopped=true after stop even when power-on fails', async () => {
+  const vmPath = path.join(project, 'vms', 'vm-02.json')
+  const initial = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  initial.runtime = { type: 'docker', container: 'kin-02', stopped: false, pid: 7777, ip: '10.0.0.12' }
+  fs.writeFileSync(vmPath, JSON.stringify(initial))
+
+  let seenStoppedRuntimeBeforePowerOn = null
+  let afoResponse = {}
+  const handled = await handleAfoPanelRoute(
+    { method: 'POST', apiKeyKind: 'master' },
+    {},
+    '/api/panel/vms/vm-02/restart',
+    {
+      backendModeStore: { getConfig: () => ({ auto_bind_crag_subscription: false }) },
+      supplierTagStore: { get: () => null },
+      cfg,
+      routingConfig: {},
+      proxyPool: null,
+      panelUsers: null,
+      fillTimezoneFromExit: null,
+      kernelWatchdog: null,
+      listGeminiEnvs: null,
+      panel: {},
+      json(_res, status, body) {
+        afoResponse = { status, body }
+        return true
+      },
+      readBody: async () => ({}),
+      stopSlotImpl: async () => ({ ok: true, action: 'stopped' }),
+      powerOnSlotImpl: async () => {
+        const mid = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+        seenStoppedRuntimeBeforePowerOn = { status: mid.status, runtime: mid.runtime }
+        return { ok: false, status: 500, code: 'runtime_start_failed', error: 'boot failed' }
+      },
+    },
+  )
+
+  assert.equal(handled, true)
+  assert.equal(afoResponse.status, 500)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.status, 'stopped')
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.stopped, true)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.pid, null)
+  assert.equal(seenStoppedRuntimeBeforePowerOn?.runtime?.ip, null)
+
+  const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  assert.equal(saved.status, 'stopped')
+  assert.equal(saved.runtime?.stopped, true)
+  assert.equal(saved.runtime?.pid, null)
+  assert.equal(saved.runtime?.ip, null)
+
+  // Stopped slot left behind by failed AFO restart must be renamable without fallback
+  const renamed = renameVmId(project, 'vm-02', 'vm-22')
+  assert.equal(renamed.ok, true, `expected failed-restart stopped slot to rename, got: ${JSON.stringify(renamed)}`)
+  assert.equal(renamed.id, 'vm-22')
 })
