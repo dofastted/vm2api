@@ -1266,6 +1266,125 @@ test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and prox
   assert.deepEqual(out.message_ids, [99])
 })
 
+test('Telegram direct delivery uses IPv4 HTTPS while explicit proxies keep their agent', async (t) => {
+  const https = await import('node:https')
+  const { readFileSync } = await import('node:fs')
+  const { once } = await import('node:events')
+  const { sendTelegramMessage } = await import('../../src/lib/admin/notify/telegram-client.mjs')
+  const received = []
+  const server = https.createServer(
+    {
+      cert: readFileSync(new URL('../fixtures/tls/localhost-cert.pem', import.meta.url)),
+      key: readFileSync(new URL('../fixtures/tls/localhost-key.pem', import.meta.url)),
+    },
+    (req, res) => {
+      let body = ''
+      req.on('data', (chunk) => {
+        body += chunk
+      })
+      req.on('end', () => {
+        received.push(JSON.parse(body))
+        res.setHeader('content-type', 'application/json')
+        res.end('{"ok":true,"result":{"message_id":123}}')
+      })
+    },
+  )
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const request = https.default.request
+  let expectedProxy = false
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('unexpected native fetch')
+  })
+  t.mock.method(https.default, 'request', (options, callback) => {
+    assert.equal(options.hostname, 'api.telegram.org')
+    if (expectedProxy) {
+      assert.equal(options.agent.constructor.name, 'HttpsProxyAgent')
+    } else {
+      assert.equal(options.agent.options.family, 4)
+    }
+    // Exercise real TLS and node-fetch body handling without contacting Telegram
+    // or the configured proxy; only the destination changes in this fixture.
+    return request(
+      {
+        ...options,
+        hostname: '127.0.0.1',
+        port: server.address().port,
+        agent: false,
+        rejectUnauthorized: false,
+      },
+      callback,
+    )
+  })
+  try {
+    for (const proxy_url of ['', 'http://127.0.0.1:12345']) {
+      expectedProxy = Boolean(proxy_url)
+      const out = await sendTelegramMessage(
+        { telegram: { bot_token: '123:test-token', chat_id: '42', proxy_url } },
+        { text: 'network delivery' },
+        { skipRateLimit: true },
+      )
+      assert.deepEqual(out.message_ids, [123])
+    }
+    assert.equal(received.length, 2)
+    assert.ok(received.every((body) => body.chat_id === '42' && body.text === 'network delivery'))
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('Telegram response body failures are reported without leaking the bot token', async () => {
+  await assert.rejects(
+    sendTelegramNotify(
+      { telegram: { bot_token: '123:secret-token', chat_id: '42' } },
+      { text: 'delivery' },
+      {
+        fetch: async (_url, options) => {
+          assert.equal(options.timeout, 10_000)
+          return {
+            ok: true,
+            status: 200,
+            text: async () => {
+              throw new Error('response timeout bot123:secret-token')
+            },
+          }
+        },
+      },
+    ),
+    (error) => {
+      assert.match(error.message, /response timeout/)
+      assert.doesNotMatch(error.message, /secret-token/)
+      return true
+    },
+  )
+})
+
+test('Telegram network failures preserve safe nested connection causes', async () => {
+  for (const cause of [
+    { code: 'UND_ERR_CONNECT_TIMEOUT' },
+    { code: 'ETIMEDOUT', errors: [{ code: 'ENETUNREACH' }, { code: 'ETIMEDOUT' }] },
+  ]) {
+    await assert.rejects(
+      sendTelegramNotify(
+        { telegram: { bot_token: '123:secret-token', chat_id: '42' } },
+        { text: 'delivery' },
+        {
+          fetch: async () => {
+            throw new TypeError('fetch failed bot123:secret-token', { cause })
+          },
+        },
+      ),
+      (error) => {
+        assert.match(error.message, new RegExp(cause.code))
+        if (cause.errors) assert.match(error.message, /ENETUNREACH/)
+        assert.doesNotMatch(error.message, /secret-token/)
+        return true
+      },
+    )
+  }
+})
+
 // GET /api/panel/notify/efficiency and /api/panel/notify/deliveries read their
 // query string from the panel handler's parsed URL; both used to reference an
 // undeclared `u` and threw ReferenceError on every call.

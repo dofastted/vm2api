@@ -9,12 +9,16 @@
  * - Strict credential redaction (`bot_token`, authenticated `proxy_url`)
  */
 import nodeFetch from 'node-fetch'
+import { Agent } from 'node:https'
 import { createProxyAgent } from '../../vm/proxy-agent.mjs'
 
 export const TELEGRAM_MAX_CHARS = 4096
 
 const lastSendByChat = new Map()
 const groupWindowByChat = new Map()
+// Telegram's AAAA record can resolve on hosts whose IPv6 egress silently drops
+// TLS connections. Keep direct notification delivery on the reachable IPv4 path.
+const directAgent = new Agent({ family: 4 })
 
 export function escapeTelegramHtml(text) {
   return String(text ?? '')
@@ -176,10 +180,10 @@ export async function sendTelegramMessage(cfg, message, opts = {}) {
 
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`
   const customFetch = typeof opts.fetch === 'function' ? opts.fetch : null
-  const fetchFn = customFetch || (proxyUrl ? nodeFetch : globalThis.fetch)
+  const fetchFn = customFetch || nodeFetch
   if (typeof fetchFn !== 'function') throw new Error('telegram_fetch_missing')
 
-  let agent = undefined
+  let agent = customFetch ? undefined : directAgent
   if (proxyUrl && !customFetch) {
     try {
       agent = createProxyAgent(proxyUrl)
@@ -217,26 +221,35 @@ export async function sendTelegramMessage(cfg, message, opts = {}) {
     let attempt = 0
     while (true) {
       let res
+      let raw
       try {
         const fetchOpts = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
           signal: opts.signal,
+          timeout: 10_000,
         }
         if (agent) fetchOpts.agent = agent
         res = await fetchFn(url, fetchOpts)
+        raw = await res.text()
       } catch (err) {
         if (err?.name === 'AbortError') throw err
+        const codes = [
+          err?.code,
+          err?.cause?.code,
+          ...(err?.cause?.errors || []).slice(0, 4).map((e) => e?.code),
+        ].filter((code) => typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code))
+        const detail = [...new Set(codes)].join(', ')
+        const message = err?.message || 'telegram_network_error'
         throw new Error(
-          redactTelegramError(err?.message || 'telegram_network_error', {
+          redactTelegramError(detail ? `${detail}: ${message}` : message, {
             bot_token: botToken,
             proxy_url: proxyUrl,
           }),
         )
       }
 
-      const raw = await res.text().catch(() => '')
       let data = {}
       try {
         data = raw ? JSON.parse(raw) : {}
