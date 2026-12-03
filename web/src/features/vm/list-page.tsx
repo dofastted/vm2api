@@ -79,6 +79,7 @@ import {
   type VmBatchAction,
   type VmBatchSelection,
 } from '@/features/vm/vm-batch-model'
+import { VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
 import {
   readVmPageTheme,
   VM_PAGE_THEMES,
@@ -293,6 +294,8 @@ export function VmListPage() {
   const setVmTheme = (next: VmPageTheme) => {
     setVmThemeState(next)
     writeVmPageTheme(next)
+    // 方案 3（热力卡片矩阵）默认落点为矩阵视图，切入后立即可见微卡热力矩阵，用户可再切回表格。
+    if (next === 'ops') setView('grid')
   }
   const [view, setViewState] = useState(() =>
     readPref(LS_VIEW, ['grid', 'list'] as const, 'grid')
@@ -480,12 +483,13 @@ export function VmListPage() {
     }
     return n
   }, [liveSelectedIds, visibleIdSet])
+  const isOpsTheme = vmTheme === 'ops'
   const orderedVisibleIds = useMemo(() => {
-    if (view !== 'grid') return list.map((vm) => vm.id)
+    if (view !== 'grid' || isOpsTheme) return list.map((vm) => vm.id)
     return buildRacks(list, filter).flatMap((rack) =>
       rack.zones.flatMap((z) => z.vms.map((vm) => vm.id))
     )
-  }, [list, view, filter])
+  }, [list, view, filter, isOpsTheme])
   const exitBatchMode = () => {
     setBatchMode(false)
     setSelectedIds(new Set())
@@ -527,7 +531,6 @@ export function VmListPage() {
   const deleteSwitchId =
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
-  const isOpsTheme = vmTheme === 'ops'
   const headerExtra = (
     <div className='flex flex-wrap items-center gap-2.5'>
       {poolQueue ? (
@@ -667,46 +670,58 @@ export function VmListPage() {
               <Hash className='size-3.5' />
               槽位编号
             </Button>
-            <Separator orientation='vertical' className='mx-0.5 h-5' />
-            <span className='text-xs text-muted-foreground'>排序</span>
-            <Select
-              value={sort}
-              onValueChange={(next) => {
-                setSort(next as VmSortKey)
-                setDir(
-                  next === 'slot' ||
-                    next === 'name' ||
-                    next === 'status' ||
-                    next === 'expiry'
-                    ? 'asc'
-                    : 'desc'
-                )
-              }}
-            >
-              <SelectTrigger size='sm' className='w-28' aria-label='排序字段'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align='end'>
-                {SORT_CHIPS.map(([key, label]) => (
-                  <SelectItem key={key} value={key}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Button
-              size='sm'
-              variant='outline'
-              title={dir === 'asc' ? '升序' : '降序'}
-              aria-label={
-                dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
-              }
-              onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
-            >
-              {dir === 'asc' ? <ArrowUpNarrowWide /> : <ArrowDownWideNarrow />}
-            </Button>
+            {!(isOpsTheme && view === 'grid') ? (
+              <>
+                <Separator orientation='vertical' className='mx-0.5 h-5' />
+                <span className='text-xs text-muted-foreground'>排序</span>
+                <Select
+                  value={sort}
+                  onValueChange={(next) => {
+                    setSort(next as VmSortKey)
+                    setDir(
+                      next === 'slot' ||
+                        next === 'name' ||
+                        next === 'status' ||
+                        next === 'expiry'
+                        ? 'asc'
+                        : 'desc'
+                    )
+                  }}
+                >
+                  <SelectTrigger
+                    size='sm'
+                    className='w-28'
+                    aria-label='排序字段'
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align='end'>
+                    {SORT_CHIPS.map(([key, label]) => (
+                      <SelectItem key={key} value={key}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  title={dir === 'asc' ? '升序' : '降序'}
+                  aria-label={
+                    dir === 'asc' ? '当前升序，切到降序' : '当前降序，切到升序'
+                  }
+                  onClick={() => setDir(dir === 'asc' ? 'desc' : 'asc')}
+                >
+                  {dir === 'asc' ? (
+                    <ArrowUpNarrowWide />
+                  ) : (
+                    <ArrowDownWideNarrow />
+                  )}
+                </Button>
+              </>
+            ) : null}
             <Separator orientation='vertical' className='mx-1 h-5' />
-            {view === 'grid' ? (
+            {view === 'grid' && !isOpsTheme ? (
               <div
                 role='group'
                 aria-label='卡片大小'
@@ -747,26 +762,66 @@ export function VmListPage() {
                 </span>
               </div>
             ) : null}
-            <Button
-              size='sm'
-              variant={view === 'list' ? 'default' : 'outline'}
-              aria-pressed={view === 'list'}
-              aria-label='列表视图'
-              title='列表'
-              onClick={() => setView('list')}
-            >
-              <List />
-            </Button>
-            <Button
-              size='sm'
-              variant={view === 'grid' ? 'default' : 'outline'}
-              aria-pressed={view === 'grid'}
-              aria-label='网格视图'
-              title='网格'
-              onClick={() => setView('grid')}
-            >
-              <LayoutGrid />
-            </Button>
+            {isOpsTheme ? (
+              <div
+                role='group'
+                aria-label='热力矩阵视图切换'
+                data-vm-heat-view-switch
+                className='inline-flex overflow-hidden rounded-[5px] border border-border'
+              >
+                <button
+                  type='button'
+                  aria-pressed={view === 'grid'}
+                  onClick={() => setView('grid')}
+                  className={cn(
+                    'inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium transition-colors',
+                    view === 'grid'
+                      ? 'bg-foreground text-background'
+                      : 'bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                  )}
+                >
+                  <LayoutGrid className='size-3.5' />
+                  矩阵
+                </button>
+                <button
+                  type='button'
+                  aria-pressed={view === 'list'}
+                  onClick={() => setView('list')}
+                  className={cn(
+                    'inline-flex h-7 items-center gap-1.5 border-l border-border px-2.5 text-xs font-medium transition-colors',
+                    view === 'list'
+                      ? 'bg-foreground text-background'
+                      : 'bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+                  )}
+                >
+                  <List className='size-3.5' />
+                  表格
+                </button>
+              </div>
+            ) : (
+              <>
+                <Button
+                  size='sm'
+                  variant={view === 'list' ? 'default' : 'outline'}
+                  aria-pressed={view === 'list'}
+                  aria-label='列表视图'
+                  title='列表'
+                  onClick={() => setView('list')}
+                >
+                  <List />
+                </Button>
+                <Button
+                  size='sm'
+                  variant={view === 'grid' ? 'default' : 'outline'}
+                  aria-pressed={view === 'grid'}
+                  aria-label='网格视图'
+                  title='网格'
+                  onClick={() => setView('grid')}
+                >
+                  <LayoutGrid />
+                </Button>
+              </>
+            )}
           </div>
         </div>
         {canBatch && batchMode ? (
@@ -822,15 +877,23 @@ export function VmListPage() {
         >
           {list.length ? (
             view === 'grid' ? (
-              <VmRack
-                vms={list}
-                filter={filter}
-                size={size}
-                showSlotCode={showSlotCode}
-                theme={vmTheme}
-                selection={batchSelection}
-                onCreate={canCreate ? () => setCreateOpen(true) : undefined}
-              />
+              isOpsTheme ? (
+                <VmHeatmapMatrix
+                  vms={list}
+                  showSlotCode={showSlotCode}
+                  selection={batchSelection}
+                />
+              ) : (
+                <VmRack
+                  vms={list}
+                  filter={filter}
+                  size={size}
+                  showSlotCode={showSlotCode}
+                  theme={vmTheme}
+                  selection={batchSelection}
+                  onCreate={canCreate ? () => setCreateOpen(true) : undefined}
+                />
+              )
             ) : (
               <VmTable
                 vms={list}
@@ -1043,7 +1106,7 @@ export function VmListPage() {
               {VIEW_TITLES.vm}
             </h2>
             <span className='hidden text-xs text-muted-foreground sm:inline'>
-              现代 SaaS 运维台
+              热力卡片矩阵
             </span>
           </div>
           {headerExtra}
