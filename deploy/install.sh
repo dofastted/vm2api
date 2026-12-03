@@ -1410,7 +1410,12 @@ PY
   # Snapshot under the same admission lock, before stopping the old service.
   [ -z "${4:-}" ] || "$4" || return 1
   systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
-  recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"
+  if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"; then
+    # No runtime file has changed yet. A live owner or identity mismatch must
+    # be resolved before restarting; ordinary file rollback cannot fix it.
+    err "Gemini 网络清理未完成，服务保持停止；原运行文件未替换。请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
+    return 1
+  fi
 }
 
 recover_gemini_runtime_networks() {
