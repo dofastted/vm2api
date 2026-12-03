@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.077 — 2026-12-03 · Gemini 归一化把 tool_result 里的 tool_reference 折成文本（#2717，Refs #2672）
+
+这一版只含 1 个合并（#2717）。
+
+- **Gemini 工具结果里的 tool_reference（#2717）**：
+  - **根因**：Claude Code 的 ToolSearch 结果是 `tool_result{content:[tool_reference…]}`。IR 路径会把它折成文本，但 `internal_anthropic_wire_v1` 走的 `canonicalizeInboundForAntigravity` 对没有 `text` 的子块原样放行；CRAGGemini worker 的 `tool_result` 不接受 `tool_reference`，返回 400。#2672 的报告者观察到这个 400 会让客户端关闭 ToolSearch、改为一次性发送全部工具，进而踩进 agy 的工具预算。
+  - **做了什么**：`src/lib/gemini/prompt-normalizer.mjs` 把带字符串 `tool_name` 的 `tool_reference` 折成 `Tool reference: <name>` 文本块，与 IR 路径一致，并计入孤儿 tool_result 摘要；其余子块不变，二次归一化幂等。
+  - **验证**：新用例在修复前红；不折平、不写回摘要两处回退验证都被拦下；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过。
+  - **已知边界**：不处理 `resource_link`（没有线上形状证据）；未经 worker 端到端确认 400 消失；#2672 的主因（agy 工具预算钩子只认 agy 1.5.9）在闭源 CRAGGemini，已登记闭源队列，本版不解决，issue 保持打开。
+- **仍然存在的已知基线红**：`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 ## 1.5.076 — 2026-12-03 · debug 请求日志不再丢响应状态与响应头（#2716）
 
 这一版只含 1 个合并（#2716）。
