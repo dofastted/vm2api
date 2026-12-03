@@ -212,10 +212,14 @@ function runFile(file) {
 }
 
 // Wait for memory to come back before adding another file, unless nothing of ours is running.
+// Check and claim in one synchronous step: a file only enters inFlight after the caller's await,
+// so every worker would otherwise take the "nothing running" exemption at once.
+let admitted = 0
 async function admit() {
-  while (inFlight.size && memAvailableMb() < reserveMb) {
+  while (admitted && memAvailableMb() < reserveMb) {
     await new Promise((resolve) => setTimeout(resolve, pollMs))
   }
+  admitted += 1
 }
 
 const timings = loadTimings()
@@ -236,6 +240,7 @@ await Promise.all(
     for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
       await admit()
       results.push(await runFile(file))
+      admitted -= 1
     }
   }),
 )
