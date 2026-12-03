@@ -1,6 +1,22 @@
 # Changelog
 
 
+## 1.5.045 — 2026-12-03 · Gemini 回放历史超出输入窗口时回 400 上下文超长，不再换槽、熔断或判成 poison；面板不再把 poison 误标成“思考签名”（#2605）
+
+这一版只含 1 个合并（#2605，外部贡献者 @panjinhe）。
+
+**这一版会改变的行为（升级前请读）**：
+- **CRAGGemini 的 agy 报 `maxMessageTokens must be positive, got 0`（回放的轨迹已经占满模型输入预算）时，控制面回 `400` 上下文超长**：Gemini 协议是 `INVALID_ARGUMENT`，Responses 流式是 `response.failed` + `context_length_exceeded`，消息用 Google 原生措辞提示压缩历史后重试。此前这类请求被当成槽故障：回 502、换槽、计入熔断，换到第二个槽同样失败后变成 `422 poison_abort`，客户端只会原样重试。现在不换槽、不熔断、不冷却节点，也不会触发会话封锁（压缩后重试不会被挡）。
+- **请求日志的错误分类**：`poison_abort` 归为“请求格式”；“思考签名”只认真正的 thinking / thought signature 报错，不再命中 poison 消息里的 “identical error signature” 或载荷签名校验。
+
+- **Gemini 上下文超长分类（#2605）**：
+  - **做了什么**：`direct-client.mjs`、`scheduler.mjs`、`error-policy.mjs`、`routes.mjs`、`error-class.mjs`、`gemini_host_native.py`；用例并入既有的 `error-class`、`gemini-scheduling-status`、`gemini-native-tool-contract`、`gemini-host-native-smoke.py`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261；关联 132 个文件除已知基线红外全绿。手破 12 处拦下 9 处，存活 3 处是双保险。确认了不会走进会话封锁（`localError` 有用例钉住）。
+  - **已知边界**：识别依赖 agy 的报错原文 `maxMessageTokens must be positive`，agy 改措辞后会退回 502；没有用真实 Codex 客户端验证压缩重试。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：控制面（Node）与 Gemini 宿主脚本改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.044 — 2026-12-03 · 修复一直红着的 Gemini 后台重认证测试（#2591）
 
 这一版只含 1 个合并（#2591，外部贡献者 @Niutopia），只改测试，不改运行时行为。
