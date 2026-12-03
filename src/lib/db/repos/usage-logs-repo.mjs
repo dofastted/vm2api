@@ -690,6 +690,7 @@ export class UsageLogsRepo {
         model,
         this._imageForPrice(r),
         Date.parse(r.created_at),
+        { via: r.via || null },
       )
       const nextPricingModel = priced.pricing_model ?? UNPRICED_MODEL
       const nextLongContext = priced.long_context == null ? null : priced.long_context ? 1 : 0
@@ -829,7 +830,7 @@ export class UsageLogsRepo {
       SELECT id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -851,7 +852,7 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context
@@ -890,7 +891,7 @@ export class UsageLogsRepo {
       SELECT rowid AS _rowid, id, created_at, model, upstream_model, requested_model,
              input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
              cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-             rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+             rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
              advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
              web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
              price_source, price_version, long_context
@@ -956,7 +957,7 @@ export class UsageLogsRepo {
         SELECT id, created_at, model, upstream_model, requested_model,
                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, image_model, image_usage,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
                advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
                web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
                price_source, price_version, long_context

@@ -3980,7 +3980,7 @@ export function createGeminiScheduler({
     }
   }
 
-  function recordAccountUsage(apiKeyRecord, model, usage) {
+  function recordAccountUsage(apiKeyRecord, model, usage, { via = null } = {}) {
     if (!apiKeyRecord || !apiKeyStore?.recordUsage) return
     const multiplier = groupsRepo?.rateMultiplier?.(apiKeyRecord.group_id ?? 1) ?? 1
     const cacheRead = usage.cache_read_input_tokens ?? usage.cache_read_tokens ?? 0
@@ -3994,7 +3994,7 @@ export function createGeminiScheduler({
         ...(cacheWrite ? { cache_creation_input_tokens: cacheWrite } : {}),
         ...(usage.reasoning_tokens ? { reasoning_tokens: usage.reasoning_tokens } : {}),
       },
-      { model, rateMultiplier: multiplier },
+      { model, rateMultiplier: multiplier, via },
     )
   }
 
@@ -5778,7 +5778,8 @@ export function createGeminiScheduler({
               resolvedSessionId,
               reportedConvId || outboundConversationId,
             )
-            recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {})
+            const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
+            recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
             // Commit and release lease in Rust `kin-scheduler`.
