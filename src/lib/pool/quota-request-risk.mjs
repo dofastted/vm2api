@@ -7,6 +7,8 @@
  * when this account+session prefix is confirmed warm. max_tokens is an output
  * ceiling, not a cache write, and is not added (#385).
  */
+import { createHash } from 'node:crypto'
+import { BoundedLruCache } from '../cache/cache-client.mjs'
 import { peekCachePrefix } from '../protocol/cache-prefix.mjs'
 
 /**
@@ -139,6 +141,62 @@ export function cacheColdForAccount({
   return { cold: false, reason: 'warm', prefix }
 }
 
+// The account cache and the caller can keep the same message prefix even when
+// the pool rebuilds the outbound session ID. Only credit an upstream-reported
+// cache read for the same authenticated conversation, model, pool and account.
+function quotaPrefixDigest(body, count) {
+  const hash = createHash('sha256')
+  hash.update(
+    JSON.stringify([body.model, body.tools, body.system, body.tool_choice, body.thinking, body.output_config]),
+  )
+  for (let i = 0; i < count; i++) hash.update(JSON.stringify(body.messages[i]))
+  return hash.digest('hex')
+}
+
+export class VerifiedQuotaReads {
+  #reads = new BoundedLruCache()
+
+  remember(request, accountId, usage, quota, now = Date.now()) {
+    if (!request.readScope || !accountId) return
+    const key = JSON.stringify([request.readScope, accountId])
+    const previous = this.#reads.get(key, now).value
+    if (previous && previous.startedAt > request.startedAt) return
+    const read = Number(usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? 0)
+    const uncached =
+      Number(usage?.input_tokens) + Number(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? 0)
+    const count = (request.body.messages?.length || 0) - 1
+    // Expire from dispatch using the shortest Anthropic cache lifetime.
+    const ttl = request.startedAt + 5 * 60_000 - now
+    if (
+      ttl <= 0 ||
+      count < 1 ||
+      !Number.isFinite(uncached) ||
+      uncached < 0 ||
+      !Number.isFinite(read) ||
+      read < largeColdThresholdOf(quota)
+    ) {
+      this.#reads.delete(key)
+      return
+    }
+    // Count the previous final message (often a tool result) again on the next
+    // request. It can lose its cache marker or change as the caller appends.
+    this.#reads.set(
+      key,
+      { startedAt: request.startedAt, count, digest: quotaPrefixDigest(request.body, count), uncached },
+      ttl,
+      now,
+    )
+  }
+
+  uncachedTokens(request, accountId, now) {
+    const read = this.#reads.get(JSON.stringify([request.readScope, accountId]), now).value
+    const body = request.body
+    if (!read || !Array.isArray(body?.messages) || body.messages.length < read.count) return null
+    if (quotaPrefixDigest(body, read.count) !== read.digest) return null
+    return read.uncached + estimateValue(body.messages.slice(read.count))
+  }
+}
+
 export function estimateRequestRisk(
   body,
   {
@@ -158,7 +216,20 @@ export function estimateRequestRisk(
     preserveMessageCache: quotaRequest?.preserveMessageCache,
     ctx: quotaRequest?.bodyCtx || null,
   })
-  const uncached = cache.cold ? parts.prompt : parts.lastUser
+  let uncached = cache.cold ? parts.prompt : parts.lastUser
+  if (
+    cache.reason === 'first_turn' &&
+    uncached >= threshold &&
+    quotaRequest?.readScope &&
+    quotaRequest.verifiedReads instanceof VerifiedQuotaReads
+  ) {
+    const remaining = quotaRequest.verifiedReads.uncachedTokens(quotaRequest, accountId, now)
+    if (remaining !== null && remaining < threshold) {
+      uncached = remaining
+      cache.cold = false
+      cache.reason = 'verified_cache_read'
+    }
+  }
   return {
     estimatedPromptTokens: parts.prompt,
     maxTokens: parts.maxOut,
