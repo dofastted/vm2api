@@ -1,6 +1,23 @@
 # Changelog
 
 
+## 1.5.047 — 2026-12-03 · 本机 KVM 槽冷扩容不再退回 Docker，迁移能取回 CRAG 席位，失败原因写进任务（#2629，接管 #2606）
+
+这一版只含 1 个合并（#2629：外部贡献者 @panjinhe 的 #2606 原提交 + 我补的路由授权用例）。
+
+**这一版会改变的行为（升级前请读）**：
+- **面板里给本机 KVM 槽（`crag-debian13`，面板创建、记录里只有 `runtime.type: kvm`）做冷扩容（改内存）时，替换槽仍按 KVM 启动**：此前迁移把运行时状态整个清空，替换槽退回 Docker 镜像启动，镜像校验失败后回滚，最后常卡在 `needs_attention / rollback_failed`。
+- **迁移（含回滚）重新启动槽位时，可以把停槽时释放的 CRAG 席位拿回来**：只有 master key 或同源的管理员会话发起的迁移才会这样做，与其它入口同一规则。
+- **迁移失败时，任务里的错误写出底层原因**（例如 `license_crag_host_usage_unverified <- slot_limit_reached`），CRAG 启动准入失败也会在日志里记一条 `[crag-admission]`；对外返回的错误码不变。
+
+- **KVM 冷扩容与席位重绑（#2629）**：
+  - **做了什么**：`slot-migration.mjs`、`panel-routes.mjs`、`crag-subscription.mjs`；用例并入既有的 `slot-migration`、`crag-subscription`。
+  - **验证**：合入最新 `dev` 的树上，Node 22 容器 `test:ci` 261/261，关联 65 个文件除已知基线红外全绿。作者部分 5 处手破、路由授权 5 处手破全部拦下。
+  - **已知边界**：没有在真实宿主上做冷扩容；`slot-migration.mjs` 有既有的格式问题，另行处理。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
+
 ## 1.5.046 — 2026-12-03 · 已验证席位的 Claude Team 槽按 Standard / Premium 显示 Pro / Max 色（#2599）
 
 这一版只含 1 个合并（#2599，外部贡献者 @xidongyuandong），只改面板配色。
