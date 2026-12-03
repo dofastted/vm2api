@@ -420,7 +420,7 @@ test('V4 + custom-os unloads Docker crag-v2-seccomp and AppArmor overrides local
     sharedStoreHostDir: '/opt/vm2api/store',
     managedSettingsDir: '/opt/vm2api/vms/vm-21/managed-settings.d',
   })
-  assert.ok(v4Mounts.includes('/run/kin/bridge:rw,noexec,nosuid,nodev,size=16m'))
+  assert.ok(v4Mounts.includes('/run/kin/bridge:rw,noexec,nosuid,nodev,size=16m,mode=1777'))
   assert.ok(v4Mounts.includes('type=bind,source=/opt/vm2api/store,target=/opt/kin/store,readonly'))
   assert.ok(
     v4Mounts.includes(
@@ -484,7 +484,7 @@ test('V4 + custom-os unloads Docker crag-v2-seccomp and AppArmor overrides local
   assert.equal(remoteV4Body.HostConfig.ReadonlyRootfs, true)
   assert.deepEqual(remoteV4Body.HostConfig.CapDrop, ['ALL'])
   assert.equal(remoteV4Body.HostConfig.Init, true)
-  assert.equal(remoteV4Body.HostConfig.Tmpfs['/run/kin/bridge'], 'rw,noexec,nosuid,nodev,size=16m')
+  assert.equal(remoteV4Body.HostConfig.Tmpfs['/run/kin/bridge'], 'rw,noexec,nosuid,nodev,size=16m,mode=1777')
   assert.ok(remoteV4Body.HostConfig.Binds.includes('/opt/vm2api/store:/opt/kin/store:ro'))
   assert.ok(
     remoteV4Body.HostConfig.Binds.includes(
