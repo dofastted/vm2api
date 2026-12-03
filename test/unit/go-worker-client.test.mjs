@@ -25,6 +25,7 @@ import { callRustKernel, rustKernelHealth } from '../../src/lib/transport/rust-k
 import { callCodexKernel, streamCodexKernel } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
+import { createRedactionClient } from '../../src/lib/redaction/client.mjs'
 import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -2135,6 +2136,97 @@ unixTest('redaction 413 stops failover before any worker dispatch for call and s
     assert.equal(selections, 1)
   }
   assert.equal(masks, 4)
+  assert.equal(requests, 0)
+})
+
+unixTest('redaction 409 from the real helper client is terminal and actionable on every client (#2673)', async (t) => {
+  let requests = 0
+  const fx = await fixture((req, res) => {
+    requests++
+    req.resume()
+    res.writeHead(500).end('{}')
+  })
+  // 生产形状：helper 对 409 回的是 http.Error 的纯文本，不是 JSON 信封，由真实的 createRedactionClient 解析。
+  let helperText = 'redaction_signed_history_requires_reset'
+  const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-redact-409-'))
+  const sock = path.join(helperDir, 'helper.sock')
+  const helper = http.createServer((req, res) => {
+    req.resume()
+    res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' }).end(`${helperText}\n`)
+  })
+  await new Promise((resolve) => helper.listen(sock, resolve))
+  t.after(async () => {
+    publishRedactionForTests(null)
+    helper.closeAllConnections?.()
+    await new Promise((resolve) => helper.close(resolve))
+    fs.rmSync(helperDir, { recursive: true, force: true })
+    await fx.close()
+  })
+  fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+  const policy = normalizeRedaction({ enabled: true, secrets: true, personal: false })
+  publishRedactionForTests({
+    enabled: true,
+    ready: true,
+    policy,
+    client: createRedactionClient({ socketPath: sock, capability: 'cap' }),
+  })
+  const run = async (call) => {
+    const body =
+      call === callCodexKernel || call === streamCodexKernel
+        ? { input: 'fixture' }
+        : { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'fixture' }] }
+    let selections = 0
+    const scheduler = {
+      async selectAndReserve() {
+        selections++
+        assert.equal(selections, 1, 'a local redaction conflict must not select another account')
+        return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
+      },
+      markCooldown() {
+        assert.fail('a local redaction conflict must not cool down an account')
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+    })
+    const result = await runner.run({
+      requestId: `redaction-409-${call.name}`,
+      model: 'fixture-model',
+      canonicalBody: body,
+      callAttempt: () =>
+        call({
+          exec: fx.exec,
+          envelope: { body },
+          routing: { redaction: policy, failover: { max_request_mib: 64 } },
+          redactionPrincipal: 'fixture-principal',
+        }),
+    })
+    return { result, selections }
+  }
+
+  for (const call of [callGoWorker, streamGoWorker, callCodexKernel, streamCodexKernel]) {
+    const { result, selections } = await run(call)
+    assert.equal(result.status, 409, call.name)
+    assert.equal(result.body.error.code, 'redaction_signed_history_requires_reset', call.name)
+    assert.equal(result.body.error.details.retryable, false, call.name)
+    assert.match(result.body.error.message, /signed thinking/i, call.name)
+    assert.match(result.body.error.message, /new conversation/i, call.name)
+    assert.notEqual(result.body.error.message, result.body.error.code, call.name)
+    assert.equal(result.transportError, false, call.name)
+    assert.equal(result.attemptCount, 0, call.name)
+    assert.equal(selections, 1, call.name)
+    // 非 strict 透传时对外信封仍带着终态标记（errors.mjs 据此给 x-should-retry: false）。
+    assert.equal(mapUpstreamError(result.status, result.body).body.error.details.retryable, false, call.name)
+  }
+
+  // 同样是 409 的 continuation 不符：终态标记照给，文案保持 helper 原样（只有签名历史有专门提示）。
+  helperText = 'redaction_context_mismatch'
+  const { result: mismatch } = await run(callGoWorker)
+  assert.equal(mismatch.status, 409)
+  assert.equal(mismatch.body.error.code, 'redaction_context_mismatch')
+  assert.equal(mismatch.body.error.details.retryable, false)
+  assert.equal(mismatch.body.error.message, 'redaction_context_mismatch')
   assert.equal(requests, 0)
 })
 
