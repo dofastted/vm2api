@@ -19,7 +19,7 @@ use crate::admission::AdmittedCandidate;
 use crate::affinity::SessionStick;
 use crate::node_state::NodeRuntimeState;
 use dashmap::DashMap;
-use scheduler_proto::{MemberRole, NodeKey, ScopedSessionKey};
+use scheduler_proto::{MemberRole, NodeKey, NodeType, ScopedSessionKey};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -57,6 +57,10 @@ impl Occupancy {
     }
 }
 
+fn is_vm_slot_node(nt: NodeType) -> bool {
+    matches!(nt, NodeType::ClaudeVm | NodeType::CodexVm)
+}
+
 fn same_conversation(
     key: &ScopedSessionKey,
     own: &ScopedSessionKey,
@@ -84,10 +88,20 @@ pub fn compute(
     if admitted.is_empty() || window_ms == 0 {
         return Occupancy::none();
     }
-    let candidate_keys: HashSet<&NodeKey> = admitted.iter().map(|c| &c.node_key).collect();
+    let candidate_keys: HashSet<&NodeKey> = admitted
+        .iter()
+        .filter(|c| is_vm_slot_node(c.node_type))
+        .map(|c| &c.node_key)
+        .collect();
+    if candidate_keys.is_empty() {
+        return Occupancy::none();
+    }
     let mut occupied: HashSet<NodeKey> = HashSet::new();
 
     for cand in admitted {
+        if !is_vm_slot_node(cand.node_type) {
+            continue;
+        }
         let Some(rt) = nodes.get(&cand.node_key) else {
             continue;
         };

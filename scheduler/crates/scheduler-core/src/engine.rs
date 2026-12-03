@@ -1895,17 +1895,18 @@ impl SchedulerEngine {
             };
         }
 
-        // Clear node Sink, consecutive failures, and cooldown on confirmed success.
+        // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
-            let mut st = rt.inner.lock();
-            st.sink_seq = 0;
-            st.consecutive_failures = 0;
-            if lease_snapshot.is_probe_one {
-                st.node_cooldown_until_ms = 0;
-                st.node_cooldown_reason = None;
-                st.node_cooldown_step = 0;
-                st.model_cooldowns.remove(&lease_snapshot.model);
-            }
+            health::record_healthy_recovery(
+                &lease_snapshot.node_key,
+                &lease_snapshot.model,
+                lease_snapshot.is_probe_one,
+                true,
+                &rt,
+                &self.delta_ring,
+                &self.slot_notify,
+                now,
+            );
         }
         health::mark_provider_healthy(&self.provider_last_healthy, lease_snapshot.provider, now);
 
@@ -2111,15 +2112,16 @@ impl SchedulerEngine {
         let now = now_ms();
         if outcome == ReleaseOutcome::Ok {
             if let Some(rt) = self.nodes.get(&lease.node_key) {
-                let mut st = rt.inner.lock();
-                st.consecutive_failures = 0;
-                st.sink_seq = 0;
-                if lease.is_probe_one {
-                    st.node_cooldown_until_ms = 0;
-                    st.node_cooldown_reason = None;
-                    st.node_cooldown_step = 0;
-                    st.model_cooldowns.remove(&lease.model);
-                }
+                health::record_healthy_recovery(
+                    &lease.node_key,
+                    &lease.model,
+                    lease.is_probe_one,
+                    false,
+                    &rt,
+                    &self.delta_ring,
+                    &self.slot_notify,
+                    now,
+                );
             }
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
         } else {
@@ -2148,18 +2150,25 @@ impl SchedulerEngine {
                     });
                 }
             }
-            if let Some(f) = failure {
-                health::apply_failure(
-                    &lease,
-                    f,
-                    &self.nodes,
-                    &self.poison_tracker,
-                    &self.provider_last_healthy,
-                    &self.sink_seq,
-                    &self.delta_ring,
-                    &self.events,
-                    now,
-                );
+            let is_post_commit_timeout = lease.committed
+                && (outcome == ReleaseOutcome::Timeout
+                    || failure.is_some_and(|f| {
+                        health::infer_error_class(f) == scheduler_proto::ErrorClass::Timeout
+                    }));
+            if !is_post_commit_timeout {
+                if let Some(f) = failure {
+                    health::apply_failure(
+                        &lease,
+                        f,
+                        &self.nodes,
+                        &self.poison_tracker,
+                        &self.provider_last_healthy,
+                        &self.sink_seq,
+                        &self.delta_ring,
+                        &self.events,
+                        now,
+                    );
+                }
             }
         }
 
@@ -2183,6 +2192,9 @@ impl SchedulerEngine {
         if let Some(rt) = self.nodes.get(&lease.node_key) {
             let mut st = rt.inner.lock();
             st.in_flight = st.in_flight.saturating_sub(1);
+            if lease.committed {
+                st.committed_in_flight = st.committed_in_flight.saturating_sub(1);
+            }
             if lease.is_probe_one {
                 st.probe_in_flight = false;
             }

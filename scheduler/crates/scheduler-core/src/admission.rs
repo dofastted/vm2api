@@ -387,8 +387,8 @@ pub fn filter_members_for<'a>(
         admitted.push(build_cand(false, metrics));
     }
 
-    // All-cooled `probeOne`: release ONLY the single soonest-expiring cooled node when no healthy
-    // candidate remains and no probe is currently active on it.
+    // All-cooled `probeOne`: release at most ONE cooled node (the soonest-expiring candidate
+    // that does not already have a probe in flight) when no healthy candidate remains.
     if admitted.is_empty() && !cooled.is_empty() {
         cooled.sort_by_key(|c| {
             (
@@ -397,12 +397,15 @@ pub fn filter_members_for<'a>(
                 c.candidate.member_order,
             )
         });
-        let soonest = &cooled[0];
-        if !soonest.probe_in_flight {
-            if let Some(entry) = excluded.get_mut(soonest.excluded_idx) {
+        let chosen = cooled
+            .iter()
+            .find(|c| !c.probe_in_flight && c.candidate.metrics.has_free_slot())
+            .or_else(|| cooled.iter().find(|c| !c.probe_in_flight));
+        if let Some(chosen) = chosen {
+            if let Some(entry) = excluded.get_mut(chosen.excluded_idx) {
                 entry.detail.push_str("; selected_for_probe_one");
             }
-            admitted.push(soonest.candidate.clone());
+            admitted.push(chosen.candidate.clone());
         }
     }
 

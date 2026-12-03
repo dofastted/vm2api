@@ -19,6 +19,8 @@ use tokio::sync::Notify;
 pub const POISON_WINDOW_TTL_MS: u64 = 120_000;
 pub const PROVIDER_HEALTHY_RECENT_MS: u64 = 300_000;
 pub const LONG_COOLDOWN_PERSIST_THRESHOLD_MS: u64 = 60_000;
+pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
+pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
@@ -188,6 +190,12 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
+    // 1b. Post-commit stream timeouts (HTTP 200 already streaming) must NEVER cool down
+    //     the node/model, increment `node_cooldown_step`, or penalize `consecutive_failures`.
+    if lease.committed && effective_class == ErrorClass::Timeout {
+        return FailureVerdict::Recorded;
+    }
+
     let Some(node_rt) = nodes.get(&lease.node_key) else {
         return FailureVerdict::Recorded;
     };
@@ -315,20 +323,25 @@ pub fn apply_failure(
                             reason: CompactString::const_new("overloaded_529"),
                             ladder_step: 0,
                         });
-                let step = if lease.is_probe_one {
-                    entry.ladder_step
-                } else {
-                    let s = entry.ladder_step;
-                    entry.ladder_step =
-                        (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
+                let dur_ms = match failure.retry_after_sec {
+                    Some(s) => s.saturating_mul(1000),
+                    None => {
+                        let step = if lease.is_probe_one {
+                            entry.ladder_step
+                        } else {
+                            let s = entry.ladder_step;
+                            entry.ladder_step = (entry.ladder_step + 1)
+                                .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                            s
+                        };
+                        MODEL_COOLDOWN_LADDER_MS[step as usize]
+                    }
                 };
-                let dur_ms = failure
-                    .retry_after_sec
-                    .map(|s| s.saturating_mul(1000))
-                    .unwrap_or(MODEL_COOLDOWN_LADDER_MS[step as usize]);
-                entry.until_ms = now_ms.saturating_add(dur_ms);
-                entry.reason = CompactString::const_new("overloaded_529");
+                let target_until = now_ms.saturating_add(dur_ms);
+                if target_until >= entry.until_ms {
+                    entry.until_ms = target_until;
+                    entry.reason = CompactString::const_new("overloaded_529");
+                }
                 emit_cooldown_detail = Some(format!("model={} dur_ms={dur_ms}", lease.model));
                 if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
                     pre_snap.persisted_model_penalty = true;
@@ -384,9 +397,85 @@ pub fn apply_failure(
                     });
                 }
             }
+            ErrorClass::Timeout => {
+                st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                st.sink_seq = seq;
+                emit_sunk = true;
+
+                if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
+                    || st.committed_in_flight > 0
+                {
+                    let dur_ms = failure
+                        .retry_after_sec
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS);
+                    let entry = st.model_cooldowns.entry(lease.model.clone()).or_insert(
+                        ModelCooldownEntry {
+                            until_ms: 0,
+                            reason: CompactString::const_new("timeout"),
+                            ladder_step: 0,
+                        },
+                    );
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    if target_until >= entry.until_ms {
+                        entry.until_ms = target_until;
+                        entry.reason = CompactString::const_new("timeout");
+                    }
+                    emit_cooldown_detail = Some(format!(
+                        "model={} dur_ms={dur_ms} reason=timeout",
+                        lease.model
+                    ));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_model_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: lease.model.clone(),
+                            reason: CompactString::const_new("timeout"),
+                            cooldown_until_ms: entry.until_ms,
+                            ladder_step: entry.ladder_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                } else {
+                    let step = if lease.is_probe_one {
+                        st.node_cooldown_step
+                    } else {
+                        let s = st.node_cooldown_step;
+                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                            .min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                        s
+                    };
+                    let dur_ms = failure
+                        .retry_after_sec
+                        .map(|s| s.saturating_mul(1000))
+                        .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
+                    st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
+                    st.node_cooldown_reason =
+                        Some(CompactString::from(format!("http_{}", failure.http_status)));
+                    emit_cooldown_detail =
+                        Some(format!("node http={} dur_ms={dur_ms}", failure.http_status));
+                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                        pre_snap.persisted_node_penalty = true;
+                        penalty_to_persist = Some(NodePenaltyDto {
+                            node_key: lease.node_key.clone(),
+                            node_type: lease.node_type,
+                            node_id: lease.node_id.clone(),
+                            model_scope: CompactString::const_new("*"),
+                            reason: CompactString::from(format!("http_{}", failure.http_status)),
+                            cooldown_until_ms: st.node_cooldown_until_ms,
+                            ladder_step: st.node_cooldown_step,
+                            permanent: false,
+                            updated_at_ms: now_ms,
+                        });
+                    }
+                }
+            }
             ErrorClass::Server5xx
             | ErrorClass::Transport
-            | ErrorClass::Timeout
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -551,6 +640,32 @@ pub fn infer_error_class(f: &FailureReport) -> ErrorClass {
     if f.error_class != ErrorClass::Unknown {
         return f.error_class;
     }
+    if f.http_status == 503
+        && (f.error_signature.as_deref().is_some_and(|sig| {
+            sig.eq_ignore_ascii_case("gemini_upstream_unavailable")
+                || sig.eq_ignore_ascii_case("upstream_unavailable")
+                || sig.eq_ignore_ascii_case("provider_overloaded")
+        }) || f
+            .error_message
+            .as_deref()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("no capacity available")))
+    {
+        return ErrorClass::Overloaded529;
+    }
+    if f.http_status == 408
+        || f.http_status == 504
+        || (f.http_status == 200
+            && (f
+                .error_signature
+                .as_deref()
+                .is_some_and(|sig| sig.to_ascii_lowercase().contains("timeout"))
+                || f.error_message.as_deref().is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("timeout") || lower.contains("timed out")
+                })))
+    {
+        return ErrorClass::Timeout;
+    }
     match f.http_status {
         429 => ErrorClass::RateLimit429,
         529 => ErrorClass::Overloaded529,
@@ -597,6 +712,76 @@ fn is_provider_recently_healthy(
             now_ms.saturating_sub(last) <= PROVIDER_HEALTHY_RECENT_MS
         }
         None => false,
+    }
+}
+
+/// Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed
+/// healthy traffic (`commit()` or `release(ReleaseOutcome::Ok)`), without prematurely clearing
+/// any still-active cooldown when `is_probe_one == false`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_healthy_recovery(
+    node_key: &NodeKey,
+    model: &CompactString,
+    is_probe_one: bool,
+    increment_committed_in_flight: bool,
+    node_rt: &NodeRuntimeState,
+    delta_ring: &DirtyDeltaRing,
+    slot_notify: &Notify,
+    now_ms: u64,
+) {
+    let mut delete_node_penalty = false;
+    let mut delete_model_penalty = false;
+    let mut cleared_active_cooldown = false;
+    {
+        let mut st = node_rt.inner.lock();
+        if increment_committed_in_flight {
+            st.committed_in_flight = st.committed_in_flight.saturating_add(1);
+        }
+        st.sink_seq = 0;
+        st.consecutive_failures = 0;
+        if is_probe_one || st.node_cooldown_until_ms <= now_ms {
+            if st.node_cooldown_until_ms > now_ms {
+                cleared_active_cooldown = true;
+            }
+            if !st.permanent_unschedulable
+                && (st.node_cooldown_until_ms > 0
+                    || st.node_cooldown_step > 0
+                    || st.node_cooldown_reason.is_some())
+            {
+                delete_node_penalty = true;
+            }
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+        }
+        if is_probe_one
+            || st
+                .model_cooldowns
+                .get(model)
+                .is_some_and(|mc| mc.until_ms <= now_ms)
+        {
+            if let Some(removed) = st.model_cooldowns.remove(model) {
+                if removed.until_ms > now_ms {
+                    cleared_active_cooldown = true;
+                }
+                delete_model_penalty = true;
+            }
+        }
+    }
+    if delete_node_penalty {
+        delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            node_key: node_key.clone(),
+            model_scope: CompactString::const_new("*"),
+        });
+    }
+    if delete_model_penalty {
+        delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+            node_key: node_key.clone(),
+            model_scope: model.clone(),
+        });
+    }
+    if cleared_active_cooldown {
+        slot_notify.notify_waiters();
     }
 }
 

@@ -35,6 +35,8 @@ pub struct NodeMutable {
 
     // Live capacity / concurrency state
     pub in_flight: u32,
+    /// Active leases on this node that have confirmed first-byte / HTTP 200 (`commit()`).
+    pub committed_in_flight: u32,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
@@ -72,6 +74,7 @@ impl Default for NodeMutable {
             runtime_max_concurrency: None,
             kernel_busy: false,
             in_flight: 0,
+            committed_in_flight: 0,
             active_sessions: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
