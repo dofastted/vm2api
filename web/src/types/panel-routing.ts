@@ -330,6 +330,9 @@ export type JevInterceptConfig = {
   prescreen?: JevPrescreenConfig
 }
 
+export type NotifyQuotaScope = 'all' | 'hard_only'
+export type NotifyPoolQuotaMode = 'exhausted' | 'ratio' | 'min_available'
+
 export type NotifyEvents = {
   pool_empty: boolean
   pool_low: boolean
@@ -339,6 +342,14 @@ export type NotifyEvents = {
   invalid: boolean
   account_down: boolean
   account_up: boolean
+  account_quota_5h: boolean
+  account_quota_7d: boolean
+  account_quota_5h_recovered: boolean
+  account_quota_7d_recovered: boolean
+  pool_quota_5h: boolean
+  pool_quota_7d: boolean
+  pool_quota_5h_recovered: boolean
+  pool_quota_7d_recovered: boolean
   vm_down: boolean
   jev_paused: boolean
   jev_resumed: boolean
@@ -438,6 +449,10 @@ export type NotifyConfig = {
   cooldown_sec: number
   digest_sec: number
   min_available: number
+  quota_scope?: NotifyQuotaScope
+  pool_quota_mode?: NotifyPoolQuotaMode
+  pool_quota_ratio_pct?: number
+  pool_quota_min_available?: number
   run_on_start: boolean
   console_url: string
   anti_noise?: NotifyAntiNoiseConfig

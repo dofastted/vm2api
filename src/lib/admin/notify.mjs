@@ -22,12 +22,19 @@ import {
 } from './notify/templates.mjs'
 
 export const SECRET_KEEP = '__KEEP__'
+export const QUOTA_NOTIFY_SCOPES = Object.freeze(['all', 'hard_only'])
+export const POOL_QUOTA_NOTIFY_MODES = Object.freeze(['exhausted', 'ratio', 'min_available'])
+
 export const DEFAULT_NOTIFY = Object.freeze({
   enabled: false,
   timezone: 'Asia/Shanghai',
   interval_sec: 60,
   cooldown_sec: 300,
   min_available: 1,
+  quota_scope: 'all',
+  pool_quota_mode: 'exhausted',
+  pool_quota_ratio_pct: 80,
+  pool_quota_min_available: 1,
   run_on_start: true,
   // Empty means the link uses this backend's own base_url.
   console_url: '',
@@ -67,6 +74,14 @@ export const DEFAULT_NOTIFY = Object.freeze({
     invalid: true,
     account_down: false,
     account_up: false,
+    account_quota_5h: false,
+    account_quota_7d: false,
+    account_quota_5h_recovered: false,
+    account_quota_7d_recovered: false,
+    pool_quota_5h: true,
+    pool_quota_7d: true,
+    pool_quota_5h_recovered: true,
+    pool_quota_7d_recovered: true,
     vm_down: true,
     jev_paused: true,
     jev_resumed: true,
@@ -119,6 +134,14 @@ const EVENT_TITLES = {
   pool_recovered: '账号池已恢复',
   account_down: '账号变为不可用',
   account_up: '账号恢复可用',
+  account_quota_5h: '账号触达 5h 额度上限',
+  account_quota_7d: '账号触达 7d 额度上限',
+  account_quota_5h_recovered: '账号 5h 额度已恢复',
+  account_quota_7d_recovered: '账号 7d 额度已恢复',
+  pool_quota_5h: '分组池触达 5h 额度上限',
+  pool_quota_7d: '分组池触达 7d 额度上限',
+  pool_quota_5h_recovered: '分组池 5h 额度已恢复',
+  pool_quota_7d_recovered: '分组池 7d 额度已恢复',
   vm_down: 'VM / 节点下线',
   digest: '账号池汇报',
   revoked: '发现新吊销',
@@ -202,6 +225,13 @@ function normalizeReportSpec(raw, fallback) {
   }
 }
 
+function normalizeEnum(value, allowed, fallback) {
+  const s = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  return allowed.includes(s) ? s : fallback
+}
+
 export function normalizeNotifyConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {}
   const emailSrc = src.email && typeof src.email === 'object' ? src.email : {}
@@ -227,6 +257,15 @@ export function normalizeNotifyConfig(raw = {}) {
     cooldown_sec: clampInt(src.cooldown_sec, 30, 86400, DEFAULT_NOTIFY.cooldown_sec),
     digest_sec: clampInt(src.digest_sec, 300, 86400, DEFAULT_NOTIFY.digest_sec),
     min_available: clampInt(src.min_available, 1, 1000, DEFAULT_NOTIFY.min_available),
+    quota_scope: normalizeEnum(src.quota_scope, QUOTA_NOTIFY_SCOPES, DEFAULT_NOTIFY.quota_scope),
+    pool_quota_mode: normalizeEnum(src.pool_quota_mode, POOL_QUOTA_NOTIFY_MODES, DEFAULT_NOTIFY.pool_quota_mode),
+    pool_quota_ratio_pct: clampInt(src.pool_quota_ratio_pct, 1, 100, DEFAULT_NOTIFY.pool_quota_ratio_pct),
+    pool_quota_min_available: clampInt(
+      src.pool_quota_min_available,
+      1,
+      1000,
+      DEFAULT_NOTIFY.pool_quota_min_available,
+    ),
     run_on_start: asBool(src.run_on_start, true),
     console_url:
       String(src.console_url || DEFAULT_NOTIFY.console_url)
@@ -297,6 +336,14 @@ export function normalizeNotifyConfig(raw = {}) {
       invalid: asBool(evSrc.invalid, true),
       account_down: asBool(evSrc.account_down, false),
       account_up: asBool(evSrc.account_up, false),
+      account_quota_5h: asBool(evSrc.account_quota_5h, false),
+      account_quota_7d: asBool(evSrc.account_quota_7d, false),
+      account_quota_5h_recovered: asBool(evSrc.account_quota_5h_recovered, false),
+      account_quota_7d_recovered: asBool(evSrc.account_quota_7d_recovered, false),
+      pool_quota_5h: asBool(evSrc.pool_quota_5h, true),
+      pool_quota_7d: asBool(evSrc.pool_quota_7d, true),
+      pool_quota_5h_recovered: asBool(evSrc.pool_quota_5h_recovered, true),
+      pool_quota_7d_recovered: asBool(evSrc.pool_quota_7d_recovered, true),
       vm_down: asBool(evSrc.vm_down, true),
       jev_paused: asBool(evSrc.jev_paused, true),
       jev_resumed: asBool(evSrc.jev_resumed, true),
@@ -469,6 +516,22 @@ function vmOnline(v) {
   return !!(v.active || s === 'running' || s === 'ok' || !s)
 }
 
+function normalizeUntilIso(value) {
+  if (value == null) return null
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value).toISOString()
+  }
+  const parsed = Date.parse(String(value))
+  return Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : null
+}
+
+function normalizeUtilPct(value) {
+  if (value == null) return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.round(n <= 1.5 ? n * 100 : n)
+}
+
 function classifyAccount(v = {}, now = Date.now()) {
   const av = v.availability || {}
   const cred = v.cred_status || {}
@@ -478,22 +541,42 @@ function classifyAccount(v = {}, now = Date.now()) {
   const dead = key === 'none' || key === 'bad'
   const off = key === 'off'
   const usable = av.usable != null ? !!av.usable : hasToken && !dead && !off
+  const accept = av.accept != null ? !!av.accept : usable
   const reason = String(av.reason || cred.reason || '')
   const status = av.text || cred.text || (hasToken ? '可用' : '无凭证')
   const blob = [reason, status, v.schedule_disabled_reason, v.worker_credential?.last_error].filter(Boolean).join(' ')
   const revoked = hasToken && !usable && (CREDENTIAL_REFRESH_FAIL.test(blob) || /吊销|revoke/i.test(blob))
   const invalid = hasToken && !usable && !revoked && !off
   const probedAt = av.probed_at || v.last_probe?.at || v.refreshed_at || null
+  const rawWindow = String(av.window || '').toLowerCase()
+  const quotaWindow =
+    key === 'quota' && !accept
+      ? rawWindow === '5h' || rawWindow === '7d'
+        ? rawWindow
+        : /5h/i.test(reason)
+          ? '5h'
+          : /7d/i.test(reason)
+            ? '7d'
+            : null
+      : null
+  const quotaMode = quotaWindow ? (/safety/i.test(reason) ? 'safety' : 'hard') : null
+  const quotaUntil = quotaWindow ? normalizeUntilIso(av.until) : null
   return {
     id: v.id,
     email: v.email || null,
     has_token: hasToken,
     usable,
+    accept,
     online: vmOnline(v),
     revoked,
     invalid,
     limited: gated || key === 'quota' || key === 'warn',
     warned: key === 'caution' || key === 'cool',
+    quota_window: quotaWindow,
+    quota_mode: quotaMode,
+    quota_until: quotaUntil,
+    utilization_5h_pct: normalizeUtilPct(v.utilization_5h ?? v.quota?.utilization_5h),
+    utilization_7d_pct: normalizeUtilPct(v.utilization_7d ?? v.quota?.utilization_7d),
     today_revoked: revoked && isShanghaiToday(probedAt, now),
     today_invalid: invalid && isShanghaiToday(probedAt, now),
     today_unavailable: hasToken && !usable && isShanghaiToday(probedAt, now),
@@ -657,6 +740,139 @@ export function detectPoolNotifyEvents(prev, next, cfg = DEFAULT_NOTIFY) {
       })
     }
   }
+  const quotaScope = normalizeEnum(cfg.quota_scope, QUOTA_NOTIFY_SCOPES, DEFAULT_NOTIFY.quota_scope)
+  const poolQuotaMode = normalizeEnum(cfg.pool_quota_mode, POOL_QUOTA_NOTIFY_MODES, DEFAULT_NOTIFY.pool_quota_mode)
+  const poolQuotaRatioPct = clampInt(cfg.pool_quota_ratio_pct, 1, 100, DEFAULT_NOTIFY.pool_quota_ratio_pct)
+  const poolQuotaMinAvail = clampInt(cfg.pool_quota_min_available, 1, 1000, DEFAULT_NOTIFY.pool_quota_min_available)
+
+  const accountQuotaHit = (row, win) => {
+    if (!row || !row.has_token || !row.usable) return false
+    if (row.quota_window !== win) return false
+    if (quotaScope === 'hard_only') return row.quota_mode === 'hard'
+    return row.quota_mode === 'hard' || row.quota_mode === 'safety'
+  }
+
+  for (const win of ['5h', '7d']) {
+    const limitEvent = win === '5h' ? 'account_quota_5h' : 'account_quota_7d'
+    const recoverEvent = win === '5h' ? 'account_quota_5h_recovered' : 'account_quota_7d_recovered'
+    if (prev && ev[limitEvent]) {
+      for (const row of after.values()) {
+        if (!accountQuotaHit(row, win)) continue
+        const old = before.get(row.id)
+        if (!accountQuotaHit(old, win)) {
+          events.push({
+            type: limitEvent,
+            title: EVENT_TITLES[limitEvent],
+            id: row.id,
+            email: row.email,
+            status: row.status,
+            window: win,
+            quota_mode: row.quota_mode,
+            until: row.quota_until,
+            utilization_pct: win === '5h' ? row.utilization_5h_pct : row.utilization_7d_pct,
+          })
+        }
+      }
+    }
+    if (prev && ev[recoverEvent]) {
+      for (const row of after.values()) {
+        if (!row.has_token || !row.usable || accountQuotaHit(row, win)) continue
+        const old = before.get(row.id)
+        if (accountQuotaHit(old, win)) {
+          events.push({
+            type: recoverEvent,
+            title: EVENT_TITLES[recoverEvent],
+            id: row.id,
+            email: row.email,
+            status: row.status,
+            window: win,
+          })
+        }
+      }
+    }
+  }
+
+  const evaluateGroupPool = (pool, accMap, win) => {
+    if (!pool) return null
+    const memberIds = Array.isArray(pool.member_ids) ? pool.member_ids : []
+    const members = memberIds.map((id) => accMap.get(id)).filter((row) => row && row.has_token && row.usable)
+    if (!members.length) {
+      return {
+        total: 0,
+        limited: 0,
+        accepting: 0,
+        ratio_pct: 0,
+        earliest_until: null,
+        triggered: false,
+      }
+    }
+    const limited = members.filter((row) => accountQuotaHit(row, win))
+    const accepting = members.filter((row) => row.accept !== false)
+    const ratioPct = Math.round((limited.length / members.length) * 100)
+    let triggered = false
+    if (limited.length > 0) {
+      if (poolQuotaMode === 'exhausted') triggered = accepting.length === 0
+      else if (poolQuotaMode === 'ratio') triggered = ratioPct >= poolQuotaRatioPct
+      else if (poolQuotaMode === 'min_available') triggered = accepting.length < poolQuotaMinAvail
+    }
+    let earliestMs = null
+    for (const row of limited) {
+      const ms = Date.parse(row.quota_until || '')
+      if (Number.isFinite(ms) && (earliestMs == null || ms < earliestMs)) earliestMs = ms
+    }
+    return {
+      total: members.length,
+      limited: limited.length,
+      accepting: accepting.length,
+      ratio_pct: ratioPct,
+      earliest_until: earliestMs != null ? new Date(earliestMs).toISOString() : null,
+      triggered,
+    }
+  }
+
+  if (Array.isArray(next.pools) && next.pools.length) {
+    const prevPools = new Map((prev?.pools || []).map((pool) => [pool.id, pool]))
+    for (const pool of next.pools) {
+      const oldPool = prevPools.get(pool.id)
+      for (const win of ['5h', '7d']) {
+        const limitEvent = win === '5h' ? 'pool_quota_5h' : 'pool_quota_7d'
+        const recoverEvent = win === '5h' ? 'pool_quota_5h_recovered' : 'pool_quota_7d_recovered'
+        const nextEval = evaluateGroupPool(pool, after, win)
+        const prevEval = prev ? evaluateGroupPool(oldPool || pool, before, win) : null
+        if (ev[limitEvent] && nextEval?.triggered && !prevEval?.triggered) {
+          events.push({
+            type: limitEvent,
+            title: EVENT_TITLES[limitEvent],
+            pool_id: pool.id,
+            pool_name: pool.name || pool.slug || pool.id,
+            window: win,
+            mode: poolQuotaMode,
+            quota_scope: quotaScope,
+            total: nextEval.total,
+            limited: nextEval.limited,
+            accepting: nextEval.accepting,
+            ratio_pct: nextEval.ratio_pct,
+            threshold_pct: poolQuotaMode === 'ratio' ? poolQuotaRatioPct : null,
+            min_available: poolQuotaMode === 'min_available' ? poolQuotaMinAvail : null,
+            until: nextEval.earliest_until,
+          })
+        }
+        if (ev[recoverEvent] && prevEval?.triggered && nextEval && nextEval.total > 0 && !nextEval.triggered) {
+          events.push({
+            type: recoverEvent,
+            title: EVENT_TITLES[recoverEvent],
+            pool_id: pool.id,
+            pool_name: pool.name || pool.slug || pool.id,
+            window: win,
+            total: nextEval.total,
+            limited: nextEval.limited,
+            accepting: nextEval.accepting,
+          })
+        }
+      }
+    }
+  }
+
   const nextJev = next.jev
   const prevJev = prev?.jev
   if (nextJev) {
@@ -794,6 +1010,30 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
   }
   if (event?.id) {
     details.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
+  }
+  if (event?.type === 'account_quota_5h' || event?.type === 'account_quota_7d') {
+    const modeLabel = event.quota_mode === 'safety' ? '安全线限制' : '硬上限 / 上游拒绝'
+    const pctText = event.utilization_pct != null ? ` · 使用率 ${event.utilization_pct}%` : ''
+    details.push(`窗口 ${event.window} · ${modeLabel}${pctText}`)
+    if (event.until) details.push(`预计重置 ${shanghaiClock(event.until)}`)
+  }
+  if (event?.type === 'account_quota_5h_recovered' || event?.type === 'account_quota_7d_recovered') {
+    details.push(`窗口 ${event.window} 额度限制已解除`)
+  }
+  if (event?.type === 'pool_quota_5h' || event?.type === 'pool_quota_7d') {
+    const ruleText =
+      event.mode === 'ratio'
+        ? `受限比例 ≥ ${event.threshold_pct}%`
+        : event.mode === 'min_available'
+          ? `可接单成员 < ${event.min_available}`
+          : '池内无可接单成员'
+    details.push(`分组池 ${event.pool_name || event.pool_id} · 窗口 ${event.window} · ${ruleText}`)
+    details.push(`受限 ${event.limited ?? 0} / ${event.total ?? 0}（${event.ratio_pct ?? 0}%） · 可接单 ${event.accepting ?? 0}`)
+    if (event.until) details.push(`预计最早重置 ${shanghaiClock(event.until)}`)
+  }
+  if (event?.type === 'pool_quota_5h_recovered' || event?.type === 'pool_quota_7d_recovered') {
+    details.push(`分组池 ${event.pool_name || event.pool_id} · 窗口 ${event.window} 已恢复`)
+    details.push(`当前可接单 ${event.accepting ?? 0} / ${event.total ?? 0} · 受限 ${event.limited ?? 0}`)
   }
   if (event?.type === 'vm_down') {
     details.push(`节点 ${event.node_id || '本机'}`)
@@ -1159,15 +1399,23 @@ export async function sendWecomNotify(cfg, message, opts = {}) {
 
 const FEISHU_EVENT_COLORS = {
   pool_empty: 'red',
+  pool_quota_5h: 'red',
+  pool_quota_7d: 'red',
   vm_down: 'red',
   revoked: 'red',
   jev_paused: 'red',
   invalid: 'orange',
   pool_low: 'orange',
   account_down: 'orange',
+  account_quota_5h: 'orange',
+  account_quota_7d: 'orange',
   jev_http_400_burst: 'orange',
   pool_recovered: 'green',
+  pool_quota_5h_recovered: 'green',
+  pool_quota_7d_recovered: 'green',
   account_up: 'green',
+  account_quota_5h_recovered: 'green',
+  account_quota_7d_recovered: 'green',
   jev_resumed: 'green',
 }
 
@@ -1594,9 +1842,32 @@ export function createNotifyMonitor(opts = {}) {
     }
   }
 
-  const allowed = (type, now) => {
-    const prev = lastSent.get(type) || 0
-    const wait = type === 'digest' ? config.digest_sec : config.cooldown_sec
+  const cooldownKeyFor = (eventOrType) => {
+    if (typeof eventOrType === 'string') return eventOrType
+    const type = eventOrType?.type || ''
+    if (
+      type === 'account_quota_5h' ||
+      type === 'account_quota_7d' ||
+      type === 'account_quota_5h_recovered' ||
+      type === 'account_quota_7d_recovered'
+    ) {
+      return `${type}:${eventOrType.id || ''}`
+    }
+    if (
+      type === 'pool_quota_5h' ||
+      type === 'pool_quota_7d' ||
+      type === 'pool_quota_5h_recovered' ||
+      type === 'pool_quota_7d_recovered'
+    ) {
+      return `${type}:${eventOrType.pool_id || ''}`
+    }
+    return type
+  }
+
+  const allowed = (eventOrType, now) => {
+    const key = cooldownKeyFor(eventOrType)
+    const prev = lastSent.get(key) || 0
+    const wait = key === 'digest' ? config.digest_sec : config.cooldown_sec
     return now - prev >= wait * 1000
   }
 
@@ -1624,6 +1895,9 @@ export function createNotifyMonitor(opts = {}) {
             ? { ...vm, online: old.online, reason: old.reason, detail: old.detail }
             : vm
         })
+      }
+      if (next && typeof opts.poolSnapshot === 'function') {
+        next.pools = await opts.poolSnapshot()
       }
       if (next && typeof opts.jevSnapshot === 'function') {
         next.jev = await opts.jevSnapshot()
@@ -1672,7 +1946,7 @@ export function createNotifyMonitor(opts = {}) {
       const canSend = send && config.enabled && (typeof opts.send === 'function' || notifyChannelsReady(config).any)
       if (canSend) {
         for (const event of deliveries) {
-          if (event.type !== 'vm_down' && !force && !digest && !allowed(event.type, started)) continue
+          if (event.type !== 'vm_down' && !force && !digest && !allowed(event, started)) continue
           const message = formatNotifyMessage(event, next, config, opts.baseUrl)
           const deliveryOptions = { channels: pendingVmDown.get(event.id)?.channels }
           const out = await dispatchWithAudit(
@@ -1693,7 +1967,7 @@ export function createNotifyMonitor(opts = {}) {
             },
             deliveryOptions,
           )
-          lastSent.set(event.type, started)
+          lastSent.set(cooldownKeyFor(event), started)
           if (!out.ok) {
             deliveryError = out.error || 'notify_delivery_failed'
             if (event.type === 'vm_down' && out.failedChannels.length) {

@@ -128,6 +128,7 @@ import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mj
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
 import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
+import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
@@ -1136,6 +1137,23 @@ catalogMonitor = createCatalogMonitor({
 const notifyAuditRepo = new NotifyAuditRepo()
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
+  poolSnapshot: () => {
+    try {
+      return new SchedulerPoolsRepo()
+        .listPools()
+        .filter((pool) => pool.enabled !== false)
+        .map((pool) => ({
+          id: pool.id,
+          name: pool.name,
+          slug: pool.slug,
+          member_ids: (pool.members || [])
+            .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
+            .map((m) => m.node_id),
+        }))
+    } catch {
+      return []
+    }
+  },
   jevSnapshot: () => jevHealthSnapshot(readJevConfig((k, d) => new SettingsRepo().get(k, d))),
   config: routingConfig.notify,
   baseUrl: cfg.base_url,

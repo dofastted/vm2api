@@ -1497,3 +1497,196 @@ test('period stats read the real migrated usage_logs schema (created_at, not ts)
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('quota notify config normalizes scope, pool mode, thresholds, and independent event switches', () => {
+  const n = normalizeNotifyConfig({
+    quota_scope: 'invalid',
+    pool_quota_mode: 'unknown',
+    pool_quota_ratio_pct: 500,
+    pool_quota_min_available: 0,
+  })
+  assert.equal(n.quota_scope, 'all')
+  assert.equal(n.pool_quota_mode, 'exhausted')
+  assert.equal(n.pool_quota_ratio_pct, 100)
+  assert.equal(n.pool_quota_min_available, 1)
+  assert.equal(n.events.account_quota_5h, false)
+  assert.equal(n.events.account_quota_7d, false)
+  assert.equal(n.events.account_quota_5h_recovered, false)
+  assert.equal(n.events.account_quota_7d_recovered, false)
+  assert.equal(n.events.pool_quota_5h, true)
+  assert.equal(n.events.pool_quota_7d, true)
+  assert.equal(n.events.pool_quota_5h_recovered, true)
+  assert.equal(n.events.pool_quota_7d_recovered, true)
+
+  const custom = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    pool_quota_mode: 'ratio',
+    pool_quota_ratio_pct: 60,
+    pool_quota_min_available: 3,
+    events: { account_quota_5h: true, pool_quota_7d: false },
+  })
+  assert.equal(custom.quota_scope, 'hard_only')
+  assert.equal(custom.pool_quota_mode, 'ratio')
+  assert.equal(custom.pool_quota_ratio_pct, 60)
+  assert.equal(custom.pool_quota_min_available, 3)
+  assert.equal(custom.events.account_quota_5h, true)
+  assert.equal(custom.events.pool_quota_7d, false)
+})
+
+test('single account 5h/7d quota limit and recovery respect quota_scope and independent switches', () => {
+  const okVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    availability: { key: 'ok', usable: true, accept: true, text: '可用' },
+  }
+  const safety5hVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_5h: 0.92,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '5h 限制',
+      reason: 'quota_5h_safety',
+      window: '5h',
+      until: Date.parse('2026-12-03T12:00:00Z'),
+    },
+  }
+  const hard7dVm = {
+    id: 'vm-1',
+    email: 'a@example.com',
+    has_token: true,
+    utilization_7d: 1,
+    availability: {
+      key: 'quota',
+      usable: true,
+      accept: false,
+      text: '7d 限制',
+      reason: 'quota_7d_header',
+      window: '7d',
+      until: Date.parse('2026-12-08T00:00:00Z'),
+    },
+  }
+  const prev = summarizePoolAvailability([okVm])
+  const nextSafety5h = summarizePoolAvailability([safety5hVm])
+  const nextHard7d = summarizePoolAvailability([hard7dVm])
+
+  const allCfg = normalizeNotifyConfig({
+    quota_scope: 'all',
+    events: {
+      account_quota_5h: true,
+      account_quota_7d: true,
+      account_quota_5h_recovered: true,
+      account_quota_7d_recovered: true,
+    },
+  })
+  const ev5h = detectPoolNotifyEvents(prev, nextSafety5h, allCfg)
+  assert.deepEqual(ev5h.map((e) => e.type), ['account_quota_5h'])
+  assert.equal(ev5h[0].quota_mode, 'safety')
+  assert.equal(ev5h[0].utilization_pct, 92)
+  const msg = formatNotifyMessage(ev5h[0], nextSafety5h, allCfg)
+  assert.match(msg.text, /账号触达 5h 额度上限/)
+  assert.match(msg.text, /安全线限制/)
+
+  const hardOnlyCfg = normalizeNotifyConfig({
+    quota_scope: 'hard_only',
+    events: { account_quota_5h: true, account_quota_7d: true },
+  })
+  assert.deepEqual(detectPoolNotifyEvents(prev, nextSafety5h, hardOnlyCfg), [])
+  assert.deepEqual(
+    detectPoolNotifyEvents(prev, nextHard7d, hardOnlyCfg).map((e) => e.type),
+    ['account_quota_7d'],
+  )
+
+  const rec5h = detectPoolNotifyEvents(nextSafety5h, prev, allCfg)
+  assert.deepEqual(rec5h.map((e) => e.type), ['account_quota_5h_recovered'])
+})
+
+test('group pool 5h/7d quota limit and recovery support exhausted, ratio, and min_available modes', () => {
+  const mkVm = (id, limitedWin = null) => ({
+    id,
+    has_token: true,
+    availability: limitedWin
+      ? {
+          key: 'quota',
+          usable: true,
+          accept: false,
+          text: `${limitedWin} 限制`,
+          reason: `quota_${limitedWin}_header`,
+          window: limitedWin,
+          until: Date.parse('2026-12-03T15:00:00Z'),
+        }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const pools = [{ id: 'pool-1', name: '主力池', slug: 'main', member_ids: ['vm-1', 'vm-2'] }]
+  const healthy = { ...summarizePoolAvailability([mkVm('vm-1'), mkVm('vm-2')]), pools }
+  const halfLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2')]), pools }
+  const allLimited = { ...summarizePoolAvailability([mkVm('vm-1', '5h'), mkVm('vm-2', '5h')]), pools }
+
+  const exhaustedCfg = normalizeNotifyConfig({ pool_quota_mode: 'exhausted' })
+  assert.deepEqual(detectPoolNotifyEvents(healthy, halfLimited, exhaustedCfg), [])
+  const exhaustedEv = detectPoolNotifyEvents(halfLimited, allLimited, exhaustedCfg)
+  assert.deepEqual(exhaustedEv.map((e) => e.type), ['pool_quota_5h'])
+  assert.equal(exhaustedEv[0].pool_name, '主力池')
+  assert.match(formatNotifyMessage(exhaustedEv[0], allLimited, exhaustedCfg).text, /分组池 主力池/)
+
+  const recoveredEv = detectPoolNotifyEvents(allLimited, halfLimited, exhaustedCfg)
+  assert.deepEqual(recoveredEv.map((e) => e.type), ['pool_quota_5h_recovered'])
+
+  const ratioCfg = normalizeNotifyConfig({ pool_quota_mode: 'ratio', pool_quota_ratio_pct: 50 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, ratioCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+
+  const minCfg = normalizeNotifyConfig({ pool_quota_mode: 'min_available', pool_quota_min_available: 2 })
+  assert.deepEqual(
+    detectPoolNotifyEvents(healthy, halfLimited, minCfg).map((e) => e.type),
+    ['pool_quota_5h'],
+  )
+})
+
+test('quota notify cooldown is scoped per account and per group pool', async () => {
+  const sent = []
+  let now = 1_700_000_000_000
+  let step = 0
+  const mkVm = (id, limited) => ({
+    id,
+    has_token: true,
+    availability: limited
+      ? { key: 'quota', usable: true, accept: false, text: '5h 限制', reason: 'quota_5h_header', window: '5h' }
+      : { key: 'ok', usable: true, accept: true, text: '可用' },
+  })
+  const monitor = createNotifyMonitor({
+    now: () => now,
+    config: {
+      enabled: true,
+      cooldown_sec: 300,
+      events: {
+        digest: false,
+        account_quota_5h: true,
+        pool_quota_5h: false,
+      },
+    },
+    snapshot: () => {
+      step += 1
+      if (step === 1) return summarizePoolAvailability([mkVm('vm-a', false), mkVm('vm-b', false)])
+      if (step === 2) return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', false)])
+      return summarizePoolAvailability([mkVm('vm-a', true), mkVm('vm-b', true)])
+    },
+    send: async (_msg, event) => {
+      sent.push(`${event.type}:${event.id}`)
+      return { ok: true, results: [{ ok: true, channel: 'telegram' }] }
+    },
+  })
+
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  now += 10_000
+  await monitor.runOnce()
+  assert.deepEqual(sent, ['account_quota_5h:vm-a', 'account_quota_5h:vm-b'])
+})
