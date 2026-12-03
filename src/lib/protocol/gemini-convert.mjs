@@ -14,6 +14,7 @@
  */
 import { geminiResponsesReasoningId } from './responses-replay.mjs'
 import crypto from 'node:crypto'
+import { nativeGeminiGenerationControls } from '../gemini/generation-config.mjs'
 import {
   DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
   DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES,
@@ -1731,7 +1732,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
   }
 
   const gc = isPlainObject(body.generationConfig) ? body.generationConfig : null
-  const generationConfig = {}
+  const generationConfig = nativeGeminiGenerationControls(body.generationConfig)
   const extraGenConfig = {}
   let thinking = null
   let hideThinking = false
@@ -1764,21 +1765,6 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         )
       }
       generationConfig.candidateCount = gc.candidateCount
-    }
-    if (Number.isInteger(gc.maxOutputTokens) && gc.maxOutputTokens > 0) {
-      generationConfig.maxOutputTokens = gc.maxOutputTokens
-    }
-    if (typeof gc.temperature === 'number' && Number.isFinite(gc.temperature)) {
-      generationConfig.temperature = gc.temperature
-    }
-    if (typeof gc.topP === 'number' && Number.isFinite(gc.topP)) {
-      generationConfig.topP = gc.topP
-    }
-    if (Number.isInteger(gc.topK) && gc.topK > 0) {
-      generationConfig.topK = gc.topK
-    }
-    if (Array.isArray(gc.stopSequences) && gc.stopSequences.length) {
-      generationConfig.stopSequences = gc.stopSequences.map(String)
     }
     if (isPlainObject(gc.thinkingConfig)) {
       const tc = gc.thinkingConfig
@@ -4325,7 +4311,14 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
  */
 export function buildGeminiRequest(
   ir,
-  { target = 'gemini', model = ir.model, defaultEffort, includeThinkingConfig = false, escapeSlashes = true } = {},
+  {
+    target = 'gemini',
+    model = ir.model,
+    defaultEffort,
+    includeThinkingConfig = false,
+    escapeSlashes = true,
+    preserveGenerationConfig = false,
+  } = {},
 ) {
   const ag = target === 'antigravity'
   const sanitizeAgText = (value) => (escapeSlashes ? sanitizeNativeTuiText(value) : stripIllegalControlChars(value))
@@ -4559,10 +4552,10 @@ export function buildGeminiRequest(
       }
     }
 
-    // Minimal CRAGGemini generationConfig: strip all sampling/token/thinking/schema fields
-    // ignored by CRAGGemini SHM, retaining ONLY image-generation controls when requested.
+    // Legacy SHM only supports image/thinking controls. Native Gemini wire also
+    // accepts explicit sampling and length controls; keep local response guards.
     const rawGen = { ...ir.extraGenConfig, ...ir.generationConfig }
-    const agGen = {}
+    const agGen = preserveGenerationConfig ? nativeGeminiGenerationControls(rawGen) : {}
     if (Array.isArray(rawGen.responseModalities)) {
       const mods = rawGen.responseModalities
         .map((m) => String(m || '').toUpperCase())

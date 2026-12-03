@@ -5812,3 +5812,96 @@ test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gem
   assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
   assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })
+
+test('generation controls follow each target wire capability across failover without sharing cached bodies', async () => {
+  const controls = { maxOutputTokens: 123, temperature: 0, topP: 0, stopSequences: ['STOP_SYNTH'] }
+  for (const protocol of ['gemini', 'openai-chat']) {
+    for (const firstNative of [false, true]) {
+      for (const stream of [false, true]) {
+        const envs = [ccMakeEnv('env-generation-a'), ccMakeEnv('env-generation-b')]
+        const sent = []
+        const scheduler = createRawGeminiScheduler({
+          schedulerRuntime: ccMakeRecordingRuntime(),
+          getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+          callHost: async (op, payload) => {
+            if (op === 'list') return { payload_state: 'installed', environments: envs }
+            if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+            throw new Error(`unexpected op ${op}`)
+          },
+          callHostStream: async () => {
+            throw new Error('expected direct stream')
+          },
+          resolveProxy: () => 'socks5h://127.0.0.1:1080',
+          directClient: {
+            async resolveTarget({ id }) {
+              const native = id === envs[0].id ? firstNative : !firstNative
+              return {
+                kind: 'session',
+                socketPath: `/tmp/${id}.sock`,
+                token: 't'.repeat(32),
+                envId: id,
+                protocolCapabilities: { internal_wire_protocols: native ? ['raw', 'gemini'] : ['raw'] },
+              }
+            },
+            async openDirectStream(target, opts) {
+              sent.push({ envId: target.envId, ...opts })
+              if (sent.length === 1) {
+                const error = Object.assign(new Error('temporary provider failure'), {
+                  status: 503,
+                  upstreamStatus: 503,
+                  code: 'gemini_upstream_unavailable',
+                })
+                return { ok: false, fallback: false, error }
+              }
+              return {
+                ok: true,
+                res: ccMakeSseStream([
+                  `data: ${JSON.stringify({
+                    candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+                    usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1, totalTokenCount: 3 },
+                  })}\n\n`,
+                ]),
+              }
+            },
+            async cancelDirectTurn() {},
+            invalidate() {},
+          },
+        })
+        const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+        const res = ccMakeRes()
+        await handler(
+          ccMakeReq({
+            url:
+              protocol === 'gemini'
+                ? `/v1beta/models/gemini-4-neon:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`
+                : '/v1/chat/completions',
+            body:
+              protocol === 'gemini'
+                ? { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: controls }
+                : {
+                    model: 'gemini-4-neon',
+                    stream,
+                    messages: [{ role: 'user', content: 'hi' }],
+                    max_tokens: 123,
+                    temperature: 0,
+                    top_p: 0,
+                    stop: ['STOP_SYNTH'],
+                  },
+          }),
+          res,
+        )
+        assert.equal(res.statusCode, 200, res.bodyText())
+        assert.equal(sent.length, 2)
+        assert.notEqual(sent[0].envId, sent[1].envId)
+        for (const [index, attempt] of sent.entries()) {
+          const native = index === 0 ? firstNative : !firstNative
+          assert.equal(attempt.wireProtocol, native ? 'gemini' : null)
+          const gen = attempt.bodyObj.generationConfig || {}
+          for (const [key, value] of Object.entries(controls)) {
+            assert.deepEqual(gen[key], native ? value : undefined, `${protocol}/${index}/${key}`)
+          }
+        }
+      }
+    }
+  }
+})
