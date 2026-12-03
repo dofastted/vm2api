@@ -87,7 +87,10 @@ function makeHarness({
     scopes: ['overview:read', 'vms:read', 'vms:write', 'credentials:write', 'proxies:read', 'proxies:write'],
   })
 
-  const proxyPool = new ProxyPool(project)
+  // The fixture proxies sit on TEST-NET (198.51.100.10), so a real lookup only waits out
+  // geo_timeout_ms (8s) per call before failing. Fail the same way without leaving the machine.
+  const offlineGeo = async () => ({ ok: false, error: 'offline' })
+  const proxyPool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
   proxyPool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: proxies.map((p) => ({
