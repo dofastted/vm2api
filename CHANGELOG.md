@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.074 — 2026-12-03 · 关机后改编号不再误报运行中，Docker 出错时拒绝（#2689）
+
+这一版只含 1 个合并（#2689）。
+
+- **槽位关机后改编号（#2689，tianbocheng）**：
+  - **根因**：#2460（v1.5.014 起）后，关机路由在 `stopSlot` 之后重读 `vm.json` 只写了 `status`，没写 `runtime.stopped`；改编号检查把 `runtime.stopped === false` 当成运行中，关过机的槽位也改不了编号。
+  - **做了什么**：面板关机与 AFO `/restart` 停槽后落盘 `runtime.stopped: true`；存量“已关机但标记仍为 `false`”的记录改为实查 Docker，容器不存在才放行，`docker inspect` 出错返回 409 `container_inspect_failed`，不放行。
+  - **验证**：3 个新用例在 dev 上全红；合进最新 `dev` 的树上 `test:ci` 全过、关联测试全过；Docker 出错放行、AFO 路径不落盘两处回退验证都被拦下。
+  - **已知边界**：未在真实 Docker daemon 出错的宿主上复现。
+- **仍然存在的已知基线红**：`native-handoff` 的 `#1845`；`issue-1776-active-usage-reconcile`；`bench-20k`；`zero-caller-system`（1 例）、`zero-template-compatibility`（5 例）。
+- 部署说明：只有控制面（Node）改动，随镜像发布；**无数据库迁移，无默认钉选变更，无密钥轮换**。本发布不部署。
+
 
 ## 1.5.073 — 2026-12-03 · Gemini 已输出内容后以“无效输出”失败时，下一次请求重置会话（#2724，对应 #2686）
 
